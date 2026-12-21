@@ -401,7 +401,8 @@ mod tests {
     use super::ACCOUNT_DELIVERY_SPILL_LIMITS;
     use super::SPILL_MAX_ATTEMPTS;
     use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
-    use crate::{MarmotApp, unix_now_seconds};
+    use crate::{AppClient, MarmotApp, unix_now_seconds};
+    use storage_sqlite::{SpilledDelivery, SqliteAppStorage};
     use transport_nostr::MarmotRelayPlane;
 
     fn delivery(id: u8) -> TransportDelivery {
@@ -429,10 +430,16 @@ mod tests {
         }
     }
 
-    fn spill_client(
-        dir: &tempfile::TempDir,
-    ) -> impl Future<Output = (MarmotApp, marmot_account::AccountSummary, crate::AppClient)> {
-        crate::client::boxed(move || async move {
+    struct Fixture {
+        client: AppClient,
+        account: marmot_account::AccountSummary,
+        app: MarmotApp,
+        _dir: tempfile::TempDir,
+    }
+
+    fn fixture() -> impl Future<Output = Fixture> {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
             let account = AccountHome::open(dir.path())
                 .create_account("alice")
                 .unwrap();
@@ -441,12 +448,44 @@ mod tests {
                 .with_test_relay_client(relay.clone());
             app.inner_mut().relay_plane =
                 MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-            let client = client_on_app_relay_plane(&app, "alice").await;
-            (app, account, client)
+            let client = crate::client::boxed(|| client_on_app_relay_plane(&app, "alice")).await;
+            Fixture {
+                client,
+                account,
+                app,
+                _dir: dir,
+            }
         })
     }
 
-    fn fail_receipt_check(client: &mut crate::AppClient) {
+    impl Fixture {
+        fn route(&self, id: u8, at: u64) -> MessageId {
+            let mut live = delivery(id);
+            live.account_id = MemberId::new(hex::decode(&self.account.account_id_hex).unwrap());
+            live.message.timestamp = Timestamp(at);
+            let message_id = live.message.id.clone();
+            self.app
+                .inner
+                .relay_plane
+                .route_account_delivery_for_test(live);
+            message_id
+        }
+    }
+
+    fn spill(storage: &SqliteAppStorage, rows: &[TransportDelivery], now: u64) {
+        storage
+            .spill_account_deliveries(rows, ACCOUNT_DELIVERY_SPILL_LIMITS, now)
+            .unwrap();
+    }
+
+    fn due(storage: &SqliteAppStorage, limit: usize, at: u64) -> Vec<SpilledDelivery> {
+        storage
+            .spilled_account_deliveries(limit, at)
+            .unwrap()
+            .deliveries
+    }
+
+    fn fail_receipt_check(client: &mut AppClient) {
         client
             .history_recovery
             .test_state()
@@ -454,10 +493,10 @@ mod tests {
         client.fail_next_released_backfill_reload = true;
     }
 
-    fn receive_delivery(
-        client: &mut crate::AppClient,
+    fn receive(
+        client: &mut AppClient,
         expected: &'static str,
-    ) -> impl Future<Output = Box<TransportDelivery>> {
+    ) -> impl Future<Output = TransportDelivery> {
         crate::client::boxed(move || async move {
             let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
                 tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
@@ -467,19 +506,34 @@ mod tests {
             else {
                 panic!("expected a delivery: {expected}");
             };
-            popped
+            *popped
+        })
+    }
+
+    fn assert_deferred(
+        client: &mut AppClient,
+        delivery: TransportDelivery,
+        expected: &'static str,
+    ) -> impl Future<Output = ()> {
+        crate::client::boxed(move || async move {
+            let outcome = client
+                .ingest_live_received_delivery(delivery)
+                .await
+                .expect(expected);
+            assert!(matches!(
+                outcome,
+                crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
+            ));
         })
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spilled_row_stays_until_its_event_is_seen() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap().app_storage();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
-        storage
-            .spill_account_deliveries(&[delivery(7)], ACCOUNT_DELIVERY_SPILL_LIMITS, now)
-            .unwrap();
+        spill(&storage, &[delivery(7)], now);
 
         // Ingest failed or kept no trace: the event never reached the seen
         // index, so the row stays and is deferred rather than deleted.
@@ -487,17 +541,10 @@ mod tests {
         assert_eq!(client.next_spilled_delivery().unwrap(), Some(delivery(7)));
         client.settle_spilled_delivery_with(None);
         assert!(
-            storage
-                .spilled_account_deliveries(10, now)
-                .unwrap()
-                .deliveries
-                .is_empty(),
+            due(&storage, 10, now).is_empty(),
             "a deferred row is not due yet"
         );
-        let kept = storage
-            .spilled_account_deliveries(10, now + 24 * 60 * 60)
-            .unwrap()
-            .deliveries;
+        let kept = due(&storage, 10, now + 24 * 60 * 60);
         assert_eq!(kept.len(), 1, "an unadmitted row is kept");
 
         assert!(
@@ -509,20 +556,14 @@ mod tests {
         client.delivery_spill.in_flight = Some((kept[0].seq, hex::encode([7_u8; 32])));
         client.remember_seen_event(hex::encode([7_u8; 32]));
         client.settle_spilled_delivery_with(None);
-        assert!(
-            storage
-                .spilled_account_deliveries(10, now + 24 * 60 * 60)
-                .unwrap()
-                .deliveries
-                .is_empty()
-        );
+        assert!(due(&storage, 10, now + 24 * 60 * 60).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retained_spill_inbox_fair() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap().app_storage();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         let mut rows = (1..=34).map(delivery).collect::<Vec<_>>();
         let mut inbox = delivery(35);
@@ -530,16 +571,11 @@ mod tests {
             recipient: MemberId::new(vec![0xAA; 32]),
         };
         rows.push(inbox.clone());
-        storage
-            .spill_account_deliveries(&rows, ACCOUNT_DELIVERY_SPILL_LIMITS, now)
-            .unwrap();
+        spill(&storage, &rows, now);
         // A buffered prefix from an earlier ordinary read also belongs to
         // native ingress once it registers its retained supplements.
         client.absorb_spill_batch(storage.spilled_account_deliveries(32, now).unwrap());
-        let stored = storage
-            .spilled_account_deliveries(100, now)
-            .unwrap()
-            .deliveries;
+        let stored = due(&storage, 100, now);
         for row in stored.iter().take(34) {
             client
                 .recovery_owner
@@ -549,27 +585,17 @@ mod tests {
         client.exclude_retained_spill();
         assert_eq!(client.next_spilled_delivery().unwrap(), Some(inbox));
         assert!(client.next_spilled_delivery().unwrap().is_none());
-        assert_eq!(
-            storage
-                .spilled_account_deliveries(100, now)
-                .unwrap()
-                .deliveries
-                .len(),
-            35
-        );
+        assert_eq!(due(&storage, 100, now).len(), 35);
 
         // Native settlement uses precisely the ordinary durable-receipt test.
         client.remember_seen_event(hex::encode([1_u8; 32]));
         client.settle_spill_row_with(stored[0].seq, &hex::encode([1_u8; 32]), None);
         client.settle_spill_row_with(stored[1].seq, &hex::encode([2_u8; 32]), None);
-        let due = storage.spilled_account_deliveries(100, now).unwrap();
-        assert!(!due.deliveries.iter().any(|row| row.seq == stored[0].seq));
-        assert!(!due.deliveries.iter().any(|row| row.seq == stored[1].seq));
+        let due_now = due(&storage, 100, now);
+        assert!(!due_now.iter().any(|row| row.seq == stored[0].seq));
+        assert!(!due_now.iter().any(|row| row.seq == stored[1].seq));
         assert!(
-            storage
-                .spilled_account_deliveries(100, i64::MAX as u64)
-                .unwrap()
-                .deliveries
+            due(&storage, 100, i64::MAX as u64)
                 .iter()
                 .any(|row| row.seq == stored[1].seq)
         );
@@ -577,28 +603,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreadable_receipts_keep_the_row_without_spending_an_attempt() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap().app_storage();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
-        storage
-            .spill_account_deliveries(&[delivery(3)], ACCOUNT_DELIVERY_SPILL_LIMITS, now)
-            .unwrap();
-        let seq = storage
-            .spilled_account_deliveries(10, now)
-            .unwrap()
-            .deliveries[0]
-            .seq;
+        spill(&storage, &[delivery(3)], now);
+        let seq = due(&storage, 10, now)[0].seq;
 
         client.delivery_spill.in_flight = Some((seq, hex::encode([3_u8; 32])));
         fail_receipt_check(&mut client);
         client.settle_spilled_delivery_with(None);
         assert_eq!(
-            storage
-                .spilled_account_deliveries(10, now)
-                .unwrap()
-                .deliveries
-                .len(),
+            due(&storage, 10, now).len(),
             1,
             "the row stays due: no attempt was spent"
         );
@@ -610,17 +626,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_spill_read_waits_instead_of_blocking_live_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .spill_account_deliveries(
-                &[delivery(4)],
-                ACCOUNT_DELIVERY_SPILL_LIMITS,
-                unix_now_seconds(),
-            )
-            .unwrap();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
+        spill(&storage, &[delivery(4)], unix_now_seconds());
         client.delivery_spill.maybe_rows = true;
         client.delivery_spill.fail_next_read = true;
         assert!(
@@ -644,18 +653,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_undecodable_discard_keeps_a_paced_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap().app_storage();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
-        storage
-            .spill_account_deliveries(&[delivery(6)], ACCOUNT_DELIVERY_SPILL_LIMITS, now)
-            .unwrap();
-        let seq = storage
-            .spilled_account_deliveries(10, now)
-            .unwrap()
-            .deliveries[0]
-            .seq;
+        spill(&storage, &[delivery(6)], now);
+        let seq = due(&storage, 10, now)[0].seq;
 
         // The only row is undecodable and recording its loss fails.
         client.delivery_spill.fail_next_discard = true;
@@ -671,30 +674,15 @@ mod tests {
             client.spill_retry_wait().is_some(),
             "a quiet receive still wakes for the retry"
         );
-        assert_eq!(
-            storage
-                .spilled_account_deliveries(10, now)
-                .unwrap()
-                .deliveries
-                .len(),
-            1,
-            "the row stays durable"
-        );
+        assert_eq!(due(&storage, 10, now).len(), 1, "the row stays durable");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unsettled_hand_off_is_read_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .spill_account_deliveries(
-                &[delivery(5)],
-                ACCOUNT_DELIVERY_SPILL_LIMITS,
-                unix_now_seconds(),
-            )
-            .unwrap();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
+        spill(&storage, &[delivery(5)], unix_now_seconds());
         client.delivery_spill.maybe_rows = true;
         assert_eq!(client.next_spilled_delivery().unwrap(), Some(delivery(5)));
         assert!(
@@ -720,17 +708,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unadmitted_row_becomes_ledger_debt_after_its_last_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap();
+        let fixture = fixture().await;
+        let mut client = fixture.client;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         let lost_at = now - 600;
         let mut lost = delivery(9);
         lost.message.timestamp = Timestamp(lost_at);
-        storage
-            .app_storage()
-            .spill_account_deliveries(&[lost], ACCOUNT_DELIVERY_SPILL_LIMITS, now)
-            .unwrap();
+        spill(&storage, &[lost], now);
         // Prove the inbox's whole window first, so only the discarded row's
         // loss can owe its second again.
         let inbox = client
@@ -740,7 +725,6 @@ mod tests {
             .unwrap();
         for relay in &inbox.required {
             storage
-                .app_storage()
                 .record_recovery_coverage(
                     &[storage_sqlite::RecoveryCoverageSlice {
                         route: &inbox.route,
@@ -753,44 +737,29 @@ mod tests {
                 )
                 .unwrap();
         }
-        let owes_lost_second = |storage: &storage_sqlite::SqliteAccountStorage| {
+        let owes_lost_second = || {
             storage
-                .app_storage()
                 .recovery_coverage_debt(&inbox.route, &inbox.required, now)
                 .unwrap()
                 .iter()
                 .any(|range| range.since_seconds <= lost_at && lost_at <= range.until_seconds)
         };
         assert!(!inbox.required.is_empty());
-        assert!(!owes_lost_second(&storage));
-        let seq = storage
-            .app_storage()
-            .spilled_account_deliveries(10, unix_now_seconds())
-            .unwrap()
-            .deliveries[0]
-            .seq;
+        assert!(!owes_lost_second());
+        let seq = due(&storage, 10, unix_now_seconds())[0].seq;
 
         for attempt in 1..=SPILL_MAX_ATTEMPTS {
             client.delivery_spill.in_flight = Some((seq, hex::encode([9_u8; 32])));
             client.settle_spilled_delivery_with(None);
-            let kept = !storage
-                .app_storage()
-                .spilled_account_deliveries(10, u64::MAX >> 2)
-                .unwrap()
-                .deliveries
-                .is_empty();
+            let kept = !due(&storage, 10, u64::MAX >> 2).is_empty();
             assert_eq!(kept, attempt < SPILL_MAX_ATTEMPTS, "attempt {attempt}");
         }
         assert!(
-            storage
-                .app_storage()
-                .pending_recovery_demands()
-                .unwrap()
-                .is_empty(),
+            storage.pending_recovery_demands().unwrap().is_empty(),
             "the discarded row leaves no old-owner obligation"
         );
         assert!(
-            owes_lost_second(&storage),
+            owes_lost_second(),
             "the discarded row's loss is ledger debt at its own second"
         );
         assert!(
@@ -801,7 +770,6 @@ mod tests {
         // receive must start recovery without further relay traffic.
         assert!(
             storage
-                .app_storage()
                 .recovery_units()
                 .unwrap()
                 .iter()
@@ -811,7 +779,6 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), client.next_event()).await;
         assert!(
             storage
-                .app_storage()
                 .recovery_units()
                 .unwrap()
                 .iter()
@@ -820,7 +787,6 @@ mod tests {
         );
         assert!(
             storage
-                .app_storage()
                 .recovery_loss_watermarks("alice", storage_sqlite::RecoveryLossCause::Queue)
                 .unwrap()
                 .is_empty(),
@@ -831,27 +797,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn consecutive_transient_failures_use_initial_floor_then_durable_spill_backoff_and_non_transient_surfaces()
      {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, account, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap().app_storage();
+        let mut fixture = fixture().await;
+        let storage = fixture.app.account_storage("alice").unwrap().app_storage();
 
         // 1st transient failure on a live delivery: spilled with the short
         // 2-second initial retry floor (`attempts = 0`).
-        let mut live = delivery(21);
-        live.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-        app.inner
-            .relay_plane
-            .route_account_delivery_for_test(live.clone());
-        let popped = receive_delivery(&mut client, "live delivery arrives").await;
+        let live_id = fixture.route(21, 1);
+        let client = &mut fixture.client;
+        let popped = receive(client, "live delivery arrives").await;
         let before_first = unix_now_seconds();
-        fail_receipt_check(&mut client);
-        assert!(matches!(
-            client
-                .ingest_live_received_delivery(*popped)
-                .await
-                .expect("first transient failure spills"),
-            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
-        ));
+        fail_receipt_check(client);
+        assert_deferred(client, popped, "first transient failure spills").await;
         let first_retry_at = storage
             .spilled_account_deliveries(10, before_first)
             .unwrap()
@@ -867,21 +823,17 @@ mod tests {
         // 2nd consecutive transient failure once the spilled row becomes due:
         // stays isolated (`DeferredToSpill`) and `defer_spilled_account_delivery`
         // moves it onto the durable 60s+ exponential spill schedule.
-        let spilled_retry = receive_delivery(
-            &mut client,
-            "initial 2s spill floor wakes receive_next_delivery",
+        let spilled_retry =
+            receive(client, "initial 2s spill floor wakes receive_next_delivery").await;
+        assert_eq!(spilled_retry.message.id, live_id);
+        let before_second = unix_now_seconds();
+        fail_receipt_check(client);
+        assert_deferred(
+            client,
+            spilled_retry,
+            "second transient failure stays isolated in spill",
         )
         .await;
-        assert_eq!(spilled_retry.message.id, live.message.id);
-        let before_second = unix_now_seconds();
-        fail_receipt_check(&mut client);
-        assert!(matches!(
-            client
-                .ingest_live_received_delivery(*spilled_retry)
-                .await
-                .expect("second transient failure stays isolated in spill"),
-            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
-        ));
         let second_retry_at = storage
             .spilled_account_deliveries(10, before_second)
             .unwrap()
@@ -896,16 +848,12 @@ mod tests {
         // NOT isolated into spill: they surface `Err` and keep the cursor pin.
         let pinned_at = unix_now_seconds().saturating_sub(2_000);
         let later = unix_now_seconds().saturating_add(1_000);
-        let mut fatal = delivery(22);
-        fatal.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-        fatal.message.timestamp = Timestamp(pinned_at);
-        app.inner
-            .relay_plane
-            .route_account_delivery_for_test(fatal.clone());
-        let popped_fatal = receive_delivery(&mut client, "fatal delivery arrives").await;
+        fixture.route(22, pinned_at);
+        let client = &mut fixture.client;
+        let popped_fatal = receive(client, "fatal delivery arrives").await;
         client.fail_ingest_of = Some(popped_fatal.message.id.clone());
         let err = client
-            .ingest_live_received_delivery(*popped_fatal)
+            .ingest_live_received_delivery(popped_fatal)
             .await
             .err()
             .expect("non-transient ingest error must surface for teardown fallback");
@@ -919,27 +867,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_receipt_check_busy_spills_without_dropping_and_releases_pin_only_when_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, account, mut client) = spill_client(&dir).await;
-        let storage = app.account_storage("alice").unwrap();
+        let mut fixture = fixture().await;
+        let storage = fixture.app.account_storage("alice").unwrap();
         let now = unix_now_seconds();
         let pinned_at = now.saturating_sub(2_000);
         let later = now.saturating_add(1_000);
 
         // Route one live delivery and arm a one-shot receipt-check Busy error.
-        let mut live = delivery(11);
-        live.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-        live.message.timestamp = Timestamp(pinned_at);
-        app.inner
-            .relay_plane
-            .route_account_delivery_for_test(live.clone());
-
-        fail_receipt_check(&mut client);
+        let live_id = fixture.route(11, pinned_at);
+        let client = &mut fixture.client;
+        fail_receipt_check(client);
 
         // `receive_next_delivery` no longer runs fallible receipt checks, so it
         // hands the delivery to the ingest boundary intact.
-        let popped = receive_delivery(&mut client, "live delivery arrives").await;
-        assert_eq!(popped.message.id, live.message.id);
+        let popped = receive(client, "live delivery arrives").await;
+        assert_eq!(popped.message.id, live_id);
         assert!(
             client.fail_next_released_backfill_reload,
             "receive_next_delivery must not run receipt checks before returning the delivery"
@@ -947,25 +889,19 @@ mod tests {
 
         // The live ingest boundary catches the transient Busy error, durably
         // spills the delivery with backoff, and releases its adapter pin.
-        let outcome = client
-            .ingest_live_received_delivery(*popped)
-            .await
-            .expect("transient receipt-check Busy must be isolated via spill");
-        assert!(matches!(
-            outcome,
-            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
-        ));
+        assert_deferred(
+            client,
+            popped,
+            "transient receipt-check Busy must be isolated via spill",
+        )
+        .await;
         assert!(
             client.spill_retry_wait().is_some(),
             "deferred live spill must schedule a wakeup"
         );
-        let spilled = storage
-            .app_storage()
-            .spilled_account_deliveries(10, u64::MAX >> 2)
-            .unwrap()
-            .deliveries;
+        let spilled = due(&storage.app_storage(), 10, u64::MAX >> 2);
         assert_eq!(spilled.len(), 1);
-        assert_eq!(spilled[0].delivery.message.id, live.message.id);
+        assert_eq!(spilled[0].delivery.message.id, live_id);
         assert_eq!(
             client.adapter.seal_transport_cursor(Some(later), |_| true),
             Some(later),
@@ -974,13 +910,9 @@ mod tests {
         client.adapter.unseal_transport_cursor(None);
 
         // If spilling hits Full, the adapter cursor pin MUST stay held.
-        let mut blocked = delivery(12);
-        blocked.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-        blocked.message.timestamp = Timestamp(pinned_at);
-        app.inner
-            .relay_plane
-            .route_account_delivery_for_test(blocked.clone());
-        let popped_blocked = receive_delivery(&mut client, "second live delivery arrives").await;
+        fixture.route(12, pinned_at);
+        let client = &mut fixture.client;
+        let popped_blocked = receive(client, "second live delivery arrives").await;
         let full = client
             .spill_failed_live_delivery_with_limits(
                 &popped_blocked,

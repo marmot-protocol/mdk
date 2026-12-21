@@ -88,16 +88,11 @@ const INDEX_SALT_V1: &[u8] = b"marmot backup index v1";
 const INDEX_SALT_V2: &[u8] = b"marmot backup index v2";
 /// The index's associated data (shared by v1 and v2).
 const INDEX_AAD: &[u8] = b"marmot backup index v1";
-/// The sealed archive key's context starts with what it is for.
-const SEAL_PURPOSE_V1: &[u8] = b"marmot backup v1";
-const SEAL_PURPOSE_V2: &[u8] = b"marmot backup v2";
 /// How many backups a pointer lists at most.
 pub(crate) const MAX_POINTER_BACKUPS: usize = 16;
 /// The longest pointer content, base64 included: well under the 64 KiB a
 /// relay with default limits takes.
 const MAX_POINTER_CONTENT_BYTES: usize = 56 * 1024;
-const POINTER_SALT_V1: &[u8] = b"marmot backup pointer v1";
-const POINTER_SALT_V2: &[u8] = b"marmot backup pointer v2";
 const ADDRESS_INFO: &[u8] = b"marmot backup address";
 const POINTER_KEY_INFO: &[u8] = b"marmot backup pointer key";
 const POINTER_AAD_V1: &[u8] = b"marmot backup pointer v1";
@@ -105,38 +100,26 @@ const POINTER_AAD_V2: &[u8] = b"marmot backup pointer v2";
 /// The random bytes each pointer's key is derived with.
 const POINTER_NONCE_LEN: usize = 32;
 
-const fn archive_salt(version: RecoveryKeyVersion) -> &'static [u8] {
-    match version {
-        RecoveryKeyVersion::V1 => ARCHIVE_SALT_V1,
-        RecoveryKeyVersion::V2 => ARCHIVE_SALT_V2,
-    }
+/// The archive salt also names the sealed key's purpose. The pointer salt
+/// is also its associated data.
+struct BackupDomains {
+    archive: &'static [u8],
+    index: &'static [u8],
+    pointer: &'static [u8],
 }
 
-const fn index_salt(version: RecoveryKeyVersion) -> &'static [u8] {
+const fn domains(version: RecoveryKeyVersion) -> BackupDomains {
     match version {
-        RecoveryKeyVersion::V1 => INDEX_SALT_V1,
-        RecoveryKeyVersion::V2 => INDEX_SALT_V2,
-    }
-}
-
-const fn seal_purpose(version: RecoveryKeyVersion) -> &'static [u8] {
-    match version {
-        RecoveryKeyVersion::V1 => SEAL_PURPOSE_V1,
-        RecoveryKeyVersion::V2 => SEAL_PURPOSE_V2,
-    }
-}
-
-const fn pointer_salt(version: RecoveryKeyVersion) -> &'static [u8] {
-    match version {
-        RecoveryKeyVersion::V1 => POINTER_SALT_V1,
-        RecoveryKeyVersion::V2 => POINTER_SALT_V2,
-    }
-}
-
-const fn pointer_aad(version: RecoveryKeyVersion) -> &'static [u8] {
-    match version {
-        RecoveryKeyVersion::V1 => POINTER_AAD_V1,
-        RecoveryKeyVersion::V2 => POINTER_AAD_V2,
+        RecoveryKeyVersion::V1 => BackupDomains {
+            archive: ARCHIVE_SALT_V1,
+            index: INDEX_SALT_V1,
+            pointer: POINTER_AAD_V1,
+        },
+        RecoveryKeyVersion::V2 => BackupDomains {
+            archive: ARCHIVE_SALT_V2,
+            index: INDEX_SALT_V2,
+            pointer: POINTER_AAD_V2,
+        },
     }
 }
 
@@ -198,7 +181,7 @@ impl ArchiveKey {
     fn expand(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
         hkdf_expand_32(
             self.version,
-            archive_salt(self.version),
+            domains(self.version).archive,
             self.bytes.as_slice(),
             info,
         )
@@ -527,15 +510,7 @@ pub(crate) fn seal_backup_small_state(
     if plaintext.len() > HISTORY_BUNDLE_MAX_PLAINTEXT {
         return Err(backup_error("backup_too_large"));
     }
-    let ciphertext = cipher(&archive_key.small_state_key())
-        .encrypt(
-            &Nonce::default(),
-            Payload {
-                msg: &plaintext,
-                aad: SMALL_STATE_AAD,
-            },
-        )
-        .map_err(|_| backup_error("backup_seal"))?;
+    let ciphertext = encrypt(&archive_key.small_state_key(), &plaintext, SMALL_STATE_AAD)?;
     let sha256 = Sha256::digest(&ciphertext).into();
     Ok(SealedBlob { ciphertext, sha256 })
 }
@@ -562,20 +537,15 @@ impl BackupHead {
         recovery_public_key: &[u8],
         index: &BackupIndex,
     ) -> Result<Self, AppError> {
-        let version = recovery_key_version(recovery_public_key)
-            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let version = key_version(recovery_public_key)?;
         if archive_key.version() != version {
             return Err(backup_error("backup_format"));
         }
-        let index = cipher(&index_key(version, recovery_public_key, &id))
-            .encrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: &index.encode()?,
-                    aad: INDEX_AAD,
-                },
-            )
-            .map_err(|_| backup_error("backup_seal"))?;
+        let index = encrypt(
+            &index_key(version, recovery_public_key, &id),
+            &index.encode()?,
+            INDEX_AAD,
+        )?;
         let sealed_key = marmot_session::seal_to_recovery_key(
             recovery_public_key,
             &seal_context(version, &id, &index),
@@ -653,20 +623,15 @@ impl BackupHead {
     /// the key's version mismatches `self.version`, it does not open with
     /// that key, or the index breaks the format.
     pub(crate) fn open_index(&self, recovery_public_key: &[u8]) -> Result<BackupIndex, AppError> {
-        let version = recovery_key_version(recovery_public_key)
-            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let version = key_version(recovery_public_key)?;
         if self.version != version {
             return Err(backup_error("backup_format"));
         }
-        let plaintext = cipher(&index_key(version, recovery_public_key, &self.id))
-            .decrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: &self.index,
-                    aad: INDEX_AAD,
-                },
-            )
-            .map_err(|_| backup_error("backup_decrypt"))?;
+        let plaintext = decrypt(
+            &index_key(version, recovery_public_key, &self.id),
+            &self.index,
+            INDEX_AAD,
+        )?;
         BackupIndex::decode(&plaintext)
     }
 
@@ -723,8 +688,7 @@ impl BackupPointer {
     /// key's public half derives. Refused with `backup_too_large` past
     /// [`MAX_POINTER_BACKUPS`] or [`MAX_POINTER_CONTENT_BYTES`].
     pub(crate) fn seal(&self, recovery_public_key: &[u8]) -> Result<String, AppError> {
-        let version = recovery_key_version(recovery_public_key)
-            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let version = key_version(recovery_public_key)?;
         if self.v != version.wire_version() {
             return Err(backup_error("backup_format"));
         }
@@ -734,17 +698,12 @@ impl BackupPointer {
         let plaintext = serde_json::to_vec(self).map_err(|_| backup_error("backup_format"))?;
         let mut nonce = [0_u8; POINTER_NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
-        let ciphertext = cipher(&pointer_key(version, recovery_public_key, &nonce))
-            .encrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: &plaintext,
-                    aad: pointer_aad(version),
-                },
-            )
-            .map_err(|_| backup_error("backup_seal"))?;
-        let mut sealed = nonce.to_vec();
-        sealed.extend_from_slice(&ciphertext);
+        let ciphertext = encrypt(
+            &pointer_key(version, recovery_public_key, &nonce),
+            &plaintext,
+            domains(version).pointer,
+        )?;
+        let sealed = [nonce.as_slice(), &ciphertext].concat();
         let content = BASE64_STANDARD.encode(sealed);
         if content.len() > MAX_POINTER_CONTENT_BYTES {
             return Err(backup_error("backup_too_large"));
@@ -763,8 +722,7 @@ impl BackupPointer {
         if content.len() > MAX_POINTER_CONTENT_BYTES {
             return Err(backup_error("backup_too_large"));
         }
-        let version = recovery_key_version(recovery_public_key)
-            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let version = key_version(recovery_public_key)?;
         let sealed = BASE64_STANDARD
             .decode(content)
             .map_err(|_| backup_error("backup_format"))?;
@@ -772,15 +730,11 @@ impl BackupPointer {
             return Err(backup_error("backup_format"));
         }
         let (nonce, ciphertext) = sealed.split_at(POINTER_NONCE_LEN);
-        let plaintext = cipher(&pointer_key(version, recovery_public_key, nonce))
-            .decrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: ciphertext,
-                    aad: pointer_aad(version),
-                },
-            )
-            .map_err(|_| backup_error("backup_decrypt"))?;
+        let plaintext = decrypt(
+            &pointer_key(version, recovery_public_key, nonce),
+            ciphertext,
+            domains(version).pointer,
+        )?;
         let pointer: Self =
             serde_json::from_slice(&plaintext).map_err(|_| backup_error("backup_format"))?;
         let mut ids = std::collections::BTreeSet::new();
@@ -808,11 +762,10 @@ impl BackupPointer {
 /// The `d` tag of the account's backup pointer under a recovery key:
 /// anyone with the key's public half derives it.
 pub(crate) fn backup_address(recovery_public_key: &[u8]) -> Result<String, AppError> {
-    let version = recovery_key_version(recovery_public_key)
-        .ok_or_else(|| backup_error("backup_recovery_key"))?;
+    let version = key_version(recovery_public_key)?;
     Ok(hex::encode(hkdf_expand_32(
         version,
-        pointer_salt(version),
+        domains(version).pointer,
         recovery_public_key,
         ADDRESS_INFO,
     )))
@@ -906,7 +859,12 @@ fn pointer_key(
 ) -> Zeroizing<[u8; 32]> {
     let mut info = POINTER_KEY_INFO.to_vec();
     info.extend_from_slice(nonce);
-    hkdf_expand_32(version, pointer_salt(version), recovery_public_key, &info)
+    hkdf_expand_32(
+        version,
+        domains(version).pointer,
+        recovery_public_key,
+        &info,
+    )
 }
 
 /// The context the archive key is sealed with: the purpose, the backup id
@@ -916,7 +874,11 @@ fn seal_context(
     id: &[u8; BACKUP_ID_LEN],
     index_ciphertext: &[u8],
 ) -> Vec<u8> {
-    encode_component_vectors(&[seal_purpose(version), id, &Sha256::digest(index_ciphertext)])
+    encode_component_vectors(&[
+        domains(version).archive,
+        id,
+        &Sha256::digest(index_ciphertext),
+    ])
 }
 
 /// The key a backup's index is encrypted under: anyone with the recovery
@@ -926,7 +888,23 @@ fn index_key(
     recovery_public_key: &[u8],
     id: &[u8; BACKUP_ID_LEN],
 ) -> Zeroizing<[u8; 32]> {
-    hkdf_expand_32(version, index_salt(version), recovery_public_key, id)
+    hkdf_expand_32(version, domains(version).index, recovery_public_key, id)
+}
+
+fn key_version(public_key: &[u8]) -> Result<RecoveryKeyVersion, AppError> {
+    recovery_key_version(public_key).ok_or_else(|| backup_error("backup_recovery_key"))
+}
+
+fn encrypt(key: &[u8; 32], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, AppError> {
+    cipher(key)
+        .encrypt(&Nonce::default(), Payload { msg, aad })
+        .map_err(|_| backup_error("backup_seal"))
+}
+
+fn decrypt(key: &[u8; 32], msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, AppError> {
+    cipher(key)
+        .decrypt(&Nonce::default(), Payload { msg, aad })
+        .map_err(|_| backup_error("backup_decrypt"))
 }
 
 fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {

@@ -311,10 +311,9 @@ fn audit_device_id_hex(account_dir: &Path) -> Result<String, AppError> {
     }
 }
 
-fn audit_log_file_name(path: &Path) -> Option<String> {
-    let file_name = path.file_name()?.to_string_lossy();
-    (file_name.starts_with("audit-") && file_name.ends_with(".jsonl"))
-        .then(|| file_name.into_owned())
+fn audit_log_file_name(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    let name = path.file_name()?.to_string_lossy();
+    (name.starts_with("audit-") && name.ends_with(".jsonl")).then_some(name)
 }
 
 /// Milliseconds since the Unix epoch, truncated; `None` before the epoch.
@@ -426,7 +425,7 @@ impl MarmotApp {
                 files.push(AuditLogFile {
                     account_ref: account.label.clone(),
                     path: path.to_string_lossy().into_owned(),
-                    file_name,
+                    file_name: file_name.into_owned(),
                     size_bytes: metadata.len(),
                     modified_at_ms: metadata.modified().ok().and_then(system_time_ms),
                 });
@@ -540,39 +539,32 @@ impl MarmotApp {
     }
 
     fn validate_audit_log_path(&self, path: &str) -> Result<PathBuf, AppError> {
+        let invalid = |reason: &str| AppError::InvalidAuditLogFile(reason.to_owned());
         let path = path.trim();
         if path.is_empty() {
-            return Err(AppError::InvalidAuditLogFile(
-                "audit log path is empty".to_owned(),
-            ));
+            return Err(invalid("audit log path is empty"));
         }
-        let path = PathBuf::from(path);
-        if audit_log_file_name(&path).is_none() {
-            return Err(AppError::InvalidAuditLogFile(
-                "audit log file must be named audit-*.jsonl".to_owned(),
-            ));
+        let path = Path::new(path);
+        if audit_log_file_name(path).is_none() {
+            return Err(invalid("audit log file must be named audit-*.jsonl"));
         }
         // Refuse a symlinked final component. `canonicalize` below resolves it
         // to its target, so without this an `audit-*.jsonl` symlink could make
         // us delete an unrelated file that merely sits under the app
         // root — e.g. the shared storage database.
-        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-            return Err(AppError::InvalidAuditLogFile(
-                "audit log file must not be a symlink".to_owned(),
-            ));
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(invalid("audit log file must not be a symlink"));
         }
         let path = fs::canonicalize(path)?;
         let root = fs::canonicalize(&self.inner.root)?;
         if !path.starts_with(&root) {
-            return Err(AppError::InvalidAuditLogFile(
-                "audit log file must be inside the app root".to_owned(),
-            ));
+            return Err(invalid("audit log file must be inside the app root"));
         }
         // The resolved target must itself be an audit log file: defense in
         // depth against a symlinked parent component redirecting us elsewhere.
         if audit_log_file_name(&path).is_none() {
-            return Err(AppError::InvalidAuditLogFile(
-                "resolved audit log file must be named audit-*.jsonl".to_owned(),
+            return Err(invalid(
+                "resolved audit log file must be named audit-*.jsonl",
             ));
         }
         Ok(path)
@@ -746,6 +738,19 @@ mod tests {
 
     use crate::MarmotApp;
 
+    fn alice_app() -> (tempfile::TempDir, MarmotApp, marmot_account::AccountSummary) {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        (dir, app, account)
+    }
+
+    fn security(app: &MarmotApp, account_id: &str) -> u8 {
+        app.account_home().key_security_byte(account_id).unwrap()
+    }
+
     #[test]
     fn audit_engine_id_is_stable_hash_not_raw_account_prefix() {
         let account_id = MemberId::new(vec![0xab; 32]);
@@ -823,10 +828,7 @@ mod tests {
 
     #[test]
     fn resolve_audit_log_path_maps_file_to_owning_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        let account = home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, account) = alice_app();
 
         let audit_path = app.account_dir("alice").join("audit-deadbeef.jsonl");
         std::fs::write(&audit_path, b"{}\n").unwrap();
@@ -865,10 +867,7 @@ mod tests {
 
     #[test]
     fn remove_audit_log_file_deletes_and_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
 
         let audit_path = app.account_dir("alice").join("audit-deadbeef.jsonl");
         std::fs::write(&audit_path, b"{}\n").unwrap();
@@ -882,10 +881,7 @@ mod tests {
 
     #[test]
     fn build_audit_recorder_reflects_enabled_flag() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
 
         // Off -> no-op recorder with no file backing.
         assert!(
@@ -903,22 +899,13 @@ mod tests {
         assert!(path.exists());
         // The recorder stores the canonical path (see below); compare against
         // the canonical account dir.
-        assert_eq!(
-            path.parent(),
-            Some(
-                std::fs::canonicalize(app.account_dir("alice"))
-                    .unwrap()
-                    .as_path()
-            )
-        );
+        let canonical = fs::canonicalize(app.account_dir("alice")).unwrap();
+        assert_eq!(path.parent(), Some(canonical.as_path()));
     }
 
     #[test]
     fn audit_recorder_source_context_excludes_names_and_keeps_system_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
         let stored = app
             .set_audit_log_source(AuditLogSource {
                 hardware_model: Some(" iPhone17,3 ".to_owned()),
@@ -971,11 +958,7 @@ mod tests {
 
     #[test]
     fn size_rotated_audit_segments_keep_configured_source_in_validated_body() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
         app.set_audit_log_source(AuditLogSource {
             hardware_model: Some("iPhone17,3".into()),
             platform: Some("ios".into()),
@@ -1014,10 +997,7 @@ mod tests {
 
     #[test]
     fn two_device_directories_share_member_ref_and_differ_in_engine_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
         let account_id = app.member_id("alice").unwrap();
         let expected_member = marmot_forensics::member_ref_hex(account_id.as_slice());
 
@@ -1049,10 +1029,7 @@ mod tests {
 
     #[test]
     fn recorder_rotate_replays_startup_source_and_disabled_stays_silent() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
         let account_id = app.member_id("alice").unwrap();
         let expected_member = marmot_forensics::member_ref_hex(account_id.as_slice());
 
@@ -1100,10 +1077,7 @@ mod tests {
 
     #[test]
     fn audit_recorder_writes_a_new_v5_file_and_leaves_v4_files_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
 
         // Open the live recorder; the backing file is a versioned v5 file.
         let recorder = app.build_audit_recorder("alice", true);
@@ -1117,30 +1091,18 @@ mod tests {
         );
 
         // Earlier schema files are distinct and never read, migrated, or appended to.
-        let v1_path = v5_path.with_file_name(v5_name.replace("-v5.jsonl", ".jsonl"));
-        let v2_path = v5_path.with_file_name(v5_name.replace("-v5.jsonl", "-v2.jsonl"));
-        let v3_path = v5_path.with_file_name(v5_name.replace("-v5.jsonl", "-v3.jsonl"));
-        let v4_path = v5_path.with_file_name(v5_name.replace("-v5.jsonl", "-v4.jsonl"));
-        std::fs::write(
-            &v3_path,
-            b"{\"schema_version\":\"marmot-forensics-audit/v3\"}\n",
-        )
-        .unwrap();
+        let [v1_path, v2_path, v3_path, v4_path] =
+            [".jsonl", "-v2.jsonl", "-v3.jsonl", "-v4.jsonl"]
+                .map(|suffix| v5_path.with_file_name(v5_name.replace("-v5.jsonl", suffix)));
+        let schema =
+            |version: u8| format!("{{\"schema_version\":\"marmot-forensics-audit/v{version}\"}}\n");
+        fs::write(&v3_path, schema(3)).unwrap();
         assert_ne!(v1_path, v5_path);
         assert_ne!(v2_path, v5_path);
-        std::fs::write(
-            &v1_path,
-            b"{\"schema_version\":\"marmot-forensics-audit/v1\"}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &v2_path,
-            b"{\"schema_version\":\"marmot-forensics-audit/v2\"}\n",
-        )
-        .unwrap();
-
-        let v4_bytes = b"{\"schema_version\":\"marmot-forensics-audit/v4\"}\n";
-        std::fs::write(&v4_path, v4_bytes).unwrap();
+        fs::write(&v1_path, schema(1)).unwrap();
+        fs::write(&v2_path, schema(2)).unwrap();
+        let v4_bytes = schema(4);
+        fs::write(&v4_path, &v4_bytes).unwrap();
 
         // Reopening appends only to v5; the v4 bytes stay intact.
         let reopened = app.build_audit_recorder("alice", true);
@@ -1148,20 +1110,10 @@ mod tests {
             reopened.audit_log_path().as_deref(),
             Some(v5_path.as_path())
         );
-        assert_eq!(std::fs::read(&v4_path).unwrap(), v4_bytes);
-        assert_eq!(
-            std::fs::read_to_string(&v1_path).unwrap(),
-            "{\"schema_version\":\"marmot-forensics-audit/v1\"}\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&v2_path).unwrap(),
-            "{\"schema_version\":\"marmot-forensics-audit/v2\"}\n"
-        );
-
-        assert_eq!(
-            std::fs::read_to_string(&v3_path).unwrap(),
-            "{\"schema_version\":\"marmot-forensics-audit/v3\"}\n"
-        );
+        assert_eq!(fs::read(&v4_path).unwrap(), v4_bytes.as_bytes());
+        for (path, version) in [(&v1_path, 1), (&v2_path, 2), (&v3_path, 3)] {
+            assert_eq!(fs::read_to_string(path).unwrap(), schema(version));
+        }
 
         // All generations coexist and are enumerable via the `audit-*.jsonl` glob.
         let listed: Vec<String> = app
@@ -1171,29 +1123,15 @@ mod tests {
             .map(|file| file.file_name)
             .collect();
         assert!(listed.iter().any(|name| name == &v5_name));
-        assert!(
-            listed
-                .iter()
-                .any(|name| name == v4_path.file_name().unwrap().to_string_lossy().as_ref())
-        );
-        assert!(
-            listed
-                .iter()
-                .any(|name| name == &v2_path.file_name().unwrap().to_string_lossy())
-        );
-        assert!(
-            listed
-                .iter()
-                .any(|name| name == &v1_path.file_name().unwrap().to_string_lossy())
-        );
+        for path in [&v4_path, &v2_path, &v1_path] {
+            let file = path.file_name().unwrap().to_string_lossy();
+            assert!(listed.iter().any(|name| name == file.as_ref()));
+        }
     }
 
     #[test]
     fn live_recorder_path_matches_resolved_delete_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
 
         let recorder = app.build_audit_recorder("alice", true);
         let recorder_path = recorder
@@ -1213,16 +1151,8 @@ mod tests {
             .expect("audit file is listed");
         let (resolved, owner) = app.resolve_audit_log_path(&listed.path).unwrap();
         assert_eq!(resolved, recorder_path);
-        assert_eq!(
-            owner.as_deref(),
-            Some(
-                app.account_home()
-                    .account("alice")
-                    .unwrap()
-                    .account_id_hex
-                    .as_str()
-            )
-        );
+        let owner_id = app.account_home().account("alice").unwrap().account_id_hex;
+        assert_eq!(owner, Some(owner_id));
     }
 
     #[test]
@@ -1234,12 +1164,7 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
 
         // Default: NIP-49 status is unknown/untracked.
-        assert_eq!(
-            app.account_home()
-                .key_security_byte(&account.account_id_hex)
-                .unwrap(),
-            0x02
-        );
+        assert_eq!(security(&app, &account.account_id_hex), 0x02);
 
         let revealed = app
             .reveal_nsec(&account.account_id_hex, "test::reveal_caller")
@@ -1255,12 +1180,7 @@ mod tests {
         );
 
         // The reveal flips the persisted KEY_SECURITY_BYTE to 0x00.
-        assert_eq!(
-            app.account_home()
-                .key_security_byte(&account.account_id_hex)
-                .unwrap(),
-            0x00
-        );
+        assert_eq!(security(&app, &account.account_id_hex), 0x00);
 
         // An always-on audit line is appended with the reveal action and the
         // caller-context surface label (issue #543: timestamp + caller
@@ -1336,12 +1256,7 @@ mod tests {
             .unwrap();
 
         assert!(encrypted.starts_with("ncryptsec1"));
-        assert_eq!(
-            app.account_home()
-                .key_security_byte(&account.account_id_hex)
-                .unwrap(),
-            0x02
-        );
+        assert_eq!(security(&app, &account.account_id_hex), 0x02);
 
         let audit_path = app.account_dir(&account.label).join(KEY_REVEAL_AUDIT_FILE);
         assert!(audit_path.exists());
@@ -1356,10 +1271,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn validate_audit_log_path_rejects_symlinked_audit_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let (_dir, app, _) = alice_app();
 
         let target = app.account_dir("alice").join("audit-real.jsonl");
         std::fs::write(&target, b"do-not-delete").unwrap();

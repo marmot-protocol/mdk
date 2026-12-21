@@ -2,7 +2,6 @@
 //! live REQ's count proves, what its open REQ vouches for while it lasts, and
 //! what ends that.
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use storage_sqlite::{RecoveryCoverageProof, TransportReconciliationRoute};
@@ -11,15 +10,17 @@ use transport_nostr_adapter::{
 };
 
 use super::scenario_tests::{
-    Fixture, RELAY, STORED_AT, fixture, fixture_with_stored, owed, reactivate, relay, routes,
+    Fixture, RELAY, STORED_AT, await_admission, fixture, fixture_with_stored, owed, reactivate,
+    relay, release_receipt, routes, scripted_app, set_recent_cursor,
 };
 use super::{
     LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
     retention_floor,
 };
+use crate::client::AppClient;
 use crate::client::history_recovery::recovery_runner::LiveFence;
 use crate::client::history_recovery::recovery_runner::LiveTailRead;
-use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
+use crate::tests::client_on_app_relay_plane;
 use crate::unix_now_seconds;
 
 const HOUR: u64 = 60 * 60;
@@ -442,10 +443,7 @@ fn live_until(fixture: &Fixture, route: &TransportReconciliationRoute) -> Option
 }
 
 fn group_route(fixture: &Fixture) -> TransportReconciliationRoute {
-    routes(&fixture.client)
-        .into_iter()
-        .find(|route| matches!(route, TransportReconciliationRoute::Group(_)))
-        .expect("the group's route")
+    super::scenario_tests::group_route(routes(&fixture.client))
 }
 
 /// The group's live REQ and the endpoint it was issued on.
@@ -523,9 +521,7 @@ async fn a_tail_lapses_when_the_connection_changes_during_the_write() {
     let app = fixture.storage.app_storage();
     let later = unix_now_seconds() + HOUR;
     let reads = || fixture.relay.connection_reads.load(SeqCst);
-    let before = reads();
-    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
-    let per_look = reads() - before;
+    let per_look = reads_per_observation(&fixture).await;
     assert!(per_look > 0, "a look asks the client about each open count");
     // The recorder's first look sees the connection; every read after it
     // (the post-write second observation) sees the next one.
@@ -666,37 +662,36 @@ async fn a_closed_req_ends_its_tail_and_the_next_eose_proves_the_gap() {
     }
 }
 
+async fn assert_reactivated(fixture: &mut Fixture) {
+    reactivate(fixture).await;
+    let now = unix_now_seconds();
+    for route in routes(&fixture.client) {
+        assert!(
+            !owed(fixture, &route, now).await,
+            "the new generation proves it"
+        );
+    }
+}
+
 /// A reopened session gives no tail to a generation an earlier session of
 /// the account saw begin, since loss imported between the two is behind its
 /// first mark. Its own activation's generations prove the time since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reopened_session_trusts_only_generations_it_saw_begin() {
-    let Fixture {
-        _dir,
-        client,
-        storage,
-        group,
-        relay,
-    } = fixture().await;
+    let mut fixture = fixture().await;
     let before = unix_now_seconds();
-    client
-        .record_native_coverage_at(&storage.app_storage(), before)
+    fixture
+        .client
+        .record_native_coverage_at(&fixture.storage.app_storage(), before)
         .await;
-    let marmot = client.app.clone();
-    drop(client);
+    let marmot = fixture.client.app.clone();
+    drop(fixture.client);
     // Opened on the same relay plane without activating: the shared adapter
     // still reports the earlier session's REQs.
-    let client = marmot
+    fixture.client = marmot
         .local_client_with_relay_plane("alice", &marmot.inner.relay_plane.clone(), None)
         .await
         .unwrap();
-    let mut fixture = Fixture {
-        _dir,
-        client,
-        storage,
-        group,
-        relay,
-    };
     owe_retained_window(&fixture);
     let later = before + HOUR;
     for route in routes(&fixture.client) {
@@ -704,14 +699,7 @@ async fn a_reopened_session_trusts_only_generations_it_saw_begin() {
         assert!(live_until(&fixture, &route).is_some_and(|until| until < before));
     }
 
-    reactivate(&mut fixture).await;
-    let now = unix_now_seconds();
-    for route in routes(&fixture.client) {
-        assert!(
-            !owed(&fixture, &route, now).await,
-            "the new generation proves it"
-        );
-    }
+    assert_reactivated(&mut fixture).await;
 }
 
 /// Loss during a generation leaves its seconds owed: the generation it may
@@ -743,43 +731,19 @@ async fn loss_during_a_generation_leaves_its_seconds_owed() {
         );
     }
 
-    reactivate(&mut fixture).await;
-    let now = unix_now_seconds();
-    for route in routes(&fixture.client) {
-        assert!(
-            !owed(&fixture, &route, now).await,
-            "the new generation proves it"
-        );
-    }
+    assert_reactivated(&mut fixture).await;
 }
 
 /// A receipt released under an open REQ is not delivered again by it, so the
 /// tail starts past its second and everything up to it is owed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_second_stays_owed_under_the_tail() {
-    use cgka_traits::storage::MessageStorage;
-
     let fixture = fixture().await;
     let app = fixture.storage.app_storage();
     let group = group_route(&fixture);
     // At or after the request: inside the tail.
     let sent = unix_now_seconds();
-    let item = storage_sqlite::TransportReconciliationItem {
-        event_id: [0xfb; 32],
-        created_at: sent,
-    };
-    app.record_reconciliation_items(std::iter::once((&group, &item)))
-        .unwrap();
-    let record = cgka_traits::MessageRecord {
-        id: cgka_traits::MessageId::new(item.event_id.to_vec()),
-        group_id: fixture.group.clone(),
-        epoch: cgka_traits::EpochId(0),
-        state: cgka_traits::MessageState::PeelDeferred,
-        payload: Vec::new(),
-        deferred_peel: None,
-    };
-    fixture.storage.put_message(&record).unwrap();
-    fixture.storage.release_message_for_replay(&record).unwrap();
+    release_receipt(&fixture, &app, &group, [0xfb; 32], sent);
     let later = sent + 6 * HOUR;
     let tails = fixture.client.live_tails(&app, later).await;
     assert_eq!(tails.owed_until(&group, &relay(), later), sent);
@@ -928,6 +892,28 @@ async fn live_state_returns_consistent_tails_and_counts_on_write_and_steady_stat
     );
 }
 
+async fn live_coverage(client: &AppClient) -> tokio::sync::MutexGuard<'_, LiveCoverage> {
+    client.history_recovery.state.live_coverage.lock().await
+}
+
+async fn reset_live_coverage(client: &AppClient) {
+    let mut live = live_coverage(client).await;
+    live.settled.clear();
+    live.tails = Default::default();
+}
+
+async fn reads_per_observation(fixture: &Fixture) -> usize {
+    let reads = || {
+        fixture
+            .relay
+            .connection_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = reads();
+    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
+    reads() - before
+}
+
 /// When `record_native_coverage_observing` has no coverage slices to write:
 /// - It acquires `adapter.replay_admission()` once (skipping both the write
 ///   transaction and the second adapter observation), while a non-empty write
@@ -947,9 +933,7 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     let app = fixture.storage.app_storage();
     let later = unix_now_seconds() + HOUR;
     let reads = |fixture: &Fixture| fixture.relay.connection_reads.load(SeqCst);
-    let before = reads(&fixture);
-    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
-    let per_look = reads(&fixture) - before;
+    let per_look = reads_per_observation(&fixture).await;
     assert!(per_look > 0);
 
     let before_steady = reads(&fixture);
@@ -994,18 +978,8 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     // `fixture_with_stored` ran `synchronize_native_replay` during setup, which
     // already settled the empty counts; clear `live.settled` so this call has
     // unsettled `durable` entries with `range == None` (`slices.is_empty()`).
-    fixture
-        .client
-        .history_recovery
-        .state
-        .live_coverage
-        .lock()
-        .await
-        .settled
-        .clear();
-    let before_probe = reads(&fixture);
-    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
-    let per_look = reads(&fixture) - before_probe;
+    live_coverage(&fixture.client).await.settled.clear();
+    let per_look = reads_per_observation(&fixture).await;
     assert!(per_look > 0);
 
     let loss_app = app.clone();
@@ -1036,13 +1010,7 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
         "unaffected route keeps its tail on routed mid-observation loss"
     );
     {
-        let live = fixture
-            .client
-            .history_recovery
-            .state
-            .live_coverage
-            .lock()
-            .await;
+        let live = live_coverage(&fixture.client).await;
         assert!(
             !live.settled.values().any(|routes| routes.contains(&group)),
             "mid-observation loss must prevent marking the affected durable route settled"
@@ -1059,18 +1027,8 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     let app = fixture.storage.app_storage();
     let all_routes = routes(&fixture.client);
     let floor = unix_now_seconds().saturating_sub(30);
-    fixture
-        .client
-        .history_recovery
-        .state
-        .live_coverage
-        .lock()
-        .await
-        .settled
-        .clear();
-    let before_probe = reads(&fixture);
-    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
-    let per_look = reads(&fixture) - before_probe;
+    live_coverage(&fixture.client).await.settled.clear();
+    let per_look = reads_per_observation(&fixture).await;
 
     let loss_app = app.clone();
     let import_routes = all_routes
@@ -1113,70 +1071,28 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
             "mid-observation account-wide loss must break every route's tail ({route:?})"
         );
     }
-    let live = fixture
-        .client
-        .history_recovery
-        .state
-        .live_coverage
-        .lock()
-        .await;
+    let live = live_coverage(&fixture.client).await;
     assert!(
         live.settled.is_empty(),
         "mid-observation account-wide loss must not mark any durable entry settled"
     );
 }
 
-fn wait_for_inbox_admission(client: &mut crate::client::AppClient) -> impl Future<Output = ()> {
-    crate::client::boxed(move || async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                client.synchronize_native_replay().await.unwrap();
-                let observation = client.adapter.replay_admission().await;
-                if client
-                    .recovery_owner
-                    .native_replay_authorizes(observation.generation())
-                    && observation.sources().next().is_some()
-                    && observation
-                        .sources()
-                        .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
-                {
-                    break;
-                }
-                drop(observation);
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("inbox source reaches admission");
-    })
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observe_live_counts_requires_both_placement_flags_and_masks_unvouched_sent_nothing() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let dir = tempfile::tempdir().unwrap();
-    crate::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
-    relay_mock.vouch_sent_nothing.store(true, SeqCst);
-    let mut app = crate::MarmotApp::with_relays_and_config(
-        dir.path(),
-        vec![RELAY.to_owned()],
+    let (_dir, relay_mock, app) = scripted_app(
+        vec![RELAY.into()],
         crate::MarmotAppConfig::white_noise(),
-    )
-    .with_test_relay_client(relay_mock.clone());
-    app.inner_mut().relay_plane =
-        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay_mock.clone(),
-            relay_mock.clone(),
-            app.inner.config.allow_loopback_relay_endpoints,
-        );
+        None,
+    );
+    relay_mock.vouch_sent_nothing.store(true, SeqCst);
     relay_mock.connect_relays(&[RELAY]).await;
     let mut client = client_on_app_relay_plane(&app, "alice").await;
-    wait_for_inbox_admission(&mut client).await;
+    await_admission(&mut client, true)
+        .await
+        .expect("inbox source reaches admission");
 
     let mut observation = client.adapter.replay_admission().await;
     assert!(!observation.pending && !observation.spill_pending);
@@ -1209,31 +1125,18 @@ async fn observe_live_counts_requires_both_placement_flags_and_masks_unvouched_s
 async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streaming_fact_keys() {
     use std::sync::atomic::Ordering::SeqCst;
 
-    let dir = tempfile::tempdir().unwrap();
-    crate::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
-    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
-    let mut app_handle = crate::MarmotApp::with_relays_and_config(
-        dir.path(),
-        vec![RELAY.to_owned()],
+    let (_dir, relay_mock, app_handle) = scripted_app(
+        vec![RELAY.into()],
         crate::MarmotAppConfig::white_noise(),
-    )
-    .with_test_relay_client(relay_mock.clone());
-    app_handle.inner_mut().relay_plane =
-        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(60)),
-            relay_mock.clone(),
-            relay_mock.clone(),
-            app_handle.inner.config.allow_loopback_relay_endpoints,
-        );
-    let mut state = app_handle.load_state("alice").unwrap();
-    state.last_transport_timestamp = Some(unix_now_seconds().saturating_sub(60));
-    app_handle.save_state(&state).unwrap();
+        Some(Duration::from_secs(60)),
+    );
+    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
+    set_recent_cursor(&app_handle);
     relay_mock.connect_relays(&[RELAY]).await;
     let mut client = client_on_app_relay_plane(&app_handle, "alice").await;
-    wait_for_inbox_admission(&mut client).await;
+    await_admission(&mut client, true)
+        .await
+        .expect("inbox source reaches admission");
 
     let app = app_handle.account_storage("alice").unwrap().app_storage();
     let later = unix_now_seconds() + HOUR;
@@ -1252,11 +1155,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
 
     // Part A: non-empty slice write on a single-fact inbox client must match `now.key == fact.key`
     // and establish a standing tail.
-    {
-        let mut live = client.history_recovery.state.live_coverage.lock().await;
-        live.settled.clear();
-        live.tails = Default::default();
-    }
+    reset_live_coverage(&client).await;
     let before_part_a = reads();
     let tails = client.live_tails(&app, later).await;
     assert_eq!(
@@ -1270,11 +1169,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
     );
 
     // Part B: early loss guard before durable slice calculation returns before slice writes or 2nd look.
-    {
-        let mut live = client.history_recovery.state.live_coverage.lock().await;
-        live.settled.clear();
-        live.tails = Default::default();
-    }
+    reset_live_coverage(&client).await;
     client.delivery_overflow_recovery_pending = true;
     let before_part_b = reads();
     let tails_b = client.live_tails(&app, later).await;
@@ -1283,16 +1178,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
         per_look,
         "early delivery_loss_blocks_cursor guard must skip slice write and 2nd observation"
     );
-    assert!(
-        client
-            .history_recovery
-            .state
-            .live_coverage
-            .lock()
-            .await
-            .settled
-            .is_empty()
-    );
+    assert!(live_coverage(&client).await.settled.is_empty());
     assert_eq!(
         tails_b.owed_until(&INBOX, &relay(), later),
         later,
@@ -1318,14 +1204,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
     );
     assert!(client.delivery_loss_blocks_cursor());
     assert!(
-        !client
-            .history_recovery
-            .state
-            .live_coverage
-            .lock()
-            .await
-            .settled
-            .is_empty(),
+        !live_coverage(&client).await.settled.is_empty(),
         "slices were settled before post-write loss arrived"
     );
     assert_eq!(

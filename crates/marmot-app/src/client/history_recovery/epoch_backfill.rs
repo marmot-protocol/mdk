@@ -81,21 +81,13 @@ impl AppClient {
             }
             match event {
                 cgka_traits::engine::GroupEvent::EpochChanged { group_id, from, to } => {
-                    self.history_recovery
-                        .state
+                    let state = &mut self.history_recovery.state;
+                    state
                         .epoch_stall
                         .observe_epoch_passage(group_id, *from, *to);
                     if to > from {
-                        self.history_recovery
-                            .state
-                            .direct_handoffs_checked
-                            .remove(group_id);
-                        if self
-                            .history_recovery
-                            .state
-                            .pending_epoch_handoffs
-                            .contains_key(group_id)
-                        {
+                        state.direct_handoffs_checked.remove(group_id);
+                        if state.pending_epoch_handoffs.contains_key(group_id) {
                             self.pending_convergence_groups.insert(group_id.clone());
                         }
                     }
@@ -221,13 +213,10 @@ impl AppClient {
         }
         // A contested fork is eligible local work, not proof of a missing
         // transport object. Independent existing loss/gap obligations survive.
-        if crate::client::history_recovery::epoch_stall::backfill_trigger_for(outcome)
-            == EpochStallBackfillTrigger::ContestedForkDeferral
-        {
-            self.history_recovery
-                .state
-                .epoch_stall
-                .observe_group_epoch(&group_id, record.epoch);
+        let trigger = super::epoch_stall::backfill_trigger_for(outcome);
+        let stall = &mut self.history_recovery.state.epoch_stall;
+        if trigger == EpochStallBackfillTrigger::ContestedForkDeferral {
+            stall.observe_group_epoch(&group_id, record.epoch);
             self.pending_convergence_groups.insert(group_id);
             return;
         }
@@ -248,32 +237,19 @@ impl AppClient {
             // engine kept nothing, and a refused recovery fetch leaves its
             // second covered, so the gap is what fetches it again.
             IngestOutcome::TransportDeferred { .. }
-                if record.transport_message_predates_local_copy(transport_at) =>
+                if !record.transport_message_predates_local_copy(transport_at) =>
             {
-                self.history_recovery
-                    .state
-                    .epoch_stall
-                    .observe_group_epoch(&group_id, record.epoch);
-                BackfillDecision::Skip
-            }
-            IngestOutcome::TransportDeferred { .. } => self
-                .history_recovery
-                .state
-                .epoch_stall
-                .observe_undecryptable(
+                stall.observe_undecryptable(
                     group_id.clone(),
                     message_id_hex.to_owned(),
                     record.epoch,
                     now_ms,
-                ),
+                )
+            }
             IngestOutcome::ResourceRefused {
                 resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
                 ..
-            } => self
-                .history_recovery
-                .state
-                .epoch_stall
-                .observe_resource_refusal(group_id.clone(), record.epoch, now_ms),
+            } => stall.observe_resource_refusal(group_id.clone(), record.epoch, now_ms),
             // Any other outcome carries no stall evidence, but it does tell the
             // detector where this device now sits. This is a landing position
             // only: the epochs a folded commit carried the device *through* reach
@@ -285,19 +261,11 @@ impl AppClient {
             // different epochs can end a run on their own. Where both fire they
             // agree, since observing an epoch already recorded is a no-op.
             _ => {
-                self.history_recovery
-                    .state
-                    .epoch_stall
-                    .observe_group_epoch(&group_id, record.epoch);
+                stall.observe_group_epoch(&group_id, record.epoch);
                 BackfillDecision::Skip
             }
         };
-        self.apply_backfill_decision(
-            &group_id,
-            record.epoch.0,
-            decision,
-            crate::client::history_recovery::epoch_stall::backfill_trigger_for(outcome),
-        );
+        self.apply_backfill_decision(&group_id, record.epoch.0, decision, trigger);
     }
 
     /// Rebuild undecryptable-traffic evidence from durable deferred rows.
@@ -347,15 +315,8 @@ impl AppClient {
             None => self.runtime.deferred_stall_evidence(group_id, limit)?,
         };
         // Retained rows supply the first arm at an epoch, never paced re-arms.
-        if evidence.rows.is_empty() {
-            return Ok(());
-        }
-        if self
-            .history_recovery
-            .state
-            .epoch_stall
-            .has_signalled_at(group_id, evidence.epoch)
-        {
+        let stall = &mut self.history_recovery.state.epoch_stall;
+        if evidence.rows.is_empty() || stall.has_signalled_at(group_id, evidence.epoch) {
             return Ok(());
         }
         let outcome = IngestOutcome::TransportDeferred {
@@ -364,10 +325,7 @@ impl AppClient {
         };
         let trigger = super::epoch_stall::backfill_trigger_for(&outcome);
         if trigger == EpochStallBackfillTrigger::ContestedForkDeferral {
-            self.history_recovery
-                .state
-                .epoch_stall
-                .observe_group_epoch(group_id, evidence.epoch);
+            stall.observe_group_epoch(group_id, evidence.epoch);
             self.pending_convergence_groups.insert(group_id.clone());
             // A contested fork is local convergence work at `evidence.epoch`,
             // not a reason to keep a superseded older `stalled_epoch` intent

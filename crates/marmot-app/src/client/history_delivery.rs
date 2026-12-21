@@ -52,7 +52,7 @@ use cgka_traits::storage::SiblingAddStorage as _;
 use cgka_traits::{EpochId, GroupId, MessageId};
 use storage_sqlite::{
     DeviceGroupRecord, HISTORY_DELIVERY_RETENTION_SECS, OwedHistoryDelivery, ParkedBundle,
-    ParkedHistoryDelivery, SqliteAccountStorage,
+    ParkedHistoryDelivery, SqliteAccountStorage, SqliteAppStorage,
 };
 use zeroize::Zeroizing;
 
@@ -60,7 +60,7 @@ use super::AppClient;
 use super::chat_history::{
     ExportedBundle, HistorySegment, export_history, history_segments, newest_segment_starts,
 };
-use super::device_group::Exchange;
+use super::device_group::{Exchange, device_slot};
 use crate::history_bundle::{ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, seal_history_bundle};
 use crate::history_delivery::{
     DeliveredBundle, HistoryDelivery, INLINE_BUNDLE_MAX_PLAINTEXT, KIND_HISTORY_DELIVERY,
@@ -85,7 +85,7 @@ const MAX_BLOSSOM_RETRY_SECS: u64 = 60 * 60;
 /// waits as after a failed upload, so a relay that refuses every delivery
 /// never has its blobs uploaded again at once.
 fn back_off_blossom_history(
-    storage: &storage_sqlite::SqliteAppStorage,
+    storage: &SqliteAppStorage,
     owed: &OwedHistoryDelivery,
 ) -> Result<(), AppError> {
     if owed.blossom_due_at.is_some() {
@@ -269,26 +269,33 @@ impl HistoryFetch {
 }
 
 impl AppClient {
+    fn history_storage(&self) -> Result<SqliteAppStorage, AppError> {
+        Ok(self.app.account_storage(&self.state.label)?.app_storage())
+    }
+
     // Detached HTTP work is bound to the actual trust row at preparation.
     // A Made cut cannot retarget its result to the new group.
     fn history_source(&self) -> Result<Option<DeviceGroupRecord>, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .history_storage()?
             .device_groups()?
             .into_iter()
             .find(|record| record.trust.is_trusted()))
     }
 
-    fn history_source_is_current(&self, source: &DeviceGroupRecord) -> Result<bool, AppError> {
+    fn history_work_is_current(
+        &self,
+        source: &DeviceGroupRecord,
+        still_owed: impl FnOnce(&SqliteAppStorage) -> cgka_traits::storage::StorageResult<bool>,
+    ) -> Result<bool, AppError> {
+        let current = self.history_storage()?.device_group(&source.group_id_hex)?;
+        Ok(current.as_ref() == Some(source) && still_owed(&self.history_storage()?)?)
+    }
+
+    fn tagged_history_exchange(&mut self) -> Result<Option<Exchange>, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .device_group(&source.group_id_hex)?
-            .as_ref()
-            == Some(source))
+            .device_group_exchange()?
+            .filter(|exchange| exchange.tagged))
     }
 
     /// Maintenance's history-delivery pass: expire week-old deliveries,
@@ -347,14 +354,11 @@ impl AppClient {
     /// the download, since import never adds a row twice. A history that can
     /// no longer be sent is forgotten.
     async fn send_owed_history_deliveries(&mut self) -> Result<(), AppError> {
-        let Some(exchange) = self.device_group_exchange()? else {
+        // Siblings read nothing this device sends until its leaf is tagged.
+        let Some(exchange) = self.tagged_history_exchange()? else {
             return Ok(());
         };
-        // Siblings read nothing this device sends until its leaf is tagged.
-        if !exchange.tagged {
-            return Ok(());
-        }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.history_storage()?;
         let mut sent = 0;
         let mut first_error = None;
         for owed in storage.unsent_history_deliveries()? {
@@ -389,14 +393,8 @@ impl AppClient {
                 Err(error) => return Err(error),
             };
             for event in events {
-                storage.record_history_delivery_send(
-                    &event.id,
-                    &owed.group_id_hex,
-                    &owed.receiver_slot_hex,
-                    unix_now_seconds(),
-                )?;
                 if !self
-                    .send_device_group_event(&exchange.group_id, event)
+                    .send_history_delivery(&storage, &exchange, &owed, event)
                     .await?
                 {
                     return first_error.map_or(Ok(()), Err);
@@ -416,6 +414,23 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    async fn send_history_delivery(
+        &mut self,
+        storage: &SqliteAppStorage,
+        exchange: &Exchange,
+        owed: &OwedHistoryDelivery,
+        event: MarmotAppEvent,
+    ) -> Result<bool, AppError> {
+        storage.record_history_delivery_send(
+            &event.id,
+            &owed.group_id_hex,
+            &owed.receiver_slot_hex,
+            unix_now_seconds(),
+        )?;
+        self.send_device_group_event(&exchange.group_id, event)
+            .await
+    }
+
     /// Readiness is checked before D76's terminal destination checks: a local
     /// settings edit still awaiting recovery neither sends nor forgets debt.
     /// Invalid destinations still reach the ordinary terminal check below.
@@ -424,10 +439,7 @@ impl AppClient {
         exchange: &Exchange,
         owed: &OwedHistoryDelivery,
     ) -> Result<bool, AppError> {
-        let Some(slot) = hex::decode(&owed.receiver_slot_hex)
-            .ok()
-            .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
-        else {
+        let Ok(slot) = device_slot(&owed.receiver_slot_hex) else {
             return Ok(true);
         };
         self.device_setting_ready(exchange, &slot, |settings| settings.bring_history)
@@ -442,9 +454,8 @@ impl AppClient {
         owed: &OwedHistoryDelivery,
     ) -> Result<(DeviceSlotId, GroupId), AppError> {
         let refused = AppError::DeviceGroupRefused;
-        let receiver = hex::decode(&owed.receiver_slot_hex)
+        let receiver = device_slot(&owed.receiver_slot_hex)
             .ok()
-            .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
             .filter(|slot| exchange.is_sibling(slot))
             .ok_or(refused("history_delivery_receiver"))?;
         let entry = &exchange.roster.devices[&receiver];
@@ -480,13 +491,16 @@ impl AppClient {
         let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
         let initial_max = inline_bundle_max_plaintext_for_ciphersuite(device_group_ciphersuite)
             .min(INLINE_BUNDLE_MAX_PLAINTEXT);
-        match self.build_inline_delivery_events(
-            exchange,
-            device_group_ciphersuite,
-            &receiver,
-            &chat,
-            initial_max,
-        )? {
+        let build = |limit| {
+            self.build_inline_delivery_events(
+                exchange,
+                device_group_ciphersuite,
+                &receiver,
+                &chat,
+                limit,
+            )
+        };
+        match build(initial_max)? {
             InlineBuildOutcome::Ready(events) => Ok(Some(events)),
             InlineBuildOutcome::UseBlossom => Ok(None),
             InlineBuildOutcome::Oversized { sealed_len } => {
@@ -496,13 +510,7 @@ impl AppClient {
                 if tightened == 0 || tightened >= initial_max {
                     return Ok(None);
                 }
-                match self.build_inline_delivery_events(
-                    exchange,
-                    device_group_ciphersuite,
-                    &receiver,
-                    &chat,
-                    tightened,
-                )? {
+                match build(tightened)? {
                     InlineBuildOutcome::Ready(events) => Ok(Some(events)),
                     InlineBuildOutcome::Oversized { .. } | InlineBuildOutcome::UseBlossom => {
                         Ok(None)
@@ -572,7 +580,7 @@ impl AppClient {
         bundle: DeliveredBundle,
     ) -> Result<MarmotAppEvent, AppError> {
         let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
-        match self.try_history_delivery_event(
+        self.try_history_delivery_event(
             exchange,
             device_group_ciphersuite,
             receiver,
@@ -580,10 +588,8 @@ impl AppClient {
             key,
             ciphertext_sha256,
             bundle,
-        )? {
-            Ok(event) => Ok(event),
-            Err(_) => Err(AppError::DeviceGroupRefused("history_delivery_too_large")),
-        }
+        )?
+        .map_err(|_| AppError::DeviceGroupRefused("history_delivery_too_large"))
     }
 
     #[expect(
@@ -665,10 +671,7 @@ impl AppClient {
         if self.runtime.maintenance_is_paused() || !self.app.device_groups_enabled() {
             return Ok(None);
         }
-        let Some(exchange) = self
-            .device_group_exchange()?
-            .filter(|exchange| exchange.tagged)
-        else {
+        let Some(exchange) = self.tagged_history_exchange()? else {
             return Ok(None);
         };
         let Some(source) = self.history_source()? else {
@@ -741,15 +744,8 @@ impl AppClient {
             owed,
             result,
         } = outcome;
-        let current = self.history_source_is_current(&source).and_then(|current| {
-            if !current {
-                return Ok(false);
-            }
-            Ok(self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .history_delivery_is_current(&owed)?)
+        let current = self.history_work_is_current(&source, |storage| {
+            storage.history_delivery_is_current(&owed)
         });
         match current {
             Ok(false) => return true,
@@ -769,11 +765,9 @@ impl AppClient {
             error_kind = error.privacy_safe_kind(),
             "an uploaded history was not sent; retrying later"
         );
-        if let Ok(storage) = self.app.account_storage(&self.state.label) {
+        if let Ok(storage) = self.history_storage() {
             let retry_at = blossom_retry_at(unix_now_seconds(), owed.blossom_attempts);
-            let _ = storage
-                .app_storage()
-                .defer_blossom_history_delivery(&owed, retry_at);
+            let _ = storage.defer_blossom_history_delivery(&owed, retry_at);
         }
         false
     }
@@ -783,8 +777,8 @@ impl AppClient {
         owed: &OwedHistoryDelivery,
         uploaded: Result<Vec<UploadedBundle>, AppError>,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let forget = |storage: &storage_sqlite::SqliteAppStorage, reason| {
+        let storage = self.history_storage()?;
+        let forget = |reason| {
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "finish_history_upload",
@@ -795,13 +789,10 @@ impl AppClient {
         };
         let uploaded = match uploaded {
             Ok(uploaded) => uploaded,
-            Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(&storage, reason)?),
+            Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(reason)?),
             Err(error) => return Err(error),
         };
-        let Some(exchange) = self
-            .device_group_exchange()?
-            .filter(|exchange| exchange.tagged)
-        else {
+        let Some(exchange) = self.tagged_history_exchange()? else {
             return Err(AppError::DeviceGroupRefused("not_trusted_device_group"));
         };
         if !self.history_settings_ready(&exchange, owed)? {
@@ -811,7 +802,7 @@ impl AppClient {
         }
         let (receiver, chat) = match self.history_destination(&exchange, owed) {
             Ok(destination) => destination,
-            Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(&storage, reason)?),
+            Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(reason)?),
             Err(error) => return Err(error),
         };
         for bundle in &uploaded {
@@ -824,17 +815,11 @@ impl AppClient {
                 DeliveredBundle::Blossom(vec![bundle.server.clone()]),
             ) {
                 Ok(event) => event,
-                Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(&storage, reason)?),
+                Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(reason)?),
                 Err(error) => return Err(error),
             };
-            storage.record_history_delivery_send(
-                &event.id,
-                &owed.group_id_hex,
-                &owed.receiver_slot_hex,
-                unix_now_seconds(),
-            )?;
             if !self
-                .send_device_group_event(&exchange.group_id, event)
+                .send_history_delivery(&storage, &exchange, owed, event)
                 .await?
             {
                 return Err(AppError::BlobStore(
@@ -865,7 +850,7 @@ impl AppClient {
         let Some(source) = self.history_source()? else {
             return Ok(None);
         };
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.history_storage()?;
         for parked in storage.due_parked_history_fetches(unix_now_seconds(), usize::MAX)? {
             let ParkedBundle::Blossom { servers, .. } = &parked.bundle else {
                 continue;
@@ -873,13 +858,12 @@ impl AppClient {
             if self.state.groups.get_hex(&parked.group_id_hex).is_none() {
                 continue;
             }
-            let servers = servers.clone();
             match self.open_parked_history_delivery(&exchange, &parked) {
                 Ok((_, _, _, hash)) => {
                     return Ok(Some(HistoryFetch {
                         source,
+                        servers: servers.clone(),
                         parked,
-                        servers,
                         ciphertext_sha256: hash,
                         transport: self.blossom_http_transport.clone(),
                     }));
@@ -920,15 +904,8 @@ impl AppClient {
             parked,
             result,
         } = outcome;
-        let current = self.history_source_is_current(&source).and_then(|current| {
-            if !current {
-                return Ok(false);
-            }
-            Ok(self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .parked_history_delivery_is_current(&parked)?)
+        let current = self.history_work_is_current(&source, |storage| {
+            storage.parked_history_delivery_is_current(&parked)
         });
         match current {
             Ok(false) => return true,
@@ -949,10 +926,9 @@ impl AppClient {
             self.import_delivered_bundle(&chat, &from, &key, &hash, &ciphertext)
                 .map(|()| true)
         });
-        let Ok(storage) = self.app.account_storage(&self.state.label) else {
+        let Ok(storage) = self.history_storage() else {
             return false;
         };
-        let storage = storage.app_storage();
         let defer = || {
             storage.defer_parked_history_fetch(
                 &parked.app_event_id,
@@ -1047,39 +1023,30 @@ impl AppClient {
             &delivery.chat,
             &delivery.sealed,
         )?;
-        let chat = GroupId::new(delivery.chat.clone());
+        let chat = GroupId::new(delivery.chat);
         let now = unix_now_seconds();
+        let available = match self.history_chat(&chat) {
+            Ok(_) => true,
+            Err(AppError::UnknownGroup(_)) => false,
+            Err(error) => return Err(error),
+        };
         let bundle = match delivery.bundle {
-            DeliveredBundle::Inline(bundle) => match self.history_chat(&chat) {
-                Ok(_) => {
-                    return self.import_delivered_bundle(
-                        &chat,
-                        &delivery.from,
-                        &key,
-                        &hash,
-                        &bundle,
-                    );
-                }
-                Err(AppError::UnknownGroup(_)) => ParkedBundle::Inline(bundle),
-                Err(error) => return Err(error),
-            },
+            DeliveredBundle::Inline(bundle) if available => {
+                return self.import_delivered_bundle(&chat, &delivery.from, &key, &hash, &bundle);
+            }
+            DeliveredBundle::Inline(bundle) => ParkedBundle::Inline(bundle),
             // Fetched off the worker, once this device holds the chat; one
             // naming a chat that can carry no history is refused unfetched.
-            DeliveredBundle::Blossom(servers) => match self.history_chat(&chat) {
-                Ok(_) | Err(AppError::UnknownGroup(_)) => ParkedBundle::Blossom {
-                    servers,
-                    fetch_due_at: now,
-                    fetch_attempts: 0,
-                },
-                Err(error) => return Err(error),
+            DeliveredBundle::Blossom(servers) => ParkedBundle::Blossom {
+                servers,
+                fetch_due_at: now,
+                fetch_attempts: 0,
             },
         };
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        self.history_storage()?
             .park_history_delivery(&ParkedHistoryDelivery {
                 app_event_id: app_event_id.to_owned(),
-                group_id_hex: hex::encode(&delivery.chat),
+                group_id_hex: hex::encode(chat.as_slice()),
                 sender_slot_hex: hex::encode(delivery.from),
                 sealed: delivery.sealed,
                 bundle,
@@ -1095,7 +1062,7 @@ impl AppClient {
     /// no longer a sibling; any other failure stops the pass and keeps it for
     /// the next.
     fn import_parked_history_deliveries(&mut self) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.history_storage()?;
         storage.expire_history_deliveries(unix_now_seconds())?;
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
@@ -1198,7 +1165,7 @@ impl AppClient {
         group_id: &GroupId,
         message_id: &MessageId,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.history_storage()?;
         let Some(app_event_id) = storage.device_group_message_event_id(
             &hex::encode(group_id.as_slice()),
             &hex::encode(message_id.as_slice()),
@@ -1222,7 +1189,7 @@ impl AppClient {
     /// the send that queued it: when it was a history delivery, owe its
     /// history again.
     pub(crate) fn history_delivery_failed(&self, app_event_id: &str) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.history_storage()?;
         if let Some(owed) = storage.owe_history_delivery_again(app_event_id)? {
             back_off_blossom_history(&storage, &owed)?;
             self.note_history_dispatch_changed();
