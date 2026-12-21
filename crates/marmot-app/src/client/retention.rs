@@ -155,7 +155,7 @@ impl MarmotApp {
     }
 
     fn host_may_see_group_for_label(&self, label: &str, group_id_hex: &str) -> bool {
-        use cgka_traits::storage::GroupStorage as _;
+        use cgka_traits::storage::{GroupStorage as _, StorageError};
 
         let Ok(group_id_bytes) = hex::decode(group_id_hex) else {
             return false;
@@ -164,18 +164,25 @@ impl MarmotApp {
         let Ok(storage) = self.account_storage(label) else {
             return false;
         };
-        if storage
-            .app_storage()
-            .device_group(group_id_hex)
-            .is_ok_and(|record| record.is_some())
-        {
-            return false;
+        // Fail closed, as the client classifier does: continue only when the
+        // device-group lookup succeeds and finds no record.
+        match storage.app_storage().device_group(group_id_hex) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return false,
         }
         match storage.get_group(&group_id) {
             Ok(group) => !group
                 .required_capabilities
                 .app_components
                 .contains(crate::DEVICE_ROSTER_COMPONENT_ID),
+            Err(StorageError::NotFound) => {
+                // Restored history can retain expiring rows whose engine
+                // group record is absent. The earlier classifier treats an
+                // absent record as not a device group, so its pruned outcome
+                // (and media hashes) still reach the host. Any other lookup
+                // failure stays hidden.
+                true
+            }
             Err(_) => false,
         }
     }
