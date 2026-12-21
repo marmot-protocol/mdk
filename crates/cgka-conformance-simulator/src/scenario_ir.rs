@@ -808,11 +808,21 @@ mod tests {
     use super::*;
 
     fn assert_step_compile_error(step: ScenarioStep, expected_message: &str) {
+        let clients = vec!["alice".into(), "carol".into()];
         let spec = ScenarioSpec {
             name: "compile/rejection".into(),
-            spec_version: "2".into(),
-            topology: Default::default(),
-            clients: vec!["alice".into()],
+            spec_version: SCENARIO_IR_LATEST_VERSION.into(),
+            topology: crate::ScenarioTopologyV2::for_clients(
+                &clients,
+                "current",
+                "current",
+                vec![crate::ScenarioRelayV2 {
+                    id: "relay:known".into(),
+                    implementation_version: "1".into(),
+                    policy_version: "1".into(),
+                }],
+            ),
+            clients,
             steps: vec![step],
         };
         let error = compile_scenario(&spec).expect_err("step must be rejected");
@@ -1005,8 +1015,107 @@ mod tests {
             ScenarioStep::SetClientOffline {
                 client: unknown.clone(),
             },
-            ScenarioStep::ReconnectClient { client: unknown },
+            ScenarioStep::SetRelayEventVisibility {
+                relay: "relay:known".into(),
+                selector: crate::ScenarioMessageSelectorV2 {
+                    sender: Some("alice".into()),
+                    ..Default::default()
+                },
+                clients: vec![unknown.clone()],
+                visible: true,
+            },
+            ScenarioStep::ExpectUpdateAdminPolicyError {
+                client: "alice".into(),
+                admins: vec![unknown.clone()],
+                error: "not_authorized".into(),
+            },
+            ScenarioStep::ExpectTickError {
+                client: unknown.clone(),
+                error: "retryable".into(),
+            },
+            ScenarioStep::SetAccountDevicesSupport {
+                client: unknown.clone(),
+                supported: true,
+            },
+            ScenarioStep::RequireAccountDevices {
+                client: unknown.clone(),
+                pending: "require".into(),
+            },
+            ScenarioStep::ExpectRequireAccountDevicesError {
+                client: unknown.clone(),
+                error: "unsupported".into(),
+            },
+            ScenarioStep::ConfigureClientCapabilities {
+                client: unknown.clone(),
+                ciphersuite: None,
+                supported_ciphersuites: None,
+                reinit_supported: Some(true),
+                welcome_wrap_key_supported: None,
+                account_identity_proof_v3_supported: None,
+            },
+            ScenarioStep::ObserveGroupCiphersuite {
+                clients: vec![unknown.clone()],
+            },
+            ScenarioStep::SyncRelayHistory {
+                clients: vec![unknown.clone()],
+                sync: crate::ScenarioRelaySyncModeV2::FullHistory,
+            },
+            ScenarioStep::UpdateGroupProfile {
+                client: unknown.clone(),
+                name: Some("next".into()),
+                description: None,
+                pending: "profile".into(),
+            },
+            ScenarioStep::PrepareReinitCommit {
+                initiator: unknown.clone(),
+                target_ciphersuite: 0x0020,
+                pending: "reinit".into(),
+            },
+            ScenarioStep::RaceGroupProfiles {
+                updates: ["alice", "bob"]
+                    .map(|client| crate::ScenarioProfileUpdate {
+                        client: client.into(),
+                        name: Some("profile".into()),
+                        description: None,
+                    })
+                    .into(),
+            },
+            ScenarioStep::ReconnectClient {
+                client: unknown.clone(),
+            },
         ];
+        for (actor, peer) in [("alice", unknown.as_str()), (unknown.as_str(), "alice")] {
+            for step in [
+                ScenarioStep::ExpectInviteMembersError {
+                    inviter: actor.into(),
+                    invitees: vec![peer.into()],
+                    error: "not_authorized".into(),
+                },
+                ScenarioStep::RemoveOwnAccountDevices {
+                    client: actor.into(),
+                    devices: vec![peer.into()],
+                    pending: "remove".into(),
+                },
+                ScenarioStep::ExchangeReinitOffers {
+                    requester: actor.into(),
+                    peers: vec![peer.into()],
+                    target_ciphersuite: 0x0020,
+                },
+                ScenarioStep::CompleteReinit {
+                    initiator: actor.into(),
+                    peers: vec![peer.into()],
+                    inline_ratchet_tree: true,
+                },
+                ScenarioStep::RaceInviteProfile {
+                    actors: vec![actor.into(), "carol".into()],
+                    invitee: peer.into(),
+                    name: "next".into(),
+                    restart_at_offer: false,
+                },
+            ] {
+                assert_step_compile_error(step, "unknown client bob");
+            }
+        }
 
         for step in steps {
             assert_step_compile_error(step, "unknown client bob");

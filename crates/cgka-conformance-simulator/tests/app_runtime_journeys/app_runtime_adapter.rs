@@ -928,16 +928,25 @@ async fn subject_set_client_online_settles_startup_catch_up() {
     ConvergenceSubject::restart(&mut subject, "alice").unwrap();
     assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
 
+    let completed = |subject: &AppRuntimeHarness| {
+        subject.performance_snapshots().unwrap()["alice"]
+            .account_catch_up
+            .successes
+    };
+    assert_eq!(completed(&subject), 0);
+
     // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
     // settles startup catch-up before returning; going offline does not.
     ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
     assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
     ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(completed(&subject), 1);
     assert_eq!(catch_up_attempts(&mut subject, &clients).await, 1);
 
     // `ReconnectClient` on an already-online participant reopens a fresh
     // runtime and settles that runtime's startup catch-up too.
     ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(completed(&subject), 1);
     assert_eq!(catch_up_attempts(&mut subject, &clients).await, 2);
 
     subject.shutdown().await.unwrap();

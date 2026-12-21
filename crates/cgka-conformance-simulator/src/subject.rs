@@ -3797,6 +3797,12 @@ mod tests {
         let outbound = subject
             .poll_outbound("alice")
             .expect("invite artifacts are pollable");
+        assert_eq!(subject.bus.queued_len(), 2);
+        assert!(
+            outbound
+                .iter()
+                .any(|artifact| artifact.kind == SubjectOutboundKind::Welcome)
+        );
         let commit = outbound
             .iter()
             .find(|artifact| artifact.state_confirmation_required)
@@ -3821,6 +3827,7 @@ mod tests {
                 .is_empty()
         );
 
+        assert_eq!(subject.bus.queued_len(), 0);
         subject
             .deliver_all()
             .expect("rolled-back artifacts are absent from the bus");
@@ -3828,6 +3835,8 @@ mod tests {
             .tick(&["bob".to_owned(), "carol".to_owned()])
             .await
             .expect("no rolled-back artifact is ingested");
+        assert_eq!(subject.client("bob").unwrap().epoch().0, prior_epoch);
+        assert!(!subject.client("carol").unwrap().has_active_group());
     }
 
     #[tokio::test]
@@ -3861,8 +3870,20 @@ mod tests {
             .expect("alice exists")
             .canonical_state_snapshot();
         subject
+            .withhold_message(
+                &crate::ScenarioMessageSelectorV2 {
+                    sender: Some("alice".into()),
+                    class: Some(crate::ScenarioTransportClass::Commit),
+                    ..Default::default()
+                },
+                "commit",
+            )
+            .unwrap();
+        subject
             .deliver_all()
-            .expect("commit and welcome reach recipient mailboxes");
+            .expect("only the welcome reaches carol");
+        subject.tick(&labels[2..]).await.unwrap();
+        assert!(subject.client("carol").unwrap().has_active_group());
 
         let error = subject
             .acknowledge_outbound(
@@ -3886,6 +3907,10 @@ mod tests {
                 .canonical_state_snapshot(),
             pending_snapshot
         );
+        subject.release_withheld("commit").unwrap();
+        subject.deliver_all().unwrap();
+        subject.tick(&labels[1..2]).await.unwrap();
+        assert_eq!(subject.client("bob").unwrap().members().len(), 3);
     }
 
     #[tokio::test]

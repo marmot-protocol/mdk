@@ -1742,49 +1742,66 @@ mod checkpoint_tests {
     #[test]
     fn public_send_checks_only_new_payload_but_restart_checks_full_history() {
         let mut model = JourneyModel::new_public(0);
-        for _ in 0..2 {
+        let mut payloads = Vec::new();
+        for _ in 0..3 {
+            model.steps.clear();
             model.apply(JourneyAction::Send {
                 sender: "alice".into(),
             });
+            let payload = model
+                .steps
+                .iter()
+                .find_map(|step| match step {
+                    ScenarioStep::SendAppMessage { payload, .. } => Some(payload.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(!payloads.contains(&payload));
+            payloads.push(payload);
         }
-        model.steps.clear();
-        model.apply(JourneyAction::Send {
-            sender: "alice".into(),
-        });
-        let payloads = model.received_payloads["alice"].clone();
-        let assertions = model
-            .steps
-            .iter()
-            .filter(|step| matches!(step, ScenarioStep::Assert { .. }))
-            .collect::<Vec<_>>();
-        assert_eq!(assertions.len(), model.members.len());
-        for step in assertions {
-            assert!(matches!(step, ScenarioStep::Assert {
-                assertion: crate::ScenarioAssertionV2::Eventually {
-                    predicate: crate::ScenarioPredicateV2::PayloadCount { payload, count: 1, .. }, ..
+        let assert_history =
+            |model_members: &BTreeSet<String>, steps: &[ScenarioStep], history: &[String]| {
+                let mut expected = model_members
+                    .iter()
+                    .flat_map(|client| history.iter().map(move |payload| (client, payload)))
+                    .collect::<BTreeSet<_>>();
+                for step in steps {
+                    if let ScenarioStep::Assert {
+                        assertion:
+                            crate::ScenarioAssertionV2::Eventually {
+                                predicate:
+                                    crate::ScenarioPredicateV2::PayloadCount {
+                                        client,
+                                        payload,
+                                        count,
+                                    },
+                                ..
+                            },
+                    } = step
+                    {
+                        assert_eq!(*count, 1);
+                        assert!(
+                            expected.remove(&(client, payload)),
+                            "unexpected {client}: {payload}"
+                        );
+                    }
                 }
-            } if payload == &payloads[2]));
-        }
+                assert!(expected.is_empty(), "missing checks: {expected:?}");
+            };
+        assert_eq!(
+            model
+                .steps
+                .iter()
+                .filter(|s| matches!(s, ScenarioStep::Assert { .. }))
+                .count(),
+            model.members.len()
+        );
+        assert_history(&model.members, &model.steps, &payloads[2..]);
         model.steps.clear();
         model.apply(JourneyAction::Restart {
             client: "bob".into(),
         });
-        let checks = model
-            .steps
-            .iter()
-            .filter(|step| {
-                matches!(
-                    step,
-                    ScenarioStep::Assert {
-                        assertion: crate::ScenarioAssertionV2::Eventually {
-                            predicate: crate::ScenarioPredicateV2::PayloadCount { .. },
-                            ..
-                        }
-                    }
-                )
-            })
-            .count();
-        assert_eq!(checks, model.members.len() * payloads.len());
+        assert_history(&model.members, &model.steps, &payloads);
     }
 
     #[test]
