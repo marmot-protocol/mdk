@@ -1245,7 +1245,10 @@ async fn runtime_stop_leaves_the_report_queued_for_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_reports_are_dropped_not_redirected_when_the_recipient_changes() {
     let fixture = Fixture::configured(Mode::Refuse);
-    fixture.report_new(ReportReason::Spam).await.unwrap();
+    let outcome = fixture.report_new(ReportReason::Spam).await.unwrap();
+    let queued = fixture.pending();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].report_id, outcome.report_id);
     fixture
         .app
         .set_moderation_report_config(Some(ModerationReportConfig {
@@ -1263,17 +1266,41 @@ async fn queued_reports_are_dropped_not_redirected_when_the_recipient_changes() 
             abandoned: 1
         }
     );
+    assert!(fixture.pending().is_empty());
+    assert_eq!(fixture.created_count(), 0);
+    assert_eq!(
+        fixture.retry().await.unwrap(),
+        ModerationReportRetrySummary::default()
+    );
     assert_eq!(fixture.publisher.publish_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_without_configuration_keeps_reports_queued() {
     let fixture = Fixture::configured(Mode::Refuse);
-    fixture.report_new(ReportReason::Spam).await.unwrap();
+    let outcome = fixture.report_new(ReportReason::Spam).await.unwrap();
+    let queued = fixture.pending();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].report_id, outcome.report_id);
+    assert!(queued[0].event_json.is_some());
     fixture.app.set_moderation_report_config(None).unwrap();
     let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.pending, 1);
     assert_eq!(fixture.publisher.publish_count(), 1);
+    assert_eq!(fixture.pending(), queued);
+    fixture
+        .app
+        .set_moderation_report_config(Some(ModerationReportConfig {
+            recipient_pubkey: fixture.moderation.public_key().to_hex(),
+            relays: vec![REPORT_RELAY.into(), SECOND_REPORT_RELAY.into()],
+        }))
+        .unwrap();
+    fixture.publisher.set_mode(Mode::Accept);
+    assert_eq!(fixture.retry().await.unwrap().published, 1);
+    assert!(fixture.pending().is_empty());
+    let attempts = fixture.publisher.events();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].id, attempts[1].id);
 }
 
 mod runtime {
@@ -1717,6 +1744,9 @@ mod runtime {
     async fn wipe_removes_the_accounts_queued_reports() {
         let fixture = runtime_fixture(Mode::Refuse).await;
         fixture.queue_one().await;
+        assert_eq!(fixture.pending_count(), 1);
+        let storage = fixture.app.account_storage_path(&fixture.label);
+        assert!(storage.is_file());
         let outcome = fixture
             .runtime
             .sign_out_and_wipe(&fixture.account_id)
@@ -1730,10 +1760,10 @@ mod runtime {
                 .account(&fixture.account_id)
                 .is_err()
         );
-        // Nothing left to retry after the account is gone.
+        assert!(!storage.try_exists().unwrap());
         fixture.publisher.set_mode(Mode::Accept);
-        let _ = fixture.runtime.catch_up_accounts().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        fixture.runtime.catch_up_accounts().await.unwrap();
+        fixture.runtime.shutdown_and_close().await.unwrap();
         assert_eq!(fixture.publisher.publish_count(), 1);
     }
 

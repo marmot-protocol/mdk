@@ -576,18 +576,16 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
 
 #[test]
 fn kind_446_content_is_bounded_to_32_encrypted_tokens() {
-    let token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
-    assert!(
-        build_notification_rumor_content(&vec![
-            token.clone();
-            PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS
-        ])
-        .is_ok()
+    let tokens = (0..33_u8).map(|i| vec![i; 1084]).collect::<Vec<_>>();
+    let content = build_notification_rumor_content(&tokens[..32]).unwrap();
+    assert_eq!(
+        BASE64_STANDARD.decode(content).unwrap(),
+        tokens[..32].concat()
     );
-    assert!(
-        build_notification_rumor_content(&vec![token; PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS + 1])
-            .is_err()
-    );
+    assert!(matches!(
+        build_notification_rumor_content(&tokens),
+        Err(AppError::InvalidPushToken(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -832,51 +830,60 @@ fn valid_push_removal_json() -> serde_json::Value {
 #[test]
 fn push_gossip_array_boundaries_accept_0_1_31_and_32_entries() {
     let group_id_hex = "ef".repeat(32);
-    for len in [0, 1, 31, PUSH_MAX_GOSSIP_ENTRIES] {
-        let add = serde_json::json!({
-            "v": PUSH_VERSION,
-            "tokens": vec![valid_push_entry_json(); len],
-        })
-        .to_string();
-        let remove = serde_json::json!({
-            "v": PUSH_VERSION,
-            "removals": vec![valid_push_removal_json(); len],
-        })
-        .to_string();
-
+    for len in [0_u32, 1, 31, 32] {
+        let entries = |make: fn() -> serde_json::Value| {
+            (0..len)
+                .map(|leaf| {
+                    let mut entry = make();
+                    entry["leaf_index"] = leaf.into();
+                    entry
+                })
+                .collect::<Vec<_>>()
+        };
+        let add = serde_json::json!({"v": PUSH_VERSION, "tokens": entries(valid_push_entry_json)})
+            .to_string();
+        let remove =
+            serde_json::json!({"v": PUSH_VERSION, "removals": entries(valid_push_removal_json)})
+                .to_string();
+        let PushGossipAction::Upsert(records) =
+            parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group_id_hex, &add).unwrap()
+        else {
+            panic!("expected upserts")
+        };
+        let PushGossipAction::Remove(removals) = parse_push_gossip(
+            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+            &group_id_hex,
+            &remove,
+        )
+        .unwrap() else {
+            panic!("expected removals")
+        };
         assert!(
-            parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group_id_hex, &add).is_ok(),
-            "add length {len} must be accepted"
+            records.iter().map(|record| record.leaf_index).eq(0..len),
+            "add length {len}"
         );
         assert!(
-            parse_push_gossip(
-                MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-                &group_id_hex,
-                &remove,
-            )
-            .is_ok(),
-            "removal length {len} must be accepted"
+            removals.iter().map(|record| record.leaf_index).eq(0..len),
+            "removal length {len}"
         );
     }
 }
 
 #[test]
 fn maliciously_large_arrays_stop_at_the_bounded_preflight() {
-    let entries = std::iter::repeat_n("{}", 100_000)
-        .collect::<Vec<_>>()
-        .join(",");
-    let add = format!(r#"{{"v":"{PUSH_VERSION}","tokens":[{entries}]}}"#);
-    let remove = format!(r#"{{"v":"{PUSH_VERSION}","removals":[{entries}]}}"#);
-
-    let add_error = serde_json::from_str::<PushTokenGossipShape>(&add)
-        .err()
-        .expect("oversized add array must stop at entry 33");
-    let removal_error = serde_json::from_str::<PushTokenRemovalShape>(&remove)
-        .err()
-        .expect("oversized removal array must stop at entry 33");
-    let expected = format!("exceeds {PUSH_MAX_GOSSIP_ENTRIES} entries");
-    assert!(add_error.to_string().contains(&expected));
-    assert!(removal_error.to_string().contains(&expected));
+    let entries = "{},".repeat(33);
+    let add = format!(r#"{{"v":"{PUSH_VERSION}","tokens":[{entries}!]}}"#);
+    let remove = format!(r#"{{"v":"{PUSH_VERSION}","removals":[{entries}!]}}"#);
+    for err in [
+        serde_json::from_str::<PushTokenGossipShape>(&add)
+            .err()
+            .unwrap(),
+        serde_json::from_str::<PushTokenRemovalShape>(&remove)
+            .err()
+            .unwrap(),
+    ] {
+        assert!(err.to_string().contains("exceeds 32 entries"), "{err}");
+    }
 }
 
 #[test]
@@ -1362,11 +1369,19 @@ fn list_published_len(
 ) -> usize {
     let event = crate::messages::build_inner_event(&intent, sender_hex, u64::MAX).unwrap();
     let inner = crate::messages::encode_inner_event(&event).unwrap();
-    lists::published_len_bound(
+    let published = lists::published_len_bound(
         cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
         inner.len(),
-    )
+    );
+    let sealed_budget = (65_536 - 464) / 4 * 3;
+    let sized_group_id = group_id_len + if group_id_len < 64 { 1 } else { 2 };
+    let mls_overhead_at_limit = 43 + sized_group_id + 4 + 4 + 66 + 16;
+    assert_eq!(
+        published <= 65_536,
+        inner.len() <= sealed_budget - 28 - mls_overhead_at_limit
+    );
+    published
 }
 
 /// A snapshot relays every stored record and tombstone exactly as its owner
@@ -1530,10 +1545,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
                 &sender,
                 group_id_len,
             );
-            assert!(
-                len <= lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
-                "list {index} is {len} bytes"
-            );
+            assert!(len <= 65_536, "list {index} is {len} bytes");
             assert!((1..=32).contains(&parsed[index].len()));
             if let Some(next) = parsed.get(index + 1).and_then(|next| next.first()) {
                 let mut grown = parsed[index].clone();
@@ -1551,7 +1563,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
                         },
                         &sender,
                         group_id_len
-                    ) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
+                    ) > 65_536,
                     "list {index} could not take the next entry"
                 );
             }
@@ -1578,7 +1590,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
         let (mut low, mut high) = (0_usize, 65_536);
         while low < high {
             let mid = (low + high).div_ceil(2);
-            if alone(mid) <= lists::PUSH_GOSSIP_EVENT_MAX_BYTES {
+            if alone(mid) <= 65_536 {
                 low = mid
             } else {
                 high = mid - 1
@@ -1586,7 +1598,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
         }
         let largest = widest_token(&group_id_hex, 1, low);
         let too_large = widest_token(&group_id_hex, 2, low + 1);
-        assert!(alone(low + 1) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES);
+        assert!(alone(low + 1) > 65_536);
         let lists =
             push_gossip_lists(&[too_large, largest.clone()], &[], &sender, group_id_len).unwrap();
         assert_eq!(lists.oversized_entries, 1);
@@ -1737,11 +1749,14 @@ fn push_announce_names_a_prefix_that_fits_64_kib() {
         assert!(announce.unlisted > 0);
         let payload: PushTokenAnnouncePayload = serde_json::from_str(&announce.content).unwrap();
         assert_eq!(payload.have.len(), announce.listed);
-        assert!(payload.have.len() <= PUSH_MAX_HAVE_ENTRIES);
-        assert_eq!(
-            payload.have[0],
-            push_have_element(&own.record_digest().unwrap()).unwrap()
-        );
+        assert!((1..=4_096).contains(&payload.have.len()));
+        let own_digest = own.record_digest().unwrap();
+        let mut expected = std::iter::once(&own_digest)
+            .chain(tombstones.iter().map(|t| &t.record_digest))
+            .map(|digest| BASE64_STANDARD.encode(hex::decode(&digest[..16]).unwrap()));
+        for element in &payload.have {
+            assert_eq!(element, &expected.next().unwrap());
+        }
         let published = |content: String| {
             list_published_len(
                 crate::messages::AppMessageIntent::PushTokenUpdate {
@@ -1753,13 +1768,11 @@ fn push_announce_names_a_prefix_that_fits_64_kib() {
             )
         };
         let len = published(announce.content.clone());
-        assert!(len <= lists::PUSH_GOSSIP_EVENT_MAX_BYTES, "{len} bytes");
+        assert!(len <= 65_536, "{len} bytes");
         let mut grown = payload;
-        grown
-            .have
-            .push(push_have_element(&tombstones[4_999].record_digest).unwrap());
+        grown.have.push(expected.next().unwrap());
         assert!(
-            published(serde_json::to_string(&grown).unwrap()) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
+            published(serde_json::to_string(&grown).unwrap()) > 65_536,
             "the next element would not fit"
         );
     }
@@ -3510,37 +3523,36 @@ fn removal_owner_proofs_follow_the_same_profile_matrix() {
         &keys,
         LEGACY_PUSH_OWNER_PROOF_EVENT_KIND,
     );
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![transitional.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
-    );
-    assert!(matches!(current_result, PushGossipAction::Remove(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![transitional]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Remove(records) if records.len() == 1));
-
-    let mut raw = current;
+    let mut raw = current.clone();
     sign_removal_record_raw_legacy(&mut raw, &group, &keys);
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![raw.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
-    );
-    assert!(matches!(current_result, PushGossipAction::Remove(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![raw]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Remove(records) if records.len() == 1));
+    let mut wrong_kind = current.clone();
+    sign_removal_record_with_event_kind(&mut wrong_kind, &group, &keys, 452);
+    for (record, allowed) in [
+        (current, [true, true]),
+        (transitional, [false, true]),
+        (raw, [false, true]),
+        (wrong_kind, [false, false]),
+    ] {
+        for (profile, accept) in [ProtocolProfile::Current, ProtocolProfile::Legacy]
+            .into_iter()
+            .zip(allowed)
+        {
+            let verified = verify_push_gossip_for_profile(
+                PushGossipAction::Remove(vec![record.clone()]),
+                &group,
+                std::slice::from_ref(&member),
+                profile,
+            );
+            let PushGossipAction::Remove(records) = verified else {
+                panic!("expected removal for {profile:?}")
+            };
+            if accept {
+                assert_eq!(records, std::slice::from_ref(&record), "{profile:?}");
+            } else {
+                assert!(records.is_empty(), "{profile:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -4855,6 +4867,19 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
             e
         },
     ];
+    for (index, bad) in bad_tokens.iter().enumerate() {
+        let content = format!(r#"{{"v":"{PUSH_VERSION_V2}","tokens":[{bad}]}}"#);
+        assert_eq!(
+            parse_push_gossip_v2(
+                MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+                group_id_hex,
+                &content
+            )
+            .unwrap(),
+            PushGossipActionV2::Upsert(vec![]),
+            "malformed token {index} survived alone"
+        );
+    }
     let mut mixed = vec![valid_push_v2_entry_json()];
     mixed.extend(bad_tokens);
     let mixed_json = serde_json::json!({
@@ -4870,7 +4895,7 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
     .unwrap() else {
         panic!("expected Upsert");
     };
-    assert_eq!(survived.len(), 1);
+    assert_eq!(survived, records);
 
     // Reject positional array envelopes, positional array entries, and 130-level deep bad entries
     // while keeping valid object siblings intact.
@@ -4941,7 +4966,7 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
     .unwrap() else {
         panic!("expected Upsert");
     };
-    assert_eq!(isolated.len(), 1);
+    assert_eq!(isolated, records);
     let mixed_rem_raw = format!(
         "{{\"v\":\"{PUSH_VERSION_V2}\",\"removals\":[{pos_rem_arr},{deep_array},{valid_rem_str}]}}"
     );
@@ -4953,7 +4978,7 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
     .unwrap() else {
         panic!("expected Remove");
     };
-    assert_eq!(isolated_rem.len(), 1);
+    assert_eq!(isolated_rem, removals);
 
     // Debug output on wire entries and decoded records redacts encrypted_token payloads.
     let wire_entry = isolated[0].to_entry();
@@ -5021,6 +5046,10 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
         ask,
         HashSet::from([[0x59, 0x3c, 0xdb, 0x99, 0x19, 0xed, 0x13, 0x6f]])
     );
+    assert_eq!(
+        parse_push_repair_ask_v2(r#"{"v":"marmot-push-v2","tokens":[],"have":["WTzbmRntE28"]}"#),
+        Some(HashSet::new())
+    );
     let ask = parse_push_repair_ask_v2(
         &serde_json::json!({
             "v": PUSH_VERSION_V2,
@@ -5044,7 +5073,7 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
     assert_eq!(parse_push_repair_ask_v2(&too_many_have), None);
     assert!(matches!(
         parse_push_gossip_v2(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE, group_id_hex, &too_many_have),
-        Ok(PushGossipActionV2::Upsert(ref recs)) if recs.len() == 1
+        Ok(PushGossipActionV2::Upsert(ref recs)) if recs == &records
     ));
 }
 
@@ -5067,7 +5096,9 @@ async fn push_v2_kind_446_trigger_codec_padding_batching_and_server_decrypt() {
         batches_a.iter().map(Vec::len).collect::<Vec<_>>(),
         vec![9, 9, 2]
     );
-    for (batch_a, batch_b) in batches_a.iter().zip(batches_b.iter()) {
+    assert_eq!(batches_b.len(), batches_a.len());
+    for ((batch_a, batch_b), real) in batches_a.iter().zip(&batches_b).zip(tokens_17.chunks(8)) {
+        assert_eq!(&batch_b[..batch_b.len() - 1], real);
         assert_eq!(batch_a.last().unwrap().len(), PUSH_ENCRYPTED_TOKEN_V2_LEN);
         assert_ne!(
             batch_a.last(),
@@ -5090,6 +5121,17 @@ async fn push_v2_kind_446_trigger_codec_padding_batching_and_server_decrypt() {
             nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&server_keys, &wrap).unwrap();
         let parsed_chunks = parse_notification_trigger_rumor_v2(&rumor).unwrap();
         assert_eq!(parsed_chunks.len(), batch_a.len());
+        assert!(
+            parsed_chunks[..real.len()]
+                .iter()
+                .map(|chunk| chunk.as_slice())
+                .eq(real.iter().map(Vec::as_slice)),
+            "wrapped batch lost, reordered or duplicated a token"
+        );
+        assert_eq!(
+            parsed_chunks.last().unwrap().as_slice(),
+            batch_a.last().unwrap().as_slice()
+        );
         assert_ne!(
             notification_trigger_dedup_hash(&parsed_chunks),
             notification_trigger_dedup_hash(
