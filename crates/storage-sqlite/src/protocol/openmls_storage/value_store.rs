@@ -1379,16 +1379,16 @@ mod tests {
         let mls = &store.openmls;
         let label = OpenMlsValueLabel::test_public(b"LegacyValue");
         let key = b"row".to_vec();
-        let legacy_key = build_key_legacy(label.as_bytes(), &key);
+        let legacy_key = b"LegacyValuerow\x00\x01";
 
-        insert_raw_row(mls, label, &legacy_key, serde_json::to_vec(&7u8).unwrap());
+        insert_raw_row(mls, label, legacy_key, serde_json::to_vec(&7u8).unwrap());
 
         assert_eq!(mls.read_json::<u8>(label, key.clone()).unwrap(), Some(7));
 
         mls.write_value(label, key.clone(), None, serde_json::to_vec(&8u8).unwrap())
             .unwrap();
         assert_eq!(
-            row_count(mls, &legacy_key),
+            row_count(mls, legacy_key),
             0,
             "new write should migrate legacy row away"
         );
@@ -1402,17 +1402,13 @@ mod tests {
         assert_eq!(mls.read_json::<u8>(label, key).unwrap(), None);
     }
 
-    fn seed_legacy_list(
-        mls: &SqliteOpenMlsStorage,
-        label: OpenMlsValueLabel,
-        key: &[u8],
-    ) -> Vec<u8> {
-        let legacy_key = build_key_legacy(label.as_bytes(), key);
+    fn seed_legacy_list(mls: &SqliteOpenMlsStorage, label: OpenMlsValueLabel) -> &'static [u8] {
+        let legacy_key = b"LegacyListlist\x00\x01";
         let legacy_list = vec![serde_json::to_vec(&TestEntity(1)).unwrap()];
         insert_raw_row(
             mls,
             label,
-            &legacy_key,
+            legacy_key,
             serde_json::to_vec(&legacy_list).unwrap(),
         );
         legacy_key
@@ -1424,7 +1420,7 @@ mod tests {
         let mls = &store.openmls;
         let label = OpenMlsValueLabel::test_public(b"LegacyList");
         let key = b"list".to_vec();
-        let legacy_key = seed_legacy_list(mls, label, &key);
+        let legacy_key = seed_legacy_list(mls, label);
 
         mls.append_entity(label, key.clone(), None, &TestEntity(2))
             .unwrap();
@@ -1433,7 +1429,7 @@ mod tests {
             vec![TestEntity(1), TestEntity(2)]
         );
         assert_eq!(
-            row_count(mls, &legacy_key),
+            row_count(mls, legacy_key),
             0,
             "legacy row should be migrated away"
         );
@@ -1455,7 +1451,7 @@ mod tests {
         let mls = &store.openmls;
         let label = OpenMlsValueLabel::test_public(b"LegacyList");
         let key = b"list".to_vec();
-        let legacy_key = seed_legacy_list(mls, label, &key);
+        let legacy_key = seed_legacy_list(mls, label);
         mls.lock()
             .unwrap()
             .execute_batch(&format!(
@@ -1465,7 +1461,7 @@ mod tests {
                  BEGIN
                     SELECT RAISE(ABORT, 'injected legacy cleanup failure');
                  END;",
-                hex::encode_upper(&legacy_key)
+                hex::encode_upper(legacy_key)
             ))
             .unwrap();
 

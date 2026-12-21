@@ -732,7 +732,31 @@ mod tests {
     fn legacy_json_and_binary_group_records_coexist_with_snapshots_and_wipe() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let legacy_group = sample_group(gid(1), 5, 4);
-        let binary_group = sample_group(gid(2), 8, 4);
+        let mut binary_group = sample_group(gid(2), 8, 4);
+        binary_group.reinitialized = Some(cgka_traits::group::ReInitTombstone {
+            old_group_epoch: binary_group.epoch,
+            old_ciphersuite: 0x0001,
+            new_group_id: gid(3),
+            new_version: 1,
+            new_ciphersuite: 0x0021,
+            primary_creator: binary_group.members[0].id.clone(),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0x22; 32],
+            local_was_committer_leaf: true,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: true,
+            staged_creator_offers: None,
+            settled_at: 10,
+            abandonment_deadline: 100,
+            dismissed: false,
+            announced: false,
+            accepted_reinit_welcomes: Vec::new(),
+            new_extensions_tls: Vec::new(),
+        });
 
         // Seed gid(1) directly as legacy JSON, and write gid(2) via put_group (MDKGR v1).
         store
@@ -796,13 +820,29 @@ mod tests {
         assert!(
             !crate::protocol::storage::reinit_lineage::has_reinitialized_state_tx(
                 &conn,
+                &legacy_group.id
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::protocol::storage::reinit_lineage::has_reinitialized_state_tx(
+                &conn,
                 &binary_group.id
             )
             .unwrap()
         );
         drop(conn);
-        store
-            .delete_local_group_data(&hex::encode(binary_group.id.as_slice()))
-            .unwrap();
+        let active = hex::encode(legacy_group.id.as_slice());
+        let terminal = hex::encode(binary_group.id.as_slice());
+        store.delete_local_group_data(&active).unwrap();
+        store.delete_local_group_data(&terminal).unwrap();
+        assert_eq!(store.get_group(&legacy_group.id).unwrap(), legacy_group);
+        assert!(matches!(
+            store.get_group(&binary_group.id),
+            Err(StorageError::NotFound)
+        ));
+        let app = store.app_storage();
+        assert_eq!(app.local_group_deletion_frontier(&active).unwrap(), Some(0));
+        assert_eq!(app.local_group_deletion_frontier(&terminal).unwrap(), None);
     }
 }

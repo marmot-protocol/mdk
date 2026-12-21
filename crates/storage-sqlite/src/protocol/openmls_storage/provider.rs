@@ -674,7 +674,7 @@ mod tests {
 
         // Seed a row under the pre-#158 legacy key, mimicking on-disk state from
         // a build that predates the tuple-key fix.
-        let legacy_key = epoch_key_pairs_id_legacy(&group_id, &epoch, leaf_index).unwrap();
+        let legacy_key = b"[5,6,7,8]72".to_vec();
         mls.write_value(
             EPOCH_KEY_PAIRS_LABEL,
             legacy_key,
@@ -817,12 +817,14 @@ mod tests {
     }
 
     fn assert_queue_recovers(mls: &SqliteOpenMlsStorage, group_id: &TestGroupId) {
+        assert_eq!(label_row_count(mls, QUEUED_PROPOSAL_LABEL), 1);
         let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
             mls.queued_proposals(group_id).unwrap();
         assert_eq!(proposals, Vec::new());
 
         let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(group_id).unwrap();
         assert_eq!(refs, Vec::new());
+        assert_eq!(label_row_count(mls, QUEUED_PROPOSAL_LABEL), 0);
     }
 
     fn assert_corrupt_ref_list_recovers(corrupt_blob: Vec<u8>) {
@@ -1158,6 +1160,29 @@ mod tests {
         }
     }
 
+    fn stored_package_keys(
+        store: &SqliteAccountStorage,
+        reference: &KeyPackageRef,
+    ) -> (String, String) {
+        let bundle = build_key(
+            KEY_PACKAGE_LABEL.as_bytes(),
+            &serde_json::to_vec(reference).unwrap(),
+        );
+        let wrap = build_key(WELCOME_WRAP_KEY_LABEL.as_bytes(), reference.as_slice());
+        let conn = store.lock().unwrap();
+        for key in [&bundle, &wrap] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM openmls_values WHERE storage_key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        (hex::encode(bundle), hex::encode(wrap))
+    }
+
     #[test]
     fn welcome_wrap_key_persists_across_reopen_and_deletes_atomically_with_key_package() {
         use cgka_traits::peeler::WelcomeWrapKeySource;
@@ -1204,8 +1229,48 @@ mod tests {
             key_b
         );
 
+        let reject_wrap_delete = |reference: &KeyPackageRef| {
+            let (bundle, wrap) = stored_package_keys(&reopened, reference);
+            reopened
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER fail_wrap_delete BEFORE DELETE ON openmls_values
+                     WHEN OLD.storage_key = X'{wrap}'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'bundle still present')
+                         WHERE EXISTS (SELECT 1 FROM openmls_values WHERE storage_key = X'{bundle}');
+                         SELECT RAISE(ABORT, 'injected wrap delete failure');
+                     END;"
+                ))
+                .unwrap()
+        };
+        let allow_wrap_delete = || {
+            reopened
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_wrap_delete")
+                .unwrap()
+        };
+        let bundle = |reference: &KeyPackageRef| {
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(reference)
+                .unwrap()
+        };
+
         // Path 1: OpenMLS consumes/deletes kp_ref_a -> wrap key A deleted atomically.
+        reject_wrap_delete(&kp_ref_a);
+        let err = reopened.openmls.delete_key_package(&kp_ref_a).unwrap_err();
+        assert!(
+            matches!(&err, SqliteOpenMlsStorageError::Sqlite(e) if e.to_string() == "injected wrap delete failure"),
+            "{err:?}"
+        );
+        assert_eq!(bundle(&kp_ref_a), Some(TestKeyPackage(vec![0x10])));
+        assert_eq!(lookup(&kp_ref_a).unwrap(), key_a);
+        allow_wrap_delete();
         reopened.openmls.delete_key_package(&kp_ref_a).unwrap();
+        assert_eq!(bundle(&kp_ref_a), None);
         assert!(
             lookup(&kp_ref_a).is_none(),
             "OpenMLS delete_key_package must atomically remove companion wrap_sk"
@@ -1218,6 +1283,17 @@ mod tests {
         // Path 2: Bundle pruning deletes kp_ref_b by storage_key -> wrap key B deleted atomically.
         let bundles = reopened.stored_key_package_bundles().unwrap();
         assert_eq!(bundles.len(), 1);
+        reject_wrap_delete(&kp_ref_b);
+        let err = reopened
+            .delete_stored_key_package_bundle(&bundles[0].storage_key)
+            .unwrap_err();
+        assert!(
+            matches!(&err, cgka_traits::storage::StorageError::Backend(detail) if detail == "injected wrap delete failure"),
+            "{err:?}"
+        );
+        assert_eq!(bundle(&kp_ref_b), Some(TestKeyPackage(vec![0x20])));
+        assert_eq!(lookup(&kp_ref_b).unwrap(), key_b);
+        allow_wrap_delete();
         reopened
             .delete_stored_key_package_bundle(&bundles[0].storage_key)
             .unwrap();
@@ -1319,12 +1395,6 @@ mod tests {
                 .unwrap();
         }
 
-        assert!(
-            store
-                .forget_group_local(&gid_a, Timestamp(1_700_000_050))
-                .unwrap()
-        );
-
         let issued = |reference: &KeyPackageRef| {
             store
                 .issued_private_key_package(reference.as_slice())
@@ -1335,6 +1405,56 @@ mod tests {
         let bundle = |reference: &KeyPackageRef| -> Option<TestKeyPackage> {
             store.mls_storage().key_package(reference).unwrap()
         };
+        let original_offer = issued(&ref_a).unwrap();
+        let original_wrap = wrap(&ref_a).unwrap();
+        let forget = || store.forget_group_local(&gid_a, Timestamp(1_700_000_050));
+        let (bundle_key, wrap_key) = stored_package_keys(&store, &ref_a);
+        let group = hex::encode(gid_a.as_slice());
+        let offer_ref = hex::encode(ref_a.as_slice());
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_offer_delete BEFORE DELETE ON cgka_private_key_packages
+                 WHEN OLD.key_package_ref = X'{offer_ref}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'group still present')
+                     WHERE EXISTS (SELECT 1 FROM cgka_groups WHERE id = X'{group}');
+                     SELECT RAISE(ABORT, 'missing forget marker')
+                     WHERE NOT EXISTS (SELECT 1 FROM locally_forgotten_groups
+                                       WHERE group_id = X'{group}' AND awaiting_welcome = 1);
+                     SELECT RAISE(ABORT, 'bundle or wrap still present')
+                     WHERE EXISTS (SELECT 1 FROM openmls_values
+                                   WHERE storage_key IN (X'{bundle_key}', X'{wrap_key}'));
+                     SELECT RAISE(ABORT, 'injected offer delete failure');
+                 END;"
+            ))
+            .unwrap();
+        let err = forget().unwrap_err();
+        assert!(
+            matches!(&err, cgka_traits::storage::StorageError::Backend(detail) if detail == "injected offer delete failure"),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.get_group(&gid_a).unwrap(),
+            sample_group(gid_a.clone(), 1, 2)
+        );
+        assert!(!store.is_group_forgotten(&gid_a).unwrap());
+        assert_eq!(issued(&ref_a).unwrap(), original_offer);
+        assert_eq!(wrap(&ref_a).unwrap(), original_wrap);
+        assert_eq!(bundle(&ref_a), Some(TestKeyPackage(vec![0x10])));
+
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_offer_delete")
+            .unwrap();
+        assert!(forget().unwrap());
+        assert!(store.is_group_forgotten(&gid_a).unwrap());
+        assert!(matches!(
+            store.get_group(&gid_a),
+            Err(cgka_traits::storage::StorageError::NotFound)
+        ));
         assert!(issued(&ref_a).is_none());
         assert!(wrap(&ref_a).is_none());
         assert!(bundle(&ref_a).is_none());

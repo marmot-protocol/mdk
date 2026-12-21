@@ -1318,7 +1318,7 @@ fn trigger_sql() -> String {
 mod tests {
     use super::expect_uncounted_writes_for_test;
     use crate::SqliteAccountStorage;
-    use crate::protocol::openmls_storage::{mls_group_key, ratchet_labels};
+    use crate::protocol::openmls_storage::mls_group_key;
     use cgka_traits::storage::{GroupWriteGeneration, StorageProvider};
     use cgka_traits::types::GroupId;
     use std::sync::{Arc, Mutex};
@@ -1359,7 +1359,8 @@ mod tests {
             GroupWriteGeneration::default()
         );
 
-        for (index, label) in ratchet_labels().into_iter().enumerate() {
+        let labels: [&[u8]; 2] = [b"MessageSecrets", b"ApplicationExportTree"];
+        for (index, label) in labels.into_iter().enumerate() {
             write_openmls(&storage, &group, label, &format!("ratchet-{index}"));
         }
         assert_eq!(generation(&storage, &group), committed);
@@ -1370,7 +1371,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE openmls_values SET label = ?1 WHERE storage_key = ?2",
-                rusqlite::params![ratchet_labels()[0], b"tree".as_slice()],
+                rusqlite::params![labels[0], b"tree".as_slice()],
             )
             .unwrap();
         assert!(generation(&storage, &group).committed > committed.committed);
