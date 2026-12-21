@@ -34,6 +34,14 @@ pub struct AppMessageRecordFfi {
     pub received_at: u64,
     /// True when this raw row is retained only as an invalidated tombstone.
     pub invalidated: bool,
+    /// The signature key of the MLS leaf that sent this message, as lowercase
+    /// hex (mdk#3682). An account can hold several leaves, and each signs with
+    /// its own key, so this tells this device's leaves, its linked devices'
+    /// and a sign-in nobody approved apart where `sender` cannot. Match it to
+    /// `UnrecognizedSignInFfi::signature_key_hex`. `None` for a message this
+    /// device sent, when no leaf was named, and for a row recorded before the
+    /// key was kept.
+    pub sender_signature_key_hex: Option<String>,
 }
 
 impl From<AppMessageRecord> for AppMessageRecordFfi {
@@ -56,6 +64,7 @@ impl From<AppMessageRecord> for AppMessageRecordFfi {
             recorded_at: value.recorded_at,
             received_at: value.received_at,
             invalidated: value.invalidated,
+            sender_signature_key_hex: value.sender_signature_key.as_deref().map(hex::encode),
         }
     }
 }

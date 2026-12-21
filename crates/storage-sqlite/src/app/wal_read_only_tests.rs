@@ -119,6 +119,7 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
         received_at: 100,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     })
     .unwrap();
     app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)

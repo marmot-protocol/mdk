@@ -841,6 +841,7 @@ fn snapshot_group_events() {
             epoch: EpochId(7),
             sender: mem_id(),
             sender_leaf_index: None,
+            sender_signature_key: None,
             payload: b"hi".to_vec(),
             retention: None,
             encrypted_media_secret: None,
@@ -858,6 +859,7 @@ fn snapshot_group_events() {
             epoch: EpochId(7),
             sender: mem_id(),
             sender_leaf_index: None,
+            sender_signature_key: None,
             payload: b"hi".to_vec(),
             retention: None,
             encrypted_media_secret: None,
@@ -870,6 +872,7 @@ fn snapshot_group_events() {
         epoch: EpochId(7),
         sender: mem_id(),
         sender_leaf_index: None,
+        sender_signature_key: None,
         payload: b"hi".to_vec(),
         retention: None,
         encrypted_media_secret: Some(cgka_traits::EncryptedMediaSecret::new(

@@ -147,6 +147,7 @@ fn seed_downloading_tagged(
             received_at: 10,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let entry = store

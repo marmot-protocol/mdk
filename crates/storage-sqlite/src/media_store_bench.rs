@@ -409,6 +409,7 @@ impl SqlcipherBench {
                 received_at: NOW,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .map_err(error)?;
         let selected = AttachmentHistoryEntry {

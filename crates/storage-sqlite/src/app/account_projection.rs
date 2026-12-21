@@ -376,6 +376,9 @@ pub struct StoredAppMessageRecord {
     /// Whether this delete carried an authenticated moderation grant when it
     /// was recorded. False for every non-delete event.
     pub moderation_grant: bool,
+    /// The signature key of the MLS leaf that sent a received message; see
+    /// [`StoredAppEvent::sender_signature_key`](crate::StoredAppEvent).
+    pub sender_signature_key: Option<Vec<u8>>,
     /// Local `app_events` insert order (rowid). The final, LOCAL tiebreak of the
     /// raw-event replay ordering; see [`AppEventReplayCursor`]. Never used for
     /// cross-client display order (that is the materialized-timeline surface).
@@ -394,11 +397,12 @@ impl StoredAppMessageRecord {
 }
 
 /// Column list for [`SqliteAppStorage::app_messages`], decoded by
-/// `app_message_from_row` (including resolved source authority at indexes 15–16).
+/// `app_message_from_row` (including resolved source authority at indexes 15–16 and the sender's
+/// leaf signature key at index 17).
 const APP_EVENT_REPLAY_COLUMNS: &str = "message_id_hex, direction, group_id_hex, sender, plaintext, \
      kind, tags_json, source_epoch, retention_seconds, retention_expires_at, recorded_at, \
      received_at, insert_order, moderation_grant, invalidated, authority_state, \
-     authority_context";
+     authority_context, sender_signature_key";
 
 /// The ONE ascending order for the raw-event replay surface (recovery / lag
 /// replay), shared by [`SqliteAppStorage::app_messages`] and — via
@@ -5708,6 +5712,7 @@ fn app_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAppMe
         insert_order: row.get::<_, i64>(12)?,
         moderation_grant: row.get::<_, i64>(13)? != 0,
         invalidated: row.get::<_, i64>(14)? != 0,
+        sender_signature_key: row.get(17)?,
     })
 }
 

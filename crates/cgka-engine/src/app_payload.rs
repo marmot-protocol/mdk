@@ -299,6 +299,7 @@ impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
                     // Only moderation controls reach this rail, and its
                     // durable request keeps no leaf.
                     sender_leaf_index: None,
+                    sender_signature_key: None,
                     payload: source.payload,
                     authority: Some(source.authority),
                     retention: request.retention.or_else(|| {

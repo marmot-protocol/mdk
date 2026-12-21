@@ -2312,6 +2312,7 @@ mod tests {
                 insert_order: i64::try_from(index).unwrap(),
                 invalidated: false,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .collect::<Vec<_>>();
 

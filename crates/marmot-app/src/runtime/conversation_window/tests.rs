@@ -174,6 +174,7 @@ impl Fixture {
                 received_at: 100 + i as u64,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
     }
@@ -1091,6 +1092,7 @@ async fn provenance_only_change_is_not_suppressed_as_unchanged_content() {
         received_at: 200,
         origin_commit_id: Some(id(900)),
         moderation_grant: false,
+        sender_signature_key: None,
     };
     let untrusted = f
         .store
@@ -1290,6 +1292,7 @@ async fn conversation_viewer_reaction_updates_after_add_and_remove() {
                 received_at: number as u64 + 200,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
     };
@@ -1357,6 +1360,7 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
                 received_at: number as u64 + 500,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
     };
@@ -3016,6 +3020,7 @@ async fn open_and_group_state_reads_bypass_held_rw_and_record_ro_wait_telemetry(
             received_at: 100,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     app_storage

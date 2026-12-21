@@ -205,6 +205,7 @@ fn add(store: &SqliteAppStorage, i: usize) {
             received_at: 9999 - i as u64,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
 }
@@ -352,6 +353,7 @@ async fn attachment_discovery_fences_changes_isolates_accounts_and_closes() {
             received_at: 1000,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let changed = runtime
@@ -502,6 +504,7 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
         received_at: 1,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     store.app_storage().record_app_event(&event).unwrap();
     // Newer ordinary chat pushes the album far outside a recent conversation window.
@@ -730,6 +733,7 @@ async fn reaction_artwork_lookup_keeps_source_identity_and_safe_fallbacks() {
         received_at: 1,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     store.app_storage().record_app_event(&root).unwrap();
     let runtime = app.runtime();

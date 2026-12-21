@@ -79,6 +79,10 @@ pub struct SignInRecord {
     /// Decoded MLS ciphersuite id carried by the latest observed KeyPackage.
     pub ciphersuite: u16,
     pub pq_key: SignInPqKey,
+    /// The signature key of the leaf the newest KeyPackage builds, which names
+    /// every message that leaf sends. `None` for a row recorded before it was
+    /// kept, until the slot publishes again.
+    pub leaf_signature_key: Option<Vec<u8>>,
 }
 
 /// One unrecognized slot's newest fresh, valid publication, as a check found
@@ -94,6 +98,8 @@ pub struct ObservedSignIn {
     pub ciphersuite: u16,
     /// SHA-256 of the `0x8011` key this KeyPackage carries, if any.
     pub pq_key_hash: Option<PqKeyHash>,
+    /// The signature key of the leaf this KeyPackage builds.
+    pub leaf_signature_key: Vec<u8>,
 }
 
 /// What one check of the account's KeyPackages found.
@@ -114,7 +120,7 @@ pub struct SignInCheck<'a> {
 
 const COLUMNS: &str = "slot_id_hex, before_this_device, client, appeared_at, last_published_at,
      key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-     roster_pending, ciphersuite, pq_key_hash";
+     roster_pending, ciphersuite, pq_key_hash, leaf_signature_key";
 
 impl SqliteAppStorage {
     /// When this device's first check took the baseline, if one has.
@@ -192,6 +198,7 @@ impl SqliteAppStorage {
                                 .pq_key_hash
                                 .as_ref()
                                 .map_or(&[][..], |hash| &hash[..]),
+                            observed.leaf_signature_key,
                         ],
                     )
                     .storage()?
@@ -480,7 +487,7 @@ impl SqliteAppStorage {
 const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          slot_id_hex, before_this_device, client, appeared_at, last_published_at,
          key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
-         roster_pending, ciphersuite, pq_key_hash)
+         roster_pending, ciphersuite, pq_key_hash, leaf_signature_key)
      VALUES (
          ?1,
          ?2 OR EXISTS(SELECT 1 FROM account_sign_in_baseline_slots WHERE slot_id_hex = ?1),
@@ -493,7 +500,7 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  AND EXISTS(SELECT 1 FROM account_sign_in_baseline
                             WHERE started_fresh_at IS NOT NULL))
              THEN ?5 ELSE NULL END,
-         0, ?8, ?9)
+         0, ?8, ?9, ?10)
      ON CONFLICT(slot_id_hex) DO UPDATE SET
          appeared_at = MIN(appeared_at, excluded.appeared_at),
          client = CASE WHEN (excluded.last_published_at > last_published_at
@@ -516,6 +523,10 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
                  OR (excluded.last_published_at = last_published_at
                      AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
              THEN excluded.pq_key_hash ELSE pq_key_hash END,
+         leaf_signature_key = CASE WHEN (excluded.last_published_at > last_published_at
+                 OR (excluded.last_published_at = last_published_at
+                     AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
+             THEN excluded.leaf_signature_key ELSE leaf_signature_key END,
          last_published_at = MAX(last_published_at, excluded.last_published_at)
      WHERE excluded.appeared_at < appeared_at
          OR excluded.last_published_at > last_published_at
@@ -524,7 +535,8 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          OR (excluded.last_published_at = last_published_at
              AND excluded.key_package_event_id_hex = key_package_event_id_hex
              AND (ciphersuite != excluded.ciphersuite
-                 OR pq_key_hash IS NOT excluded.pq_key_hash))";
+                 OR pq_key_hash IS NOT excluded.pq_key_hash
+                 OR leaf_signature_key IS NOT excluded.leaf_signature_key))";
 
 type SignInRow = (
     String,
@@ -539,6 +551,7 @@ type SignInRow = (
     Option<i64>,
     bool,
     i64,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
 );
 
@@ -557,6 +570,7 @@ fn sign_in_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SignInRow> {
         row.get(10)?,
         row.get(11)?,
         row.get(12)?,
+        row.get(13)?,
     ))
 }
 
@@ -575,6 +589,7 @@ fn sign_in_record(
         roster_pending,
         ciphersuite,
         pq_key_hash,
+        leaf_signature_key,
     ): SignInRow,
 ) -> StorageResult<SignInRecord> {
     Ok(SignInRecord {
@@ -600,6 +615,7 @@ fn sign_in_record(
                     .map_err(|_| StorageError::Backend("invalid sign-in pq key hash".into()))?,
             ),
         },
+        leaf_signature_key,
     })
 }
 
@@ -618,6 +634,7 @@ mod tests {
             key_package_ref_hex: format!("ref {event}"),
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
             pq_key_hash: None,
+            leaf_signature_key: vec![0xAA; 32],
         }
     }
 
@@ -925,6 +942,36 @@ mod tests {
         assert_eq!(pq_key(&store), SignInPqKey::Key([3; 32]));
     }
 
+    /// A sign-in's leaf signature key is its newest publication's, and a row
+    /// recorded before migration 0269 takes it when its slot is read again
+    /// (mdk#3682). A message from the same leaf names that key.
+    #[test]
+    fn a_sign_ins_leaf_signature_key_follows_its_newest_publication() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let with_key = |published_at, event: &str, key: u8| ObservedSignIn {
+            leaf_signature_key: vec![key; 32],
+            ..observed("aa", published_at, event)
+        };
+        let key = |store: &SqliteAppStorage| sign_in(store, "aa").leaf_signature_key;
+
+        check(&store, &[with_key(100, "e1", 1)], true, 100);
+        assert_eq!(key(&store), Some(vec![1; 32]));
+        // An older publication changes nothing; a newer one replaces it.
+        check(&store, &[with_key(90, "e0", 2)], true, 110);
+        assert_eq!(key(&store), Some(vec![1; 32]));
+        assert!(check(&store, &[with_key(120, "e2", 4)], true, 120));
+        assert_eq!(key(&store), Some(vec![4; 32]));
+
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE account_sign_ins SET leaf_signature_key = NULL")
+            .unwrap();
+        assert_eq!(key(&store), None);
+        assert!(check(&store, &[with_key(120, "e2", 4)], true, 130));
+        assert_eq!(key(&store), Some(vec![4; 32]));
+    }
+
     #[test]
     fn sign_ins_preserve_96_hex_sha384_key_package_ref() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -937,6 +984,7 @@ mod tests {
             key_package_ref_hex: sha384_ref_hex.clone(),
             ciphersuite: 0x0020,
             pq_key_hash: None,
+            leaf_signature_key: vec![0xAA; 32],
         };
         assert!(check(&store, &[item], true, 100));
         let stored = sign_in(&store, "aa");

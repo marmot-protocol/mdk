@@ -592,6 +592,7 @@ async fn message_and_mention_totals_change_while_unread_membership_stays_true() 
                 received_at: 100 + i,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
         storage

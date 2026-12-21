@@ -135,6 +135,7 @@ mod tests {
             received_at: 1,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         };
         storage.record_app_event(&event).unwrap();
         event.kind = 7;

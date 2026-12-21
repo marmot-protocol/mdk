@@ -165,6 +165,7 @@ mod live_notifications {
                     received_at: 1,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 })
                 .unwrap();
             let mut event = message(&account, &group, id);
@@ -436,6 +437,7 @@ mod live_notifications {
                 recorded_at: Some(1),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             },
         )
         .unwrap();
@@ -831,6 +833,7 @@ async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_sen
                 recorded_at: Some(created_at),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             },
         )
         .unwrap();
@@ -1040,6 +1043,7 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
             recorded_at: Some(now),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -1105,6 +1109,7 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
             recorded_at: Some(crate::unix_now_seconds() + 600),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -2355,6 +2360,7 @@ fn timeline_subscription_receive_timeout() {
                                 received_at: 2,
                                 origin_commit_id: None,
                                 moderation_grant: false,
+                                sender_signature_key: None,
                             })
                             .unwrap();
                         let blocked = if after_timeout == AfterTimeout::BlockSender {
@@ -2530,6 +2536,7 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
                 recorded_at: Some(at),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             },
             at,
         )
@@ -2860,6 +2867,7 @@ async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap
             received_at: 15,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let mut queued = timeline_test_record("fresh", 15);
@@ -3367,6 +3375,7 @@ async fn timeline_search_window() {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     for at in [10, 20, 30, 40] {
         storage.record_app_event(&event(at)).unwrap();
@@ -3987,6 +3996,7 @@ fn message_record(message_id_hex: &str, group_id_hex: &str, kind: u64) -> AppMes
         insert_order: 0,
         invalidated: false,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -7580,6 +7590,7 @@ async fn accepted_edit_emits_content_row_and_recovered_snapshot_without_activity
         received_at: 1,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     let update = storage.record_app_event(&original).unwrap();
     app.app_projection_update("alice", update).unwrap();
@@ -7794,6 +7805,7 @@ fn recovery_preserves_persisted_authority_after_reopen() {
             received_at: index as u64,
             origin_commit_id: None,
             moderation_grant: index == 3,
+            sender_signature_key: None,
         };
         if index == 3 {
             // Legacy grants alone are not reconstructed as source evidence.

@@ -311,6 +311,7 @@ pub fn build_offline_template_for_port(
             received_at: 1_700_000_011,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .expect("seed mixed accepted/rejected imeta StoredAppEvent");

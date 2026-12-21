@@ -298,6 +298,7 @@ fn attachment_event(id: u64) -> crate::StoredAppEvent {
         received_at: id,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 

@@ -56,7 +56,7 @@ CREATE TABLE app_events (
     received_at INTEGER NOT NULL,
     invalidated INTEGER NOT NULL DEFAULT 0,
     invalidation_reason TEXT, source_epoch INTEGER, origin_commit_id TEXT, moderation_grant INTEGER NOT NULL DEFAULT 0, retention_seconds INTEGER, retention_expires_at INTEGER, authority_state INTEGER NOT NULL DEFAULT 0, authority_context BLOB, content_scrubbed INTEGER NOT NULL DEFAULT 0
-             CHECK (content_scrubbed IN (0, 1)),
+             CHECK (content_scrubbed IN (0, 1)), sender_signature_key BLOB,
     UNIQUE (group_id_hex, message_id_hex)
 );
 CREATE TABLE message_timeline (
@@ -1047,7 +1047,7 @@ CREATE TABLE account_sign_ins (
             answered_at INTEGER CHECK(answered_at IS NULL OR answered_at >= 0),
             roster_pending INTEGER NOT NULL CHECK(roster_pending IN (0, 1)), ciphersuite INTEGER NOT NULL DEFAULT 1
              CHECK(ciphersuite >= 0 AND ciphersuite <= 65535), pq_key_hash BLOB
-             CHECK(pq_key_hash IS NULL OR length(pq_key_hash) IN (0, 32)),
+             CHECK(pq_key_hash IS NULL OR length(pq_key_hash) IN (0, 32)), leaf_signature_key BLOB,
             CHECK((answer = 'none') = (answered_at IS NULL)),
             CHECK(roster_pending = 0 OR answer = 'rejected')
         );

@@ -236,6 +236,7 @@ fn presented_chat_preview_retention_comes_from_selected_message() {
         received_at: 10,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     app.record_app_event_with_retention(
         &event,

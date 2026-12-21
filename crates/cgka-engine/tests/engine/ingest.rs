@@ -1520,6 +1520,36 @@ fn send_app_message_round_trips_to_another_client() {
     assert!(got_it, "expected MessageReceived; got {events:?}");
 }
 
+/// A received application message names the signature key of the MLS leaf
+/// that sent it (mdk#3682): `sender` names only the account, which may hold
+/// several leaves, and a leaf's signature key is what tells them apart.
+#[test]
+fn a_received_app_message_names_the_signature_key_of_the_leaf_that_sent_it() {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
+    let alice_key = alice
+        .own_signature_key_for_ciphersuite(cgka_engine::DEFAULT_CIPHERSUITE)
+        .unwrap();
+
+    let routed = routed_app(&mut alice, &group_id, "which device");
+    assert!(matches!(
+        bob.ingest(routed).unwrap(),
+        IngestOutcome::Processed
+    ));
+
+    let events = bob.drain_events();
+    let named = events.iter().any(|event| {
+        matches!(
+            event,
+            GroupEvent::MessageReceived { sender_signature_key, .. }
+                if sender_signature_key.as_deref() == Some(alice_key.as_slice())
+        )
+    });
+    assert!(
+        named,
+        "expected alice's leaf key on the event; got {events:?}"
+    );
+}
+
 #[test]
 fn pending_application_delivery_replays_after_restart_until_acknowledged() {
     let mut alice = build_client(b"alice-outbox");

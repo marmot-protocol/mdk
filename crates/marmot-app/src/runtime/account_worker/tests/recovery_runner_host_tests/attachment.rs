@@ -68,6 +68,7 @@ pub(super) fn prepare(
             received_at: now,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let root = client.app.account_home().root().to_path_buf();

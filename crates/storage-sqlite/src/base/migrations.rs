@@ -554,6 +554,10 @@ register_migrations! {
     mod migration_0266_chat_list_write_epoch;
     #[path = "migrations/0267_mobile_push_gossip_resilience.rs"]
     mod migration_0267_mobile_push_gossip_resilience;
+    #[path = "migrations/0268_app_event_sender_signature_key.rs"]
+    mod migration_0268_app_event_sender_signature_key;
+    #[path = "migrations/0269_sign_in_leaf_signature_key.rs"]
+    mod migration_0269_sign_in_leaf_signature_key;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

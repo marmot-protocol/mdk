@@ -426,6 +426,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
             received_at: 1,
             origin_commit_id: Some("aa".repeat(32)),
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     // Public row DTOs cannot smuggle a different typed subject into a capture.
@@ -913,6 +914,7 @@ fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts
                 received_at: at,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
     };

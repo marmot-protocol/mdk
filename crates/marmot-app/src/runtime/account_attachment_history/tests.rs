@@ -17,6 +17,7 @@ fn add(s: &storage_sqlite::SqliteAppStorage, group: &str, id: u64) {
         received_at: id,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     })
     .unwrap();
 }

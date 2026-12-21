@@ -828,6 +828,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
             recorded_at: Some(at),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         };
 
     // High epoch on G1 (epoch 5) vs reset epoch on G2 (epoch 0).
@@ -1489,6 +1490,7 @@ async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
             recorded_at: Some(unix_now_seconds()),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -2501,6 +2503,7 @@ async fn reinit_media_download_named_by_head_opens_with_the_hop_that_sent_the_fi
             received_at: 10,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let reference = |ciphertext_sha256: String| MediaAttachmentReference {

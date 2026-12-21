@@ -3392,6 +3392,7 @@ mod tests {
             received_at: recorded_at,
             origin_commit_id: None,
             moderation_grant,
+            sender_signature_key: None,
         };
         let g1 = gid(201);
         let g2 = gid(202);
@@ -4051,6 +4052,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             }
         };
 
@@ -4740,6 +4742,7 @@ mod tests {
                     source_epoch: None,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 })
                 .unwrap();
         };
@@ -5054,6 +5057,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             let pre_succ_row = app
@@ -5081,6 +5085,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             app.refresh_chat_list_row(&local, &pred_hex, &|_, _| false)
@@ -5161,6 +5166,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             app.record_app_event(&crate::StoredAppEvent {
@@ -5177,6 +5183,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             app.refresh_chat_list_row(&local, &succ_hex, &|_, _| false)
@@ -5242,6 +5249,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             };
 
         // 1. Missing earlier hop in `account_groups` (`A -> B -> C` where `A`
@@ -5528,6 +5536,7 @@ mod tests {
                 source_epoch: None,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             assert!(app.chat_list_row(&succ_hex).unwrap().is_none());
@@ -5574,6 +5583,7 @@ mod tests {
                 source_epoch: Some(epoch),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             }
         };
         for use_import_stitch in [false, true] {
@@ -6049,6 +6059,7 @@ mod tests {
                 received_at: at,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             }
         };
         let is_ready = |store: &SqliteAccountStorage, group_hex: &str| -> bool {
@@ -6195,6 +6206,7 @@ mod tests {
                     received_at: 2_000 + idx as u64,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 })
                 .unwrap();
                 app.refresh_chat_list_row_for_messages(
@@ -6530,6 +6542,7 @@ mod tests {
                 received_at: 170,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
             assert!(!is_ready(&store, &gb_hex));

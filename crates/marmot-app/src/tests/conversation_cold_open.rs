@@ -61,6 +61,7 @@ impl History {
                         received_at: 100 + i as u64,
                         origin_commit_id: None,
                         moderation_grant: false,
+                        sender_signature_key: None,
                     })?;
             }
             Ok::<_, cgka_traits::StorageError>(())

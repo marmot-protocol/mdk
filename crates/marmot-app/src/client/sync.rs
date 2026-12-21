@@ -233,6 +233,18 @@ fn event_sender_leaf(event: &cgka_traits::engine::GroupEvent) -> Option<u32> {
     }
 }
 
+/// The signature key of the MLS leaf that sent a received application
+/// message, when the engine recorded it.
+fn event_sender_signature_key(event: &cgka_traits::engine::GroupEvent) -> Option<&[u8]> {
+    match event {
+        cgka_traits::engine::GroupEvent::MessageReceived {
+            sender_signature_key,
+            ..
+        } => sender_signature_key.as_deref(),
+        _ => None,
+    }
+}
+
 fn event_encrypted_media_secret(
     event: &cgka_traits::engine::GroupEvent,
 ) -> Option<&cgka_traits::EncryptedMediaSecret> {
@@ -2377,6 +2389,7 @@ impl AppClient {
                     && let Err(error) = self.project_received_message_unpruned(
                         message,
                         event_sender_leaf(event),
+                        event_sender_signature_key(event),
                         event_encrypted_media_secret(event),
                         group_metadata.as_ref(),
                         &mut event_summary,
@@ -5924,6 +5937,7 @@ impl AppClient {
         &mut self,
         message: crate::ReceivedMessage,
         sender_leaf: Option<u32>,
+        sender_signature_key: Option<&[u8]>,
         carried_media_secret: Option<&cgka_traits::EncryptedMediaSecret>,
         group_metadata: Option<&cgka_traits::Group>,
         summary: &mut SyncSummary,
@@ -5933,6 +5947,7 @@ impl AppClient {
         self.project_received_message_unpruned(
             message,
             sender_leaf,
+            sender_signature_key,
             carried_media_secret,
             group_metadata,
             summary,
@@ -5959,6 +5974,7 @@ impl AppClient {
         &mut self,
         message: crate::ReceivedMessage,
         sender_leaf: Option<u32>,
+        sender_signature_key: Option<&[u8]>,
         carried_media_secret: Option<&cgka_traits::EncryptedMediaSecret>,
         group_metadata: Option<&cgka_traits::Group>,
         summary: &mut SyncSummary,
@@ -6006,6 +6022,7 @@ impl AppClient {
             recorded_at: Some(message.recorded_at),
             origin_commit_id: None,
             moderation_grant,
+            sender_signature_key: sender_signature_key.map(<[u8]>::to_vec),
         };
         // The engine's retained-anchor read can require a separate database
         // savepoint. Resolve it before taking the app write transaction, then
@@ -7029,6 +7046,7 @@ impl AppClient {
                     self.project_received_message_unpruned(
                         message,
                         event_sender_leaf(event),
+                        event_sender_signature_key(event),
                         event_encrypted_media_secret(event),
                         group_metadata.as_ref(),
                         &mut event_summary,
@@ -7978,6 +7996,7 @@ mod runtime_group_subscription_refresh_tests {
                             recorded_at: Some(1),
                             origin_commit_id: None,
                             moderation_grant: false,
+                            sender_signature_key: None,
                         },
                     )
                     .unwrap();
@@ -8177,6 +8196,7 @@ mod runtime_group_subscription_refresh_tests {
                     recorded_at: Some(123),
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 },
             )
             .unwrap();
@@ -8737,6 +8757,84 @@ mod tests {
     #[cfg(feature = "test-policy-overrides")]
     mod epoch_gap_retirement_tests;
 
+    /// A received chat message keeps the signature key of the MLS leaf that
+    /// sent it, so a later reader can tell this account's own leaves, its
+    /// linked devices and a sign-in nobody approved apart (mdk#3682).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn received_message_keeps_the_signature_key_of_the_leaf_that_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://leaf-key-projection.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("leaf key", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_hex = hex::encode(group.as_slice());
+        let leaf_key = vec![0x5A; 32];
+        let message = |id: u8| crate::ReceivedMessage {
+            authority: None,
+            message_id_hex: hex::encode([id; 32]),
+            source_message_id_hex: hex::encode([id; 32]),
+            sender: "ab".repeat(32),
+            sender_display_name: None,
+            group_id: group.clone(),
+            source_epoch: 0,
+            retention: None,
+            plaintext: "which device".into(),
+            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: vec![],
+            recorded_at: 10,
+            received_at: 10,
+        };
+        client
+            .project_received_message(
+                message(0x61),
+                Some(2),
+                Some(&leaf_key),
+                None,
+                None,
+                &mut SyncSummary::default(),
+            )
+            .unwrap();
+        client
+            .project_received_message(
+                message(0x62),
+                None,
+                None,
+                None,
+                None,
+                &mut SyncSummary::default(),
+            )
+            .unwrap();
+
+        let records = app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .app_messages(storage_sqlite::StoredAppMessageQuery {
+                group_id_hex: Some(group_hex),
+                kinds: None,
+                limit: None,
+            })
+            .unwrap();
+        let key_of = |id: u8| {
+            records
+                .iter()
+                .find(|record| record.message_id_hex == hex::encode([id; 32]))
+                .expect("the message was recorded")
+                .sender_signature_key
+                .clone()
+        };
+        assert_eq!(key_of(0x61), Some(leaf_key));
+        assert_eq!(key_of(0x62), None, "no leaf named, no key kept");
+    }
+
     /// #2151: the projection must preserve the source key carried by an
     /// authenticated reaction after retention retired the previous cached key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8794,6 +8892,7 @@ mod tests {
                     received_at: 1,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 },
                 Some(cgka_traits::app_event::AppMessageRetentionDecision {
                     retention_seconds: 1,
@@ -8841,6 +8940,7 @@ mod tests {
                     recorded_at: 1,
                     received_at: 1,
                 },
+                None,
                 None,
                 Some(&carried),
                 None,
@@ -9134,6 +9234,7 @@ mod tests {
                     message_id: sent.reports[0].message_id.clone(),
                     sender: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
                     sender_leaf_index: None,
+                    sender_signature_key: None,
                     epoch: client.runtime.group_record(&group_id).unwrap().epoch,
                     payload,
                     retention: None,
@@ -11300,6 +11401,7 @@ mod stale_projection_tests {
                 message_id: cgka_traits::MessageId::new(vec![1; 32]),
                 sender: MemberId::new(vec![2; 32]),
                 sender_leaf_index: None,
+                sender_signature_key: None,
                 epoch,
                 payload: Vec::new(),
                 retention: None,
@@ -11329,6 +11431,7 @@ mod stale_projection_tests {
                 message_id: cgka_traits::MessageId::new(vec![3; 32]),
                 sender: MemberId::new(hex::decode(&sender_hex).unwrap()),
                 sender_leaf_index: None,
+                sender_signature_key: None,
                 epoch,
                 payload,
                 retention: None,

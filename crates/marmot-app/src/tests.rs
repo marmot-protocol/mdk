@@ -413,6 +413,7 @@ async fn send_history_timings() {
                         received_at: now - 100_000 + index,
                         origin_commit_id: None,
                         moderation_grant: false,
+                        sender_signature_key: None,
                     })?;
             }
             Ok::<_, cgka_traits::StorageError>(())
@@ -2929,6 +2930,7 @@ async fn sibling_device_message_clears_the_epoch_stall_run() {
             message_id: cgka_traits::MessageId::new(vec![0xa2; 32]),
             sender: client.runtime.self_id(),
             sender_leaf_index: None,
+            sender_signature_key: None,
             epoch,
             payload: Vec::new(),
             retention: None,
@@ -3703,6 +3705,7 @@ async fn thread_message_send_body() {
             received_at: at,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let (_, seen) = client
@@ -4083,6 +4086,7 @@ async fn edit_target_preflight_body() {
             recorded_at: Some(10),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -13210,6 +13214,7 @@ async fn set_group_archived_surfaces_foreign_connection_message_on_next_chat_lis
             source_epoch: None,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
 
@@ -14474,6 +14479,7 @@ fn legacy_account_projection_imports_once_into_account_storage() {
             recorded_at: Some(1_700_000_101),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     legacy
@@ -14542,6 +14548,7 @@ fn legacy_account_projection_imports_once_into_account_storage() {
             recorded_at: Some(1_700_000_102),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     assert_eq!(app.messages("alice").unwrap().len(), 1);
@@ -17398,6 +17405,7 @@ fn source_epoch_retention_is_app_visible_and_returns_media_hashes_when_expired()
             recorded_at: Some(10),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
         100,
     )
@@ -17484,6 +17492,7 @@ fn group_state_invalidated_event_tombstones_origin_commit_system_rows() {
             recorded_at: Some(10),
             origin_commit_id,
             moderation_grant: false,
+            sender_signature_key: None,
         };
     // The losing commit synthesized this row (the "B renamed the group" lie).
     app.record_account_app_event(
@@ -17613,6 +17622,7 @@ fn group_state_revalidated_event_revives_the_readopted_commits_system_rows() {
         recorded_at: Some(10),
         origin_commit_id: Some(origin_commit_id),
         moderation_grant: false,
+        sender_signature_key: None,
     };
     let parked_row = system_row("parked-rename", parked_commit_hex.clone());
     app.record_account_app_event("alice", &parked_row).unwrap();
@@ -17763,6 +17773,7 @@ fn sweeping_a_terminal_group_stops_a_held_send_from_claiming_pending() {
             recorded_at: Some(recorded_at),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         }
     };
     // An earlier send that reached the relay, then one the engine retained.
@@ -17860,6 +17871,7 @@ async fn a_drained_disband_sweeps_the_held_send_its_first_pass_never_reached() {
             recorded_at: Some(11),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -18029,6 +18041,7 @@ async fn an_open_heals_a_held_send_from_an_already_announced_guard() {
             recorded_at: Some(11),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -18223,24 +18236,27 @@ async fn host_departure_event_carries_no_leaf_index() {
     );
 }
 
-/// A received message's sender leaf is a device destination MDK keeps to
-/// itself: hosts receive the event without it.
+/// A received message's sender leaf and its signature key are device
+/// destinations MDK keeps to itself: hosts receive the event without them.
 #[test]
 fn hosts_receive_no_sender_leaf() {
-    let event = |sender_leaf_index| cgka_traits::engine::GroupEvent::MessageReceived {
-        group_id: GroupId::new(vec![0x5A; 16]),
-        message_id: cgka_traits::MessageId::new(vec![0x11; 32]),
-        sender: MemberId::new(vec![0x22; 32]),
-        sender_leaf_index,
-        epoch: cgka_traits::EpochId(4),
-        payload: b"{}".to_vec(),
-        retention: None,
-        authority: None,
-        encrypted_media_secret: None,
+    let event = |sender_leaf_index, sender_signature_key| {
+        cgka_traits::engine::GroupEvent::MessageReceived {
+            group_id: GroupId::new(vec![0x5A; 16]),
+            message_id: cgka_traits::MessageId::new(vec![0x11; 32]),
+            sender: MemberId::new(vec![0x22; 32]),
+            sender_leaf_index,
+            sender_signature_key,
+            epoch: cgka_traits::EpochId(4),
+            payload: b"{}".to_vec(),
+            retention: None,
+            authority: None,
+            encrypted_media_secret: None,
+        }
     };
     assert_eq!(
-        crate::groups::host_group_event(&event(Some(3))),
-        event(None)
+        crate::groups::host_group_event(&event(Some(3), Some(vec![0x33; 32]))),
+        event(None, None)
     );
 }
 
@@ -18546,6 +18562,7 @@ async fn a_drained_invalidation_event_withdraws_the_timeline_record() {
         recorded_at: Some(11),
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     app.record_account_app_event("alice", &losing_row).unwrap();
     let reaction_row = AppMessageProjection {
@@ -20172,6 +20189,7 @@ async fn local_delete_restart_preserves_rotated_route_relay_pairs_for_resurrecti
             message_id: fresh.reports[0].message_id.clone(),
             sender: MemberId::new(hex::decode(&sender).unwrap()),
             sender_leaf_index: None,
+            sender_signature_key: None,
             epoch: reopened.runtime.group_record(&group_id).unwrap().epoch,
             payload: fresh_payload,
             retention: None,
@@ -20285,6 +20303,7 @@ async fn local_delete_batch_suppresses_historical_chat_in_both_event_orders() {
             message_id: historical.reports[0].message_id.clone(),
             sender: sender.clone(),
             sender_leaf_index: None,
+            sender_signature_key: None,
             epoch,
             payload: historical_payload,
             retention: None,
@@ -20296,6 +20315,7 @@ async fn local_delete_batch_suppresses_historical_chat_in_both_event_orders() {
             message_id: fresh.reports[0].message_id.clone(),
             sender,
             sender_leaf_index: None,
+            sender_signature_key: None,
             epoch,
             payload: fresh_payload,
             retention: None,
@@ -20374,6 +20394,7 @@ async fn account_open_recovers_first_fresh_chat_after_protocol_projection_crash(
         message_id: message_id.clone(),
         sender,
         sender_leaf_index: None,
+        sender_signature_key: None,
         epoch: client.runtime.group_record(&group_id).unwrap().epoch,
         payload: fresh_payload,
         retention: None,
@@ -20473,6 +20494,7 @@ async fn recreate_after_local_delete(
         message_id: fresh.reports[0].message_id.clone(),
         sender,
         sender_leaf_index: None,
+        sender_signature_key: None,
         epoch: client.runtime.group_record(&group_id).unwrap().epoch,
         payload: fresh_payload,
         retention: None,
@@ -20626,6 +20648,7 @@ async fn account_open_keeps_first_fresh_chat_pending_when_group_projection_is_un
         message_id,
         sender,
         sender_leaf_index: None,
+        sender_signature_key: None,
         epoch: client.runtime.group_record(&group_id).unwrap().epoch,
         payload: fresh_payload,
         retention: None,
@@ -21181,6 +21204,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             recorded_at: Some(10),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -21201,6 +21225,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             recorded_at: Some(11),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -21823,6 +21848,7 @@ async fn discarding_a_failed_send_waits_for_the_groups_sends_then_drops_it() {
             recorded_at: Some(unix_now_seconds()),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -21936,6 +21962,7 @@ async fn a_relay_accepted_send_revives_its_local_publish_failure() {
         recorded_at: Some(created_at),
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     let published = |app_event_id: &str, group_id: &cgka_traits::GroupId| {
         marmot_session::AccountDeviceEffects {
@@ -25079,6 +25106,7 @@ fn account_unread_summary_includes_badge_attention_without_session_load() {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     storage.record_app_event(&chat("old", 10)).unwrap();
     storage

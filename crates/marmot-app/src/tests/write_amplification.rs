@@ -756,6 +756,7 @@ async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
                 message_id: cgka_traits::MessageId::new(vec![0xAB; 32]),
                 sender: cgka_traits::MemberId::new(hex::decode(&alice_pub).unwrap()),
                 sender_leaf_index: Some(0),
+                sender_signature_key: None,
                 epoch: cgka_traits::EpochId(1),
                 payload: pq_seed_payload,
                 retention: None,

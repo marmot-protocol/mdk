@@ -273,6 +273,7 @@ impl SqliteAppStorage {
                         received_at: now,
                         origin_commit_id: None,
                         moderation_grant: false,
+                        sender_signature_key: None,
                     },
                     event.retention,
                     None,
@@ -842,6 +843,7 @@ mod tests {
             received_at: at,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         }
     }
 

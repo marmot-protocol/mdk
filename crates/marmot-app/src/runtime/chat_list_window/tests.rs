@@ -925,6 +925,7 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
             received_at: now,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     f.store
@@ -1301,6 +1302,7 @@ async fn system_preview_resolves_subject_fallback_and_refreshes_profile_without_
         plaintext: serde_json::json!({"v":1,"system_type":"member_added","text":"Member added", "data":{"actor":actor,"subject":subject}}).to_string(),
         tags: vec![vec!["system".into(), "member_added".into()]],
         recorded_at: 100, received_at: 100, origin_commit_id: Some("commit".into()), moderation_grant: false,
+        sender_signature_key: None,
     }).unwrap();
     f.store
         .app_storage()

@@ -615,6 +615,7 @@ mod tests {
             insert_order: 0,
             invalidated: false,
             moderation_grant: false,
+            sender_signature_key: None,
         }
     }
 

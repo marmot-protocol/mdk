@@ -942,6 +942,7 @@ async fn native_restoration_restores_projection_unread_without_invitation() {
             recorded_at: Some(unix_now_seconds() + 60),
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap();
@@ -1072,6 +1073,7 @@ async fn termination_then_restoration_preserves_failed_sends_and_archive() {
                 recorded_at: Some(11),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             },
         )
         .unwrap();
@@ -1260,6 +1262,7 @@ async fn partial_native_projection_retries_without_republishing() {
                 recorded_at: Some(11),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             },
         )
         .unwrap();
@@ -1316,6 +1319,7 @@ async fn partial_native_projection_retries_without_republishing() {
                 message_id: MessageId::new(vec![kind as u8; 32]),
                 sender: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
                 sender_leaf_index: None,
+                sender_signature_key: None,
                 epoch: client.runtime.group_record(&group).unwrap().epoch,
                 payload: cgka_traits::app_event::MarmotAppEvent::new(
                     &account.account_id_hex,

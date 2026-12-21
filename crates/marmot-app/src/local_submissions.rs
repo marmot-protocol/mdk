@@ -671,6 +671,7 @@ impl MarmotApp {
                 recorded_at: Some(event.created_at),
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             };
             let update = self.record_account_app_event(&account.label, &projection)?;
             if let Some(revision) = consuming_revision {
