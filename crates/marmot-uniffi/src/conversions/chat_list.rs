@@ -421,7 +421,7 @@ impl From<RuntimeChatListUpdate> for ChatListSubscriptionUpdateFfi {
             },
             RuntimeChatListUpdate::Snapshot { trigger, rows } => Self::Snapshot {
                 trigger: trigger.into(),
-                rows: rows.into_iter().map(Into::into).collect(),
+                rows: super::convert_vec(rows),
             },
         }
     }

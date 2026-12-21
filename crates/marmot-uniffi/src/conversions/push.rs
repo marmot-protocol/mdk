@@ -262,7 +262,7 @@ impl From<GroupPushDebugInfo> for GroupPushDebugInfoFfi {
             missing_relay_hint_count: value.missing_relay_hint_count,
             last_token_list_updated_at_ms: value.last_token_list_updated_at_ms,
             local_registration: value.local_registration.into(),
-            tokens: value.tokens.into_iter().map(Into::into).collect(),
+            tokens: super::convert_vec(value.tokens),
         }
     }
 }

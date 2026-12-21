@@ -274,7 +274,7 @@ impl From<ProductEventSchemaFfi> for app::ProductEventSchema {
         Self {
             name: v.name,
             mode: v.mode.into(),
-            properties: v.properties.into_iter().map(Into::into).collect(),
+            properties: super::convert_vec(v.properties),
         }
     }
 }
@@ -293,7 +293,7 @@ impl From<ProductAnalyticsRuntimeConfigFfi> for app::ProductAnalyticsRuntimeConf
             events_endpoint: v.events_endpoint,
             app_key: v.app_key,
             metadata: v.metadata.into(),
-            registry: v.registry.into_iter().map(Into::into).collect(),
+            registry: super::convert_vec(v.registry),
             allow_loopback: v.allow_loopback,
             operator: v.operator,
         }

@@ -21,6 +21,32 @@ pub struct AccountSummaryFfi {
     pub unlinked: bool,
 }
 
+impl AccountSummaryFfi {
+    pub(crate) fn from_managed(account: marmot_app::ManagedAccount) -> Self {
+        Self {
+            label: account.label,
+            account_id_hex: account.account_id_hex,
+            local_signing: account.local_signing,
+            external_signing: account.external_signing,
+            signed_out: account.signed_out,
+            running: account.running,
+            unlinked: account.unlinked,
+        }
+    }
+
+    pub(crate) fn from_setup(account: marmot_account::AccountSummary) -> Self {
+        Self {
+            label: account.label,
+            account_id_hex: account.account_id_hex,
+            local_signing: account.local_signing,
+            external_signing: account.external_signing,
+            signed_out: account.signed_out,
+            running: true,
+            unlinked: account.unlinked,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AccountSetupReadinessFfi {
     Initializing,
@@ -381,17 +407,9 @@ impl From<WipeOutcome> for WipeOutcomeFfi {
     fn from(value: WipeOutcome) -> Self {
         Self {
             groups_left: value.groups_left,
-            group_leave_failures: value
-                .group_leave_failures
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            group_leave_failures: super::convert_vec(value.group_leave_failures),
             key_packages_deleted: value.key_packages_deleted,
-            key_package_failures: value
-                .key_package_failures
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            key_package_failures: super::convert_vec(value.key_package_failures),
             local_cleanup: value.local_cleanup.into(),
             groups_left_to_siblings: value.groups_left_to_siblings,
             siblings_not_reached: value.siblings_not_reached,
@@ -430,11 +448,7 @@ impl From<SignOutOutcome> for SignOutOutcomeFfi {
     fn from(value: SignOutOutcome) -> Self {
         Self {
             key_packages_deleted: value.key_packages_deleted,
-            key_package_failures: value
-                .key_package_failures
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            key_package_failures: super::convert_vec(value.key_package_failures),
             local_cleanup: value.local_cleanup.into(),
         }
     }

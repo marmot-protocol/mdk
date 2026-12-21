@@ -42,6 +42,16 @@ pub struct MediaUploadSubmissionFfi {
     pub acceptance: Option<LocalSendAcceptanceFfi>,
 }
 
+fn media_upload_submission(
+    upload: marmot_app::MediaUploadResult,
+    acceptance: Option<marmot_app::LocalSendAcceptance>,
+) -> Result<MediaUploadSubmissionFfi, MarmotKitError> {
+    Ok(MediaUploadSubmissionFfi {
+        upload: upload.try_into()?,
+        acceptance: acceptance.map(Into::into),
+    })
+}
+
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
 impl Marmot {
@@ -180,7 +190,7 @@ impl Marmot {
                 &group_id_from_hex(&group_id_hex)?,
                 parent_message_id,
                 text,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 tags,
                 client_token,
             )
@@ -206,7 +216,7 @@ impl Marmot {
             .submit_tagged_media(
                 &account_ref,
                 &group_id_from_hex(&group_id_hex)?,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 caption,
                 tags,
                 client_token,
@@ -319,7 +329,7 @@ impl Marmot {
                 &account_ref,
                 &group_id_from_hex(revision.inner.group_id_hex())?,
                 revision.inner.clone(),
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 client_token,
             )
             .await?
@@ -342,7 +352,7 @@ impl Marmot {
             .submit_prepared_media_snapshot(
                 &account_ref,
                 &group_id_from_hex(&group_id_hex)?,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 caption,
                 client_token,
                 consuming_draft.map(|draft| draft.inner.clone()),
@@ -374,7 +384,7 @@ impl Marmot {
                 &account_ref,
                 &group_id_from_hex(&group_id_hex)?,
                 target_message_id,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 caption,
                 client_token,
                 consuming_draft.map(|draft| draft.inner.clone()),
@@ -401,10 +411,7 @@ impl Marmot {
                 client_token,
             )
             .await?;
-        Ok(MediaUploadSubmissionFfi {
-            upload: upload.try_into()?,
-            acceptance: acceptance.map(Into::into),
-        })
+        media_upload_submission(upload, acceptance)
     }
 
     /// File-backed `upload_media_with_client_token`. Every attachment is
@@ -430,10 +437,7 @@ impl Marmot {
                 client_token,
             )
             .await?;
-        Ok(MediaUploadSubmissionFfi {
-            upload: upload.try_into()?,
-            acceptance: acceptance.map(Into::into),
-        })
+        media_upload_submission(upload, acceptance)
     }
 
     /// Release the staging of uploaded `attachments` this host will not admit, such as a
@@ -450,7 +454,7 @@ impl Marmot {
             .abandon_uploaded_media(
                 &account_ref,
                 &group_id_from_hex(&group_id_hex)?,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
             )
             .await?)
     }

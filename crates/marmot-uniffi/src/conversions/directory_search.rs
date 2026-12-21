@@ -159,8 +159,8 @@ impl From<UserSearchUpdate> for UserSearchUpdateFfi {
     fn from(value: UserSearchUpdate) -> Self {
         Self {
             trigger: value.trigger.into(),
-            new_results: value.new_results.into_iter().map(Into::into).collect(),
-            updated_results: value.updated_results.into_iter().map(Into::into).collect(),
+            new_results: super::convert_vec(value.new_results),
+            updated_results: super::convert_vec(value.updated_results),
             total_result_count: saturating_u32(value.total_result_count),
         }
     }

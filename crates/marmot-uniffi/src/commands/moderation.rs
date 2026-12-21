@@ -1,5 +1,7 @@
 //! Typed individual reports and admin dismissal labels for hosts.
-use crate::conversions::{SendAcceptDispositionFfi, SendSummaryFfi, TimelineMessageRecordFfi};
+use crate::conversions::{
+    SendAcceptDispositionFfi, SendSummaryFfi, TimelineMessageRecordFfi, convert_vec,
+};
 use crate::{Marmot, MarmotKitError, group_id_from_hex};
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum ReportReasonFfi {
@@ -70,7 +72,7 @@ pub struct ContentReportPageFfi {
 impl From<marmot_app::ContentReportPage> for ContentReportPageFfi {
     fn from(v: marmot_app::ContentReportPage) -> Self {
         Self {
-            reports: v.reports.into_iter().map(Into::into).collect(),
+            reports: convert_vec(v.reports),
             next_cursor: v.next_cursor,
         }
     }
@@ -100,7 +102,7 @@ pub struct ReportDismissalPageFfi {
 impl From<marmot_app::ReportDismissalPage> for ReportDismissalPageFfi {
     fn from(v: marmot_app::ReportDismissalPage) -> Self {
         Self {
-            labels: v.labels.into_iter().map(Into::into).collect(),
+            labels: convert_vec(v.labels),
             next_cursor: v.next_cursor,
         }
     }

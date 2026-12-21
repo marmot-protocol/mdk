@@ -144,8 +144,8 @@ impl From<AppEmojiSet> for EmojiSetFfi {
             title: value.title,
             description: value.description,
             image_url: value.image_url,
-            emoji: value.emoji.into_iter().map(Into::into).collect(),
-            skipped: value.skipped.into_iter().map(Into::into).collect(),
+            emoji: super::convert_vec(value.emoji),
+            skipped: super::convert_vec(value.skipped),
             skipped_count: value.skipped_count,
             installed: value.installed.map(Into::into),
         }
@@ -183,7 +183,7 @@ impl From<AppEmojiSetInstallResult> for EmojiSetInstallResultFfi {
         Self {
             set: value.set.into(),
             installed_count: value.installed_count,
-            skipped: value.skipped.into_iter().map(Into::into).collect(),
+            skipped: super::convert_vec(value.skipped),
         }
     }
 }
@@ -207,7 +207,7 @@ impl From<AppUserEmojiList> for UserEmojiListFfi {
             event_id_hex: value.event_id_hex,
             created_at: value.created_at,
             own_emoji: value.own_emoji.map(Into::into),
-            sets: value.sets.into_iter().map(Into::into).collect(),
+            sets: super::convert_vec(value.sets),
             missing_set_coordinates: value.missing_set_coordinates,
             complete: value.complete,
         }

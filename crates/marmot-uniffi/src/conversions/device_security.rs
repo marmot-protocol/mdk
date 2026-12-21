@@ -69,11 +69,7 @@ impl From<DeviceSecurityStatus> for DeviceSecurityStatusFfi {
         Self {
             device_group: value.device_group.map(Into::into),
             account_pq_key_hash_hex: value.account_pq_key_hash_hex,
-            key_package_slots: value
-                .key_package_slots
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            key_package_slots: super::convert_vec(value.key_package_slots),
         }
     }
 }
@@ -85,7 +81,7 @@ impl From<DeviceGroupSecurity> for DeviceGroupSecurityFfi {
             ciphersuite: value.ciphersuite,
             post_quantum: value.post_quantum,
             required_app_components: value.required_app_components,
-            devices: value.devices.into_iter().map(Into::into).collect(),
+            devices: super::convert_vec(value.devices),
         }
     }
 }

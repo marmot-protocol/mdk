@@ -270,45 +270,47 @@ mod tests {
         );
     }
 
+    fn visit_sources(mut inspect: impl FnMut(&Path, &str)) {
+        fn visit(dir: &Path, inspect: &mut impl FnMut(&Path, &str)) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, inspect);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    inspect(&path, &source);
+                }
+            }
+        }
+
+        visit(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut inspect,
+        );
+    }
+
     /// A spawned receive could consume an update its cancelled caller never
     /// collects, and a spawned export could drop a lease its cancelled caller
     /// never learns of, so both stay on the caller's thread.
     #[test]
     fn subscription_receives_poll_on_the_caller() {
-        fn visit(dir: &Path, unmarked: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    visit(&path, unmarked);
-                    continue;
-                }
-                if path.extension().is_none_or(|ext| ext != "rs") {
-                    continue;
-                }
-                let source = std::fs::read_to_string(&path).unwrap();
-                let lines: Vec<&str> = source.lines().collect();
-                for (index, line) in lines.iter().enumerate() {
-                    let line = line.trim();
-                    // Subscription receives, and exports whose result owns
-                    // something the host must release (a handoff lease).
-                    let receive = line.starts_with("pub async fn next(")
-                        || line.starts_with("pub async fn next_update(")
-                        || line.starts_with("pub async fn open_attachment_handoff(");
-                    if receive
-                        && (index == 0
-                            || lines[index - 1].trim() != "#[marmot_uniffi_macros::receive]")
-                    {
-                        unmarked.push(format!("{}:{}", path.display(), index + 1));
-                    }
+        let mut unmarked = Vec::new();
+        visit_sources(|path, source| {
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let line = line.trim();
+                // Subscription receives, and exports whose result owns
+                // something the host must release (a handoff lease).
+                let receive = line.starts_with("pub async fn next(")
+                    || line.starts_with("pub async fn next_update(")
+                    || line.starts_with("pub async fn open_attachment_handoff(");
+                if receive
+                    && (index == 0 || lines[index - 1].trim() != "#[marmot_uniffi_macros::receive]")
+                {
+                    unmarked.push(format!("{}:{}", path.display(), index + 1));
                 }
             }
-        }
-
-        let mut unmarked = Vec::new();
-        visit(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut unmarked,
-        );
+        });
         assert!(
             unmarked.is_empty(),
             "receives and lease-returning exports without #[receive]: {unmarked:#?}"
@@ -320,30 +322,17 @@ mod tests {
     /// leaves uncancellable, and nothing else is.
     #[test]
     fn swift_awaits_every_export_that_survives_cancellation() {
-        fn visit(dir: &Path, marked: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    visit(&path, marked);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let source = std::fs::read_to_string(&path).unwrap();
-                    let mut lines = source.lines().map(str::trim);
-                    while let Some(line) = lines.next() {
-                        if line == "#[marmot_uniffi_macros::survives_cancellation]" {
-                            let export = lines.next().unwrap();
-                            let name = export.strip_prefix("pub async fn ").unwrap();
-                            marked.push(name.split('(').next().unwrap().to_owned());
-                        }
-                    }
+        let mut marked = Vec::new();
+        visit_sources(|_, source| {
+            let mut lines = source.lines().map(str::trim);
+            while let Some(line) = lines.next() {
+                if line == "#[marmot_uniffi_macros::survives_cancellation]" {
+                    let export = lines.next().unwrap();
+                    let name = export.strip_prefix("pub async fn ").unwrap();
+                    marked.push(name.split('(').next().unwrap().to_owned());
                 }
             }
-        }
-
-        let mut marked = Vec::new();
-        visit(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut marked,
-        );
+        });
         marked.sort();
         let mut listed: Vec<String> = crate::swift_awaits_completion::SWIFT_AWAITS_COMPLETION
             .iter()
@@ -362,47 +351,31 @@ mod tests {
     /// "tokio"` would bring back `async_compat`'s single fallback thread.
     #[test]
     fn every_async_export_block_runs_on_the_tokio_runtime() {
-        fn visit(dir: &Path, missing: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    visit(&path, missing);
+        let mut missing = Vec::new();
+        visit_sources(|path, source| {
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let line = line.trim();
+                if line.starts_with("#[uniffi::export(async_runtime") {
+                    missing.push(format!("{}:{}: async_runtime", path.display(), index + 1));
+                }
+                if !line.starts_with("#[uniffi::export") || line.contains("with_foreign") {
                     continue;
                 }
-                if path.extension().is_none_or(|ext| ext != "rs") {
-                    continue;
-                }
-                let source = std::fs::read_to_string(&path).unwrap();
-                let lines: Vec<&str> = source.lines().collect();
-                for (index, line) in lines.iter().enumerate() {
-                    let line = line.trim();
-                    if line.starts_with("#[uniffi::export(async_runtime") {
-                        missing.push(format!("{}:{}: async_runtime", path.display(), index + 1));
-                    }
-                    if !line.starts_with("#[uniffi::export") || line.contains("with_foreign") {
-                        continue;
-                    }
-                    let annotated = index > 0
-                        && lines[index - 1].trim() == "#[marmot_uniffi_macros::on_tokio_runtime]";
-                    let block_end = lines[index..]
-                        .iter()
-                        .position(|line| *line == "}")
-                        .map_or(lines.len(), |end| index + end);
-                    let has_async = lines[index..block_end]
-                        .iter()
-                        .any(|line| line.trim_start().starts_with("pub async fn "));
-                    if has_async && !annotated {
-                        missing.push(format!("{}:{}", path.display(), index + 1));
-                    }
+                let annotated = index > 0
+                    && lines[index - 1].trim() == "#[marmot_uniffi_macros::on_tokio_runtime]";
+                let block_end = lines[index..]
+                    .iter()
+                    .position(|line| *line == "}")
+                    .map_or(lines.len(), |end| index + end);
+                let has_async = lines[index..block_end]
+                    .iter()
+                    .any(|line| line.trim_start().starts_with("pub async fn "));
+                if has_async && !annotated {
+                    missing.push(format!("{}:{}", path.display(), index + 1));
                 }
             }
-        }
-
-        let mut missing = Vec::new();
-        visit(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut missing,
-        );
+        });
         assert!(
             missing.is_empty(),
             "async exports outside on_tokio_runtime: {missing:#?}"

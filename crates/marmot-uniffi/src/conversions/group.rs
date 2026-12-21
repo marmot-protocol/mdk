@@ -172,7 +172,7 @@ impl From<marmot_app::InviteDelivery> for InviteDeliveryFfi {
             state: value.state.into(),
             device_count: value.device_count,
             accepted_device_count: value.accepted_device_count,
-            devices: value.devices.into_iter().map(Into::into).collect(),
+            devices: super::convert_vec(value.devices),
         }
     }
 }
@@ -350,7 +350,7 @@ impl GroupPendingCommitFfi {
             },
             unconfirmed_relay_urls: commit.unconfirmed_relay_urls,
             owed_relay_urls: commit.owed_relay_urls,
-            refused_relays: commit.refused_relays.into_iter().map(Into::into).collect(),
+            refused_relays: super::convert_vec(commit.refused_relays),
             relay_count: commit.relay_count,
         }
     }
@@ -478,7 +478,7 @@ impl From<marmot_app::GroupMemberResult<cgka_traits::GroupId>> for GroupCreation
     fn from(value: marmot_app::GroupMemberResult<cgka_traits::GroupId>) -> Self {
         Self {
             group_id_hex: value.operation.map(|id| hex::encode(id.as_slice())),
-            member_outcomes: value.member_outcomes.into_iter().map(Into::into).collect(),
+            member_outcomes: super::convert_vec(value.member_outcomes),
         }
     }
 }
@@ -493,7 +493,7 @@ impl From<marmot_app::GroupMemberResult<CreatedGroup>> for DetailedGroupCreation
     fn from(value: marmot_app::GroupMemberResult<CreatedGroup>) -> Self {
         Self {
             created: value.operation.map(Into::into),
-            member_outcomes: value.member_outcomes.into_iter().map(Into::into).collect(),
+            member_outcomes: super::convert_vec(value.member_outcomes),
         }
     }
 }
@@ -508,7 +508,7 @@ impl From<marmot_app::GroupMemberResult<marmot_app::SendSummary>> for InviteMemb
     fn from(value: marmot_app::GroupMemberResult<marmot_app::SendSummary>) -> Self {
         Self {
             summary: value.operation.map(Into::into),
-            member_outcomes: value.member_outcomes.into_iter().map(Into::into).collect(),
+            member_outcomes: super::convert_vec(value.member_outcomes),
         }
     }
 }
@@ -782,9 +782,9 @@ impl From<marmot_app::AppInvitePlan> for AppInvitePlanFfi {
             directory_incomplete_attempts: value.directory_incomplete_attempts,
             next_batch_seq: value.next_batch_seq,
             in_flight: value.in_flight.map(Into::into),
-            pending_batches: value.pending_batches.into_iter().map(Into::into).collect(),
+            pending_batches: super::convert_vec(value.pending_batches),
             terminal_failure_kind: value.terminal_failure_kind,
-            members: value.members.into_iter().map(Into::into).collect(),
+            members: super::convert_vec(value.members),
         }
     }
 }
@@ -1181,11 +1181,7 @@ impl From<AppGroupEncryptedMediaComponent> for AppGroupEncryptedMediaComponentFf
             version,
             media_format: value.media_format,
             allowed_locator_kinds: value.allowed_locator_kinds,
-            default_blob_endpoints: value
-                .default_blob_endpoints
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            default_blob_endpoints: super::convert_vec(value.default_blob_endpoints),
         }
     }
 }
@@ -1403,7 +1399,7 @@ impl From<PendingExternalTreeInvite> for PendingExternalTreeInviteFfi {
             unverified_group_id_hex: value.unverified_group_id_hex,
             unverified_group_name: value.unverified_group_name,
             unverified_group_description: value.unverified_group_description,
-            external_hosts: value.external_hosts.into_iter().map(Into::into).collect(),
+            external_hosts: super::convert_vec(value.external_hosts),
             blob_size: value.blob_size,
             received_at: value.received_at,
             available_until: value.available_until,
@@ -1504,7 +1500,7 @@ pub(crate) fn group_details_from_conversation_snapshot_ffi(
 ) -> Result<GroupDetailsFfi, MarmotKitError> {
     group_details_ffi(
         snapshot.group.into(),
-        snapshot.members.into_iter().map(Into::into).collect(),
+        super::convert_vec(snapshot.members),
         snapshot.mls_state.into(),
         &snapshot.my_account_id_hex,
         snapshot.display_names,

@@ -1,6 +1,16 @@
 use crate::{Marmot, MarmotKitError, conversions::*};
 use marmot_app::{AppError, AttachmentAssetRef};
 use std::sync::Arc;
+
+fn transfer_targets(
+    targets: Vec<AttachmentLocalTargetFfi>,
+) -> Result<Vec<marmot_app::AttachmentLocalTarget>, MarmotKitError> {
+    if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
+        return Err(AppError::InvalidEncryptedMedia("too many attachment targets".into()).into());
+    }
+    Ok(convert_vec(targets))
+}
+
 #[derive(uniffi::Object)]
 pub struct AttachmentTransferSubscription {
     inner: Arc<marmot_app::RuntimeAttachmentTransferSubscription>,
@@ -216,18 +226,9 @@ impl Marmot {
         targets: Vec<AttachmentLocalTargetFfi>,
     ) -> Result<AttachmentTransferSnapshotFfi, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
-            return Err(
-                AppError::InvalidEncryptedMedia("too many attachment targets".into()).into(),
-            );
-        }
         Ok(self
             .runtime
-            .attachment_transfer_snapshot(
-                &account_ref,
-                &group,
-                targets.into_iter().map(Into::into).collect(),
-            )
+            .attachment_transfer_snapshot(&account_ref, &group, transfer_targets(targets)?)
             .await?
             .into())
     }
@@ -238,19 +239,10 @@ impl Marmot {
         targets: Vec<AttachmentLocalTargetFfi>,
     ) -> Result<Arc<AttachmentTransferSubscription>, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
-            return Err(
-                AppError::InvalidEncryptedMedia("too many attachment targets".into()).into(),
-            );
-        }
         Ok(Arc::new(AttachmentTransferSubscription {
             inner: self
                 .runtime
-                .subscribe_attachment_transfers(
-                    &account_ref,
-                    &group,
-                    targets.into_iter().map(Into::into).collect(),
-                )
+                .subscribe_attachment_transfers(&account_ref, &group, transfer_targets(targets)?)
                 .await?,
         }))
     }

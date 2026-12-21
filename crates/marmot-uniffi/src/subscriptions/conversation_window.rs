@@ -17,6 +17,12 @@ pub(crate) async fn conversation_deadline<T>(
         .await
         .map_err(|_| MarmotKitError::ConversationWindowTimedOut)?
 }
+
+fn target_message_id(message_id_hex: String) -> Result<String, MarmotKitError> {
+    crate::optional_message_id_hex(Some(message_id_hex))?
+        .ok_or(MarmotKitError::ConversationWindowInvalidTarget)
+}
+
 #[derive(uniffi::Object)]
 pub struct ConversationWindowSubscription {
     snapshot: StdMutex<Option<ConversationWindowSnapshotFfi>>,
@@ -152,8 +158,7 @@ impl ConversationWindowSubscription {
         timeout_ms: u32,
     ) -> Result<ConversationWindowSnapshotFfi, MarmotKitError> {
         let revision = self.revision(revision)?;
-        let id = crate::optional_message_id_hex(Some(message_id_hex))?
-            .ok_or(MarmotKitError::ConversationWindowInvalidTarget)?;
+        let id = target_message_id(message_id_hex)?;
         self.command(timeout_ms, self.commands.set_visible_anchor(&revision, &id))
             .await
     }
@@ -175,8 +180,7 @@ impl ConversationWindowSubscription {
         timeout_ms: u32,
     ) -> Result<ConversationWindowSnapshotFfi, MarmotKitError> {
         let revision = self.revision(revision)?;
-        let id = crate::optional_message_id_hex(Some(message_id_hex))?
-            .ok_or(MarmotKitError::ConversationWindowInvalidTarget)?;
+        let id = target_message_id(message_id_hex)?;
         self.command(timeout_ms, self.commands.jump_to_message(&revision, &id))
             .await
     }

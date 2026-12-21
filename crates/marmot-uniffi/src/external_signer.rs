@@ -642,6 +642,17 @@ mod tests {
         releases: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
+    fn stuck_host() -> (std::sync::mpsc::Sender<()>, Arc<StuckHost>) {
+        let (release, releases) = std::sync::mpsc::channel();
+        let host = Arc::new(StuckHost {
+            prompts: std::sync::atomic::AtomicUsize::new(0),
+            other_signatures: std::sync::atomic::AtomicUsize::new(0),
+            decrypted: std::sync::atomic::AtomicUsize::new(0),
+            releases: Mutex::new(releases),
+        });
+        (release, host)
+    }
+
     impl ExternalAccountSignerFfi for StuckHost {
         fn public_key(&self) -> Result<String, MarmotKitError> {
             Err(MarmotKitError::ExternalSignerRejected)
@@ -699,13 +710,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stuck_prompts_neither_block_other_calls_nor_pile_up() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (release, releases) = std::sync::mpsc::channel();
-        let host = Arc::new(StuckHost {
-            prompts: std::sync::atomic::AtomicUsize::new(0),
-            other_signatures: std::sync::atomic::AtomicUsize::new(0),
-            decrypted: std::sync::atomic::AtomicUsize::new(0),
-            releases: Mutex::new(releases),
-        });
+        let (release, host) = stuck_host();
         let adapter = ExternalAccountSignerAdapter::new(host.clone());
         let keys = Keys::generate();
         let peer = Keys::generate().public_key();
@@ -796,13 +801,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (release, releases) = std::sync::mpsc::channel();
-        let host = Arc::new(StuckHost {
-            prompts: std::sync::atomic::AtomicUsize::new(0),
-            other_signatures: std::sync::atomic::AtomicUsize::new(0),
-            decrypted: std::sync::atomic::AtomicUsize::new(0),
-            releases: Mutex::new(releases),
-        });
+        let (release, host) = stuck_host();
         let adapter = ExternalAccountSignerAdapter::new(host.clone());
         let keys = Keys::generate();
         let sign = || {
