@@ -19,7 +19,7 @@
 //! All journeys run strictly on loopback (local relay + loopback Blossom, zero
 //! production endpoints) with outcome-only assertions.
 
-use std::{collections::BTreeSet, error::Error, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 use cgka_conformance_simulator::{
     AppParticipantSpec, AppRuntimeHarness, ConvergenceSubject, ScenarioMessageSelectorV2,
@@ -35,20 +35,15 @@ use marmot_app::{
     AppGroupMlsState, MarmotDeployment, PeerPqKeyAlertSource, PushPlatform, ReInitAutoUpgradeTiers,
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+use super::{SETTLEMENT, TestResult, labels};
 
 const STEP_BUDGET: Duration = Duration::from_secs(120);
-const SETTLEMENT: Duration = Duration::from_secs(60);
 const POLL_PACING: Duration = Duration::from_millis(100);
 
 /// Pace cross-process convergence polling so child `cgka-conformance-node`
 /// workers are not starved by tight RPC spin loops on loaded runners.
 async fn pace_convergence_poll() {
     tokio::time::sleep(POLL_PACING).await;
-}
-
-fn labels(items: &[&str]) -> Vec<String> {
-    items.iter().map(|item| (*item).to_owned()).collect()
 }
 
 fn assert_pq_suite_configured() -> u16 {
@@ -239,13 +234,22 @@ async fn wait_for_pending_invite_only(
     }
 }
 
-async fn shutdown_harness(mut subject: AppRuntimeHarness) -> TestResult {
+async fn finish_pq_journey(mut subject: AppRuntimeHarness, result: TestResult) -> TestResult {
     let labels = subject.participant_labels();
     for client in &labels {
         let _ = subject.set_online(client, false).await;
     }
     subject.shutdown().await?;
-    Ok(())
+    result
+}
+
+async fn pq_phone_laptop_and_bob() -> TestResult<AppRuntimeHarness> {
+    let specs = [
+        AppParticipantSpec::pq("alice:phone", "alice"),
+        AppParticipantSpec::pq("alice:laptop", "alice"),
+        AppParticipantSpec::pq("bob", "bob"),
+    ];
+    Ok(AppRuntimeHarness::new_multi_device(&specs).await?)
 }
 
 /// Journey 1: PQ device pairing + `0x0020` device group (`0x800e` + `0x8011` +
@@ -253,12 +257,7 @@ async fn shutdown_harness(mut subject: AppRuntimeHarness) -> TestResult {
 /// unlinked sign-in PQ mismatch alerting (`other_pq_key`).
 async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
     let expected_pq = assert_pq_suite_configured();
-    let specs = vec![
-        AppParticipantSpec::pq("alice:phone", "alice"),
-        AppParticipantSpec::pq("alice:laptop", "alice"),
-        AppParticipantSpec::pq("bob", "bob"),
-    ];
-    let mut subject = AppRuntimeHarness::new_multi_device(&specs).await?;
+    let mut subject = pq_phone_laptop_and_bob().await?;
 
     let result: TestResult = async {
         assert_eq!(
@@ -590,8 +589,7 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
     }
     .await;
 
-    shutdown_harness(subject).await?;
-    result
+    finish_pq_journey(subject, result).await
 }
 
 /// Journey 2: Multi-device staggered `ReInit` (`0x0001 -> 0x0020`).
@@ -1003,8 +1001,7 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
     }
     .await;
 
-    shutdown_harness(subject).await?;
-    result
+    finish_pq_journey(subject, result).await
 }
 
 /// Journey 3: `0x800d` same-account device removal across separate OS processes:
@@ -1014,12 +1011,7 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
 ///    survives, Bob + survivor converge at `leaf_count == 2` and keep chatting).
 async fn journey_03_same_account_device_removal_races() -> TestResult {
     let expected_pq = assert_pq_suite_configured();
-    let specs = vec![
-        AppParticipantSpec::pq("alice:phone", "alice"),
-        AppParticipantSpec::pq("alice:laptop", "alice"),
-        AppParticipantSpec::pq("bob", "bob"),
-    ];
-    let mut subject = AppRuntimeHarness::new_multi_device(&specs).await?;
+    let mut subject = pq_phone_laptop_and_bob().await?;
 
     let result: TestResult = async {
         subject
@@ -1279,8 +1271,7 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
     }
     .await;
 
-    shutdown_harness(subject).await?;
-    result
+    finish_pq_journey(subject, result).await
 }
 
 /// Journey 4: Multi-device peer PQ key pinning — `PeerPqKeyUnconfirmed` refusal
@@ -1532,8 +1523,7 @@ async fn journey_04_peer_pq_key_pinning_confirm_and_reorg_clear() -> TestResult 
     }
     .await;
 
-    shutdown_harness(subject).await?;
-    result
+    finish_pq_journey(subject, result).await
 }
 
 /// Journey 5: Push-v2 KEM hold & anti-downgrade (`post_quantum_push_hold`).
@@ -1690,19 +1680,25 @@ async fn journey_05_push_v2_kem_hold_and_reinit_unblock() -> TestResult {
     }
     .await;
 
-    shutdown_harness(subject).await?;
-    result
+    finish_pq_journey(subject, result).await
+}
+
+async fn run_with_watchdog(
+    number: u8,
+    seconds: u64,
+    journey: impl std::future::Future<Output = TestResult>,
+) {
+    let result = tokio::time::timeout(Duration::from_secs(seconds), journey)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("journey {number:02} exceeded {seconds}s watchdog: {error:?}")
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pq_md_01_device_pairing_pq_seed_sync_and_unlinked_signin_alert() {
-    let result = tokio::time::timeout(
-        Duration::from_secs(300),
-        journey_01_pq_device_pairing_and_seed_sync(),
-    )
-    .await
-    .expect("journey 01 exceeded 300s watchdog");
-    assert!(result.is_ok(), "{result:?}");
+    run_with_watchdog(1, 300, journey_01_pq_device_pairing_and_seed_sync()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1712,35 +1708,22 @@ async fn pq_md_01_device_pairing_pq_seed_sync_and_unlinked_signin_alert() {
 )]
 async fn pq_md_02_staggered_reinit_upgrade_across_devices_and_restart() {
     assert!(AppRuntimeHarness::honors_maintenance_timing_override());
-    let result = tokio::time::timeout(
-        Duration::from_secs(420),
-        journey_02_staggered_reinit_upgrade_across_devices(),
-    )
-    .await
-    .expect("journey 02 exceeded 420s watchdog");
-    assert!(result.is_ok(), "{result:?}");
+    run_with_watchdog(2, 420, journey_02_staggered_reinit_upgrade_across_devices()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pq_md_03_same_account_device_removal_races_and_convergence() {
-    let result = tokio::time::timeout(
-        Duration::from_secs(300),
-        journey_03_same_account_device_removal_races(),
-    )
-    .await
-    .expect("journey 03 exceeded 300s watchdog");
-    assert!(result.is_ok(), "{result:?}");
+    run_with_watchdog(3, 300, journey_03_same_account_device_removal_races()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pq_md_04_peer_pq_key_pinning_confirm_and_reorg_clear() {
-    let result = tokio::time::timeout(
-        Duration::from_secs(300),
+    run_with_watchdog(
+        4,
+        300,
         journey_04_peer_pq_key_pinning_confirm_and_reorg_clear(),
     )
-    .await
-    .expect("journey 04 exceeded 300s watchdog");
-    assert!(result.is_ok(), "{result:?}");
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1750,13 +1733,7 @@ async fn pq_md_04_peer_pq_key_pinning_confirm_and_reorg_clear() {
 )]
 async fn pq_md_05_push_v2_kem_hold_and_reinit_unblock() {
     assert!(AppRuntimeHarness::honors_maintenance_timing_override());
-    let result = tokio::time::timeout(
-        Duration::from_secs(300),
-        journey_05_push_v2_kem_hold_and_reinit_unblock(),
-    )
-    .await
-    .expect("journey 05 exceeded 300s watchdog");
-    assert!(result.is_ok(), "{result:?}");
+    run_with_watchdog(5, 300, journey_05_push_v2_kem_hold_and_reinit_unblock()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

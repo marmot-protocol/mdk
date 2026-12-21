@@ -200,16 +200,7 @@ pub async fn run_report(args: &ReportArgs) -> Result<ReportRunSummary, Box<dyn E
             seed,
             cases,
         } => run_generated_family_reports(family, *seed, *cases, args).await?,
-        ReportInput::VectorFixtures { paths } => {
-            run_vector_fixture_reports(
-                paths,
-                &args.out,
-                args.strict_oracle,
-                args.storage_mode,
-                args.capture_sensitive_replay,
-            )
-            .await?
-        }
+        ReportInput::VectorFixtures { paths } => run_vector_fixture_reports(paths, args).await?,
         ReportInput::GeneratedInputs { paths, adapter } => {
             run_generated_input_reports(paths, *adapter, args).await?
         }
@@ -237,10 +228,8 @@ async fn run_generated_family_reports(
     for case_index in 0..cases {
         let case = generate_family_case(family, seed, u64::try_from(case_index)?)?;
         let input_output = args.out.join(format!(
-            "{}-seed-{}-case-{}-generated-input.json",
-            case.family_name.replace('/', "-"),
-            case.seed,
-            case.case_index
+            "{}-generated-input.json",
+            generated_artifact_stem(&case, case.subject)
         ));
         let source = case.family_name.clone();
         let input = GeneratedScenarioInputV1::new(case.clone());
@@ -255,11 +244,7 @@ async fn run_generated_family_reports(
                     provenance,
                     label: source,
                 },
-                &args.out,
-                args.strict_oracle,
-                args.storage_mode,
-                args.capture_sensitive_replay,
-                args.minimization_budget,
+                args,
             )
             .await?,
         );
@@ -291,11 +276,7 @@ async fn run_generated_input_reports(
                     provenance: resolved.provenance,
                     label: path.display().to_string(),
                 },
-                &args.out,
-                args.strict_oracle,
-                args.storage_mode,
-                args.capture_sensitive_replay,
-                args.minimization_budget,
+                args,
             )
             .await?,
         );
@@ -312,11 +293,7 @@ struct GeneratedCaseArtifactSource {
 async fn run_generated_case_artifacts(
     case: &GeneratedScenarioCase,
     source: GeneratedCaseArtifactSource,
-    out: &Path,
-    strict_oracle: bool,
-    storage_mode: HarnessStorageMode,
-    capture_sensitive_replay: bool,
-    minimization_budget: GeneratedScenarioMinimizationBudget,
+    args: &ReportArgs,
 ) -> Result<ScenarioReportSummary, Box<dyn Error>> {
     let execution_subject = source.adapter.unwrap_or(case.subject);
     let adapter_overridden = execution_subject != case.subject;
@@ -325,34 +302,32 @@ async fn run_generated_case_artifacts(
             case,
             execution_subject,
             None,
-            storage_mode,
-            capture_sensitive_replay,
-            minimization_budget,
+            args.storage_mode,
+            args.capture_sensitive_replay,
+            args.minimization_budget,
         )
         .await?;
     report.metadata.input_provenance = Some(source.provenance);
     let artifact_stem = generated_artifact_stem(case, execution_subject);
-    let output = out.join(format!("{artifact_stem}.json"));
+    let output = args.out.join(format!("{artifact_stem}.json"));
     fs_private::write_private(&output, &serde_json::to_vec_pretty(&report)?)?;
     if !adapter_overridden {
-        let fixture_output = out.join(format!("{artifact_stem}-fixture.v1.json"));
+        let fixture_output = args.out.join(format!("{artifact_stem}-fixture.v1.json"));
         let fixture = generated_fixture_candidate(case, &report);
         fs_private::write_private(&fixture_output, &serde_json::to_vec_pretty(&fixture)?)?;
     }
     let coverage = coverage_matrix_entry(source.label.clone(), &report);
-    let failures = scenario_report_failures(&report, strict_oracle);
+    let failures = scenario_report_failures(&report, args.strict_oracle);
     let failure_count = failures.len();
     let capsule_capture = failure_capture_for(&failures, failure_capture);
     let failure_capsules = if failures.is_empty() {
         WrittenFailureCapsules::default()
     } else {
-        let portable_path = out.join(format!("{artifact_stem}-failure-capsule.v1.json"));
-        let replay_path = out.join(format!("{artifact_stem}-sensitive-replay-capsule.v1.json"));
         write_report_failure_capsules(
             &report,
             capsule_capture.clone(),
-            portable_path,
-            replay_path,
+            &args.out,
+            &artifact_stem,
             ArtifactWriteMode::Create,
         )?
     };
@@ -365,8 +340,8 @@ async fn run_generated_case_artifacts(
         execution_subject,
         None,
         &mut report,
-        storage_mode,
-        minimization_budget,
+        args.storage_mode,
+        args.minimization_budget,
     )
     .await;
     replace_private_json(&output, &report)?;
@@ -374,11 +349,8 @@ async fn run_generated_case_artifacts(
         write_report_failure_capsules(
             &report,
             capsule_capture,
-            failure_capsules
-                .portable
-                .clone()
-                .expect("failing generated reports always write a portable capsule"),
-            out.join(format!("{artifact_stem}-sensitive-replay-capsule.v1.json")),
+            &args.out,
+            &artifact_stem,
             ArtifactWriteMode::Replace,
         )?;
     }
@@ -431,10 +403,7 @@ fn generated_fixture_candidate(
 
 async fn run_vector_fixture_reports(
     paths: &[PathBuf],
-    out: &Path,
-    strict_oracle: bool,
-    storage_mode: HarnessStorageMode,
-    capture_sensitive_replay: bool,
+    args: &ReportArgs,
 ) -> Result<Vec<ScenarioReportSummary>, Box<dyn Error>> {
     let fixture_paths = collect_vector_fixture_paths(paths)?;
     let mut summaries = Vec::with_capacity(fixture_paths.len());
@@ -442,35 +411,25 @@ async fn run_vector_fixture_reports(
         let fixture: VectorFixture = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
         let (report, failure_capture) = run_vector_fixture_report_with_capture(
             &fixture,
-            storage_mode,
-            capture_sensitive_replay,
+            args.storage_mode,
+            args.capture_sensitive_replay,
         )
         .await?;
-        let output = out.join(format!(
-            "{}-report.json",
-            fixture.scenario_name.replace('/', "-")
-        ));
+        let stem = fixture.scenario_name.replace('/', "-");
+        let output = args.out.join(format!("{stem}-report.json"));
         fs_private::write_private(&output, &serde_json::to_vec_pretty(&report)?)?;
         let source = path.display().to_string();
         let coverage = coverage_matrix_entry(source.clone(), &report);
-        let failures = scenario_report_failures(&report, strict_oracle);
+        let failures = scenario_report_failures(&report, args.strict_oracle);
         let failure_count = failures.len();
         let failure_capsules = if failures.is_empty() {
             WrittenFailureCapsules::default()
         } else {
-            let portable_path = out.join(format!(
-                "{}-failure-capsule.v1.json",
-                fixture.scenario_name.replace('/', "-")
-            ));
-            let replay_path = out.join(format!(
-                "{}-sensitive-replay-capsule.v1.json",
-                fixture.scenario_name.replace('/', "-")
-            ));
             write_report_failure_capsules(
                 &report,
                 failure_capture_for(&failures, failure_capture),
-                portable_path,
-                replay_path,
+                &args.out,
+                &stem,
                 ArtifactWriteMode::Create,
             )?
         };
@@ -519,8 +478,8 @@ enum ArtifactWriteMode {
 fn write_report_failure_capsules(
     report: &ScenarioReport,
     capture: crate::ScenarioFailureCaptureV1,
-    portable_path: PathBuf,
-    replay_path: PathBuf,
+    out: &Path,
+    stem: &str,
     mode: ArtifactWriteMode,
 ) -> Result<WrittenFailureCapsules, Box<dyn Error>> {
     let portable_capsule = FailureCapsuleV1::from_report_capture(
@@ -529,6 +488,7 @@ fn write_report_failure_capsules(
         capture.transport,
         None,
     )?;
+    let portable_path = out.join(format!("{stem}-failure-capsule.v1.json"));
     write_private_json(&portable_path, &portable_capsule, mode)?;
 
     let replay = if let Some(byte_replay) = capture.byte_replay {
@@ -538,6 +498,7 @@ fn write_report_failure_capsules(
             Vec::new(),
             Some(byte_replay),
         )?;
+        let replay_path = out.join(format!("{stem}-sensitive-replay-capsule.v1.json"));
         write_private_json(&replay_path, &replay_capsule, mode)?;
         Some(replay_path)
     } else {
@@ -860,6 +821,17 @@ mod tests {
         }
     }
 
+    fn report_without_stimuli() -> ScenarioReport {
+        report_with_oracle(ScenarioOracleReport {
+            stimuli: Vec::new(),
+            oracle_behaviors: Vec::new(),
+            observed_behaviors: Vec::new(),
+            missing_observed_behaviors: Vec::new(),
+            evidence: BehaviorEvidenceSummary::default(),
+            weak_oracle_warnings: Vec::new(),
+        })
+    }
+
     #[test]
     fn scenario_report_failures_include_oracle_coverage_failures() {
         let report = report_with_oracle(ScenarioOracleReport {
@@ -898,14 +870,7 @@ mod tests {
 
     #[test]
     fn scenario_report_failures_include_subject_step_failures() {
-        let mut report = report_with_oracle(ScenarioOracleReport {
-            stimuli: Vec::new(),
-            oracle_behaviors: Vec::new(),
-            observed_behaviors: Vec::new(),
-            missing_observed_behaviors: Vec::new(),
-            evidence: BehaviorEvidenceSummary::default(),
-            weak_oracle_warnings: Vec::new(),
-        });
+        let mut report = report_without_stimuli();
         report.step_log.push(crate::ScenarioStepLogEntry {
             step_index: 4,
             step_type: "tick".into(),
@@ -971,14 +936,7 @@ mod tests {
             scenario: original.clone(),
             expected_outcomes: Vec::new(),
         };
-        let mut report = report_with_oracle(ScenarioOracleReport {
-            stimuli: Vec::new(),
-            oracle_behaviors: Vec::new(),
-            observed_behaviors: Vec::new(),
-            missing_observed_behaviors: Vec::new(),
-            evidence: BehaviorEvidenceSummary::default(),
-            weak_oracle_warnings: Vec::new(),
-        });
+        let mut report = report_without_stimuli();
         report.metadata.generated = Some(GeneratedScenarioMetadata {
             family_name: case.family_name.clone(),
             generator_version: case.generator_version.clone(),

@@ -301,6 +301,14 @@ fn attachment_event(id: u64) -> crate::StoredAppEvent {
     }
 }
 
+fn assert_expiry_fences_cursor(app: &SqliteAppStorage, first: &AccountAttachmentPage) {
+    assert_eq!(first.version.next_expiry, Some(11));
+    assert!(matches!(
+        unfiltered_at(app, 1, first.next_cursor.as_ref(), 11),
+        Err(AccountAttachmentHistoryError::RestartRequired)
+    ));
+}
+
 #[test]
 fn expiry_fences_existing_cursors_before_maintenance_erases_sources() {
     let s = SqliteAccountStorage::in_memory().unwrap();
@@ -316,11 +324,7 @@ fn expiry_fences_existing_cursors_before_maintenance_erases_sources() {
         )
         .unwrap();
     let first = unfiltered_at(&s_app, 1, None, 10).unwrap();
-    assert_eq!(first.version.next_expiry, Some(11));
-    assert!(matches!(
-        unfiltered_at(&s_app, 1, first.next_cursor.as_ref(), 11),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_expiry_fences_cursor(&s_app, &first);
     let fresh = unfiltered_at(&s_app, 10, None, 11).unwrap();
     assert_eq!(fresh.entries.len(), 1);
     assert_eq!(
@@ -458,11 +462,7 @@ fn record_time_retention_copies_expiry_before_any_maintenance_or_update() {
     assert_eq!(copied, vec![11, 12]);
     let first = unfiltered_at(&s_app, 1, None, 10).unwrap();
     assert_eq!(first.entries.len(), 1);
-    assert_eq!(first.version.next_expiry, Some(11));
-    assert!(matches!(
-        unfiltered_at(&s_app, 1, first.next_cursor.as_ref(), 11),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_expiry_fences_cursor(&s_app, &first);
     let remaining = unfiltered_at(&s_app, 10, None, 11).unwrap();
     assert_eq!(remaining.entries.len(), 1);
     assert_eq!(

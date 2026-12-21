@@ -17,6 +17,16 @@ async fn request(server: &mut NodeServer, id: &str, command: NodeCommandV1) -> N
     server.handle(NodeRequestV1::new(id, command)).await.body
 }
 
+async fn expect_ack(server: &mut NodeServer, id: &str, command: NodeCommandV1) {
+    assert!(
+        matches!(
+            request(server, id, command).await,
+            NodeResponseBodyV1::Ack { .. }
+        ),
+        "{id}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
     let relay = MockRelay::run().await.unwrap();
@@ -41,40 +51,31 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
         NodeResponseBodyV1::Initialized { account_id } => account_id,
         other => panic!("unexpected initialize response: {other:?}"),
     };
-    assert!(matches!(
-        request(
-            &mut server,
-            "peers",
-            NodeCommandV1::ConfigurePeers {
-                accounts_by_participant: BTreeMap::from([("alice".into(), account_id.clone())]),
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
-    assert!(matches!(
-        request(
-            &mut server,
-            "catch-up-before-group",
-            NodeCommandV1::CatchUp {
-                action_id: "step-0:tick".into(),
-                full_history: false,
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
-    assert!(matches!(
-        request(
-            &mut server,
-            "pause-maintenance",
-            NodeCommandV1::PauseMaintenance {
-                action_id: "step-0:create_group@main".into(),
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
+    expect_ack(
+        &mut server,
+        "peers",
+        NodeCommandV1::ConfigurePeers {
+            accounts_by_participant: BTreeMap::from([("alice".into(), account_id.clone())]),
+        },
+    )
+    .await;
+    expect_ack(
+        &mut server,
+        "catch-up-before-group",
+        NodeCommandV1::CatchUp {
+            action_id: "step-0:tick".into(),
+            full_history: false,
+        },
+    )
+    .await;
+    expect_ack(
+        &mut server,
+        "pause-maintenance",
+        NodeCommandV1::PauseMaintenance {
+            action_id: "step-0:create_group@main".into(),
+        },
+    )
+    .await;
     assert!(matches!(
         request(
             &mut server,
@@ -93,29 +94,23 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
             ..
         }
     ));
-    assert!(matches!(
-        request(
-            &mut server,
-            "resume-maintenance",
-            NodeCommandV1::ResumeMaintenance {
-                action_id: "step-0:create_group@main".into(),
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
-    assert!(matches!(
-        request(
-            &mut server,
-            "catch-up",
-            NodeCommandV1::CatchUp {
-                action_id: "step-1:tick".into(),
-                full_history: false,
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
+    expect_ack(
+        &mut server,
+        "resume-maintenance",
+        NodeCommandV1::ResumeMaintenance {
+            action_id: "step-0:create_group@main".into(),
+        },
+    )
+    .await;
+    expect_ack(
+        &mut server,
+        "catch-up",
+        NodeCommandV1::CatchUp {
+            action_id: "step-1:tick".into(),
+            full_history: false,
+        },
+    )
+    .await;
 
     // The recovery runner publishes its status in the background, so its event
     // can land after catch-up's Ack, between two observations. Observe until
@@ -265,28 +260,22 @@ async fn node_protocol_supports_shared_account_devices_and_canonical_labels() {
         ("alice:phone".into(), phone_account.clone()),
         ("alice:laptop".into(), laptop_account.clone()),
     ]);
-    assert!(matches!(
-        request(
-            &mut phone,
-            "peers-phone",
-            NodeCommandV1::ConfigurePeers {
-                accounts_by_participant: peers.clone(),
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
-    assert!(matches!(
-        request(
-            &mut laptop,
-            "peers-laptop",
-            NodeCommandV1::ConfigurePeers {
-                accounts_by_participant: peers,
-            },
-        )
-        .await,
-        NodeResponseBodyV1::Ack { .. }
-    ));
+    expect_ack(
+        &mut phone,
+        "peers-phone",
+        NodeCommandV1::ConfigurePeers {
+            accounts_by_participant: peers.clone(),
+        },
+    )
+    .await;
+    expect_ack(
+        &mut laptop,
+        "peers-laptop",
+        NodeCommandV1::ConfigurePeers {
+            accounts_by_participant: peers,
+        },
+    )
+    .await;
 
     // DeviceSecurityStatus works over the JSONL node protocol.
     let status = match request(

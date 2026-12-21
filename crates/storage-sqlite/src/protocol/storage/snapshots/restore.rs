@@ -87,21 +87,7 @@ pub(super) fn build_ephemeral_openmls_storage(
         )
         .storage()?;
         let tx = conn.transaction().storage()?;
-        for value in values {
-            tx.execute_cached(
-                "INSERT INTO openmls_values
-                    (provider_version, label, storage_key, group_key, value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    openmls_traits::storage::CURRENT_VERSION,
-                    value.label,
-                    value.storage_key,
-                    value.group_key,
-                    value.value.as_slice()
-                ],
-            )
-            .storage()?;
-        }
+        insert_openmls_values(&tx, values)?;
         tx.commit().storage()?;
     }
     crate::protocol::openmls_storage::SqliteOpenMlsStorage::new(shared)
@@ -380,6 +366,13 @@ fn openmls_values(
         params![openmls_traits::storage::CURRENT_VERSION, mls_group_key],
     )
     .storage()?;
+    insert_openmls_values(conn, values)
+}
+
+fn insert_openmls_values(
+    conn: &rusqlite::Connection,
+    values: &[OpenMlsValueSnapshot],
+) -> StorageResult<()> {
     for value in values {
         conn.execute_cached(
             "INSERT INTO openmls_values

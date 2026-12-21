@@ -843,9 +843,9 @@ fn collect_synthetic_held_agent_item_timeline_targets_tx(
 ) -> StorageResult<()> {
     for hop in chain {
         let key = (hop.clone(), target_id.to_owned());
-        if synthetic_by_key.contains_key(&key) {
+        let std::collections::btree_map::Entry::Vacant(slot) = synthetic_by_key.entry(key) else {
             continue;
-        }
+        };
         let row = tx
             .query_row_cached(
                 "SELECT sender, tags_json, timeline_at, received_at
@@ -883,15 +883,12 @@ fn collect_synthetic_held_agent_item_timeline_targets_tx(
         // `target_id` in the lineage; always persist a scrubbed tombstone row
         // and clear the synthetic projection so rebuilds and late arrivals stay
         // consistent even if `message_timeline` had no extra sensitive tags.
-        synthetic_by_key.insert(
-            key,
-            SyntheticTimelineScrubTarget {
-                sender,
-                recorded_at: timeline_at,
-                received_at,
-                kept_tags_json,
-            },
-        );
+        slot.insert(SyntheticTimelineScrubTarget {
+            sender,
+            recorded_at: timeline_at,
+            received_at,
+            kept_tags_json,
+        });
     }
     Ok(())
 }
@@ -921,32 +918,27 @@ fn scrub_materialized_row_tx(
         params![group, msg],
     )
     .storage()?;
-    let updated = if mark_deleted {
-        tx.execute_cached(
-            "UPDATE message_timeline
+    let sql = if mark_deleted {
+        "UPDATE message_timeline
              SET deleted = 1,
                  plaintext = '',
                  tags_json = ?3,
                  media_json = NULL,
                  reactions_json = '{\"by_emoji\":{},\"user_reactions\":[]}',
                  edit_json = NULL
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            params![group, msg, kept_tags_json],
-        )
-        .storage()?
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2"
     } else {
-        tx.execute_cached(
-            "UPDATE message_timeline
+        "UPDATE message_timeline
              SET plaintext = '',
                  tags_json = ?3,
                  media_json = NULL,
                  reactions_json = '{\"by_emoji\":{},\"user_reactions\":[]}',
                  edit_json = NULL
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            params![group, msg, kept_tags_json],
-        )
-        .storage()?
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2"
     };
+    let updated = tx
+        .execute_cached(sql, params![group, msg, kept_tags_json])
+        .storage()?;
 
     if updated > 0 {
         crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(tx, group)?;

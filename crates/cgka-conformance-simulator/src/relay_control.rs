@@ -147,6 +147,27 @@ pub(crate) struct RelayActionExpectation<'a> {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationMatch {
+    ExactCount,
+    ExactIdentities,
+    AtLeast,
+}
+
+fn action_publications(
+    log: &[Event],
+    before: usize,
+    include_welcomes: bool,
+) -> Result<impl Iterator<Item = (usize, &Event)>, RelayControlError> {
+    let events = log.get(before..).ok_or(RelayControlError {
+        code: "relay_publication_cursor_invalid",
+        message: "the retained relay publication cursor moved backwards",
+    })?;
+    Ok(events.iter().enumerate().filter(move |(_, event)| {
+        event.kind == Kind::MlsGroupMessage || (include_welcomes && event.kind == Kind::GiftWrap)
+    }))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RelayControl {
     publication_log: Arc<Mutex<Vec<Event>>>,
@@ -189,19 +210,7 @@ impl RelayControl {
         include_welcomes: bool,
     ) -> Result<usize, RelayControlError> {
         let publication_log = self.publication_log.lock().await;
-        if before > publication_log.len() {
-            return Err(RelayControlError {
-                code: "relay_publication_cursor_invalid",
-                message: "the retained relay publication cursor moved backwards",
-            });
-        }
-        let mut events = publication_log[before..]
-            .iter()
-            .enumerate()
-            .filter(|(_, event)| {
-                event.kind == Kind::MlsGroupMessage
-                    || (include_welcomes && event.kind == Kind::GiftWrap)
-            })
+        let mut events = action_publications(&publication_log, before, include_welcomes)?
             .map(|(offset, event)| SequencedRelayEvent {
                 publication_sequence: before + offset,
                 event: event.clone(),
@@ -222,20 +231,11 @@ impl RelayControl {
         include_welcomes: bool,
     ) -> Result<Vec<String>, RelayControlError> {
         let publication_log = self.publication_log.lock().await;
-        if before > publication_log.len() {
-            return Err(RelayControlError {
-                code: "relay_publication_cursor_invalid",
-                message: "the retained relay publication cursor moved backwards",
-            });
-        }
-        Ok(publication_log[before..]
-            .iter()
-            .filter(|event| {
-                event.kind == Kind::MlsGroupMessage
-                    || (include_welcomes && event.kind == Kind::GiftWrap)
-            })
-            .map(|event| event.id.to_hex())
-            .collect())
+        Ok(
+            action_publications(&publication_log, before, include_welcomes)?
+                .map(|(_, event)| event.id.to_hex())
+                .collect(),
+        )
     }
 
     /// Attribute to `action_id` exactly the admitted publications whose ids
@@ -251,7 +251,7 @@ impl RelayControl {
         self.record_action_events(action_events, action_id, before, include_welcomes)
             .await?;
         let mut seen = BTreeSet::new();
-        let events = action_events.entry(action_id.to_owned()).or_default();
+        let events = action_events.get_mut(action_id).expect("recorded action");
         events.retain(|event| {
             event_ids.contains(&event.event.id.to_hex()) && seen.insert(event.event.id)
         });
@@ -265,8 +265,15 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<(), RelayControlError> {
-        self.wait_for_action_events_inner(action_events, action_id, before, expectation, false)
-            .await
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::ExactCount,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Correlate an action with a complete set of public transport identities.
@@ -279,8 +286,15 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<(), RelayControlError> {
-        self.wait_for_action_events_inner(action_events, action_id, before, expectation, true)
-            .await
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::ExactIdentities,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn wait_for_action_events_inner(
@@ -289,8 +303,8 @@ impl RelayControl {
         action_id: &str,
         before: usize,
         expectation: RelayActionExpectation<'_>,
-        exact_identity: bool,
-    ) -> Result<(), RelayControlError> {
+        mode: PublicationMatch,
+    ) -> Result<usize, RelayControlError> {
         let RelayActionExpectation {
             include_welcomes,
             expected_publications,
@@ -304,7 +318,9 @@ impl RelayControl {
             });
         }
         let expected_event_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
-        if exact_identity && expected_event_ids.len() != expected_publications {
+        if mode == PublicationMatch::ExactIdentities
+            && expected_event_ids.len() != expected_publications
+        {
             return Err(RelayControlError {
                 code: "relay_action_publication_identity_count_mismatch",
                 message: "exact action correlation requires every publication identity",
@@ -312,25 +328,27 @@ impl RelayControl {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            self.record_action_events(action_events, action_id, before, include_welcomes)
-                .await?;
-            if exact_identity {
-                let mut seen = BTreeSet::new();
-                if let Some(events) = action_events.get_mut(action_id) {
-                    events.retain(|event| {
-                        expected_event_ids.contains(&event.event.id.to_hex())
-                            && seen.insert(event.event.id)
-                    });
-                }
-            }
-            let recorded = action_events.get(action_id).map_or(0, Vec::len);
+            let recorded = if mode == PublicationMatch::ExactIdentities {
+                self.record_action_publication_ids(
+                    action_events,
+                    action_id,
+                    before,
+                    include_welcomes,
+                    &expected_event_ids,
+                )
+                .await?
+            } else {
+                self.record_action_events(action_events, action_id, before, include_welcomes)
+                    .await?
+            };
             let observed_event_ids = action_events
                 .get(action_id)
                 .into_iter()
                 .flatten()
                 .map(|event| event.event.id.to_hex())
                 .collect::<BTreeSet<_>>();
-            if expected_event_ids.len() == expected_publications
+            if mode != PublicationMatch::AtLeast
+                && expected_event_ids.len() == expected_publications
                 && observed_event_ids
                     .iter()
                     .any(|event_id| !expected_event_ids.contains(event_id))
@@ -340,12 +358,15 @@ impl RelayControl {
                     message: "a retained relay event admitted after the action cursor was not published by that action",
                 });
             }
-            if recorded == expected_publications
-                && expected_event_ids.is_subset(&observed_event_ids)
-            {
-                return Ok(());
+            let count_matches = if mode == PublicationMatch::AtLeast {
+                recorded >= expected_publications
+            } else {
+                recorded == expected_publications
+            };
+            if count_matches && expected_event_ids.is_subset(&observed_event_ids) {
+                return Ok(recorded);
             }
-            if recorded > expected_publications {
+            if mode != PublicationMatch::AtLeast && recorded > expected_publications {
                 return Err(RelayControlError {
                     code: "relay_action_publication_count_mismatch",
                     message: "the process action published more retained relay events than expected",
@@ -374,43 +395,14 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<usize, RelayControlError> {
-        let RelayActionExpectation {
-            include_welcomes,
-            expected_publications,
-            expected_event_ids,
-            timeout,
-        } = expectation;
-        if expected_event_ids.len() > expected_publications {
-            return Err(RelayControlError {
-                code: "relay_action_publication_identity_count_mismatch",
-                message: "the action's expected relay event ids do not match its publication count",
-            });
-        }
-        let expected_event_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
-        let deadline = Instant::now() + timeout;
-        loop {
-            let recorded = self
-                .record_action_events(action_events, action_id, before, include_welcomes)
-                .await?;
-            let observed_event_ids = action_events
-                .get(action_id)
-                .into_iter()
-                .flatten()
-                .map(|event| event.event.id.to_hex())
-                .collect::<BTreeSet<_>>();
-            if recorded >= expected_publications
-                && expected_event_ids.is_subset(&observed_event_ids)
-            {
-                return Ok(recorded);
-            }
-            if Instant::now() >= deadline {
-                return Err(RelayControlError {
-                    code: "relay_action_publication_timeout",
-                    message: "the action's expected retained relay publications were not admitted before the deadline",
-                });
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::AtLeast,
+        )
+        .await
     }
 
     pub async fn set_action_event_visibility(
