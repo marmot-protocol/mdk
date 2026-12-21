@@ -20,8 +20,7 @@ product-analytics-export = ["marmot-observability/product-analytics-export"]
 # marmot-session forwards this to cgka-engine, which is a dev-dependency here.
 test-policy-overrides = ["marmot-session/test-policy-overrides"]
 # Opt-in relay-telemetry OTLP exporter wire encoding and HTTP push. The
-# privacy-critical mapping and opt-in gate stay in the default build; this
-# feature only adds the OTLP protobuf dependencies and the push transport.
+# privacy-critical mapping and opt-in gate stay in the default build.
 otlp-export = ["marmot-observability/otlp-export"]
 # Internal-only surface used by the repeatable media transport benchmark.
 media-benchmarks = []

@@ -1154,9 +1154,8 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
             .unwrap_or_default()
             .as_nanos() as u64;
         let resource = exporter.config.resource.as_ref().expect("OTLP resource");
-        let request = otlp::to_request(&delta, resource, &meta, start_ns.saturating_add(1));
-        let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
-            .expect("prost round trip");
+        let bytes = otlp::encode(&delta, resource, &meta, start_ns.saturating_add(1));
+        let decoded = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
         for (name, count) in expected {
             let metric = decoded.resource_metrics[0].scope_metrics[0]
                 .metrics
@@ -1494,18 +1493,21 @@ async fn precise_collection_period_handles_resets_and_absence() {
         }
         #[cfg(feature = "otlp-export")]
         {
+            use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
             use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
+            use prost::Message;
             let epoch_ns = |time: std::time::SystemTime| {
                 time.duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos() as u64
             };
-            let request = super::otlp::to_request(
+            let bytes = super::otlp::encode(
                 &delta,
                 &runtime_config().resource.unwrap(),
                 &meta,
                 epoch_ns(std::time::SystemTime::now()),
             );
+            let request = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
             let points = &request.resource_metrics[0].scope_metrics[0].metrics;
             let relay = points
                 .iter()

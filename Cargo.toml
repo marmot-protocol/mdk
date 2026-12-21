@@ -136,9 +136,7 @@ nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f601
 nostr-gossip = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
-# OTLP export (behind the marmot-app `otlp-export` feature): map pre-aggregated
-# relay telemetry straight to the OTLP protobuf and POST it over the existing
-# reqwest/rustls stack, so the SDK's record-time histogram API is not needed.
+# Tests decode exported metrics with the official OTLP messages.
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14"
 rusqlite = { version = "0.41.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }

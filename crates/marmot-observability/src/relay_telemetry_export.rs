@@ -23,10 +23,8 @@
 //!   or fixed-bucket cumulative histograms — never per-event or per-timestamp
 //!   rows.
 //!
-//! The OTLP wire encoding and HTTP push live behind the `otlp-export` cargo
-//! feature so the heavy `opentelemetry-proto`/`prost` dependencies stay out of
-//! the default build. The privacy-critical mapping ([`build_export_batch`]) and
-//! the opt-in gate are in the default build and fully tested.
+//! `otlp-export` enables OTLP wire encoding and HTTP push. The privacy mapping
+//! ([`build_export_batch`]) and opt-in gate stay in the default build.
 
 use transport_nostr_adapter::{DurationHistogramSnapshot, RelayIndex, RelayLabelResolution};
 
@@ -1226,17 +1224,6 @@ use crate::collector_host_safety as host_safety;
 mod otlp {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-    use opentelemetry_proto::tonic::common::v1::{
-        AnyValue, InstrumentationScope, KeyValue, any_value,
-    };
-    use opentelemetry_proto::tonic::metrics::v1::{
-        AggregationTemporality, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint,
-        ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
-    };
-    use opentelemetry_proto::tonic::resource::v1::Resource;
-    use prost::Message;
-
     use crate::export_config::RelayTelemetryResource;
 
     use super::host_safety::{self, REQUEST_TIMEOUT};
@@ -1250,156 +1237,158 @@ mod otlp {
             .unwrap_or_default()
     }
 
-    fn point_attributes(point: &super::ExportMetricPoint) -> Vec<KeyValue> {
-        if let Some(relay) = &point.relay {
-            return vec![KeyValue {
-                key: "relay".to_owned(),
-                value: Some(AnyValue {
-                    value: Some(any_value::Value::StringValue(relay.clone())),
-                }),
-                ..Default::default()
-            }];
-        }
-        point.failure.map_or_else(Vec::new, |failure| {
-            vec![
-                string_key_value("failure_stage", failure.failure_stage.as_str()),
-                string_key_value("error_class", failure.error_class.as_str()),
-            ]
-        })
-    }
+    // OTLP metrics v1 uses only single-byte field keys for the fields below.
+    // The low three bits select varint (0), fixed64 (1) or length-delimited (2).
+    struct Proto(Vec<u8>);
 
-    fn string_key_value(key: &str, value: impl Into<String>) -> KeyValue {
-        KeyValue {
-            key: key.to_owned(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::StringValue(value.into())),
-            }),
-            ..Default::default()
+    impl Proto {
+        fn fixed64(&mut self, field: u8, bits: u64) {
+            debug_assert!((1..16).contains(&field));
+            self.0.push(field << 3 | 1);
+            self.0.extend_from_slice(&bits.to_le_bytes());
         }
-    }
 
-    fn resource_attributes(resource: &RelayTelemetryResource) -> Vec<KeyValue> {
-        let mut attributes = vec![
-            string_key_value("service.name", "mdk"),
-            string_key_value("service.namespace", "marmot"),
-            string_key_value("service.version", resource.service_version.clone()),
-            string_key_value("service.instance.id", resource.service_instance_id.clone()),
-            string_key_value(
+        fn string(&mut self, field: u8, value: &str) {
+            self.message(field, |out| out.0.extend_from_slice(value.as_bytes()));
+        }
+
+        fn message(&mut self, field: u8, write: impl FnOnce(&mut Self)) {
+            debug_assert!((1..16).contains(&field));
+            self.0.push(field << 3 | 2);
+            // Reserve one length byte. Only messages of 128 bytes or more
+            // need to move their payload to make room for a longer varint.
+            let pos = self.0.len();
+            self.0.push(0);
+            write(self);
+            let end = self.0.len();
+            let mut len = end - pos - 1;
+            if len < 128 {
+                self.0[pos] = len as u8;
+                return;
+            }
+            let extra = len.ilog2() as usize / 7;
+            self.0.resize(end + extra, 0);
+            self.0.copy_within(pos + 1..end, pos + 1 + extra);
+            for byte in &mut self.0[pos..pos + extra] {
+                *byte = len as u8 | 0x80;
+                len >>= 7;
+            }
+            self.0[pos + extra] = len as u8;
+        }
+
+        fn attribute(&mut self, field: u8, key: &str, value: &str) {
+            self.message(field, |kv| {
+                kv.string(1, key);
+                kv.message(2, |any| any.string(1, value));
+            });
+        }
+
+        fn resource(&mut self, resource: &RelayTelemetryResource) {
+            self.attribute(1, "service.name", "mdk");
+            self.attribute(1, "service.namespace", "marmot");
+            self.attribute(1, "service.version", &resource.service_version);
+            self.attribute(1, "service.instance.id", &resource.service_instance_id);
+            self.attribute(
+                1,
                 "deployment.environment.name",
-                resource.deployment_environment.clone(),
-            ),
-            string_key_value("tenant", resource.tenant.clone()),
-            string_key_value("os.type", resource.os_type.clone()),
-            string_key_value("os.version", resource.os_version.clone()),
-        ];
-        if let Some(model) = &resource.device_model_identifier {
-            attributes.push(string_key_value("device.model.identifier", model.clone()));
+                &resource.deployment_environment,
+            );
+            self.attribute(1, "tenant", &resource.tenant);
+            self.attribute(1, "os.type", &resource.os_type);
+            self.attribute(1, "os.version", &resource.os_version);
+            if let Some(model) = &resource.device_model_identifier {
+                self.attribute(1, "device.model.identifier", model);
+            }
         }
-        attributes
+
+        fn metric(
+            &mut self,
+            point: &super::ExportMetricPoint,
+            meta: &super::ExportBatchMeta,
+            start_ns: u64,
+            now_ns: u64,
+        ) {
+            // Metric.data tag, data point attributes tag, unit (metrics.proto).
+            let (data_field, attributes, unit) = match point.value {
+                ExportMetricValue::Gauge(_) => (5, 7, "1"),
+                ExportMetricValue::Counter(_) => (7, 7, "1"),
+                ExportMetricValue::Histogram(_) => (9, 9, "ms"),
+            };
+            self.string(1, point.name);
+            self.string(3, unit);
+            self.message(data_field, |data| {
+                data.message(1, |sample| {
+                    sample.fixed64(2, start_ns);
+                    sample.fixed64(3, now_ns);
+                    match &point.value {
+                        ExportMetricValue::Counter(value) => sample.fixed64(6, *value),
+                        ExportMetricValue::Gauge(value) => sample.fixed64(4, value.to_bits()),
+                        ExportMetricValue::Histogram(histogram) => {
+                            let count = histogram.bucket_counts.iter().sum::<u64>()
+                                + histogram.overflow_count;
+                            sample.fixed64(4, count);
+                            if !meta.omitted_sums.contains(point.name) {
+                                let sum = match meta.precise_sums_us.get(point.name) {
+                                    Some(us) => *us as f64 / 1_000.0,
+                                    None => histogram.sum_ms as f64,
+                                };
+                                sample.fixed64(5, sum.to_bits());
+                            }
+                            sample.message(6, |counts| {
+                                for count in &histogram.bucket_counts {
+                                    counts.0.extend_from_slice(&count.to_le_bytes());
+                                }
+                                counts
+                                    .0
+                                    .extend_from_slice(&histogram.overflow_count.to_le_bytes());
+                            });
+                            sample.message(7, |bounds| {
+                                for bound in &histogram.bounds_ms {
+                                    bounds.0.extend_from_slice(&(*bound as f64).to_le_bytes());
+                                }
+                            });
+                        }
+                    }
+                    if let Some(relay) = &point.relay {
+                        sample.attribute(attributes, "relay", relay);
+                    } else if let Some(failure) = point.failure {
+                        sample.attribute(
+                            attributes,
+                            "failure_stage",
+                            failure.failure_stage.as_str(),
+                        );
+                        sample.attribute(attributes, "error_class", failure.error_class.as_str());
+                    }
+                });
+                if !matches!(point.value, ExportMetricValue::Gauge(_)) {
+                    data.0.extend_from_slice(&[2 << 3, 2]); // aggregation_temporality: CUMULATIVE
+                }
+                if matches!(point.value, ExportMetricValue::Counter(_)) {
+                    data.0.extend_from_slice(&[3 << 3, 1]); // is_monotonic: true
+                }
+            });
+        }
     }
 
-    fn metric_unit(point: &super::ExportMetricPoint) -> &'static str {
-        match point.value {
-            ExportMetricValue::Histogram(_) => "ms",
-            ExportMetricValue::Counter(_) | ExportMetricValue::Gauge(_) => "1",
-        }
-    }
-
-    /// Encode the batch into an OTLP/HTTP `ExportMetricsServiceRequest`.
-    ///
-    /// Counters become monotonic cumulative sums, gauges become gauges, and
-    /// histograms become cumulative OTLP histograms carrying the same bucket
-    /// edges as the device-local snapshots (cumulative since `meta.started`).
-    pub(super) fn to_request(
+    /// Encode one OTLP/HTTP `ExportMetricsServiceRequest`.
+    pub(super) fn encode(
         batch: &RelayTelemetryExportBatch,
         resource: &RelayTelemetryResource,
         meta: &super::ExportBatchMeta,
         now_ns: u64,
-    ) -> ExportMetricsServiceRequest {
+    ) -> Vec<u8> {
         let start_ns = unix_nano(meta.started);
-        let metrics = batch
-            .points
-            .iter()
-            .map(|point| {
-                let attributes = point_attributes(point);
-                let data = match &point.value {
-                    ExportMetricValue::Counter(value) => metric::Data::Sum(Sum {
-                        data_points: vec![NumberDataPoint {
-                            attributes,
-                            start_time_unix_nano: start_ns,
-                            time_unix_nano: now_ns,
-                            value: Some(number_data_point::Value::AsInt(*value as i64)),
-                            ..Default::default()
-                        }],
-                        aggregation_temporality: AggregationTemporality::Cumulative as i32,
-                        is_monotonic: true,
-                    }),
-                    ExportMetricValue::Gauge(value) => metric::Data::Gauge(Gauge {
-                        data_points: vec![NumberDataPoint {
-                            attributes,
-                            start_time_unix_nano: start_ns,
-                            time_unix_nano: now_ns,
-                            value: Some(number_data_point::Value::AsDouble(*value)),
-                            ..Default::default()
-                        }],
-                    }),
-                    ExportMetricValue::Histogram(histogram) => {
-                        let mut bucket_counts = histogram.bucket_counts.clone();
-                        // OTLP histograms carry one more bucket than bounds: the
-                        // final bucket counts samples above the largest bound.
-                        bucket_counts.push(histogram.overflow_count);
-                        let count = bucket_counts.iter().sum();
-                        metric::Data::Histogram(Histogram {
-                            data_points: vec![HistogramDataPoint {
-                                attributes,
-                                start_time_unix_nano: start_ns,
-                                time_unix_nano: now_ns,
-                                count,
-                                sum: if meta.omitted_sums.contains(point.name) {
-                                    None
-                                } else if let Some(sum_us) = meta.precise_sums_us.get(point.name) {
-                                    Some(*sum_us as f64 / 1_000.0)
-                                } else {
-                                    Some(histogram.sum_ms as f64)
-                                },
-                                bucket_counts,
-                                explicit_bounds: histogram
-                                    .bounds_ms
-                                    .iter()
-                                    .map(|bound| *bound as f64)
-                                    .collect(),
-                                ..Default::default()
-                            }],
-                            aggregation_temporality: AggregationTemporality::Cumulative as i32,
-                        })
-                    }
-                };
-                Metric {
-                    name: point.name.to_owned(),
-                    unit: metric_unit(point).to_owned(),
-                    data: Some(data),
-                    ..Default::default()
+        let mut request = Proto(Vec::new());
+        request.message(1, |resources| {
+            resources.message(1, |out| out.resource(resource));
+            resources.message(2, |scope| {
+                scope.message(1, |instrumentation| instrumentation.string(1, SCOPE_NAME));
+                for point in &batch.points {
+                    scope.message(2, |metric| metric.metric(point, meta, start_ns, now_ns));
                 }
-            })
-            .collect();
-
-        ExportMetricsServiceRequest {
-            resource_metrics: vec![ResourceMetrics {
-                resource: Some(Resource {
-                    attributes: resource_attributes(resource),
-                    ..Default::default()
-                }),
-                scope_metrics: vec![ScopeMetrics {
-                    scope: Some(InstrumentationScope {
-                        name: SCOPE_NAME.to_owned(),
-                        ..Default::default()
-                    }),
-                    metrics,
-                    schema_url: String::new(),
-                }],
-                schema_url: String::new(),
-            }],
-        }
+            });
+        });
+        request.0
     }
 
     /// POST an OTLP metrics request to the configured full OTLP metrics URL.
@@ -1452,8 +1441,7 @@ mod otlp {
                 return Err(RelayExportError::Request);
             }
             let client = pin.build_client().map_err(|_| RelayExportError::Request)?;
-            let request = to_request(batch, resource, meta, unix_nano(SystemTime::now()));
-            let body = request.encode_to_vec();
+            let body = encode(batch, resource, meta, unix_nano(SystemTime::now()));
             let request = client
                 .post(pin.url)
                 .header("content-type", "application/x-protobuf")
@@ -1486,6 +1474,22 @@ mod otlp {
             ExportHistogram, ExportMetricPoint, ExportMetricValue, RelayTelemetryExportBatch,
             metric_names,
         };
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            AggregationTemporality, metric, number_data_point,
+        };
+        use prost::Message;
+
+        fn string_key_value(key: &str, value: impl Into<String>) -> KeyValue {
+            KeyValue {
+                key: key.to_owned(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(value.into())),
+                }),
+                ..Default::default()
+            }
+        }
 
         fn test_resource() -> RelayTelemetryResource {
             RelayTelemetryResource {
@@ -2190,7 +2194,67 @@ mod otlp {
         }
 
         #[test]
-        fn to_request_maps_points_to_otlp_metrics() {
+        fn zero_values_survive_encoding_and_omitted_sums_stay_absent() {
+            let mut meta = super::super::ExportBatchMeta::new(UNIX_EPOCH);
+            meta.omitted_sums.insert(metric_names::APP_START_DURATION);
+            let histogram = || {
+                ExportMetricValue::Histogram(ExportHistogram {
+                    bounds_ms: vec![10],
+                    bucket_counts: vec![0],
+                    overflow_count: 0,
+                    sum_ms: 0,
+                })
+            };
+            let point = |name, value| ExportMetricPoint {
+                name,
+                relay: None,
+                failure: None,
+                value,
+            };
+            let batch = RelayTelemetryExportBatch {
+                points: vec![
+                    point(metric_names::DELIVERY_COUNT, ExportMetricValue::Counter(0)),
+                    point(
+                        metric_names::FIRST_DELIVERER_RATE,
+                        ExportMetricValue::Gauge(0.0),
+                    ),
+                    point(metric_names::CROSS_RELAY_SPREAD, histogram()),
+                    point(metric_names::APP_START_DURATION, histogram()),
+                ],
+            };
+            let bytes = encode(&batch, &test_resource(), &meta, 200);
+            let request = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
+            let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+            let Some(metric::Data::Sum(sum)) = &metrics[0].data else {
+                panic!("expected sum");
+            };
+            assert!(sum.is_monotonic);
+            assert_eq!(
+                sum.aggregation_temporality(),
+                AggregationTemporality::Cumulative
+            );
+            assert_eq!(
+                sum.data_points[0].value,
+                Some(number_data_point::Value::AsInt(0))
+            );
+            let Some(metric::Data::Gauge(gauge)) = &metrics[1].data else {
+                panic!("expected gauge");
+            };
+            assert_eq!(
+                gauge.data_points[0].value,
+                Some(number_data_point::Value::AsDouble(0.0))
+            );
+            for (metric, expected) in [(&metrics[2], Some(0.0)), (&metrics[3], None)] {
+                let Some(metric::Data::Histogram(histogram)) = &metric.data else {
+                    panic!("expected histogram");
+                };
+                assert_eq!(histogram.data_points[0].sum, expected, "{}", metric.name);
+                assert_eq!(histogram.data_points[0].bucket_counts, [0, 0]);
+            }
+        }
+
+        #[test]
+        fn encode_maps_points_to_otlp_metrics() {
             let batch = RelayTelemetryExportBatch {
                 points: vec![
                     ExportMetricPoint {
@@ -2228,7 +2292,7 @@ mod otlp {
                 ],
             };
 
-            let request = to_request(
+            let bytes = encode(
                 &batch,
                 &RelayTelemetryResource {
                     service_version: "1.4.2".to_owned(),
@@ -2244,6 +2308,7 @@ mod otlp {
                 ),
                 200,
             );
+            let request = ExportMetricsServiceRequest::decode(bytes.as_slice()).unwrap();
             let resource = request.resource_metrics[0].resource.as_ref().unwrap();
             fn string_attr<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
                 let attr = attributes.iter().find(|attr| attr.key == key)?;
@@ -2272,7 +2337,10 @@ mod otlp {
             assert_eq!(resource_attr("device.model.identifier"), Some("iPhone15,3"));
 
             let scope_metrics = &request.resource_metrics[0].scope_metrics[0];
-            assert_eq!(scope_metrics.scope.as_ref().unwrap().name, SCOPE_NAME);
+            assert_eq!(
+                scope_metrics.scope.as_ref().unwrap().name,
+                "marmot.relay_telemetry"
+            );
             assert_eq!(scope_metrics.metrics.len(), 4);
             assert_eq!(scope_metrics.metrics[0].unit, "1");
             assert_eq!(scope_metrics.metrics[1].unit, "1");
