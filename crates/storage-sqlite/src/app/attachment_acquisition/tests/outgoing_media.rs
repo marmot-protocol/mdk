@@ -311,34 +311,31 @@ fn owned_file_backed_uploads_are_paged_for_promotion() {
     // Bound uploads are found through the sent message's descriptor, with or
     // without owner rows.
     let (first, first_file) = staged_send(&store, &media, "first");
-    let (second, _) = staged_send(&store, &media, "second");
+    let (second, second_file) = staged_send(&store, &media, "second");
     // The fixture's sends share one descriptor, so each message carries both
     // uploads: four (upload, message) pairs.
     let all = app.attachment_upload_owners(None, 8).unwrap();
-    let key =
-        |owner: &crate::AttachmentUploadOwner| (owner.token.clone(), owner.message_id_hex.clone());
-    let mut sorted = all.iter().map(key).collect::<Vec<_>>();
-    sorted.sort();
-    assert_eq!(all.iter().map(key).collect::<Vec<_>>(), sorted);
-    assert_eq!(all.len(), 4);
-    assert_eq!(format!("{:?}", all[0]), "AttachmentUploadOwner { .. }");
-    assert!(all.iter().any(|owner| owner.token == second));
-    assert!(
-        all.iter()
-            .filter(|owner| owner.token == first)
-            .all(|owner| owner.file == first_file)
-    );
-    let mut paged = Vec::new();
+    let mut uploads = [(first, first_file), (second, second_file)];
+    uploads.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_ne!(uploads[0].0, uploads[1].0);
+    assert_ne!(first_file, second_file);
     let mut after = None;
-    loop {
-        let page = app.attachment_upload_owners(after.as_ref(), 1).unwrap();
-        let Some(last) = page.last().cloned() else {
-            break;
-        };
-        paged.extend(page);
-        after = Some(last);
+    let mut owners = all.iter();
+    for (token, file) in uploads {
+        for message in ["first", "second"] {
+            let owner = owners.next().unwrap();
+            assert_eq!(owner.token, token);
+            assert_eq!(owner.group_id_hex, GROUP);
+            assert_eq!(owner.message_id_hex, message);
+            assert_eq!(owner.file, file);
+            let page = app.attachment_upload_owners(after, 1).unwrap();
+            assert_eq!(page.as_slice(), std::slice::from_ref(owner));
+            after = Some(owner);
+        }
     }
-    assert_eq!(paged, all);
+    assert!(owners.next().is_none());
+    assert!(app.attachment_upload_owners(after, 1).unwrap().is_empty());
+    assert_eq!(format!("{:?}", all[0]), "AttachmentUploadOwner { .. }");
 }
 
 /// An upload whose staged file was lost is deleted, with the lost row, so

@@ -180,20 +180,45 @@ fn outgoing_stage_capacity_failure_rolls_back_the_batch_without_eviction() {
     sent(&store, "existing");
     let asset = request(&app, "existing");
     publish(&app, &asset);
-    assert!(
-        app.stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 20, 2 * BODY.len() as u64)
-            .is_err()
+    let stage_batch = |budget| app.stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 20, budget);
+    let assert_unchanged = || {
+        assert_eq!(usage(&store), BODY.len() as u64);
+        assert_read(&app, &asset);
+        assert_eq!(
+            scalar::<i64>(
+                &store,
+                "SELECT count(*) FROM outgoing_attachment_uploads",
+                []
+            ),
+            0
+        );
+    };
+    sql(
+        &store,
+        "CREATE TEMP TRIGGER fail_first_stage BEFORE INSERT ON outgoing_attachment_uploads
+        BEGIN SELECT RAISE(ABORT,'first upload refused'); END;",
     );
-    assert_eq!(usage(&store), BODY.len() as u64);
+    assert_failed_with(
+        stage_batch(2 * BODY.len() as u64),
+        "outgoing attachment retention capacity unavailable",
+    );
+    assert_unchanged();
+    let exact = 3 * BODY.len() as u64;
+    assert_failed_with(stage_batch(exact), "first upload refused");
+    assert_unchanged();
+    sql(&store, "DROP TRIGGER fail_first_stage");
+    sql(
+        &store,
+        "CREATE TEMP TRIGGER fail_second_stage BEFORE INSERT ON outgoing_attachment_uploads
+        WHEN EXISTS(SELECT 1 FROM outgoing_attachment_uploads)
+        BEGIN SELECT RAISE(ABORT,'second upload refused'); END;",
+    );
+    assert_failed_with(stage_batch(exact), "second upload refused");
+    assert_unchanged();
+    sql(&store, "DROP TRIGGER fail_second_stage");
+    assert_eq!(stage_batch(exact).unwrap().len(), 2);
+    assert_eq!(usage(&store), exact);
     assert_read(&app, &asset);
-    assert_eq!(
-        scalar::<i64>(
-            &store,
-            "SELECT count(*) FROM outgoing_attachment_uploads",
-            []
-        ),
-        0
-    );
 }
 
 /// Corruption and injected publication faults leave staging recoverable with no ready bytes.
@@ -592,14 +617,33 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
             .is_none(),
         "the rollback discarded the retention callback"
     );
+    let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = attempted.clone();
+    store
+        .lock()
+        .unwrap()
+        .create_scalar_function(
+            "observe_copy",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(0)
+            },
+        )
+        .unwrap();
     sql(
         &store,
-        "CREATE TRIGGER fail_optional_copy BEFORE INSERT ON retained_attachment_bytes BEGIN SELECT RAISE(ABORT,'generated copy fault'); END;",
+        "CREATE TEMP TRIGGER fail_optional_copy BEFORE INSERT ON retained_attachment_bytes BEGIN SELECT observe_copy(); SELECT RAISE(ABORT,'generated copy fault'); END;",
     );
     store
         .connection
         .with_transaction(record_and_retain)
         .unwrap();
+    assert!(
+        attempted.load(std::sync::atomic::Ordering::Relaxed),
+        "commit did not attempt the optional copy"
+    );
     assert_eq!(
         scalar::<i64>(
             &store,
@@ -695,28 +739,40 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
 fn outgoing_recovery_advances_past_received_history_without_scanning_it_all() {
     let (store, app) = memory();
     seed(&store, "seed");
-    for index in 0..100 {
+    let add_received = |index| {
         app.record_app_event(&source(&format!("received-{index:03}")))
             .unwrap();
-    }
+    };
+    (0..8).for_each(add_received);
     sent(&store, "zz-outgoing");
     let token = bound(&app, "zz-outgoing");
-    assert_eq!(app.recover_attachment_uploads(20, 4, 10000).unwrap(), 0);
-    let first_cursor: String = scalar(
-        &store,
-        "SELECT recovery_message_id_hex FROM outgoing_attachment_uploads WHERE token=?1",
-        [&token],
-    );
+    let recover_page = |expected: &str| {
+        let (promoted, steps) = crate::base::query_work_test_support::measure(&store, || {
+            app.recover_attachment_uploads(20, 4, 10000).unwrap()
+        });
+        assert_eq!(promoted, 0);
+        assert!(steps > 0);
+        let cursor: String = scalar(
+            &store,
+            "SELECT recovery_message_id_hex FROM outgoing_attachment_uploads WHERE token=?1",
+            [&token],
+        );
+        assert_eq!(cursor, expected);
+        steps
+    };
+    let small = recover_page("received-003");
+    (8..100).for_each(add_received);
+    recover_page("received-007");
+    for _ in 0..21 {
+        assert_eq!(app.recover_attachment_uploads(20, 4, 10000).unwrap(), 0);
+    }
+    let large = recover_page("received-095");
     assert!(
-        !first_cursor.is_empty(),
-        "zero-eligible pages still advance"
-    );
-    assert!(
-        first_cursor.as_str() < "received-010",
-        "at most four raw identities were inspected"
+        large < small + small / 4,
+        "four-row recovery grew from {small} to {large} VM steps"
     );
     let mut recovered = 0;
-    for _ in 0..30 {
+    for _ in 0..8 {
         recovered += app.recover_attachment_uploads(20, 4, 10000).unwrap();
     }
     assert_eq!(recovered, 1);
