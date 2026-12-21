@@ -46,7 +46,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
     let erin = current_session(dir.join("erin.sqlite"), &key, b"erin-detached");
     // A founding create with no members is canonical at once.
     let group_id = alice
-        .create_group(fanout_request("detached waves", vec![]))
+        .create_group(group_request("detached waves", vec![]))
         .await
         .unwrap()
         .group_id;
@@ -82,10 +82,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
         })
         .await
         .unwrap();
-    assert!(matches!(
-        sent.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&sent.pending);
     DetachedInvite {
         runtime,
         adapter,
@@ -546,7 +543,7 @@ async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite
         current_nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-two-inbox");
     let mut carol = current_session(dir.join("carol.sqlite"), &key, b"carol-two-inbox");
     let group_id = alice
-        .create_group(fanout_request("two inbox relays", vec![]))
+        .create_group(group_request("two inbox relays", vec![]))
         .await
         .unwrap()
         .group_id;
@@ -570,10 +567,7 @@ async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite
         })
         .await
         .unwrap();
-    assert!(matches!(
-        sent.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&sent.pending);
     TwoInboxInvite {
         runtime,
         adapter,

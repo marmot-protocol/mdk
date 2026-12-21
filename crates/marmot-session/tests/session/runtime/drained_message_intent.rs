@@ -15,12 +15,12 @@ fn published_ids(adapter: &RecordingAdapter) -> std::collections::HashSet<Messag
         .collect()
 }
 
-async fn queue_message(runtime: &mut FloorRuntime, fixture: &FloorFixture) {
+async fn queue_message(runtime: &mut FloorRuntime, fixture: &FloorFixture, payload: &[u8]) {
     let sender = hex::encode(runtime.session().self_id().as_slice());
     runtime
         .queue_app_message_with_audit_context(
             fixture.group_id.clone(),
-            app_payload_for(&sender, b"queued"),
+            app_payload_for(&sender, payload),
             None,
             Default::default())
         .await
@@ -52,7 +52,7 @@ async fn a_drained_message_retried_to_an_answer_is_prepared_once() {
         }
         adapter.script_failures(relay.clone(), answers);
         let mut runtime = fixture.runtime(alice, &adapter);
-        queue_message(&mut runtime, &fixture).await;
+        queue_message(&mut runtime, &fixture, b"queued").await;
 
         runtime.advance_convergence(&fixture.group_id).await.unwrap();
         let stored = runtime.session().outbound_fanouts().unwrap();
@@ -76,10 +76,9 @@ async fn a_drained_message_sent_before_a_crash_is_prepared_once() {
     let relay = TransportEndpoint("wss://drained-crash.example".into());
     let (fixture, alice) = FloorFixture::new("drained-crash", &[&relay]).await;
     let adapter = RecordingAdapter::default();
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((relay.clone(), Arc::new(tokio::sync::Semaphore::new(0))));
+    adapter.gate_endpoint(relay.clone());
     let mut runtime = fixture.runtime(alice, &adapter);
-    queue_message(&mut runtime, &fixture).await;
+    queue_message(&mut runtime, &fixture, b"queued").await;
     crash_when(runtime.advance_convergence(&fixture.group_id), || {
         !adapter.publishes().is_empty()
     })
@@ -105,12 +104,9 @@ async fn a_drained_message_still_unanswered_after_a_restart_is_in_flight() {
     let relay = TransportEndpoint("wss://drained-unanswered.example".into());
     let (fixture, alice) = FloorFixture::new("drained-unanswered", &[&relay]).await;
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![relay.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![relay.clone()]);
     let mut runtime = fixture.runtime(alice, &adapter);
-    queue_message(&mut runtime, &fixture).await;
+    queue_message(&mut runtime, &fixture, b"queued").await;
     runtime.advance_convergence(&fixture.group_id).await.unwrap();
     drop(runtime);
 
@@ -144,7 +140,7 @@ async fn a_drained_message_whose_intent_fails_to_retire_is_prepared_once() {
     let (fixture, alice) = FloorFixture::new("drained-cleanup", &[&relay]).await;
     let adapter = RecordingAdapter::default();
     let mut runtime = fixture.runtime(alice, &adapter);
-    queue_message(&mut runtime, &fixture).await;
+    queue_message(&mut runtime, &fixture, b"queued").await;
     let connection = rusqlite::Connection::open(&fixture.alice_path).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,

@@ -20,10 +20,7 @@ async fn given_up_change(
     let (fixture, alice) = FloorFixture::new(name, &[&refusing, &dead]).await;
     let adapter = RecordingAdapter::default();
     adapter.script_failures(refusing.clone(), vec![blocked(&refusing)]);
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     adapter.answer_read_backs(refusing.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
@@ -61,11 +58,7 @@ async fn given_up_change(
 
     fixture.wall.set(start + READ_BACK_BOUND_SECS);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
     assert_eq!(runtime.pending_commit(&fixture.group_id).unwrap(), None);
     (fixture, adapter, runtime, effects, commit)
 }
@@ -138,11 +131,7 @@ async fn a_host_change_given_up_later_is_recorded_until_acknowledged() {
         })
         .await
         .unwrap();
-    assert!(
-        matches!(next.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        next.pending
-    );
+    assert_one_confirmation(&next.pending);
     assert_eq!(
         restarted.group_changes_not_delivered(&group_id).unwrap(),
         records,
@@ -210,11 +199,7 @@ async fn a_host_change_refused_for_size_on_a_later_pass_is_recorded() {
         .send_host_change_with_audit_context(fixture.rename(), Default::default())
         .await
         .unwrap();
-    assert!(
-        matches!(staged.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        staged.pending
-    );
+    assert_one_rollback(&staged.pending);
     assert!(announced_not_delivered(&staged).is_empty());
     assert!(
         runtime
@@ -237,11 +222,7 @@ async fn a_host_change_refused_for_size_on_a_later_pass_is_recorded() {
     adapter.refuse_commits_as_too_large(vec![relay.clone()]);
     fixture.wall.set(start + HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
     assert!(
         matches!(
             announced_not_delivered(&effects).as_slice(),

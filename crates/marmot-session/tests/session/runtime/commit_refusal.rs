@@ -14,6 +14,19 @@ type RelayAnswer = fn(&TransportEndpoint) -> TransportEndpointFailure;
 
 const HOUR: u64 = 60 * 60;
 
+impl RecordingAdapter {
+    fn unavailable(&self, endpoints: Vec<TransportEndpoint>) {
+        self.fail_endpoints_as(
+            endpoints,
+            TransportEndpointFailureKind::RetryableUnavailable,
+        );
+    }
+
+    fn possibly_exposed(&self, endpoints: Vec<TransportEndpoint>) {
+        self.fail_endpoints_as(endpoints, TransportEndpointFailureKind::PossiblyExposed);
+    }
+}
+
 /// A relay's answer as the adapter reports it, sent to the relay.
 fn relay_answer(
     endpoint: &TransportEndpoint,
@@ -50,6 +63,14 @@ fn too_large_after_ambiguity(endpoint: &TransportEndpoint) -> TransportEndpointF
         endpoint,
         TransportEndpointFailureKind::PossiblyExposed,
         Some(TransportEndpointRejectionCategory::TooLarge),
+    )
+}
+
+fn invalid_relay_answer(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
+    relay_answer(
+        endpoint,
+        TransportEndpointFailureKind::TerminalRejected,
+        Some(TransportEndpointRejectionCategory::Invalid),
     )
 }
 
@@ -258,7 +279,7 @@ async fn a_size_answer_after_ambiguity_refuses_only_a_confirmed_commit() {
     fixture.wall.set(100_000 + HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(publishes_to(&adapter, &only), 2, "the relay was retried");
-    assert!(matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]));
+    assert_one_confirmation(&effects.pending);
 
     // `blocked:` after a timeout: a policy answer, so the relay stays owed.
     let (fixture, alice) = FloorFixture::new("ambiguity-blocked", &[&accepting, &refusing]).await;
@@ -327,7 +348,7 @@ async fn a_clean_size_answer_after_an_earlier_call_refuses_only_a_confirmed_comm
     fixture.wall.set(100_000 + 2 * HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(publishes_to(&adapter, &only), 3, "the relay was retried");
-    assert!(matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]));
+    assert_one_confirmation(&effects.pending);
 }
 
 /// P5, the size check before resending (mdk#2332): the relay's first call

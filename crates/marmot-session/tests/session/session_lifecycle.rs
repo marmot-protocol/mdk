@@ -291,20 +291,24 @@ fn open_session(
     AccountDeviceSession::open(config(path, key, identity)).unwrap()
 }
 
-fn selfremove_pair(
+async fn selfremove_pair(
     dir: &tempfile::TempDir,
     key: &SqlCipherKey,
-) -> (AccountDeviceSession, AccountDeviceSession) {
+    name: &str,
+) -> (AccountDeviceSession, AccountDeviceSession, GroupId) {
     let open = |path, identity: &[u8]| {
         AccountDeviceSession::open(
             config(path, key, identity).feature_registry(selfremove_registry()),
         )
         .unwrap()
     };
-    (
-        open(dir.path().join("alice.sqlite"), b"alice"),
-        open(dir.path().join("bob.sqlite"), b"bob"),
-    )
+    let mut alice = open(dir.path().join("alice.sqlite"), b"alice");
+    let mut bob = open(dir.path().join("bob.sqlite"), b"bob");
+    let package = bob.fresh_key_package().await.unwrap();
+    let (group, welcome) =
+        legacy_group_welcome(&mut alice, group_request(name, vec![package])).await;
+    bob.ingest(welcome).await.unwrap();
+    (alice, bob, group)
 }
 
 fn set_quiescence_ms(session: &mut AccountDeviceSession, settlement_quiescence_ms: u64) {
@@ -360,6 +364,63 @@ fn only_received_message_id(events: &[GroupEvent]) -> MessageId {
     };
     assert_eq!(message_id.as_slice().len(), 32);
     message_id.clone()
+}
+
+async fn send_chat(
+    sender: &mut AccountDeviceSession,
+    group: &GroupId,
+    payload: &[u8],
+) -> marmot_session::SessionEffects {
+    sender
+        .send(chat_message(
+            group.clone(),
+            app_payload_for(sender, payload),
+        ))
+        .await
+        .unwrap()
+}
+
+fn routed_chat(sent: &marmot_session::SessionEffects, group: &GroupId) -> TransportMessage {
+    match &sent.publish[0] {
+        PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), group),
+        other => panic!("expected application publish work, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn assert_chat_event(
+    sent: &marmot_session::SessionEffects,
+    events: &[GroupEvent],
+    group_id: GroupId,
+    message_id: MessageId,
+    sender: &AccountDeviceSession,
+    leaf: u32,
+    payload: &[u8],
+) {
+    let PublishWork::ApplicationMessage { authority, .. } = &sent.publish[0] else {
+        unreachable!()
+    };
+    assert!(
+        authority.is_none(),
+        "ordinary chat does not need moderation authority"
+    );
+    assert_eq!(
+        events,
+        vec![GroupEvent::MessageReceived {
+            authority: *authority,
+            group_id,
+            message_id,
+            epoch: EpochId(1),
+            sender: sender.self_id(),
+            sender_leaf_index: Some(leaf),
+            payload: app_payload_for(sender, payload),
+            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
+                1_700_000_000,
+                0
+            )),
+            encrypted_media_secret: None,
+        }]
+    );
 }
 
 #[tokio::test]
@@ -474,44 +535,21 @@ async fn current_founding_creation_is_immediately_stable_and_survives_restart() 
     );
 
     bob.ingest(welcome).await.unwrap();
-    let sent = bob
-        .send(chat_message(
-            created.group_id.clone(),
-            app_payload_for(&bob, b"invitee first message"),
-        ))
-        .await
-        .unwrap();
+    let sent = send_chat(&mut bob, &created.group_id, b"invitee first message").await;
     let message = match sent.publish.as_slice() {
         [PublishWork::ApplicationMessage { msg, .. }] => route(msg.clone(), &created.group_id),
         other => panic!("expected invitee application publish work, got {other:?}"),
     };
     let received = alice.ingest(message).await.unwrap();
     let message_id = only_received_message_id(&received.effects.events);
-    assert_eq!(
-        received.effects.events,
-        vec![GroupEvent::MessageReceived {
-            authority: match &sent.publish[0] {
-                PublishWork::ApplicationMessage { authority, .. } => {
-                    assert!(
-                        authority.is_none(),
-                        "ordinary chat does not need moderation authority"
-                    );
-                    *authority
-                }
-                _ => unreachable!(),
-            },
-            group_id: created.group_id.clone(),
-            message_id,
-            epoch: EpochId(1),
-            sender: bob.self_id(),
-            sender_leaf_index: Some(1),
-            payload: app_payload_for(&bob, b"invitee first message"),
-            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
-                1_700_000_000,
-                0,
-            )),
-            encrypted_media_secret: None,
-        }]
+    assert_chat_event(
+        &sent,
+        &received.effects.events,
+        created.group_id.clone(),
+        message_id,
+        &bob,
+        1,
+        b"invitee first message",
     );
 
     drop(alice);
@@ -553,17 +591,8 @@ async fn session_ingest_surfaces_join_and_app_message_events() {
         }]
     );
 
-    let sent = alice
-        .send(chat_message(
-            group_id.clone(),
-            app_payload_for(&alice, b"hello through session"),
-        ))
-        .await
-        .unwrap();
-    let app_msg = match &sent.publish[0] {
-        PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), &group_id),
-        other => panic!("expected application publish work, got {other:?}"),
-    };
+    let sent = send_chat(&mut alice, &group_id, b"hello through session").await;
+    let app_msg = routed_chat(&sent, &group_id);
     // MockPeeler carries these exact MLS bytes. The receive id binds those
     // bytes, independently of the inner application event or outer wrapper id.
     let expected_id = Sha256::digest(&app_msg.payload).to_vec();
@@ -571,35 +600,15 @@ async fn session_ingest_surfaces_join_and_app_message_events() {
     assert!(!received.left_object_unpersisted);
     let message_id = only_received_message_id(&received.effects.events);
     assert_eq!(message_id.as_slice(), expected_id.as_slice());
-    assert_eq!(
-        received.outcome,
-        cgka_traits::ingest::IngestOutcome::Processed
-    );
-    assert_eq!(
-        received.effects.events,
-        vec![GroupEvent::MessageReceived {
-            authority: match &sent.publish[0] {
-                PublishWork::ApplicationMessage { authority, .. } => {
-                    assert!(
-                        authority.is_none(),
-                        "ordinary chat does not need moderation authority"
-                    );
-                    *authority
-                }
-                _ => unreachable!(),
-            },
-            group_id,
-            message_id,
-            epoch: EpochId(1),
-            sender: alice.self_id(),
-            sender_leaf_index: Some(0),
-            payload: app_payload_for(&alice, b"hello through session"),
-            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
-                1_700_000_000,
-                0,
-            )),
-            encrypted_media_secret: None,
-        }]
+    assert_eq!(received.outcome, IngestOutcome::Processed);
+    assert_chat_event(
+        &sent,
+        &received.effects.events,
+        group_id,
+        message_id,
+        &alice,
+        0,
+        b"hello through session",
     );
 
     let unknown = TransportMessage {
@@ -645,48 +654,19 @@ async fn reopened_creator_can_send_valid_group_messages() {
     drop(alice);
     let mut alice = open_session(&alice_path, &key, b"alice");
 
-    let sent = alice
-        .send(chat_message(
-            group_id.clone(),
-            app_payload_for(&alice, b"hello after restart"),
-        ))
-        .await
-        .unwrap();
-    let app_msg = match &sent.publish[0] {
-        PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), &group_id),
-        other => panic!("expected application publish work, got {other:?}"),
-    };
+    let sent = send_chat(&mut alice, &group_id, b"hello after restart").await;
+    let app_msg = routed_chat(&sent, &group_id);
     let received = bob.ingest(app_msg).await.unwrap();
     let message_id = only_received_message_id(&received.effects.events);
-    assert_eq!(
-        received.outcome,
-        cgka_traits::ingest::IngestOutcome::Processed
-    );
-    assert_eq!(
-        received.effects.events,
-        vec![GroupEvent::MessageReceived {
-            authority: match &sent.publish[0] {
-                PublishWork::ApplicationMessage { authority, .. } => {
-                    assert!(
-                        authority.is_none(),
-                        "ordinary chat does not need moderation authority"
-                    );
-                    *authority
-                }
-                _ => unreachable!(),
-            },
-            group_id,
-            message_id,
-            epoch: EpochId(1),
-            sender: alice.self_id(),
-            sender_leaf_index: Some(0),
-            payload: app_payload_for(&alice, b"hello after restart"),
-            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
-                1_700_000_000,
-                0,
-            )),
-            encrypted_media_secret: None,
-        }]
+    assert_eq!(received.outcome, IngestOutcome::Processed);
+    assert_chat_event(
+        &sent,
+        &received.effects.events,
+        group_id,
+        message_id,
+        &alice,
+        0,
+        b"hello after restart",
     );
 }
 
@@ -694,15 +674,7 @@ async fn reopened_creator_can_send_valid_group_messages() {
 async fn session_ingest_schedules_auto_publish_work() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("session auto publish key");
-    let (mut alice, mut bob) = selfremove_pair(&dir, &key);
-
-    let bob_key_package = bob.fresh_key_package().await.unwrap();
-    let (group_id, welcome) = legacy_group_welcome(
-        &mut alice,
-        group_request("session-auto-publish", vec![bob_key_package]),
-    )
-    .await;
-    bob.ingest(welcome).await.unwrap();
+    let (mut alice, mut bob, group_id) = selfremove_pair(&dir, &key, "session-auto-publish").await;
 
     let leave = bob
         .send(SendIntent::Leave {
@@ -716,10 +688,7 @@ async fn session_ingest_schedules_auto_publish_work() {
     };
 
     let ingested = alice.ingest(proposal.clone()).await.unwrap();
-    assert_eq!(
-        ingested.outcome,
-        cgka_traits::ingest::IngestOutcome::Processed
-    );
+    assert_eq!(ingested.outcome, IngestOutcome::Processed);
     assert_eq!(ingested.effects.pending_convergence, vec![group_id.clone()]);
     assert!(
         !ingested
@@ -765,15 +734,8 @@ async fn session_ingest_schedules_auto_publish_work() {
 async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("session selfremove reproposal key");
-    let (mut alice, mut bob) = selfremove_pair(&dir, &key);
-
-    let bob_key_package = bob.fresh_key_package().await.unwrap();
-    let (group_id, welcome) = legacy_group_welcome(
-        &mut alice,
-        group_request("session-selfremove-reproposal", vec![bob_key_package]),
-    )
-    .await;
-    bob.ingest(welcome).await.unwrap();
+    let (mut alice, mut bob, group_id) =
+        selfremove_pair(&dir, &key, "session-selfremove-reproposal").await;
 
     let leave = bob
         .send(SendIntent::Leave {
@@ -803,10 +765,7 @@ async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
     alice.confirm_published(pending).await.unwrap();
 
     let buffered = bob.ingest(route(commit, &group_id)).await.unwrap();
-    assert!(matches!(
-        buffered.outcome,
-        cgka_traits::ingest::IngestOutcome::Buffered { .. }
-    ));
+    assert!(matches!(buffered.outcome, IngestOutcome::Buffered { .. }));
 
     set_quiescence_ms(&mut bob, 0);
     let advanced = bob.advance_convergence(&group_id).await.unwrap();
@@ -877,10 +836,7 @@ async fn session_advance_convergence_releases_queued_outbound_work() {
         other => panic!("expected group evolution publish work, got {other:?}"),
     };
     let buffered = carol.ingest(commit).await.unwrap();
-    assert!(matches!(
-        buffered.outcome,
-        cgka_traits::ingest::IngestOutcome::Buffered { .. }
-    ));
+    assert!(matches!(buffered.outcome, IngestOutcome::Buffered { .. }));
 
     // Pin a long settlement-quiescence window before the queued send. The
     // outbound intent is only queued while convergence reports `Syncing`,
@@ -1018,10 +974,7 @@ async fn session_advance_convergence_announces_a_refused_queued_intent() {
     // `session_advance_convergence_releases_queued_outbound_work`.
     set_quiescence_ms(&mut carol, 3_600_000);
     let buffered = carol.ingest(route(commit, &group_id)).await.unwrap();
-    assert!(matches!(
-        buffered.outcome,
-        cgka_traits::ingest::IngestOutcome::Buffered { .. }
-    ));
+    assert!(matches!(buffered.outcome, IngestOutcome::Buffered { .. }));
     let queued = carol
         .send(rename_group(group_id.clone(), "renamed by a demoted admin"))
         .await
@@ -1540,8 +1493,7 @@ async fn group_scoped_account_records_answer_only_for_live_groups() {
 #[tokio::test]
 async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
     use cgka_traits::maintenance::{
-        DurableTransportFanout, KeyPackageLifecycleState, MaintenancePhase,
-        PeriodicMaintenancePolicy,
+        DurableTransportFanout, KeyPackageLifecycleState, PeriodicMaintenancePolicy,
     };
     use cgka_traits::storage::StorageError;
     use cgka_traits::{TransportEndpoint, TransportPublishTarget};
@@ -1567,28 +1519,7 @@ async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
     // and reach storage.
     let group_id = create_confirmed_group(&mut session, group_request("closed", vec![])).await;
     let (state, obligation, evolution) = group_account_records(&group_id);
-    let lifecycle = KeyPackageLifecycleState {
-        stable_slot_id: "closed-slot".into(),
-        phase: MaintenancePhase::Complete,
-        current_key_package: None,
-        current_key_package_ref: None,
-        current_not_before: None,
-        current_not_after: None,
-        authored_event_id: None,
-        authored_event_created_at: None,
-        authored_signed_event: None,
-        publication_targets: Vec::new(),
-        refresh_at: None,
-        upgrade_rotation_recorded: false,
-        generation_revision: 0,
-        last_consumed_key_package_ref: None,
-        last_consumed_at: None,
-        retained_private_material: Vec::new(),
-        pending_replacement: None,
-        unusable_artifact_replaced_by: None,
-        slot_withdrawn_at: None,
-        slot_withdrawal_pending_at: None,
-    };
+    let lifecycle = KeyPackageLifecycleState::slot_only("closed-slot".into());
     let fanout_id = record_id("fanout", &group_id);
     let fanout = DurableTransportFanout {
         id: fanout_id.clone(),
@@ -1708,6 +1639,25 @@ async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
     );
 }
 
+#[track_caller]
+fn assert_hydration(
+    session: &mut AccountDeviceSession,
+    preferred: &[GroupId],
+    budget: usize,
+    hydrated: usize,
+    quarantined: usize,
+    remaining: usize,
+) {
+    assert_eq!(
+        session.hydrate_next_groups(preferred, budget).unwrap(),
+        HydrationProgress {
+            hydrated,
+            quarantined,
+            remaining,
+        }
+    );
+}
+
 #[tokio::test]
 async fn background_hydration_obeys_order_and_budget_and_continues_after_quarantine() {
     use cgka_traits::storage::GroupStorage;
@@ -1753,16 +1703,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
             .collect::<HashSet<_>>(),
         seeded
     );
-    assert_eq!(
-        session
-            .hydrate_next_groups(std::slice::from_ref(&preferred), 0)
-            .unwrap(),
-        HydrationProgress {
-            hydrated: 0,
-            quarantined: 0,
-            remaining: 4
-        }
-    );
+    assert_hydration(&mut session, std::slice::from_ref(&preferred), 0, 0, 0, 4);
     assert_eq!(
         session
             .unhydrated_group_ids()
@@ -1772,16 +1713,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
     );
 
     let stale = GroupId::new(b"not-a-stored-group".to_vec());
-    assert_eq!(
-        session
-            .hydrate_next_groups(&[stale, preferred.clone()], 1)
-            .unwrap(),
-        HydrationProgress {
-            hydrated: 1,
-            quarantined: 0,
-            remaining: 3
-        }
-    );
+    assert_hydration(&mut session, &[stale, preferred.clone()], 1, 1, 0, 3);
     assert_eq!(
         session.group_authority(&preferred).unwrap().facts.epoch,
         EpochId(0)
@@ -1791,16 +1723,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
         Err(marmot_session::SessionError::Engine(EngineError::GroupNotHydrated(id)))
             if id == first
     ));
-    assert_eq!(
-        session
-            .hydrate_next_groups(std::slice::from_ref(&corrupt), 2)
-            .unwrap(),
-        HydrationProgress {
-            hydrated: 1,
-            quarantined: 1,
-            remaining: 1
-        }
-    );
+    assert_hydration(&mut session, std::slice::from_ref(&corrupt), 2, 1, 1, 1);
     let remaining = session.unhydrated_group_ids();
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0] == first || remaining[0] == fill);
@@ -1813,14 +1736,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
             .collect::<Vec<_>>(),
         vec![corrupt]
     );
-    assert_eq!(
-        session.hydrate_next_groups(&[], 4).unwrap(),
-        HydrationProgress {
-            hydrated: 1,
-            quarantined: 0,
-            remaining: 0
-        }
-    );
+    assert_hydration(&mut session, &[], 4, 1, 0, 0);
     assert!(session.unhydrated_group_ids().is_empty());
     assert_eq!(session.quarantined_group_count(), 1);
     assert_eq!(
@@ -2133,14 +2049,7 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
 async fn regenerated_queued_proposal_keeps_its_original_intent() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("session queued proposal key");
-    let (mut alice, mut bob) = selfremove_pair(&dir, &key);
-    let bob_key_package = bob.fresh_key_package().await.unwrap();
-    let (group_id, welcome) = legacy_group_welcome(
-        &mut alice,
-        group_request("queued proposal", vec![bob_key_package]),
-    )
-    .await;
-    bob.ingest(welcome).await.unwrap();
+    let (mut alice, mut bob, group_id) = selfremove_pair(&dir, &key, "queued proposal").await;
     let rename = alice
         .send(rename_group(group_id.clone(), "renamed before leave"))
         .await
@@ -2604,6 +2513,23 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
     assert_eq!(transition_rows(), transitions_before + 1);
 }
 
+async fn create_with_suite(
+    session: &mut AccountDeviceSession,
+    id: &GroupId,
+    suite: u16,
+) -> marmot_session::SessionResult<marmot_session::CreateGroupEffects> {
+    session
+        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            group_request("", vec![]),
+            id.clone(),
+            suite,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+}
+
 #[tokio::test]
 async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creation() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -2614,19 +2540,22 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     let proof_signer = Arc::new(NostrAccountIdentityProofSigner { keys: keys.clone() });
     let identity = keys.public_key().to_bytes().to_vec();
 
+    let config = |path: &std::path::Path| {
+        SessionConfig::new(
+            path,
+            duplicate_test_key(&key),
+            identity.clone(),
+            Box::new(MockPeeler),
+            Arc::new(MockSealer),
+        )
+        .account_identity_proof_signer(proof_signer.clone())
+    };
+
     // Unsupported/unknown ciphersuites must fail closed BEFORE creating/opening SQLite storage.
     for bad_suite in [0x0002_u16, 0x0003_u16, 0xffff_u16] {
         let unopened_path = dir.path().join(format!("unopened-{bad_suite:#06x}.sqlite"));
         let err = match AccountDeviceSession::open(
-            SessionConfig::new(
-                &unopened_path,
-                duplicate_test_key(&key),
-                identity.clone(),
-                Box::new(MockPeeler),
-                Arc::new(MockSealer),
-            )
-            .account_identity_proof_signer(proof_signer.clone())
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, bad_suite]),
+            config(&unopened_path).supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, bad_suite]),
         ) {
             Ok(_) => panic!("unsupported ciphersuite {bad_suite:#06x} must fail closed"),
             Err(err) => err,
@@ -2643,17 +2572,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
 
     // Default SessionConfig stays strictly pinned to [0x0001] (#3973) and rejects 0x0020.
     let default_path = dir.path().join("default.sqlite");
-    let mut default_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            &default_path,
-            duplicate_test_key(&key),
-            identity.clone(),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .account_identity_proof_signer(proof_signer.clone()),
-    )
-    .unwrap();
+    let mut default_session = AccountDeviceSession::open(config(&default_path)).unwrap();
     assert_eq!(
         default_session.supported_ciphersuite_ids(),
         vec![DEFAULT_CIPHERSUITE_ID]
@@ -2673,15 +2592,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
             EngineError::UnsupportedCiphersuite { got, .. } if *got == rejected
         ));
         let rejected_gid = GroupId::new(vec![0xaa; 16]);
-        let err = default_session
-            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                group_request(String::new(), Vec::new()),
-                rejected_gid.clone(),
-                rejected,
-                None,
-                Timestamp(u64::MAX),
-                Default::default(),
-            )
+        let err = create_with_suite(&mut default_session, &rejected_gid, rejected)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2692,15 +2603,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     }
 
     let ok_gid = GroupId::new(vec![0xb1; 16]);
-    default_session
-        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            group_request(String::new(), Vec::new()),
-            ok_gid.clone(),
-            DEFAULT_CIPHERSUITE_ID,
-            None,
-            Timestamp(u64::MAX),
-            Default::default(),
-        )
+    create_with_suite(&mut default_session, &ok_gid, DEFAULT_CIPHERSUITE_ID)
         .await
         .unwrap();
     assert_eq!(
@@ -2712,15 +2615,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     // signature keys, and PQ history sealing (#3973).
     let pq_path = dir.path().join("pq.sqlite");
     let mut pq_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            &pq_path,
-            duplicate_test_key(&key),
-            identity,
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .account_identity_proof_signer(proof_signer)
-        .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, 0x0020]),
+        config(&pq_path).supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, 0x0020]),
     )
     .unwrap();
     assert_eq!(
@@ -2732,15 +2627,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
         .unwrap();
     assert!(pq_key.len() > 255);
     let pq_gid = GroupId::new(vec![0xc2; 16]);
-    pq_session
-        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            group_request(String::new(), Vec::new()),
-            pq_gid.clone(),
-            0x0020,
-            None,
-            Timestamp(u64::MAX),
-            Default::default(),
-        )
+    create_with_suite(&mut pq_session, &pq_gid, 0x0020)
         .await
         .unwrap();
     assert_eq!(pq_session.group_ciphersuite_id(&pq_gid).unwrap(), 0x0020);
@@ -2884,25 +2771,11 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
     assert!(reopened.has_pending_deferred_reinit_welcomes());
     assert!(!reopened.live_group_ids().unwrap().contains(&new_gid));
 
-    assert_eq!(
-        reopened.hydrate_next_groups(&[], 0).unwrap(),
-        HydrationProgress {
-            hydrated: 0,
-            quarantined: 0,
-            remaining: 0,
-        }
-    );
+    assert_hydration(&mut reopened, &[], 0, 0, 0, 0);
     assert!(reopened.has_pending_deferred_reinit_welcomes());
     assert!(!reopened.live_group_ids().unwrap().contains(&new_gid));
 
-    assert_eq!(
-        reopened.hydrate_next_groups(&[], 4).unwrap(),
-        HydrationProgress {
-            hydrated: 0,
-            quarantined: 0,
-            remaining: 0,
-        }
-    );
+    assert_hydration(&mut reopened, &[], 4, 0, 0, 0);
     assert!(!reopened.has_pending_deferred_reinit_welcomes());
     assert!(reopened.live_group_ids().unwrap().contains(&new_gid));
     let drained_events = reopened.drain().events;
@@ -2914,17 +2787,13 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
         "expected GroupJoined for {new_gid:?}, got {drained_events:?}"
     );
 
-    let sent = alice
-        .send(chat_message(
-            new_gid.clone(),
-            app_payload_for(&alice, b"hello after deferred background drain"),
-        ))
-        .await
-        .unwrap();
-    let app_msg = match &sent.publish[0] {
-        PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), &new_gid),
-        other => panic!("expected ApplicationMessage publish work, got {other:?}"),
-    };
+    let sent = send_chat(
+        &mut alice,
+        &new_gid,
+        b"hello after deferred background drain",
+    )
+    .await;
+    let app_msg = routed_chat(&sent, &new_gid);
     let received = reopened.ingest(app_msg).await.unwrap();
     let [GroupEvent::MessageReceived { payload, .. }] = received.effects.events.as_slice() else {
         panic!(
@@ -2964,23 +2833,9 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
     assert!(unhydrated2.contains(&new_gid));
     assert!(unhydrated2.contains(&other_gid));
     assert!(reopened2.has_pending_deferred_reinit_welcomes());
-    assert_eq!(
-        reopened2.hydrate_next_groups(&[], 1).unwrap(),
-        HydrationProgress {
-            hydrated: 1,
-            quarantined: 0,
-            remaining: 1,
-        }
-    );
+    assert_hydration(&mut reopened2, &[], 1, 1, 0, 1);
     assert!(reopened2.has_pending_deferred_reinit_welcomes());
-    assert_eq!(
-        reopened2.hydrate_next_groups(&[], 1).unwrap(),
-        HydrationProgress {
-            hydrated: 1,
-            quarantined: 0,
-            remaining: 0,
-        }
-    );
+    assert_hydration(&mut reopened2, &[], 1, 1, 0, 0);
     assert!(!reopened2.has_pending_deferred_reinit_welcomes());
     let live = reopened2.live_group_ids().unwrap();
     assert!(live.contains(&new_gid));

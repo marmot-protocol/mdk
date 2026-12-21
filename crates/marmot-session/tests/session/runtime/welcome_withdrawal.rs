@@ -1,3 +1,15 @@
+async fn sourced_key_package(
+    session: &mut AccountDeviceSession,
+    marker: u8,
+) -> cgka_traits::engine::KeyPackage {
+    cgka_traits::engine::KeyPackage {
+        source: Some(cgka_traits::engine::KeyPackageSource {
+            event_id: MessageId::new(vec![marker; 32]),
+        }),
+        ..session.fresh_key_package().await.unwrap()
+    }
+}
+
 type WithdrawalRuntime =
     AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>;
 
@@ -28,7 +40,10 @@ impl InboxSealer for NostrWelcomeSealer {
         MockSealer.unseal(msg).await
     }
 
-    async fn seal_welcome(&self, outbound: &OutboundWelcome) -> Result<TransportMessage, PeelerError> {
+    async fn seal_welcome(
+        &self,
+        outbound: &OutboundWelcome,
+    ) -> Result<TransportMessage, PeelerError> {
         use sha2::{Digest, Sha256};
 
         let mut welcome = MockSealer.seal_welcome(outbound).await?;
@@ -49,19 +64,10 @@ fn nostr_welcome_session(
     identity: &[u8],
 ) -> AccountDeviceSession {
     AccountDeviceSession::open(
-        SessionConfig::new(
-            path,
-            duplicate_test_key(key),
-            pad32(identity),
-            Box::new(MockPeeler),
-            Arc::new(NostrWelcomeSealer),
-        )
-        .legacy_compatibility_profile()
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(identity),
-        }))
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(default_group_components()),
+        mock_session_config(path, key, identity, Arc::new(NostrWelcomeSealer))
+            .legacy_compatibility_profile()
+            .feature_registry(FeatureRegistry::new())
+            .supported_app_components(default_group_components()),
     )
     .unwrap()
 }
@@ -93,17 +99,8 @@ fn current_nostr_welcome_config(
     key: &SqlCipherKey,
     identity: &[u8],
 ) -> SessionConfig {
-    SessionConfig::new(
-        path,
-        duplicate_test_key(key),
-        pad32(identity),
-        Box::new(MockPeeler),
-        Arc::new(NostrWelcomeSealer),
-    )
-    .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-        keys: deterministic_nostr_keys(identity),
-    }))
-    .protocol_profile(ProtocolProfile::Current)
+    mock_session_config(path, key, identity, Arc::new(NostrWelcomeSealer))
+        .protocol_profile(ProtocolProfile::Current)
 }
 
 /// Where the owed-invite fixture's runtime records its v5 audit, from before
@@ -177,12 +174,7 @@ async fn invite_carol_through(
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             // As fetched from a relay, so its Welcome names the publication.
-            key_packages: vec![cgka_traits::engine::KeyPackage {
-                source: Some(cgka_traits::engine::KeyPackageSource {
-                    event_id: MessageId::new(vec![0x77; 32]),
-                }),
-                ..carol.fresh_key_package().await.unwrap()
-            }],
+            key_packages: vec![sourced_key_package(&mut carol, 0x77).await],
             initial_admins: Vec::new(),
         })
         .await
@@ -204,6 +196,22 @@ async fn invite_carol_through(
         },
         effects,
     )
+}
+
+fn welcome_fanout(
+    runtime: &WithdrawalRuntime,
+    welcome: &TransportMessage,
+) -> Option<cgka_traits::DurableTransportFanout> {
+    runtime.session().transport_fanout(&welcome.id).unwrap()
+}
+
+fn prepare_retry(
+    runtime: &mut WithdrawalRuntime,
+    welcome: &TransportMessage,
+) -> marmot_session::PreparedWelcomePublishTask {
+    runtime
+        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
+        .unwrap()
 }
 
 /// mdk#2628 3.5a: a withdrawn Welcome leaves the owed list, and none of the
@@ -233,11 +241,7 @@ async fn withdrawn_welcome_is_not_published_again() {
         WelcomeWithdrawal::AlreadyWithdrawn
     );
     assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none(),
+        welcome_fanout(&runtime, &welcome).is_none(),
         "withdrawal drops the Welcome's retry record"
     );
     // The host's pending list drops a Welcome that is tracked but not owed.
@@ -262,9 +266,7 @@ async fn withdrawn_welcome_is_not_published_again() {
         .unwrap();
     assert!(startup.welcome_failures.is_empty());
     assert!(startup.failures.is_empty());
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     assert!(task.message_ids().is_empty(), "no detached relay attempt");
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
@@ -310,13 +312,7 @@ async fn maintenance_drops_the_retry_record_of_a_withdrawn_welcome() {
     runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
-    assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(welcome_fanout(&runtime, &welcome).is_none());
 }
 
 /// A Welcome withdrawn while its Add commit is still unconfirmed is never
@@ -349,10 +345,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
     let group_endpoint = TransportEndpoint("wss://staged-commit.example".into());
     let inbox_endpoint = TransportEndpoint("wss://staged-welcome.example".into());
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![group_endpoint.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    adapter.possibly_exposed(vec![group_endpoint.clone()]);
     let policy = StaticTransportRouting::new(vec![inbox_endpoint.clone()])
         .with_group_route(
             group_id.clone(),
@@ -390,7 +383,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
     );
     drop(runtime);
 
-    adapter.fail_endpoints_as(Vec::new(), TransportEndpointFailureKind::PossiblyExposed);
+    adapter.possibly_exposed(Vec::new());
     adapter.accept_only_endpoints(vec![group_endpoint, inbox_endpoint]);
     let reopened = session(
         &alice_path,
@@ -481,9 +474,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
     let tried = staged_welcome_publishes(&adapter).len();
     // Past the backoff of the fixture's failed attempt.
     wall.set(300_030);
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
 
     assert_eq!(
@@ -501,13 +492,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
     // The task held the retry record; the next maintenance pass drops it.
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
-    assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(welcome_fanout(&runtime, &welcome).is_none());
     assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     // The audit shows the first pass, no start for the attempt the
     // withdrawal stopped before any relay was called, and the withdrawal.
@@ -522,7 +507,10 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
         ]
     );
     assert_eq!(rows[3]["event"]["reason"], "withdrawn");
-    assert_eq!(rows[3]["event"]["oversized_size_class"], serde_json::Value::Null);
+    assert_eq!(
+        rows[3]["event"]["oversized_size_class"],
+        serde_json::Value::Null
+    );
 }
 
 /// A Welcome withdrawn while a detached startup retry runs is skipped if it
@@ -560,7 +548,7 @@ async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs()
     // owed for the startup retry.
     runtime
         .session_mut()
-        .create_group(fanout_request("queued withdrawal", members))
+        .create_group(group_request("queued withdrawal", members))
         .await
         .unwrap();
     let welcomes = runtime
@@ -623,14 +611,16 @@ async fn legacy_create_welcome_cannot_be_withdrawn() {
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"alice-legacy");
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-legacy");
     let created = alice
-        .create_group(fanout_request(
+        .create_group(group_request(
             "legacy withdrawal",
             vec![bob.fresh_key_package().await.unwrap()],
         ))
         .await
         .unwrap();
     let welcome_id = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { welcomes, .. } => seal_and_bind(&mut alice, welcomes).await.remove(0).id,
+        PublishWork::GroupCreated { welcomes, .. } => {
+            seal_and_bind(&mut alice, welcomes).await.remove(0).id
+        }
         other => panic!("expected GroupCreated publish work, got {other:?}"),
     };
     let runtime = AccountDeviceRuntime::new(
@@ -686,7 +676,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
         b"alice-unhydrated",
     ));
     let (group_id, created) = runtime
-        .create_group(fanout_request(
+        .create_group(group_request(
             "unhydrated withdrawal",
             vec![bob.fresh_key_package().await.unwrap()],
         ))
@@ -720,13 +710,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
         runtime.withdraw_welcome(&welcome.id).unwrap(),
         WelcomeWithdrawal::Withdrawn
     );
-    assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(welcome_fanout(&runtime, &welcome).is_none());
     assert_eq!(
         runtime
             .session()
@@ -746,9 +730,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
         .retry_welcome_messages_with_audit_context(vec![welcome.clone()], Default::default())
         .await
         .unwrap();
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     assert!(task.message_ids().is_empty(), "no detached relay attempt");
     runtime.resume_outbound_fanouts().await.unwrap();
     wall.set(300_100);
@@ -779,7 +761,11 @@ async fn withdraw_before_hydration(past_deadline: bool) {
     assert_eq!(withdrawals.len(), 1, "{withdrawals:?}");
     assert_eq!(
         withdrawals[0]["event"]["reason"],
-        if past_deadline { "expired" } else { "withdrawn" }
+        if past_deadline {
+            "expired"
+        } else {
+            "withdrawn"
+        }
     );
 }
 
@@ -795,9 +781,15 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
     let key = raw_test_key("marmot link welcome deadline key");
     let wall = Arc::new(TestWallClock::new(300_000));
     let mut alice = AccountDeviceSession::open(
-        mock_session_config(dir.path().join("alice.sqlite"), &key, b"alice-deadline", Arc::new(MockSealer))
-            .maintenance_sources(wall.clone(), Arc::new(TestRandom::new(0))),
-    ).unwrap();
+        mock_session_config(
+            dir.path().join("alice.sqlite"),
+            &key,
+            b"alice-deadline",
+            Arc::new(MockSealer),
+        )
+        .maintenance_sources(wall.clone(), Arc::new(TestRandom::new(0))),
+    )
+    .unwrap();
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-deadline");
     let bob_id = bob.self_id();
     let chosen = GroupId::new(vec![0x42; 16]);
@@ -813,9 +805,7 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
 
     // Prepared before the deadline, the detached retry reserves the Welcome
     // but does not start its attempt once the deadline passes.
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
     wall.set(300_100);
     let finished = runtime
@@ -846,11 +836,7 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
 
     assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none(),
+        welcome_fanout(&runtime, &welcome).is_none(),
         "maintenance drops the expired Welcome's retry record"
     );
 }
@@ -866,9 +852,12 @@ async fn an_expired_link_welcome_is_audited_once_across_restarts() {
     let key = raw_test_key("marmot expired link audit key");
     let alice_path = dir.path().join("alice.sqlite");
     let mut alice = AccountDeviceSession::open(
-        current_nostr_welcome_config(&alice_path, &key, b"alice-expired-link")
-            .maintenance_sources(Arc::new(TestWallClock::new(300_000)), Arc::new(TestRandom::new(0))),
-    ).unwrap();
+        current_nostr_welcome_config(&alice_path, &key, b"alice-expired-link").maintenance_sources(
+            Arc::new(TestWallClock::new(300_000)),
+            Arc::new(TestRandom::new(0)),
+        ),
+    )
+    .unwrap();
     let mut bob =
         current_nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-expired-link");
     let bob_id = bob.self_id();
@@ -962,7 +951,8 @@ async fn link_welcome(dir: &std::path::Path, bob_accepts: bool) -> LinkWelcome {
     let mut alice = AccountDeviceSession::open(
         current_nostr_welcome_config(dir.join("alice.sqlite"), &key, b"alice-pass")
             .maintenance_sources(wall.clone(), Arc::new(TestRandom::new(0))),
-    ).unwrap();
+    )
+    .unwrap();
     let mut bob = current_nostr_welcome_session(dir.join("bob.sqlite"), &key, b"bob-pass");
     let bob_id = bob.self_id();
     let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
@@ -1001,13 +991,14 @@ async fn a_pass_that_fails_after_the_link_deadline_does_not_report_the_welcome_p
         audit_path,
     } = link_welcome(dir.path(), false).await;
 
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     wall.set(300_050);
     let completed = task.run().await;
     wall.set(300_200);
-    let finished = runtime.finish_welcome_publish_task(completed).await.unwrap();
+    let finished = runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
     assert!(finished.welcome_failures.is_empty(), "never pending");
 
     let finished = v5_audit_rows(&audit_path)
@@ -1031,9 +1022,7 @@ async fn a_pass_acknowledged_after_the_link_deadline_delivers_the_welcome() {
         welcome,
         audit_path,
     } = link_welcome(dir.path(), true).await;
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     // Watched from before the deadline; the pass holds it.
     runtime.run_due_maintenance().await.unwrap();
     wall.set(300_050);
@@ -1041,7 +1030,10 @@ async fn a_pass_acknowledged_after_the_link_deadline_delivers_the_welcome() {
 
     wall.set(300_200);
     runtime.run_due_maintenance().await.unwrap();
-    runtime.finish_welcome_publish_task(completed).await.unwrap();
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
     wall.set(300_300);
     runtime.run_due_maintenance().await.unwrap();
 
@@ -1056,7 +1048,10 @@ async fn a_pass_acknowledged_after_the_link_deadline_delivers_the_welcome() {
         .find(|row| row["event"]["type"] == "welcome_publish_finished")
         .expect("the pass started before the deadline");
     assert_eq!(finished["event"]["policy"], "met", "{finished}");
-    assert_eq!(finished["event"]["retained_state"], "completed", "{finished}");
+    assert_eq!(
+        finished["event"]["retained_state"], "completed",
+        "{finished}"
+    );
     assert_eq!(
         runtime.withdraw_welcome(&welcome.id).unwrap(),
         WelcomeWithdrawal::AlreadyDelivered
@@ -1153,9 +1148,7 @@ async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_is_not
         welcome,
         audit_path,
     } = link_welcome(dir.path(), false).await;
-    let task = runtime
-        .prepare_welcome_retry_task_with_audit_context(vec![welcome.clone()], Default::default())
-        .unwrap();
+    let task = prepare_retry(&mut runtime, &welcome);
     assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
 
     wall.set(300_200);
@@ -1164,7 +1157,10 @@ async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_is_not
         WelcomeWithdrawal::Withdrawn
     );
     assert!(
-        runtime.session().sent_welcome_withdrawn(&welcome.id).unwrap(),
+        runtime
+            .session()
+            .sent_welcome_withdrawn(&welcome.id)
+            .unwrap(),
         "withdrawing a Welcome held by an in-flight detached wave must withdraw it"
     );
     let finished = runtime

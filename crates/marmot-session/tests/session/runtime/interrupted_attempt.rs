@@ -20,8 +20,7 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
 
     let relay = TransportEndpoint("wss://interrupted-attempt.example".into());
     let adapter = RecordingAdapter::default();
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((relay.clone(), Arc::new(tokio::sync::Semaphore::new(0))));
+    adapter.gate_endpoint(relay.clone());
     let policy = StaticTransportRouting::new(vec![TransportEndpoint(
         "wss://interrupted-attempt-inbox.example".into(),
     )])
@@ -34,11 +33,7 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
     let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     // The relay holds the attempt open; the process dies while it is in flight.
-    let mut send = Box::pin(runtime.send(SendIntent::UpdateGroupData {
-        group_id: group_id.clone(),
-        name: Some("interrupted".into()),
-        description: None,
-    }));
+    let mut send = Box::pin(runtime.send(rename_group(group_id.clone(), "interrupted")));
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             _ = async {

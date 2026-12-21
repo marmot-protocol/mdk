@@ -4,23 +4,7 @@ fn fanout_runtime<A: TransportAdapter, R: TransportRoutingPolicy>(
     routing: R,
     wall: Arc<dyn WallClock>,
 ) -> AccountDeviceRuntime<A, R, RecordingKeyPackages> {
-    AccountDeviceRuntime::new(session, adapter, routing, RecordingKeyPackages::default())
-        .with_maintenance_sources(
-            wall,
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        )
-}
-
-fn fanout_request(name: &str, members: Vec<cgka_traits::engine::KeyPackage>) -> CreateGroupRequest {
-    CreateGroupRequest {
-        name: name.into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    }
+    timed_runtime(recording_runtime(session, adapter, routing), wall, 0)
 }
 
 async fn confirmed_fanout_group(
@@ -29,7 +13,7 @@ async fn confirmed_fanout_group(
     members: Vec<cgka_traits::engine::KeyPackage>,
 ) -> GroupId {
     let created = alice
-        .create_group(fanout_request(name, members))
+        .create_group(group_request(name, members))
         .await
         .unwrap();
     let pending = match &created.effects.publish[0] {
@@ -47,7 +31,7 @@ async fn joined_fanout_group(
 ) -> GroupId {
     let members = vec![bob.fresh_key_package().await.unwrap()];
     let created = alice
-        .create_group(fanout_request(name, members))
+        .create_group(group_request(name, members))
         .await
         .unwrap();
     let (pending, welcome) = match &created.effects.publish[0] {
@@ -136,29 +120,6 @@ impl RecordingAdapter {
     }
 }
 
-async fn send_rename_with_detached_tail(
-    runtime: &mut AccountDeviceRuntime<
-        RecordingAdapter,
-        StaticTransportRouting,
-        RecordingKeyPackages,
-    >,
-    group: &GroupId,
-) -> marmot_session::PreparedOutboundFanoutTail {
-    runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        })
-        .await
-        .unwrap();
-    runtime
-        .take_prepared_outbound_fanout_tails()
-        .into_iter()
-        .next()
-        .expect("slow relay detached")
-}
-
 async fn run_until_fast_inbox_accepts(
     runtime: &mut WithdrawalRuntime,
     adapter: &RecordingAdapter,
@@ -198,7 +159,7 @@ async fn invite_fanout_pair(
 async fn prepare_founding_wave(runtime: &mut WithdrawalRuntime, erin: &mut AccountDeviceSession) {
     let created = runtime
         .prepare_create_group_with_audit_context(
-            fanout_request(
+            group_request(
                 "founding wave",
                 vec![erin.fresh_key_package().await.unwrap()],
             ),
@@ -219,7 +180,7 @@ async fn create_link_welcome(
 ) -> TransportMessage {
     let created = alice
         .create_group_with_chosen_id_and_audit_context(
-            fanout_request("", vec![bob.fresh_key_package().await.unwrap()]),
+            group_request("", vec![bob.fresh_key_package().await.unwrap()]),
             chosen,
             None,
             Timestamp(300_100),
@@ -251,10 +212,7 @@ fn welcome_deadline(runtime: &WithdrawalRuntime, welcome: &TransportMessage) -> 
 }
 
 fn save_welcome_acceptance(runtime: &WithdrawalRuntime, welcome: &TransportMessage) {
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
+    let mut fanout = welcome_fanout(runtime, welcome)
         .expect("the failed pass keeps a retry record");
     for target in &mut fanout.targets {
         target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
@@ -308,7 +266,7 @@ impl PowScriptAdapter {
 fn pow_founding_request(name: &str, carol: cgka_traits::engine::KeyPackage) -> CreateGroupRequest {
     CreateGroupRequest {
         app_components: vec![nostr_routing()],
-        ..fanout_request(name, vec![carol])
+        ..group_request(name, vec![carol])
     }
 }
 
@@ -349,18 +307,6 @@ async fn publish_pow_welcome(
     canonical_id
 }
 
-async fn advance_recovery_turn(runtime: &mut RecoveryRuntime) {
-    runtime
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-}
-
-async fn run_recovery_turn(runtime: &mut RecoveryRuntime) {
-    runtime.prepare_group_recovery().unwrap();
-    advance_recovery_turn(runtime).await;
-}
-
 async fn ingest_recovery_welcome(
     peers: &mut RecoveryPeers,
     recipient: MemberId,
@@ -385,13 +331,7 @@ async fn assert_recovered_epoch_and_chat(peers: &mut RecoveryPeers) {
         peers.recipient.session().epoch(&peers.group).unwrap(),
         peers.coordinator.session().epoch(&peers.group).unwrap()
     );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    peers.assert_chat().await;
 }
 
 async fn join_phone_by_rumor(

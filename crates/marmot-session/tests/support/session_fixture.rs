@@ -399,13 +399,6 @@ impl RecoveryPeers {
     }
 }
 
-async fn advance_recovery(runtime: &mut RecoveryRuntime) {
-    runtime
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-}
-
 fn fanout_target_index(fanout: &OutboundFanout, endpoint: &TransportEndpoint) -> usize {
     fanout
         .request()
@@ -505,27 +498,8 @@ async fn create_device_group(
     route: [u8; 32],
     relay: &str,
 ) -> GroupId {
-    use cgka_traits::app_components::{
-        DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-        encode_device_roster_v1, encode_nostr_routing_v1,
-    };
     let created = session
-        .create_group(CreateGroupRequest {
-            app_components: vec![
-                AppComponentData {
-                    component_id: DEVICE_ROSTER_COMPONENT_ID,
-                    data: encode_device_roster_v1(roster).unwrap(),
-                },
-                AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: encode_nostr_routing_v1(
-                        &NostrRoutingV1::new(route, vec![relay.into()]).unwrap(),
-                    )
-                    .unwrap(),
-                },
-            ],
-            ..group_request(name, vec![])
-        })
+        .create_group(device_group_request(name, roster, route, relay))
         .await
         .unwrap();
     match &created.effects.publish[..] {
