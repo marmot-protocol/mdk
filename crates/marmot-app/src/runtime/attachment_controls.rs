@@ -768,6 +768,11 @@ mod tests {
             })
         };
         let downloading = vec![row(AttachmentTransferState::Downloading, 10)];
+        let mut changed_total = downloading.clone();
+        changed_total[0].as_mut().unwrap().total = None;
+        assert!(!changes_transfer_state(&changed_total, &downloading));
+        changed_total[0].as_mut().unwrap().total = Some(150);
+        assert!(!changes_transfer_state(&downloading, &changed_total));
         let mut progressed = vec![row(AttachmentTransferState::Downloading, 90)];
         assert!(!changes_transfer_state(&downloading, &progressed));
         progressed[0].as_mut().unwrap().attempt = 2;
@@ -795,11 +800,19 @@ mod tests {
         })];
         assert_eq!(refresh_interval(&rows, None, 10), Duration::from_secs(30));
         assert_eq!(
+            refresh_interval(&rows, Some(100), 10),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
             refresh_interval(&rows, Some(12), 10),
             Duration::from_secs(2)
         );
         assert_eq!(refresh_interval(&rows, Some(10), 10), Duration::ZERO);
         rows[0].as_mut().unwrap().state = AttachmentTransferState::Downloading;
         assert_eq!(refresh_interval(&rows, None, 10), Duration::from_secs(1));
+        assert_eq!(
+            refresh_interval(&rows, Some(100), 10),
+            Duration::from_secs(1)
+        );
     }
 }

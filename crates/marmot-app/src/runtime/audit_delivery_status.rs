@@ -470,7 +470,10 @@ mod tests {
             dir.path(),
             &observation(|o| {
                 o.caught_up();
-                o.observed(backlog(0));
+                o.observed(DeliveryBacklog {
+                    gaps: 1,
+                    ..backlog(0)
+                });
             }),
             1_002 + ROUTINE_WRITE_INTERVAL_MS,
         )

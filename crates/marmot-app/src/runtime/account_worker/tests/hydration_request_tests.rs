@@ -803,9 +803,17 @@ async fn a_forget_that_fails_during_startup_hydration_leaves_its_group_whole() {
     runtime.reconcile_accounts().await.unwrap();
     let mut recovered = HashSet::new();
 
+    let error = runtime
+        .forget_group_local("alice", &kept)
+        .await
+        .unwrap_err();
     assert!(
-        runtime.forget_group_local("alice", &kept).await.is_err(),
-        "the injected write fails the forget"
+        matches!(
+            error.as_engine_error(),
+            Some(cgka_traits::error::EngineError::Storage(cgka_traits::storage::StorageError::Backend(reason)))
+                if reason == "injected forget failure"
+        ),
+        "unexpected forget failure: {error:?}"
     );
     note_recovered(&mut events, &mut recovered);
     assert!(

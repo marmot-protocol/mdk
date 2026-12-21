@@ -285,21 +285,57 @@ async fn a_client_replacement_reads_again_for_a_waiting_host_check() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_ends_a_held_read_and_its_waiting_host_check() {
     let dir = tempfile::tempdir().unwrap();
-    let HeldRead { runtime, group, .. } = held_scheduled_read(&dir).await;
-    let check = host_check(&runtime, &group).await;
+    let HeldRead {
+        runtime,
+        group,
+        telemetry,
+        relay,
+        ..
+    } = held_scheduled_read(&dir).await;
+    let lane = runtime.accounts().worker_lane("alice").await.unwrap();
+    // Hold the writer so we can see the host check enter the account queue.
+    relay.block_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let held = send(&runtime, &group);
+    timeout(SETTLE, relay.wait_for_blocked_publish())
+        .await
+        .unwrap();
+    let available = lane.commands.account_capacity();
+    let check = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.check_sign_ins("alice").await }
+    });
+    until("the host check is admitted", || {
+        lane.commands.account_capacity() < available
+    })
+    .await;
+    relay.release_publish();
+    all_answered(vec![held]).await;
+    until("the worker takes the check", || {
+        lane.commands.account_capacity() == available
+    })
+    .await;
+    assert!(!check.is_finished());
+    assert_eq!(sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight, 1);
     timeout(SETTLE, runtime.shutdown_and_close())
         .await
         .expect("shutdown ends the held read")
         .unwrap();
-    assert!(timeout(SETTLE, check).await.unwrap().unwrap().is_err());
+    assert_eq!(sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight, 0);
+    assert!(matches!(
+        timeout(SETTLE, check).await.unwrap().unwrap(),
+        Err(AppError::TransportClosed)
+    ));
 }
 
 /// L2, sign-out: a held read doesn't hold the sign-out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_out_ends_a_held_read() {
     let dir = tempfile::tempdir().unwrap();
-    let HeldRead { runtime, .. } = held_scheduled_read(&dir).await;
-    timeout(
+    let HeldRead {
+        runtime, telemetry, ..
+    } = held_scheduled_read(&dir).await;
+    assert_eq!(sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight, 1);
+    let outcome = timeout(
         SETTLE,
         runtime.sign_out(
             "alice",
@@ -311,6 +347,11 @@ async fn sign_out_ends_a_held_read() {
     .await
     .expect("sign-out ends the held read")
     .unwrap();
+    assert!(outcome.local_cleanup.completed);
+    until("the held read ends", || {
+        sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight == 0
+    })
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -318,11 +359,18 @@ async fn sign_out_ends_a_held_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unlinking_ends_a_held_read() {
     let dir = tempfile::tempdir().unwrap();
-    let HeldRead { runtime, .. } = held_scheduled_read(&dir).await;
+    let HeldRead {
+        runtime, telemetry, ..
+    } = held_scheduled_read(&dir).await;
+    assert_eq!(sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight, 1);
     timeout(SETTLE, runtime.accounts().unlink_device_for_test("alice"))
         .await
         .expect("unlinking ends the held read")
         .unwrap();
+    until("the held read ends", || {
+        sample(&telemetry, RuntimeOp::SignInSlotRead).in_flight == 0
+    })
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 

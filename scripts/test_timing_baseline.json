@@ -203,7 +203,7 @@
       "short_timeout": 3
     },
     "crates/marmot-app/src/runtime/attachment_access/tests.rs": {
-      "sleep": 9
+      "sleep": 4
     },
     "crates/marmot-app/src/runtime/chat_list_window/tests.rs": {
       "sleep": 1,

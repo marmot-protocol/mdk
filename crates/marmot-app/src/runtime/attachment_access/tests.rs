@@ -313,40 +313,32 @@ async fn attachment_local_access_rejects_unbounded_inputs_without_starting_worke
             .is_empty()
     );
     assert!(
-        runtime
-            .attachment_local_assets(
-                "alice",
-                &group,
-                vec![target(); MAX_ATTACHMENT_ASSET_LOOKUPS + 1]
-            )
-            .await
-            .is_err()
+        matches!(runtime.attachment_local_assets("alice", &group, vec![target(); MAX_ATTACHMENT_ASSET_LOOKUPS + 1]).await,
+        Err(AppError::InvalidEncryptedMedia(reason)) if reason == "too many attachment asset lookups")
     );
     let mut invalid = target();
     invalid.message_id_hex = "bad".into();
-    assert!(
-        runtime
-            .attachment_local_assets("alice", &group, vec![invalid])
-            .await
-            .is_err()
-    );
+    let mut malformed_source = target();
+    malformed_source.source_message_id_hex = "z".repeat(64);
+    for lookup in [invalid, malformed_source] {
+        assert!(
+            matches!(runtime.attachment_local_assets("alice", &group, vec![lookup]).await,
+            Err(AppError::InvalidEncryptedMedia(reason)) if reason == "invalid attachment source id")
+        );
+    }
     for (offset, limit) in [
         (0, 0),
         (0, MAX_ATTACHMENT_LOCAL_READ_BYTES + 1),
         (u64::MAX, 1),
     ] {
         assert!(
-            runtime
-                .read_attachment_asset("alice", asset.reference.clone(), offset, limit)
-                .await
-                .is_err()
+            matches!(runtime.read_attachment_asset("alice", asset.reference.clone(), offset, limit).await,
+            Err(AppError::InvalidEncryptedMedia(reason)) if reason == "invalid attachment byte range")
         );
     }
     assert!(
-        runtime
-            .attachment_local_assets("missing", &group, vec![target()])
-            .await
-            .is_err()
+        matches!(runtime.attachment_local_assets("missing", &group, vec![target()]).await,
+        Err(AppError::AccountHome(marmot_account::AccountHomeError::UnknownAccount(label))) if label == "missing")
     );
     store
         .app_storage()
@@ -751,23 +743,28 @@ async fn a_finished_but_uncollected_handoff_is_discarded() {
     let control = std::sync::Arc::new(crate::MediaFileTransferControl::default());
     let mut opening =
         Box::pin(runtime.open_attachment_handoff("alice", &group, target(), control.clone()));
+    struct Finished(tokio::sync::Notify);
+    impl std::task::Wake for Finished {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let finished = std::sync::Arc::new(Finished(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(finished.clone());
     {
         // The first poll starts the copy; holding the registry keeps the copy
         // from finishing before that poll returns, however late it returns.
         let _registry = crate::media::handoff::hold_lease_registry();
-        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        let mut cx = std::task::Context::from_waker(&waker);
         assert!(std::future::Future::poll(opening.as_mut(), &mut cx).is_pending());
     }
     let handoffs = crate::media::handoff::handoff_directory(&app, "alice");
-    // The copy completes on the blocking pool while nobody polls the call.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while control.processed_bytes() < body.len() as u64 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // With shutdown idle, the blocking task wakes the caller when its result is ready.
+    tokio::time::timeout(std::time::Duration::from_secs(10), finished.0.notified())
+        .await
+        .unwrap();
+    assert_eq!(control.processed_bytes(), body.len() as u64);
+    assert_eq!(crate::media::handoff::live_leases_under(&handoffs), 1);
     assert_eq!(
         handoff_entries(&app),
         1,
@@ -777,7 +774,7 @@ async fn a_finished_but_uncollected_handoff_is_discarded() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while handoff_entries(&app) != 0 || crate::media::handoff::live_leases_under(&handoffs) != 0
         {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -1586,22 +1583,23 @@ async fn a_damaged_stored_twin_does_not_replace_the_database_copy() {
 
 // Returning freed database pages to the filesystem (mdk#2314 step 6).
 
-/// Runs the maintenance pass the worker runs after a migration batch, with
-/// plenty of free disk. Whether it woke observers.
-/// The worker's compaction step with plenty of free disk: whether it was
-/// attempted, and whether it woke observers.
-fn compact_if_due(app: &MarmotApp, store: &SqliteAccountStorage) -> (bool, bool) {
-    let woke = std::sync::atomic::AtomicBool::new(false);
+fn compact_if_due(app: &MarmotApp, store: &SqliteAccountStorage) -> (bool, Vec<bool>) {
+    let progress = app.legacy_media_migration("alice");
+    let compacting_at_wake = std::cell::RefCell::new(Vec::new());
     let attempted = crate::media::storage_compaction::compact_if_due(
         &store.app_storage(),
         1024,
         &|| Ok(u64::MAX / 2),
-        &app.legacy_media_migration("alice"),
-        &|| woke.store(true, std::sync::atomic::Ordering::Release),
+        &progress,
+        &|| {
+            compacting_at_wake
+                .borrow_mut()
+                .push(progress.lock().unwrap().compacting.is_some())
+        },
     );
     (
         attempted == crate::media::storage_compaction::CompactionAttempt::Done,
-        woke.load(std::sync::atomic::Ordering::Acquire),
+        compacting_at_wake.into_inner(),
     )
 }
 
@@ -1627,13 +1625,13 @@ async fn moved_legacy_bodies_are_compacted_out_of_the_database() {
 
     assert_eq!(
         compact_if_due(&app, &store),
-        (true, true),
+        (true, vec![true, false]),
         "start and end wake observers"
     );
     let after = store.app_storage().database_space().unwrap();
     assert!(after.incremental);
     assert!(after.file_bytes() + 6_000_000 <= before.file_bytes());
-    assert_eq!(compact_if_due(&app, &store), (false, false), "only once");
+    assert_eq!(compact_if_due(&app, &store), (false, vec![]), "only once");
     let runtime = app.runtime();
     let usage = runtime.attachment_storage_usage("alice").await.unwrap();
     assert_eq!(usage.migration, AttachmentMigrationState::Complete);
@@ -1745,15 +1743,36 @@ async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
         let probe = compacting.clone();
         compacting.compact_database_pausing_for_test(&|| {
             let _ = paused_tx.send(());
+            let started = std::time::Instant::now();
             while !probe.is_closing_for_test() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(20),
+                    "close did not reach the database"
+                );
+                std::thread::yield_now();
             }
         })
     });
     paused_rx.recv().unwrap();
+    // A connection wait owns a clone of the timing observer until lock returns.
+    // Only the sweep can start one while compaction holds this connection.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let observer: storage_sqlite::SqliteTimingObserver =
+        std::sync::Arc::new(move |op, _, success| {
+            if op == storage_sqlite::SqliteTimingOperation::ConnectionWait {
+                let _ = tx.send(success);
+            }
+        });
+    store.set_timing_observer(Some(observer.clone()));
+    let idle = std::sync::Arc::strong_count(&observer);
     let sweep = std::thread::spawn(move || media.sweep(256));
-    // Let the sweep take its lock and block on the held connection.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Arc::strong_count(&observer) == idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the sweep reached the catalog");
 
     let closing_app = app.clone();
     let (closed_tx, closed_rx) = std::sync::mpsc::channel();
@@ -1763,9 +1782,15 @@ async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
     let closed = closed_rx
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("close_storage finished without waiting out the compaction");
-    assert!(closed.is_ok());
-    assert!(compaction.join().unwrap().is_err(), "the copy stopped");
-    assert!(sweep.join().unwrap().is_err(), "the sweep failed as closed");
+    closed.unwrap();
+    assert!(
+        matches!(compaction.join().unwrap(), Err(cgka_traits::storage::StorageError::Closed(reason)) if reason == "database compaction cancelled by close")
+    );
+    assert!(matches!(
+        sweep.join().unwrap(),
+        Err(media_store::MediaError::Closed)
+    ));
+    assert!(!rx.try_recv().expect("the catalog lock attempt completed"));
 }
 
 /// A WAL truncate owed when an earlier process ended is recorded nowhere: the

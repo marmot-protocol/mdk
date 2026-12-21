@@ -30,6 +30,40 @@ fn app(dir: &tempfile::TempDir) -> MarmotApp {
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
 }
 
+// Sample the published state inside the channel send. By the time the
+// sender returns, a publish after the send would look identical.
+struct GroupAtWake {
+    state: watch::Receiver<Arc<ReadState>>,
+    group: GroupId,
+    visible: std::sync::OnceLock<bool>,
+}
+
+impl std::task::Wake for GroupAtWake {
+    fn wake(self: Arc<Self>) {
+        self.visible
+            .get_or_init(|| self.state.borrow().groups.contains_key(&self.group));
+    }
+}
+
+fn observe_delivery(
+    state: &watch::Receiver<Arc<ReadState>>,
+    group: &GroupId,
+    receiver: std::pin::Pin<&mut impl std::future::Future>,
+) -> Arc<GroupAtWake> {
+    let observation = Arc::new(GroupAtWake {
+        state: state.clone(),
+        group: group.clone(),
+        visible: Default::default(),
+    });
+    let waker = std::task::Waker::from(observation.clone());
+    assert!(
+        receiver
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+    observation
+}
+
 /// A reply leaves after the publish that holds the write before it: the
 /// group a unit created is in A when its caller has the answer.
 #[tokio::test]
@@ -46,9 +80,12 @@ async fn a_reply_follows_the_publish_that_holds_its_write() {
     assert!(!state.borrow().groups.contains_key(&group));
 
     let (respond, mut answer) = oneshot::channel();
+    let wake = observe_delivery(&state, &group, std::pin::Pin::new(&mut answer));
     reply(respond, group.clone(), &client).unwrap();
+    assert_eq!(wake.visible.get(), Some(&true));
 
     let answered = answer.try_recv().unwrap();
+    assert_eq!(answered, group);
     assert!(state.borrow().groups.contains_key(&answered));
 }
 
@@ -67,30 +104,22 @@ async fn an_event_follows_the_publish_that_holds_its_write() {
         .unwrap()
         .operation
         .unwrap();
-    publish_app_runtime_group_state_updated(
-        Emit::Unpublished(Unpublished::LocalEcho),
-        &events,
-        "account",
-        "alice",
-        &echoed,
-    );
-    assert!(matches!(
-        received.try_recv().unwrap(),
-        MarmotAppEvent::GroupStateUpdated { .. }
-    ));
-    assert!(!state.borrow().groups.contains_key(&echoed));
-
-    publish_app_runtime_group_state_updated(
-        Emit::Quiescent(&client),
-        &events,
-        "account",
-        "alice",
-        &echoed,
-    );
-    let MarmotAppEvent::GroupStateUpdated { group_id, .. } = received.try_recv().unwrap() else {
-        panic!("one group state event");
+    let mut receive = |at| {
+        let mut event = std::pin::pin!(received.recv());
+        let wake = observe_delivery(&state, &echoed, event.as_mut());
+        publish_app_runtime_group_state_updated(at, &events, "account", "alice", &echoed);
+        let MarmotAppEvent::GroupStateUpdated { group_id, .. } =
+            futures::FutureExt::now_or_never(event).unwrap().unwrap()
+        else {
+            panic!("one group state event");
+        };
+        assert_eq!(group_id, echoed);
+        *wake.visible.get().expect("the event woke the receiver")
     };
-    assert!(state.borrow().groups.contains_key(&group_id));
+    assert!(!receive(Emit::Unpublished(Unpublished::LocalEcho)));
+    assert!(!state.borrow().groups.contains_key(&echoed));
+    assert!(receive(Emit::Quiescent(&client)));
+    assert!(state.borrow().groups.contains_key(&echoed));
 }
 
 /// Every reply and every host event the worker sends goes through `reply`
