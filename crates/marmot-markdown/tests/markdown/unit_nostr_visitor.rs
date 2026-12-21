@@ -1,14 +1,14 @@
 use std::path::Path;
 
 use crate::common::walk_block_inlines;
-use marmot_markdown::{Inline, for_each_inline_nostr_entity, parse};
+use marmot_markdown::{Inline, NostrHrp, for_each_inline_nostr_entity, parse};
 
 const SAMPLE_NPUB: &str = "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsut42";
 const SAMPLE_NPROFILE: &str = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p";
 const SAMPLE_NOTE: &str = "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m56s";
 const SAMPLE_NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
 
-fn assert_visitor_matches_parse(input: &str) {
+fn assert_visitor_matches_parse(input: &str) -> Vec<(NostrHrp, String)> {
     let doc = parse(input);
     let mut expected = Vec::new();
     walk_block_inlines(&doc.blocks, |inline, _| {
@@ -26,6 +26,7 @@ fn assert_visitor_matches_parse(input: &str) {
         actual, expected,
         "visitor diverged from parse on input:\n{input}"
     );
+    actual
 }
 
 #[test]
@@ -78,6 +79,22 @@ fn visitor_matches_parse_when_deep_emphasis_rejects_link_wrapping_nostr_dest() {
 
 #[test]
 fn visitor_matches_parse_across_blocks_links_details_tables_and_code() {
+    let table = format!(
+        "| Who | Ref | Ignored |\n\
+         | --- | --- | --- |\n\
+         | @{SAMPLE_NPUB} | nostr:{SAMPLE_NPROFILE} | `@{SAMPLE_NPUB}` |\n\
+         | [{SAMPLE_NPUB}](https://example.com) | nostr:{SAMPLE_NOTE} | ${SAMPLE_NPUB}$ |\n"
+    );
+    assert_eq!(
+        assert_visitor_matches_parse(&table),
+        [
+            (NostrHrp::Npub, SAMPLE_NPUB.to_owned()),
+            (NostrHrp::Nprofile, SAMPLE_NPROFILE.to_owned()),
+            (NostrHrp::Npub, SAMPLE_NPUB.to_owned()),
+            (NostrHrp::Note, SAMPLE_NOTE.to_owned()),
+        ]
+    );
+
     let cases = [
         // Headings, lists (tight/loose/task), block quotes
         format!(
@@ -87,13 +104,6 @@ fn visitor_matches_parse_across_blocks_links_details_tables_and_code() {
              > - [ ] nested ![alt @{SAMPLE_NPUB}](nostr:{SAMPLE_NPROFILE})\n\n\
              1. loose item @{SAMPLE_NPUB}\n\n\
              2. second item {SAMPLE_NPUB}\n"
-        ),
-        // Tables (header + body cells, pipes, code spans)
-        format!(
-            "| Who | Ref | Ignored |\n\
-             | --- | --- | --- |\n\
-             | @{SAMPLE_NPUB} | nostr:{SAMPLE_NPROFILE} | `@{SAMPLE_NPUB}` |\n\
-             | [{SAMPLE_NPUB}](https://example.com) | {SAMPLE_NOTE} | ${SAMPLE_NPUB}$ |\n"
         ),
         // Bounded <details> / <summary> (valid, multiline, and failed fallbacks)
         format!(

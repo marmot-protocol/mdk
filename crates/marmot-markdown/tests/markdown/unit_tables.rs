@@ -1,7 +1,8 @@
 use marmot_markdown::{Alignment, Block, TableCell, parse};
 
 use crate::common::{
-    NPUB, assert_blocks, cell, em, npub, paragraph, parse_blocks, simple_table, t, table,
+    NPUB, assert_blocks, bullet, cell, em, item, npub, paragraph, parse_blocks, simple_table, t,
+    table,
 };
 
 #[test]
@@ -86,19 +87,28 @@ fn table_delimiter_column_mismatch_is_paragraph() {
 
 #[test]
 fn table_over_column_cap_degrades_to_paragraph() {
-    let header = std::iter::repeat_n("cell", 129)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let delimiter = std::iter::repeat_n("-", 129)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let input = format!("{header}\n{delimiter}\n| one |");
+    let at_cap = format!(
+        "{}cell\n| {}- |\n| one |",
+        "cell | ".repeat(127),
+        "- | ".repeat(127)
+    );
+    let mut row = [""; 128];
+    row[0] = "one";
+    assert_blocks(&at_cap, &[simple_table(["cell"; 128], row)]);
 
-    assert!(
-        parse(&input)
-            .blocks
-            .iter()
-            .all(|block| !matches!(block, Block::Table { .. }))
+    let header = format!("{}cell", "cell | ".repeat(128));
+    let delimiter = format!("{}-", "- | ".repeat(128));
+    let input = format!("{header}\n| {delimiter} |\n| one |");
+    assert_blocks(&input, &[paragraph(&input)]);
+
+    let unpiped = format!("{header}\n{delimiter}\n| one |");
+    let body = format!("{}\n| one |", delimiter.strip_prefix("- ").unwrap());
+    assert_blocks(
+        &unpiped,
+        &[
+            paragraph(&header),
+            bullet(b'-', true, vec![item(None, vec![paragraph(&body)])]),
+        ],
     );
 }
 

@@ -113,7 +113,15 @@ fn explicit_websocket_destinations_are_preserved_and_classified() {
         "wss://relay.example.com/path?relay=one",
     ] {
         let input = format!("[relay]({destination})");
-        assert_inlines(&input, &[link(destination, None, vec![t("relay")])]);
+        assert_inlines(
+            &input,
+            &[Inline::Link {
+                dest: destination.to_owned(),
+                classification: marmot_markdown::LinkDestinationKind::Web,
+                title: None,
+                children: vec![t("relay")],
+            }],
+        );
     }
 }
 
