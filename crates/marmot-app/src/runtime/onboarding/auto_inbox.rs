@@ -121,17 +121,14 @@ impl AccountSetup<'_> {
     }
 
     /// Whether the local directory cache already holds a signed or legacy
-    /// kind-10050 inbox list for this account. Fails closed on directory read
-    /// errors.
+    /// kind-10050 inbox list for this account (including one currently
+    /// future-dated after a backward clock correction). Fails closed on
+    /// directory read errors.
     pub(super) fn has_cached_inbox_list(&self, account_id: &str) -> bool {
-        match self
-            .app()
+        self.app()
             .directory()
-            .account_relay_list_status_for_account_id(account_id)
-        {
-            Ok(status) => status.inbox.created_at > 0 || !status.inbox.relays.is_empty(),
-            Err(_) => true,
-        }
+            .has_stored_inbox_relay_list_for_account_id(account_id)
+            .unwrap_or(true)
     }
 
     /// Returns the local directory's effective kind-10050 inbox list when it
@@ -613,6 +610,7 @@ impl AccountSetup<'_> {
                     c,
                     OnboardingStep::InboxRelays,
                     event,
+                    Vec::new(),
                     Vec::new(),
                     None,
                 ),

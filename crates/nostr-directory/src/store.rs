@@ -346,6 +346,7 @@ impl<R: DirectoryResources> Directory<R> {
         shared_storage: &SqliteSharedStorage,
         local_accounts: &HashMap<String, LocalAccountNames>,
     ) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
+        let freshness = self.directory_freshness();
         let cached_entry = directory_entry_from_caches(caches, account_id_hex)?
             .map(|entry| hydrate_directory_record(entry, local_accounts))
             .transpose()?;
@@ -355,7 +356,11 @@ impl<R: DirectoryResources> Directory<R> {
                 hydrate_directory_record(user_directory_record_from_public(record)?, local_accounts)
             })
             .transpose()?;
-        let mut entry = select_newer_directory_entry(cached_entry, shared_entry);
+        let mut entry =
+            select_newer_directory_entry_with_freshness(cached_entry, shared_entry, freshness);
+        if let Some(record) = entry.as_mut() {
+            clear_future_relay_lists(record, freshness);
+        }
         // A closed account cache reopened after a live kind-5 deletion or newer
         // replacement can still hold a fenced KeyPackage that `select_newer_directory_entry`
         // would preserve over the cleared shared row. Re-check the shared journal on read.
@@ -363,11 +368,39 @@ impl<R: DirectoryResources> Directory<R> {
             && let Some(cached) = record.key_package.as_ref()
         {
             let evidence = shared_storage.key_package_evidence_snapshot(account_id_hex)?;
-            if !evidence_allows_cached_key_package(&evidence, cached, self.directory_freshness()) {
+            if !evidence_allows_cached_key_package(&evidence, cached, freshness) {
                 record.key_package = None;
             }
         }
         Ok(entry)
+    }
+
+    /// Whether any stored directory tier (account cache or shared storage)
+    /// holds a kind-10050 inbox list for `account_id_hex`, including one that
+    /// is currently future-dated after a backward clock correction. Used by
+    /// onboarding's automatic inbox creation guard so clock skew cannot cause
+    /// a silent overwrite of a previously observed inbox list.
+    pub fn has_stored_inbox_relay_list_for_account_id(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<bool, DirectoryError> {
+        let account_id_hex = parse_account_id_hex(account_id_hex)?;
+        let caches = self.resources.current_caches()?;
+        for cache in &caches {
+            if let Some(entry) = cache.entry(&account_id_hex)?
+                && is_populated_relay_list(&entry.relay_lists.inbox)
+            {
+                return Ok(true);
+            }
+        }
+        let shared_storage = self.resources.shared_storage()?;
+        if let Some(record) = shared_storage.public_directory_user(&account_id_hex)? {
+            let entry = user_directory_record_from_public(record)?;
+            if is_populated_relay_list(&entry.relay_lists.inbox) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn remember_directory_relay_lists(
@@ -375,9 +408,13 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         relay_lists: &AccountRelayListStatus,
     ) -> Result<(), DirectoryError> {
+        let freshness = self.directory_freshness();
         self.update_directory_entry(account_id_hex, |entry| {
-            entry.relay_lists =
-                merge_relay_list_status(entry.relay_lists.clone(), relay_lists.clone());
+            entry.relay_lists = merge_relay_list_status_with_freshness(
+                entry.relay_lists.clone(),
+                relay_lists.clone(),
+                freshness,
+            );
             true
         })
     }
@@ -482,8 +519,11 @@ impl<R: DirectoryResources> Directory<R> {
                     return Ok(false);
                 };
                 let evidence = shared.key_package_evidence_snapshot(&entry.account_id_hex)?;
-                let merged_relays =
-                    merge_relay_list_status(entry.relay_lists.clone(), relay_lists.clone());
+                let merged_relays = merge_relay_list_status_with_freshness(
+                    entry.relay_lists.clone(),
+                    relay_lists.clone(),
+                    freshness,
+                );
                 // A selector also owns the relay-list update. Check that the
                 // cache copies agree even if the merged entry is unchanged.
                 let mut mutated = replace_cross_slot || merged_relays != entry.relay_lists;
@@ -788,17 +828,22 @@ impl<R: DirectoryResources> Directory<R> {
         let Some(state) = relay_list_state_from_event(&record.event) else {
             return Ok(());
         };
+        let freshness = self.directory_freshness();
         self.update_directory_entry(account_id_hex, |entry| {
-            // Keep the existing cached-on-equality policy (mdk#920).
+            // Keep the existing cached-on-equality policy (mdk#920), while
+            // letting an eligible event replace a cached entry that became
+            // future-dated after a backward clock correction (mdk#3726).
             match record.event.kind {
                 KIND_NIP65_RELAY_LIST
                     if entry.relay_lists.nip65.created_at != 0
+                        && entry.relay_lists.nip65.created_at <= freshness.max_created_at
                         && entry.relay_lists.nip65.created_at >= record.event.created_at =>
                 {
                     return false;
                 }
                 KIND_MARMOT_INBOX_RELAY_LIST
                     if entry.relay_lists.inbox.created_at != 0
+                        && entry.relay_lists.inbox.created_at <= freshness.max_created_at
                         && entry.relay_lists.inbox.created_at >= record.event.created_at =>
                 {
                     return false;
@@ -1144,6 +1189,7 @@ impl<R: DirectoryResources> Directory<R> {
                 .entry_updates
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            let freshness = self.directory_freshness();
             let cached_entry = directory_entry_from_caches(&caches, &account_id_hex)?
                 .map(|entry| hydrate_directory_record(entry, &local_accounts))
                 .transpose()?;
@@ -1157,7 +1203,8 @@ impl<R: DirectoryResources> Directory<R> {
                     )
                 })
                 .transpose()?;
-            let mut current = select_newer_directory_entry(cached_entry, shared_entry);
+            let mut current =
+                select_newer_directory_entry_with_freshness(cached_entry, shared_entry, freshness);
             created_new_user = current.is_none();
             let mut proposed = match current.clone() {
                 Some(existing) => Some(existing),
@@ -1191,9 +1238,11 @@ impl<R: DirectoryResources> Directory<R> {
             let proposed = hydrate_directory_record(proposed, &local_accounts)?;
             // Preserve the existing component-wise recency merge: an explicit
             // local candidate wins equality, but cannot drag older siblings
-            // across cache boundaries. Ingest guards above retain cached ties.
-            let entry = select_newer_directory_entry(Some(proposed), current)
-                .expect("proposed directory entry should be present");
+            // across cache boundaries, and eligible relay lists always beat
+            // future-dated ones after a backward clock correction.
+            let entry =
+                select_newer_directory_entry_with_freshness(Some(proposed), current, freshness)
+                    .expect("proposed directory entry should be present");
             let public_entry = public_directory_user_record(&entry)?;
             let shared_matches = shared_record.as_ref() == Some(&public_entry);
             let mut caches_match = true;
@@ -1317,6 +1366,109 @@ fn reconcile_entry_follows_from_search_graph(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Clear cached NIP-65 / inbox relay lists that have become future-dated after
+/// a backward local clock correction so reads ignore them without deleting the
+/// stored observation evidence on disk.
+fn clear_future_relay_lists(entry: &mut UserDirectoryRecord, freshness: DirectoryFreshness) {
+    let mut cleared = false;
+    if entry.relay_lists.nip65.created_at > freshness.max_created_at {
+        entry.relay_lists.nip65 = AccountRelayListStatus::empty().nip65;
+        cleared = true;
+    }
+    if entry.relay_lists.inbox.created_at > freshness.max_created_at {
+        entry.relay_lists.inbox = AccountRelayListStatus::empty().inbox;
+        cleared = true;
+    }
+    if cleared {
+        entry.relay_lists.refresh();
+    }
+}
+
+fn is_populated_relay_list(state: &crate::AccountRelayListState) -> bool {
+    state.created_at > 0 || !state.relays.is_empty()
+}
+
+fn is_eligible_populated_relay_list(
+    state: &crate::AccountRelayListState,
+    freshness: DirectoryFreshness,
+) -> bool {
+    state.created_at <= freshness.max_created_at && is_populated_relay_list(state)
+}
+
+/// Choose between `preferred` and `alternate` relay-list states under
+/// `freshness`: any eligible populated declaration beats a future-dated or
+/// empty one; two eligible declarations compare by `created_at` (`preferred`
+/// wins ties); future-dated evidence is retained only when neither side holds
+/// an eligible declaration.
+fn choose_relay_list_state(
+    preferred: crate::AccountRelayListState,
+    alternate: crate::AccountRelayListState,
+    freshness: DirectoryFreshness,
+) -> crate::AccountRelayListState {
+    let pref_eligible = is_eligible_populated_relay_list(&preferred, freshness);
+    let alt_eligible = is_eligible_populated_relay_list(&alternate, freshness);
+    match (pref_eligible, alt_eligible) {
+        (true, true) if alternate.created_at > preferred.created_at => alternate,
+        (true, _) => preferred,
+        (false, true) => alternate,
+        (false, false) => {
+            if alternate.created_at > preferred.created_at
+                || (!is_populated_relay_list(&preferred) && is_populated_relay_list(&alternate))
+            {
+                alternate
+            } else {
+                preferred
+            }
+        }
+    }
+}
+
+fn select_newer_directory_entry_with_freshness(
+    preferred: Option<UserDirectoryRecord>,
+    alternate: Option<UserDirectoryRecord>,
+    freshness: DirectoryFreshness,
+) -> Option<UserDirectoryRecord> {
+    match (preferred, alternate) {
+        (Some(preferred), Some(alternate)) => {
+            let nip65 = choose_relay_list_state(
+                preferred.relay_lists.nip65.clone(),
+                alternate.relay_lists.nip65.clone(),
+                freshness,
+            );
+            let inbox = choose_relay_list_state(
+                preferred.relay_lists.inbox.clone(),
+                alternate.relay_lists.inbox.clone(),
+                freshness,
+            );
+            let mut merged = select_newer_directory_entry(Some(preferred), Some(alternate))?;
+            merged.relay_lists.nip65 = nip65;
+            merged.relay_lists.inbox = inbox;
+            merged.relay_lists.refresh();
+            Some(merged)
+        }
+        (Some(entry), None) | (None, Some(entry)) => Some(entry),
+        (None, None) => None,
+    }
+}
+
+fn merge_relay_list_status_with_freshness(
+    mut current: AccountRelayListStatus,
+    candidate: AccountRelayListStatus,
+    freshness: DirectoryFreshness,
+) -> AccountRelayListStatus {
+    if current.nip65.created_at > freshness.max_created_at
+        && is_eligible_populated_relay_list(&candidate.nip65, freshness)
+    {
+        current.nip65 = AccountRelayListStatus::empty().nip65;
+    }
+    if current.inbox.created_at > freshness.max_created_at
+        && is_eligible_populated_relay_list(&candidate.inbox, freshness)
+    {
+        current.inbox = AccountRelayListStatus::empty().inbox;
+    }
+    merge_relay_list_status(current, candidate)
 }
 
 pub fn hydrate_directory_record(

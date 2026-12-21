@@ -4576,26 +4576,6 @@ async fn newest_malformed_profile_is_not_hidden_by_older_valid_metadata() {
     runtime.shutdown_and_close().await.unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn future_dated_record_is_inconclusive_and_cannot_be_repaired_automatically() {
-    let (_dir, runtime, network, keys, id) = fixture().await;
-    network
-        .events
-        .lock()
-        .push(signed(&keys, 0, vec![], "{}", unix_now_seconds() + 3600));
-    let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
-    assert_eq!(
-        result.steps[0].findings[0].issue,
-        OnboardingIssue::FutureDated
-    );
-    assert_eq!(result.steps[0].status, OnboardingStatus::RetryableFailure);
-    assert!(
-        !result.steps[0]
-            .actions
-            .contains(&OnboardingAction::EditProfile)
-    );
-    runtime.shutdown_and_close().await.unwrap();
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_ack_repair_survives_restart_and_retries_exact_signed_bytes() {
     let (dir, first, network, _keys, id) = fixture().await;
     let proposal = propose_missing_relays(&first, &id).await;
@@ -11164,7 +11144,8 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         runtime.shutdown_and_close().await.unwrap();
     }
 
-    // 3. Future-dated kind-10050 pauses at RetryableFailure and publishes nothing.
+    // 3. Future-dated kind-10050 pauses at NeedsInput (Missing + advisory
+    // FutureDated) and withholds automatic publication.
     {
         let dir = tempfile::tempdir().unwrap();
         let network = Arc::new(Network::default());
@@ -11186,9 +11167,19 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
             .await
             .unwrap();
         let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
-        assert_eq!(
-            snapshot.steps[OnboardingStep::InboxRelays.index()].status,
-            OnboardingStatus::RetryableFailure
+        let inbox_step = &snapshot.steps[OnboardingStep::InboxRelays.index()];
+        assert_eq!(inbox_step.status, OnboardingStatus::NeedsInput);
+        assert!(
+            inbox_step
+                .findings
+                .iter()
+                .any(|f| f.issue == OnboardingIssue::Missing)
+        );
+        assert!(
+            inbox_step
+                .findings
+                .iter()
+                .any(|f| f.issue == OnboardingIssue::FutureDated)
         );
         assert_eq!(snapshot.created_inbox_list, None);
         assert!(network.attempts.lock().is_empty());
@@ -11526,9 +11517,19 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
         let reopened = self::runtime(dir.path(), network.clone());
         let snapshot = reopened.account_setup().run_onboarding(&id).await.unwrap();
         if future_appeared {
-            assert_eq!(
-                snapshot.steps[OnboardingStep::InboxRelays.index()].status,
-                OnboardingStatus::RetryableFailure
+            let inbox_step = &snapshot.steps[OnboardingStep::InboxRelays.index()];
+            assert_eq!(inbox_step.status, OnboardingStatus::NeedsInput);
+            assert!(
+                inbox_step
+                    .findings
+                    .iter()
+                    .any(|f| f.issue == OnboardingIssue::Missing)
+            );
+            assert!(
+                inbox_step
+                    .findings
+                    .iter()
+                    .any(|f| f.issue == OnboardingIssue::FutureDated)
             );
             assert_eq!(snapshot.created_inbox_list, None);
             assert!(network.attempts.lock().is_empty());
@@ -11995,10 +11996,22 @@ async fn auto_inbox_future_dated_record_survives_two_empty_retries() {
         .await
         .unwrap();
     let first_run = runtime.account_setup().run_onboarding(&id).await.unwrap();
-    assert_eq!(
-        first_run.steps[OnboardingStep::InboxRelays.index()].status,
-        OnboardingStatus::RetryableFailure
+    let first_inbox = &first_run.steps[OnboardingStep::InboxRelays.index()];
+    assert_eq!(first_inbox.status, OnboardingStatus::NeedsInput);
+    assert!(
+        first_inbox
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::Missing)
     );
+    assert!(
+        first_inbox
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::FutureDated)
+    );
+    assert_eq!(first_run.created_inbox_list, None);
+    assert!(network.attempts.lock().is_empty());
     network.events.lock().retain(|e| e.kind != 10050);
     for _ in 0..2 {
         let retried = runtime
@@ -13259,4 +13272,752 @@ fn nip46_error_variants_map_to_expected_onboarding_states() {
             "transport issue for {nip46_error:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_dated_record_falls_back_to_valid_older_record_with_advisory() {
+    let now = unix_now_seconds();
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+
+    // Relay A serves valid records; relay B serves future-dated replacements
+    // for Profile (0), Relays (10002), and InboxRelays (10050).
+    let valid_profile = signed(&keys, 0, vec![], r#"{"name":"Alice"}"#, now - 60);
+    let future_profile = signed(
+        &keys,
+        0,
+        vec![],
+        r#"{"name":"Future"}"#,
+        now + FUTURE_CLOCK_SKEW + 600,
+    );
+    let valid_follows = signed(&keys, 3, vec![], "", now - 60);
+    let valid_nip65 = signed(
+        &keys,
+        10002,
+        vec![vec!["r".into(), "wss://valid-a.example".into()]],
+        "",
+        now - 60,
+    );
+    let future_nip65 = signed(
+        &keys,
+        10002,
+        vec![vec!["r".into(), "wss://future-b.example".into()]],
+        "",
+        now + FUTURE_CLOCK_SKEW + 600,
+    );
+    let valid_inbox = signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), "wss://valid-a.example".into()]],
+        "",
+        now - 60,
+    );
+    let future_inbox = signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), "wss://future-b.example".into()]],
+        "",
+        now + FUTURE_CLOCK_SKEW + 600,
+    );
+    network.endpoint_events.lock().insert(
+        "valid-a.example".into(),
+        vec![valid_profile, valid_follows, valid_nip65, valid_inbox],
+    );
+    network.endpoint_events.lock().insert(
+        "future-b.example".into(),
+        vec![future_profile, future_nip65, future_inbox],
+    );
+
+    let mut opts = options();
+    opts.discovery_relays = vec![
+        "wss://valid-a.example".into(),
+        "wss://future-b.example".into(),
+    ];
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, opts)
+        .await
+        .unwrap();
+    let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
+
+    for step in [
+        OnboardingStep::Profile,
+        OnboardingStep::Relays,
+        OnboardingStep::InboxRelays,
+    ] {
+        let state = &result.steps[step.index()];
+        assert_eq!(
+            state.status,
+            OnboardingStatus::Passed,
+            "{step:?} should pass on valid older record instead of stalling on future-dated record"
+        );
+        assert!(
+            state.findings.iter().any(|f| {
+                f.issue == OnboardingIssue::FutureDated
+                    && f.endpoint.as_deref() == Some("wss://future-b.example")
+            }),
+            "{step:?} should include an advisory FutureDated finding naming wss://future-b.example: {:?}",
+            state.findings
+        );
+    }
+    assert_eq!(
+        runtime.account_nip65_relays(&id).unwrap(),
+        vec!["wss://valid-a.example"]
+    );
+    assert_eq!(
+        runtime.account_inbox_relays(&id).unwrap(),
+        vec!["wss://valid-a.example"]
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_dated_only_record_reports_missing_with_advisory_and_allows_repair() {
+    let now = unix_now_seconds();
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+
+    let future_profile = signed(&keys, 0, vec![], "{}", now + FUTURE_CLOCK_SKEW + 600);
+    let future_nip65 = signed(
+        &keys,
+        10002,
+        vec![vec!["r".into(), "wss://future.example".into()]],
+        "",
+        now + FUTURE_CLOCK_SKEW + 600,
+    );
+    let future_inbox = signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), "wss://future.example".into()]],
+        "",
+        now + FUTURE_CLOCK_SKEW + 600,
+    );
+    network.endpoint_events.lock().insert(
+        "discovery.example".into(),
+        vec![future_profile, future_nip65, future_inbox],
+    );
+
+    let mut opts = auto_inbox_options();
+    opts.discovery_relays = vec!["wss://discovery.example".into()];
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, opts)
+        .await
+        .unwrap();
+
+    // 1. Profile: future-dated only -> Missing + advisory FutureDated, offers EditProfile & ContinueWithout.
+    let profile_snap = runtime.account_setup().run_onboarding(&id).await.unwrap();
+    let profile_step = &profile_snap.steps[OnboardingStep::Profile.index()];
+    assert_eq!(profile_step.status, OnboardingStatus::NeedsInput);
+    assert!(
+        profile_step
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::Missing)
+    );
+    assert!(profile_step.findings.iter().any(|f| {
+        f.issue == OnboardingIssue::FutureDated
+            && f.endpoint.as_deref() == Some("wss://discovery.example")
+    }));
+    assert!(
+        profile_step
+            .actions
+            .contains(&OnboardingAction::EditProfile)
+    );
+    assert!(
+        profile_step
+            .actions
+            .contains(&OnboardingAction::ContinueWithout)
+    );
+
+    // 2. Skip Profile + Follows -> Relays: future-dated kind-10002 only ->
+    // Missing + advisory FutureDated, offers UseRecommendedRelays & EditRelays,
+    // and proposing + approving repair succeeds with a current timestamp.
+    let relays_snap = runtime.account_setup().skip_profile_and_follows(&id).await;
+    let relays_step = &relays_snap.steps[OnboardingStep::Relays.index()];
+    assert_eq!(relays_step.status, OnboardingStatus::NeedsInput);
+    assert!(
+        relays_step
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::Missing)
+    );
+    assert!(relays_step.findings.iter().any(|f| {
+        f.issue == OnboardingIssue::FutureDated
+            && f.endpoint.as_deref() == Some("wss://discovery.example")
+    }));
+    assert!(
+        relays_step
+            .actions
+            .contains(&OnboardingAction::UseRecommendedRelays)
+    );
+    assert!(relays_step.actions.contains(&OnboardingAction::EditRelays));
+
+    let proposed = runtime
+        .account_setup()
+        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
+        .await
+        .unwrap();
+    let proposal = proposed.proposal.as_ref().unwrap();
+    assert_eq!(proposal.previous_event_id, None);
+    let after_approve = runtime
+        .account_setup()
+        .approve_onboarding_repair(&id, proposal.revision)
+        .await
+        .unwrap();
+    let published_nip65 = network
+        .attempts
+        .lock()
+        .iter()
+        .find(|e| e.kind == 10002)
+        .cloned()
+        .expect("repair should publish kind-10002 despite future-dated record on relay");
+    assert!(
+        published_nip65.created_at <= unix_now_seconds() + FUTURE_CLOCK_SKEW,
+        "repaired kind-10002 must be dated now, not past the future record"
+    );
+
+    // 3. InboxRelays (with create_missing_inbox_list = true): future-dated
+    // kind-10050 only -> Missing + advisory FutureDated, auto-inbox withheld
+    // because a verified signed kind-10050 was seen.
+    let inbox_step = &after_approve.steps[OnboardingStep::InboxRelays.index()];
+    assert_eq!(inbox_step.status, OnboardingStatus::NeedsInput);
+    assert!(
+        inbox_step
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::Missing)
+    );
+    assert!(inbox_step.findings.iter().any(|f| {
+        f.issue == OnboardingIssue::FutureDated
+            && f.endpoint.as_deref() == Some("wss://discovery.example")
+    }));
+    assert_eq!(after_approve.created_inbox_list, None);
+    assert!(
+        !network.attempts.lock().iter().any(|e| e.kind == 10050),
+        "auto-inbox must not publish when a future-dated signed kind-10050 was observed"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_dated_cached_inbox_does_not_override_valid_fetched_inbox() {
+    let now = unix_now_seconds();
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+
+    // Seed a future-dated cached inbox list directly in the directory cache
+    // (as if stored while the device clock was far ahead and then stepped back).
+    let mut future_cached = AccountRelayListStatus::empty();
+    future_cached.inbox.created_at = now + FUTURE_CLOCK_SKEW + 3600;
+    future_cached.inbox.relays = vec!["wss://stale-future-cache.example".into()];
+    future_cached.refresh();
+    let mut entry = runtime
+        .accounts()
+        .app
+        .directory()
+        .empty_directory_record_for_test(&id);
+    entry.relay_lists = future_cached;
+    runtime
+        .accounts()
+        .app
+        .directory()
+        .save_directory_entry_for_test(&entry)
+        .unwrap();
+
+    // Network serves a valid eligible kind-10050 on a working relay; the
+    // future-dated cached relay would fail its probe if mistakenly preferred.
+    network.inspection_errors.lock().insert(
+        "stale-future-cache.example".into(),
+        transport_nostr::DirectoryInspectionError::Unreachable,
+    );
+    let mut events = auto_inbox_base_events(&keys, now);
+    events.push(signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), "wss://valid-fetched.example".into()]],
+        "",
+        now - 30,
+    ));
+    *network.events.lock() = events;
+
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, auto_inbox_options())
+        .await
+        .unwrap();
+    let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
+    assert_eq!(
+        result.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::Passed,
+        "valid fetched inbox list must not be overridden by a future-dated cached inbox list"
+    );
+    assert_eq!(
+        runtime.account_inbox_relays(&id).unwrap(),
+        vec!["wss://valid-fetched.example"]
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_connection_after_discovery_offers_retry_only_without_relay_edit() {
+    let now = unix_now_seconds();
+    for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
+        // Case 1: connectivity drops after discovery succeeds (both non-overlapping
+        // declared relay and discovery re-check fail with Unreachable).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let network = Arc::new(Network::default());
+            let runtime = self::runtime(dir.path(), network.clone());
+            let keys = nostr::prelude::Keys::generate();
+            let id = keys.public_key().to_hex();
+
+            let profile = signed(&keys, 0, vec![], r#"{"name":"Alice"}"#, now - 60);
+            let follows = signed(&keys, 3, vec![], "", now - 60);
+            let nip65 = if step == OnboardingStep::Relays {
+                signed(
+                    &keys,
+                    10002,
+                    vec![vec!["r".into(), "wss://declared.example".into()]],
+                    "",
+                    now - 60,
+                )
+            } else {
+                signed(
+                    &keys,
+                    10002,
+                    vec![vec!["r".into(), "wss://discovery.example".into()]],
+                    "",
+                    now - 60,
+                )
+            };
+            let inbox = signed(
+                &keys,
+                10050,
+                vec![vec!["relay".into(), "wss://declared.example".into()]],
+                "",
+                now - 60,
+            );
+            let initial_events = if step == OnboardingStep::Relays {
+                vec![profile, follows]
+            } else {
+                vec![profile, follows, nip65.clone()]
+            };
+            let target_event = if step == OnboardingStep::Relays {
+                nip65
+            } else {
+                inbox
+            };
+            network
+                .endpoint_events
+                .lock()
+                .insert("discovery.example".into(), initial_events);
+
+            let mut opts = options();
+            opts.discovery_relays = vec!["wss://discovery.example".into()];
+            opts.default_relays = vec!["wss://default.example".into()];
+            opts.inbox_relays = vec!["wss://default-inbox.example".into()];
+            runtime
+                .account_setup()
+                .begin_with_keys(&keys, opts)
+                .await
+                .unwrap();
+            // Advance cleanly up to `step` while its declaration is absent,
+            // then seed the declaration and arm the connectivity drop right
+            // before retrying `step` (no hardcoded step-lookup counts).
+            let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
+            assert_eq!(
+                paused.steps[step.index()].status,
+                OnboardingStatus::NeedsInput
+            );
+            network
+                .endpoint_events
+                .lock()
+                .get_mut("discovery.example")
+                .unwrap()
+                .push(target_event);
+            network
+                .scripted_inspection_errors
+                .lock()
+                .insert("discovery.example".into(), vec![None]);
+            network.inspection_errors.lock().insert(
+                "discovery.example".into(),
+                transport_nostr::DirectoryInspectionError::Unreachable,
+            );
+            network.inspection_errors.lock().insert(
+                "declared.example".into(),
+                transport_nostr::DirectoryInspectionError::Unreachable,
+            );
+            let result = runtime
+                .account_setup()
+                .retry_onboarding_step(&id, step)
+                .await
+                .unwrap();
+            let state = &result.steps[step.index()];
+            assert_eq!(
+                state.status,
+                OnboardingStatus::RetryableFailure,
+                "{step:?} should pause with RetryableFailure when connectivity drops"
+            );
+            assert!(
+                !state.findings.iter().any(|f| {
+                    f.context == OnboardingFindingContext::DeclaredRoute
+                        && f.issue == OnboardingIssue::NoUsableRoute
+                }),
+                "{step:?} must not emit DeclaredRoute/NoUsableRoute on connectivity loss: {:?}",
+                state.findings
+            );
+            assert!(
+                !state.actions.contains(&OnboardingAction::EditRelays),
+                "{step:?} must not offer EditRelays on connectivity loss: {:?}",
+                state.actions
+            );
+            assert!(
+                !state
+                    .actions
+                    .contains(&OnboardingAction::UseRecommendedRelays),
+                "{step:?} must not offer UseRecommendedRelays on connectivity loss: {:?}",
+                state.actions
+            );
+            assert!(state.actions.contains(&OnboardingAction::Retry));
+            runtime.shutdown_and_close().await.unwrap();
+        }
+
+        // Case 2: declared relay is dead while discovery relay still answers
+        // (device is online) -> remains editable with DeclaredRoute/NoUsableRoute.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let network = Arc::new(Network::default());
+            let runtime = self::runtime(dir.path(), network.clone());
+            let keys = nostr::prelude::Keys::generate();
+            let id = keys.public_key().to_hex();
+
+            let profile = signed(&keys, 0, vec![], r#"{"name":"Alice"}"#, now - 60);
+            let follows = signed(&keys, 3, vec![], "", now - 60);
+            let nip65 = if step == OnboardingStep::Relays {
+                signed(
+                    &keys,
+                    10002,
+                    vec![vec!["r".into(), "wss://declared.example".into()]],
+                    "",
+                    now - 60,
+                )
+            } else {
+                signed(
+                    &keys,
+                    10002,
+                    vec![vec!["r".into(), "wss://discovery.example".into()]],
+                    "",
+                    now - 60,
+                )
+            };
+            let inbox = signed(
+                &keys,
+                10050,
+                vec![vec!["relay".into(), "wss://declared.example".into()]],
+                "",
+                now - 60,
+            );
+            network.endpoint_events.lock().insert(
+                "discovery.example".into(),
+                vec![profile, follows, nip65, inbox],
+            );
+            network.inspection_errors.lock().insert(
+                "declared.example".into(),
+                transport_nostr::DirectoryInspectionError::Unreachable,
+            );
+
+            let mut opts = options();
+            opts.discovery_relays = vec!["wss://discovery.example".into()];
+            opts.default_relays = vec!["wss://default.example".into()];
+            opts.inbox_relays = vec!["wss://default-inbox.example".into()];
+            runtime
+                .account_setup()
+                .begin_with_keys(&keys, opts)
+                .await
+                .unwrap();
+            let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
+            let state = &result.steps[step.index()];
+            assert_eq!(state.status, OnboardingStatus::RetryableFailure);
+            assert!(
+                state.findings.iter().any(|f| {
+                    f.context == OnboardingFindingContext::DeclaredRoute
+                        && f.issue == OnboardingIssue::NoUsableRoute
+                }),
+                "{step:?} should still emit DeclaredRoute/NoUsableRoute when discovery relay still answers"
+            );
+            assert!(state.actions.contains(&OnboardingAction::EditRelays));
+            assert!(
+                state
+                    .actions
+                    .contains(&OnboardingAction::UseRecommendedRelays)
+            );
+            runtime.shutdown_and_close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_repair_ingestion_failure_after_relay_ack_recovers_without_republishing() {
+    let (dir, first, network, _keys, id) = fixture().await;
+    let proposal = propose_missing_relays(&first, &id).await;
+
+    // Ensure shared.sqlite3 exists, then install triggers that fault local
+    // directory ingestion right after the relay accepts the published repair.
+    let _ = first.account_nip65_relays(&id).unwrap();
+    let shared_db = rusqlite::Connection::open(dir.path().join("shared.sqlite3")).unwrap();
+    shared_db
+        .execute_batch(
+            "CREATE TRIGGER fail_directory_insert BEFORE INSERT ON directory_users
+             BEGIN SELECT RAISE(ABORT, 'injected directory ingest failure'); END;
+             CREATE TRIGGER fail_directory_update BEFORE UPDATE ON directory_users
+             BEGIN SELECT RAISE(ABORT, 'injected directory ingest failure'); END;",
+        )
+        .unwrap();
+
+    let err = first
+        .account_setup()
+        .approve_onboarding_repair(&id, proposal.revision)
+        .await
+        .expect_err("directory ingest failure after relay ACK should surface an error");
+    assert!(
+        matches!(err, AppError::Storage(_)),
+        "expected storage error from injected directory ingest trigger, got: {err:?}"
+    );
+    assert_eq!(
+        network.attempts.lock().len(),
+        1,
+        "relay should have acknowledged the signed repair exactly once"
+    );
+    assert!(
+        first.account_nip65_relays(&id).unwrap().is_empty(),
+        "directory write was faulted before ingestion completed"
+    );
+    // Consent rules stay preserved: an already-accepted repair cannot be cancelled.
+    assert!(
+        first
+            .account_setup()
+            .cancel_onboarding_repair(&id)
+            .await
+            .is_err(),
+        "an accepted repair must not be cancellable"
+    );
+    first.shutdown_and_close().await.unwrap();
+
+    // Remove the ingestion fault, but take the relay offline so any attempt
+    // to re-publish would fail with PublicationFailed.
+    shared_db
+        .execute_batch(
+            "DROP TRIGGER fail_directory_insert;
+             DROP TRIGGER fail_directory_update;",
+        )
+        .unwrap();
+    drop(shared_db);
+    network.zero_acks.store(true, Ordering::SeqCst);
+
+    let second = runtime(dir.path(), network.clone());
+    let mut c = second.account_setup().persisted_checkpoint(&id);
+    assert!(
+        second
+            .account_setup()
+            .publish_onboarding_repair(&mut c)
+            .await
+            .unwrap(),
+        "resuming after post-ACK ingestion failure must complete without re-publishing"
+    );
+    assert_eq!(
+        network.attempts.lock().len(),
+        1,
+        "recovery must not publish a replacement or require a second relay ACK"
+    );
+    assert_eq!(
+        second.account_nip65_relays(&id).unwrap(),
+        vec!["wss://default.example"]
+    );
+    assert!(!c.approved);
+    assert!(c.signed_repair.is_none());
+    second.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_inbox_withholds_creation_when_future_dated_cached_inbox_exists_and_discovery_is_empty()
+ {
+    let now = unix_now_seconds();
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+
+    // Seed a future-dated cached kind-10050 (e.g. stored before a backward
+    // clock correction). Reads hide it, but automatic inbox creation must
+    // still observe the stored evidence and withhold publishing.
+    let mut future_cached = AccountRelayListStatus::empty();
+    future_cached.inbox.created_at = now + FUTURE_CLOCK_SKEW + 3600;
+    future_cached.inbox.relays = vec!["wss://future-cached-only.example".into()];
+    future_cached.refresh();
+    let mut entry = runtime
+        .accounts()
+        .app
+        .directory()
+        .empty_directory_record_for_test(&id);
+    entry.relay_lists = future_cached;
+    runtime
+        .accounts()
+        .app
+        .directory()
+        .save_directory_entry_for_test(&entry)
+        .unwrap();
+
+    // Network holds Profile, Follows, and Relays, with empty kind-10050 discovery.
+    *network.events.lock() = auto_inbox_base_events(&keys, now);
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, auto_inbox_options())
+        .await
+        .unwrap();
+    let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
+    assert_eq!(
+        result.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::NeedsInput,
+        "future-dated cached inbox list must block automatic creation on empty discovery"
+    );
+    assert_eq!(result.created_inbox_list, None);
+    assert!(
+        network.attempts.lock().is_empty(),
+        "auto-inbox must not publish when a stored future-dated inbox list exists"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_inbox_connectivity_loss_with_incomplete_discovery_offers_retry_only() {
+    let now = unix_now_seconds();
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+
+    // Seed a valid newer cached inbox list pointing to a non-overlapping relay.
+    let mut cached_status = AccountRelayListStatus::empty();
+    cached_status.inbox.created_at = now - 30;
+    cached_status.inbox.relays = vec!["wss://cached-declared.example".into()];
+    cached_status.refresh();
+    runtime
+        .accounts()
+        .app
+        .directory()
+        .remember_directory_relay_lists(&id, &cached_status)
+        .unwrap();
+
+    let profile = signed(&keys, 0, vec![], r#"{"name":"Alice"}"#, now - 120);
+    let follows = signed(&keys, 3, vec![], "", now - 120);
+    let nip65 = signed(
+        &keys,
+        10002,
+        vec![vec!["r".into(), "wss://discovery.example".into()]],
+        "",
+        now - 120,
+    );
+    let older_inbox = signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), "wss://older.example".into()]],
+        "",
+        now - 120,
+    );
+    network
+        .endpoint_events
+        .lock()
+        .insert("discovery.example".into(), vec![profile, follows, nip65]);
+
+    let mut opts = options();
+    opts.discovery_relays = vec![
+        "wss://discovery.example".into(),
+        "wss://failing-discovery.example".into(),
+    ];
+    opts.default_relays = vec!["wss://default.example".into()];
+    opts.inbox_relays = vec!["wss://default-inbox.example".into()];
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, opts)
+        .await
+        .unwrap();
+    // Advance cleanly past Profile, Follows, and Relays while InboxRelays is empty.
+    let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
+    assert_eq!(
+        paused.steps[OnboardingStep::Relays.index()].status,
+        OnboardingStatus::Passed
+    );
+    assert_eq!(
+        paused.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::NeedsInput
+    );
+
+    // Now simulate: one discovery relay fails (incomplete discovery), the other
+    // answers with the older kind-10050 so the newer cached inbox supersedes it,
+    // and then connectivity drops so both the cached route probe and the
+    // discovery connectivity re-check fail with Unreachable.
+    network
+        .endpoint_events
+        .lock()
+        .get_mut("discovery.example")
+        .unwrap()
+        .push(older_inbox);
+    network.inspection_errors.lock().insert(
+        "failing-discovery.example".into(),
+        transport_nostr::DirectoryInspectionError::TimedOut,
+    );
+    network
+        .scripted_inspection_errors
+        .lock()
+        .insert("discovery.example".into(), vec![None]);
+    network.inspection_errors.lock().insert(
+        "discovery.example".into(),
+        transport_nostr::DirectoryInspectionError::Unreachable,
+    );
+    network.inspection_errors.lock().insert(
+        "cached-declared.example".into(),
+        transport_nostr::DirectoryInspectionError::Unreachable,
+    );
+
+    let result = runtime
+        .account_setup()
+        .retry_onboarding_step(&id, OnboardingStep::InboxRelays)
+        .await
+        .unwrap();
+    let inbox_step = &result.steps[OnboardingStep::InboxRelays.index()];
+    assert_eq!(inbox_step.status, OnboardingStatus::RetryableFailure);
+    assert!(
+        !inbox_step.findings.iter().any(|f| {
+            f.context == OnboardingFindingContext::DeclaredRoute
+                && f.issue == OnboardingIssue::NoUsableRoute
+        }),
+        "connectivity loss on cached inbox must suppress DeclaredRoute/NoUsableRoute: {:?}",
+        inbox_step.findings
+    );
+    assert!(
+        !inbox_step.actions.contains(&OnboardingAction::EditRelays),
+        "connectivity loss on cached inbox with incomplete discovery must not offer EditRelays: {:?}",
+        inbox_step.actions
+    );
+    assert!(
+        !inbox_step
+            .actions
+            .contains(&OnboardingAction::UseRecommendedRelays),
+        "connectivity loss on cached inbox with incomplete discovery must not offer UseRecommendedRelays: {:?}",
+        inbox_step.actions
+    );
+    assert!(inbox_step.actions.contains(&OnboardingAction::Retry));
+    runtime.shutdown_and_close().await.unwrap();
 }
