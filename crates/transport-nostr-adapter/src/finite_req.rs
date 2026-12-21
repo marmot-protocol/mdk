@@ -3710,30 +3710,27 @@ mod tests {
     /// release.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sharing_group_reserves_shared_budget_once_so_stalled_relay_does_not_starve_peers() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
+        #[derive(Debug)]
+        struct HoldReplies(Arc<tokio::sync::Barrier>);
 
-        // Relay 0 accepts a REQ and never replies (stalled relay).
-        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stalled_url =
-            RelayUrl::parse(&format!("ws://{}", stalled_listener.local_addr().unwrap())).unwrap();
-        let stalled_req_seen = Arc::new(Notify::new());
-        let stalled_server = tokio::spawn({
-            let stalled_req_seen = stalled_req_seen.clone();
-            async move {
-                let (stream, _) = stalled_listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    if head_verb(&text).as_deref() == Some("REQ") {
-                        stalled_req_seen.notify_one();
-                    }
-                }
+        impl AdmitPolicy for HoldReplies {
+            fn admit_event<'a>(
+                &'a self,
+                _: &'a RelayUrl,
+                _: &'a SubscriptionId,
+                _: &'a Event,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    self.0.wait().await;
+                    self.0.wait().await;
+                    Ok(AdmitStatus::Success)
+                })
             }
-        });
+        }
 
-        // Relays 1..=3 are healthy LocalRelays, each holding a distinct note.
+        let (stalled_url, stalled_log, stalled_server) = recording_relay().await;
         let keys = Keys::generate();
         let mut healthy_relays = Vec::new();
         let mut healthy_urls = Vec::new();
@@ -3752,7 +3749,9 @@ mod tests {
         // behind the stalled relay; shared-group reservation is 16 + 4×5 = 36 MiB.
         const SHARED_BUDGET: usize = 16 * 1024 * 1024;
         let budget = Arc::new(QueueBudget::new(64 * 1024 * 1024));
-        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let replies = Arc::new(tokio::sync::Barrier::new(healthy_urls.len() + 1));
+        let builder = crate::network_proxy::nostr_builder(Ok(None))
+            .admit_policy(HoldReplies(replies.clone()));
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
         let transport = finite.transport(builder.websocket_transport.clone());
         let client = builder.websocket_transport(transport).build();
@@ -3795,7 +3794,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), stalled_req_seen.notified())
+        tokio::time::timeout(Duration::from_secs(5), stalled_log.req_seen.notified())
             .await
             .expect("stalled relay must receive REQ");
         assert_eq!(
@@ -3806,7 +3805,6 @@ mod tests {
 
         // Fetch all 3 healthy relays concurrently in the same sharing group
         // while the stalled relay remains active.
-        let mut healthy_replies = Vec::new();
         let fetches = healthy_urls.iter().map(|url| {
             let client = client.clone();
             let sharing = sharing.clone();
@@ -3820,16 +3818,17 @@ mod tests {
                     .await
             }
         });
-        for reply in tokio::time::timeout(
+        let observe_peak = async {
+            replies.wait().await;
+            assert_eq!(budget.state.lock().unwrap().reserved, 36 * 1024 * 1024);
+            replies.wait().await;
+        };
+        let (healthy_replies, ()) = tokio::time::timeout(
             Duration::from_secs(5),
-            futures::future::join_all(fetches),
+            futures::future::join(futures::future::join_all(fetches), observe_peak),
         )
         .await
-        .expect(
-            "healthy peers in sharing group must complete without starving behind stalled relay",
-        ) {
-            healthy_replies.push(reply);
-        }
+        .expect("all healthy replies must overlap while the stalled request is active");
         for (reply, expected) in healthy_replies.into_iter().zip(expected_events) {
             assert_eq!(reply.end, FiniteEnd::Eose);
             assert_eq!(reply.events, vec![expected]);
@@ -3949,8 +3948,15 @@ mod tests {
         assert_eq!(active_reply.end, FiniteEnd::Disconnected);
         assert_eq!(unsent_reply.end, FiniteEnd::Disconnected);
 
-        // Give the live socket a turn to flush any leaked frame before checking.
-        tokio::task::yield_now().await;
+        assert!(!unsent_reply.req_sent);
+        let marker = "shutdown-barrier";
+        sdk_relay
+            .send_msg(ClientMessage::close(SubscriptionId::new(marker)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), log.close_seen.notified())
+            .await
+            .expect("the live socket must deliver the post-shutdown CLOSE");
         assert_eq!(
             *log.requests.lock().unwrap(),
             vec![sent_id.clone()],
@@ -3958,7 +3964,7 @@ mod tests {
         );
         assert_eq!(
             *log.closes.lock().unwrap(),
-            vec![sent_id],
+            vec![sent_id, marker.to_owned()],
             "standalone shutdown must send CLOSE for the already-sent request"
         );
 

@@ -413,22 +413,18 @@ mod tests {
         for name in [
             "whitenoise".to_owned(),
             "a".to_owned(),
-            "x".repeat(CLIENT_NAME_MAX_BYTES),
-            "é".repeat(CLIENT_NAME_MAX_BYTES / 2),
+            "x".repeat(64),
+            "é".repeat(32),
         ] {
             publication.client_name = Some(name.clone());
             let event = publication.to_event().unwrap();
             assert_eq!(
                 client_tags(&event),
-                [&vec![CLIENT_TAG.to_owned(), name.clone()]]
+                [&vec!["client".to_owned(), name.clone()]]
             );
             assert_eq!(key_package_client_name(&event), Some(name.as_str()));
         }
-        for name in [
-            String::new(),
-            "x".repeat(CLIENT_NAME_MAX_BYTES + 1),
-            "é".repeat(CLIENT_NAME_MAX_BYTES / 2 + 1),
-        ] {
+        for name in [String::new(), "x".repeat(65), "é".repeat(33)] {
             publication.client_name = Some(name);
             assert!(
                 matches!(publication.to_event(), Err(TransportAdapterError::Publish(reason))
@@ -442,15 +438,16 @@ mod tests {
         let with_client_tags = |client_tags: &[&[&str]]| {
             let mut event = sample_publication().to_event().unwrap();
             event.tags.extend(client_tags.iter().map(|tag| {
-                std::iter::once(CLIENT_TAG)
+                std::iter::once("client")
                     .chain(tag.iter().copied())
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             }));
             event
         };
-        let longest = "x".repeat(CLIENT_NAME_MAX_BYTES);
-        let overlong = "x".repeat(CLIENT_NAME_MAX_BYTES + 1);
+        let longest = "x".repeat(64);
+        let overlong = "x".repeat(65);
+        let multibyte_overflow = format!("{}x", "é".repeat(32));
         for (tags, expected) in [
             (vec![], None),
             (vec![&["whitenoise"][..]], Some("whitenoise")),
@@ -467,6 +464,7 @@ mod tests {
             (vec![&[][..]], None),
             (vec![&[""][..]], None),
             (vec![&[overlong.as_str()][..]], None),
+            (vec![&[multibyte_overflow.as_str()][..]], None),
         ] {
             assert_eq!(
                 key_package_client_name(&with_client_tags(&tags)),
@@ -503,7 +501,7 @@ mod tests {
 
         let outcome = publisher.publish_key_package(&publication).await.unwrap();
 
-        assert_eq!(outcome.accepted.len(), 2);
+        assert_eq!(outcome.accepted.len(), 3);
         let published = relay.published.lock().unwrap();
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].0, publication.publish_endpoints);
@@ -648,6 +646,7 @@ mod tests {
             publish_endpoints: vec![
                 TransportEndpoint("wss://kp-a.example".into()),
                 TransportEndpoint("wss://kp-b.example".into()),
+                TransportEndpoint("wss://kp-c.example".into()),
             ],
         }
     }
@@ -656,7 +655,7 @@ mod tests {
         event
             .tags
             .iter()
-            .filter(|tag| tag.first().is_some_and(|name| name == CLIENT_TAG))
+            .filter(|tag| tag.first().is_some_and(|name| name == "client"))
             .collect()
     }
 
