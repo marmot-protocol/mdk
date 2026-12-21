@@ -17,3 +17,53 @@ mod startup_hydration;
 mod startup_scaling;
 mod stickers;
 mod sync_failure_public_api;
+
+use marmot_app::{AppClient, MarmotApp, MarmotAppConfig, MarmotAppEvent};
+
+fn test_unix_now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn open_store(dir: &tempfile::TempDir, relay_url: &str) -> MarmotApp {
+    MarmotApp::with_relay_and_config(
+        dir.path(),
+        relay_url.to_owned(),
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+}
+
+async fn wait_for_event<F>(
+    events: &mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
+    deadline: std::time::Duration,
+    mut matches_event: F,
+) -> Result<(), tokio::time::error::Elapsed>
+where
+    F: FnMut(&MarmotAppEvent) -> bool,
+{
+    tokio::time::timeout(deadline, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches_event(&event) {
+                return;
+            }
+        }
+    })
+    .await
+}
+
+async fn publish_bob_key_package(app: &MarmotApp) {
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+}
+
+async fn invite_bob(alice: &mut AppClient, name: &str, bob_id: &str) -> cgka_traits::GroupId {
+    alice
+        .create_group(name, &[bob_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}

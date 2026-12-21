@@ -230,6 +230,19 @@ fn two_advertised() -> AccountRelayListBootstrap {
     AccountRelayListBootstrap::new(vec![endpoint(ADVERTISED), endpoint(SECONDARY)], Vec::new())
 }
 
+async fn restore_secondary(app: &MarmotApp, relay: &ScriptedPushRelayClient, label: &str) {
+    relay.set_relay_down(SECONDARY, false);
+    assert_eq!(
+        app.replicate_relay_lists(label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    assert!(
+        LISTS
+            .iter()
+            .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
+    );
+}
+
 /// While no relay answers, a pass sends nothing and the lists stay owed;
 /// the healthy path after that finishes in one pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -263,16 +276,7 @@ async fn unreachable_relays_leave_the_lists_owed_without_sending() {
     );
 
     relay.set_relay_down(ADVERTISED, false);
-    relay.set_relay_down(SECONDARY, false);
-    assert_eq!(
-        app.replicate_relay_lists(&label).await.unwrap(),
-        RelayListAvailability::Served
-    );
-    assert!(
-        LISTS
-            .iter()
-            .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
-    );
+    restore_secondary(&app, &relay, &label).await;
 }
 
 /// A newer list this account signs replaces the owed one: the relay that
@@ -348,16 +352,7 @@ async fn a_newer_list_decides_which_relays_establish_availability() {
         "the no-longer-advertised relay does not count"
     );
 
-    relay.set_relay_down(SECONDARY, false);
-    assert_eq!(
-        app.replicate_relay_lists(&label).await.unwrap(),
-        RelayListAvailability::Served
-    );
-    assert!(
-        LISTS
-            .iter()
-            .all(|kind| relay.served_by(SECONDARY, *kind).len() == 1)
-    );
+    restore_secondary(&app, &relay, &label).await;
 }
 
 /// Readback asks at most the relay plane's route limit of relays per

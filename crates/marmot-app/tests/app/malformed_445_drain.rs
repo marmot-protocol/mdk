@@ -17,58 +17,17 @@
 //! real message land in his backlog, and a cold boot's first catch-up must
 //! deliver the real message and record zero sync failures.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
-)]
-
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use marmot_account::AccountHome;
-use marmot_app::{MarmotApp, MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime};
-use nostr_sdk::prelude::{
-    Client as NostrSdkClient, EventBuilder, FinalizeEvent, Keys, Kind, Tag,
-    Timestamp as NostrTimestamp,
-};
-use transport_nostr_adapter::{NostrRelayClient, NostrSdkRelayClient};
-use transport_nostr_peeler::{NOSTR_GROUP_CONTENT_MIN_LEN, NostrTransportEvent};
+use marmot_app::{MarmotAppEvent, MarmotAppRuntime};
+use transport_nostr_peeler::NOSTR_GROUP_CONTENT_MIN_LEN;
 
 use crate::limited_relay;
-
-fn open_store(dir: &tempfile::TempDir, relay_url: &str) -> MarmotApp {
-    MarmotApp::with_relay_and_config(
-        dir.path(),
-        relay_url.to_owned(),
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    )
-}
-
-fn test_unix_now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-async fn wait_for_event<F>(
-    events: &mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
-    mut matches_event: F,
-) where
-    F: FnMut(&MarmotAppEvent) -> bool,
-{
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if matches_event(&event) {
-                return;
-            }
-        }
-    })
-    .await
-    .expect("runtime event")
-}
+use crate::{
+    invite_bob, next_event_backfill::publish_probe, open_store, publish_bob_key_package,
+    test_unix_now_seconds, wait_for_event,
+};
 
 /// Publish a kind-445 whose content is structurally too short to be a
 /// `base64(nonce || ciphertext)` envelope, with a fresh ephemeral (non-member)
@@ -83,23 +42,14 @@ async fn publish_malformed_group_message_at(
 ) {
     let short = b"too short";
     assert!(short.len() < NOSTR_GROUP_CONTENT_MIN_LEN);
-    let ephemeral = Keys::generate();
-    let signed = EventBuilder::new(Kind::MlsGroupMessage, BASE64_STANDARD.encode(short))
-        .tags([Tag::custom("h", [nostr_group_id_hex.to_owned()])])
-        .custom_created_at(NostrTimestamp::from_secs(created_at))
-        .finalize(&ephemeral)
-        .expect("sign ephemeral kind-445 test event");
-    let transport_event =
-        NostrTransportEvent::from_nostr_event(&signed).expect("dto from signed event");
-    let relay_client = NostrSdkRelayClient::new(NostrSdkClient::builder().build());
-    relay_client
-        .publish_event(
-            &[cgka_traits::TransportEndpoint(relay_url.to_owned())],
-            &transport_event,
-            1,
-        )
-        .await
-        .expect("publish malformed kind-445 test event");
+    publish_probe(
+        relay_url,
+        nostr_group_id_hex,
+        created_at,
+        short,
+        "publish malformed kind-445 test event",
+    )
+    .await;
 }
 
 fn account_sync_failures(runtime: &MarmotAppRuntime) -> u64 {
@@ -131,29 +81,22 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
 
     // --- boot 1: bob live, joins the group ---
     let app_bob_boot1 = open_store(&dir_bob, &url);
-    {
-        let mut bob_setup = app_bob_boot1.client("bob").await.unwrap();
-        bob_setup.publish_key_package().await.unwrap();
-    }
+    publish_bob_key_package(&app_bob_boot1).await;
     let runtime_bob_boot1 = MarmotAppRuntime::new(app_bob_boot1.clone());
     let mut events_bob_boot1 = runtime_bob_boot1.subscribe();
     runtime_bob_boot1.start().await.unwrap();
 
     let mut alice_client = app_alice.client("alice").await.unwrap();
-    let group_id = alice_client
-        .create_group("malformed drain resilience", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events_bob_boot1, |event| {
+    let group_id = invite_bob(&mut alice_client, "malformed drain resilience", &bob_id).await;
+    wait_for_event(&mut events_bob_boot1, Duration::from_secs(10), |event| {
         matches!(
             event,
             MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
                 if account_id_hex == &bob_id && joined == &group_id
         )
     })
-    .await;
+    .await
+    .expect("runtime event");
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let nostr_group_id_hex = app_bob_boot1
@@ -186,7 +129,7 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
     let runtime_bob_boot2 = MarmotAppRuntime::new(app_bob_boot2.clone());
     let mut events_bob_boot2 = runtime_bob_boot2.subscribe();
     runtime_bob_boot2.start().await.unwrap();
-    wait_for_event(&mut events_bob_boot2, |event| {
+    wait_for_event(&mut events_bob_boot2, Duration::from_secs(10), |event| {
         matches!(
             event,
             MarmotAppEvent::MessageReceived(message)
@@ -195,7 +138,8 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
                     && message.message.plaintext == "delivered behind the garbage"
         )
     })
-    .await;
+    .await
+    .expect("runtime event");
     assert_eq!(
         account_sync_failures(&runtime_bob_boot2),
         0,

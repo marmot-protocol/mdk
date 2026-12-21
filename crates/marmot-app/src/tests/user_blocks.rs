@@ -1,5 +1,25 @@
 use super::*;
 
+fn pending_publication(app: &MarmotApp) -> Option<storage_sqlite::PendingBlockPublication> {
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .pending_block_publication()
+        .unwrap()
+}
+
+fn open_app(
+    dir: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay.clone(), fetcher, false);
+    app
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     MarmotApp,
@@ -10,14 +30,7 @@ fn fixture() -> (
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        None,
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
+    let app = open_app(&dir, &relay, fetcher.clone());
     app.account_home().create_account("alice").unwrap();
     let target = Keys::generate().public_key().to_hex();
     (dir, app, relay, fetcher, target)
@@ -41,14 +54,7 @@ async fn user_blocks_publication_failure_and_byte_identical_retry() {
         runtime.block_user("alice", &target).await,
         Err(AppError::BlockListUnavailable)
     ));
-    assert!(
-        app.account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .pending_block_publication()
-            .unwrap()
-            .is_none()
-    );
+    assert!(pending_publication(&app).is_none());
     assert!(!runtime.is_user_blocked("alice", &target).unwrap());
     relay
         .fail_publish_unavailable
@@ -58,14 +64,7 @@ async fn user_blocks_publication_failure_and_byte_identical_retry() {
         runtime.block_user("alice", &target).await,
         Err(AppError::BlockPublicationUncertain)
     ));
-    let intent = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .pending_block_publication()
-        .unwrap()
-        .unwrap()
-        .event_json;
+    let intent = pending_publication(&app).unwrap().event_json;
     assert!(!runtime.is_user_blocked("alice", &target).unwrap());
     runtime.block_user("alice", &target).await.unwrap();
     assert_eq!(
@@ -129,14 +128,7 @@ async fn user_blocks_remote_adoption_survives_failed_edit_and_supersedes_uncerta
     ));
     assert!(runtime.is_user_blocked("alice", &other).unwrap());
     assert!(!runtime.is_user_blocked("alice", &target).unwrap());
-    assert!(
-        app.account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .pending_block_publication()
-            .unwrap()
-            .is_none()
-    );
+    assert!(pending_publication(&app).is_none());
     assert_ne!(
         relay.attempted_events.lock().unwrap().last().unwrap().id,
         old.id
@@ -219,13 +211,7 @@ async fn user_blocks_restart_reconciles_each_publication_cut() {
             runtime.block_user("alice", &target).await,
             Err(AppError::BlockPublicationUncertain)
         ));
-        let pending = app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .pending_block_publication()
-            .unwrap()
-            .unwrap();
+        let pending = pending_publication(&app).unwrap();
         let event: NostrTransportEvent = serde_json::from_str(&pending.event_json).unwrap();
         if phase >= 1 {
             // Relay accepted the signed event, but the caller did not observe its ACK.
@@ -243,26 +229,11 @@ async fn user_blocks_restart_reconciles_each_publication_cut() {
         let attempts = relay.attempted_events.lock().unwrap().len();
         drop(runtime);
         drop(app);
-        let mut reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        reopened.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay.clone(),
-            fetcher,
-            false,
-        );
+        let reopened = open_app(&dir, &relay, fetcher);
         let runtime = reopened.runtime();
         runtime.block_user("alice", &target).await.unwrap();
         assert!(runtime.is_user_blocked("alice", &target).unwrap());
-        assert!(
-            reopened
-                .account_storage("alice")
-                .unwrap()
-                .app_storage()
-                .pending_block_publication()
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_publication(&reopened).is_none());
         let published = relay.attempted_events.lock().unwrap();
         assert_eq!(published.len(), attempts + usize::from(phase == 0));
         assert_eq!(
