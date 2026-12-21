@@ -1557,6 +1557,89 @@ where
 }
 
 #[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+    use crate::{Directory, DirectoryAccount, DirectoryResources};
+    use nostr::prelude::Keys;
+    use std::time::Duration;
+
+    type Sample = (String, String, u64);
+    #[derive(Clone, Default)]
+    pub(crate) struct Samples(pub(crate) Arc<std::sync::Mutex<Vec<Sample>>>);
+
+    #[derive(Clone)]
+    pub(crate) struct CacheResources {
+        pub(crate) samples: Samples,
+        pub(crate) account: DirectoryAccount,
+        pub(crate) cache: DirectoryCache,
+        shared: storage_sqlite::SqliteSharedStorage,
+    }
+
+    impl DirectoryResources for CacheResources {
+        fn local_accounts(&self) -> Result<Vec<DirectoryAccount>, DirectoryError> {
+            Ok(vec![self.account.clone()])
+        }
+
+        fn account_id_for_label(&self, _: &str) -> Result<String, DirectoryError> {
+            Ok(self.account.account_id_hex.clone())
+        }
+
+        fn current_caches(&self) -> Result<Vec<crate::DirectoryCache>, DirectoryError> {
+            Ok(vec![self.cache.clone()])
+        }
+
+        fn cache_for_account(
+            &self,
+            _: &DirectoryAccount,
+        ) -> Result<crate::DirectoryCache, DirectoryError> {
+            Ok(self.cache.clone())
+        }
+
+        fn shared_storage(&self) -> Result<storage_sqlite::SqliteSharedStorage, DirectoryError> {
+            Ok(self.shared.clone())
+        }
+
+        fn directory_entry_changed(&self, _: &str) {}
+
+        fn account_key_package_published(&self, _: &str) {}
+    }
+
+    pub(crate) fn in_memory() -> Directory<CacheResources> {
+        directory(DirectoryCache::from_connection(Connection::open_in_memory().unwrap()).unwrap())
+    }
+
+    pub(crate) fn directory(cache: DirectoryCache) -> Directory<CacheResources> {
+        let resources = CacheResources {
+            samples: Samples::default(),
+            account: DirectoryAccount {
+                account_id_hex: Keys::generate().public_key().to_hex(),
+                label: "fixture".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache,
+            shared: storage_sqlite::SqliteSharedStorage::in_memory().unwrap(),
+        };
+        let config = crate::DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            discovery_indexers: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        };
+        Directory::new(
+            resources,
+            config,
+            transport_nostr::MarmotRelayPlane::full_history(),
+            crate::DirectoryState::default(),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ids::npub_for_account_id_lossy;
@@ -2037,16 +2120,21 @@ mod tests {
             std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
 
-        drop(DirectoryCache::open(path.clone(), &key).unwrap());
-
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _cache = DirectoryCache::open(path.clone(), &key).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
             let file = dir.path().join(format!("directory.sqlite3{suffix}"));
-            if let Ok(metadata) = std::fs::metadata(&file) {
-                assert_eq!(
+            match std::fs::metadata(&file) {
+                Ok(metadata) => assert_eq!(
                     metadata.permissions().mode() & 0o777,
                     0o600,
                     "suffix {suffix:?} must be owner-only after reopen"
-                );
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => panic!("cannot inspect {suffix}: {error}"),
             }
         }
     }
@@ -2566,24 +2654,38 @@ mod tests {
         );
         assert_eq!(
             reopened.relay_warning_dismissals().unwrap(),
-            vec![dismissal_b, dismissal_a2_escalated.clone()]
+            vec![dismissal_b.clone(), dismissal_a2_escalated.clone()]
         );
 
-        let dismissal_a_stale = RelayWarningDismissalRecord {
-            affected_relays_fingerprint: "fp1".into(),
-            severity: "notice".into(),
-            ..dismissal_a2_escalated.clone()
-        };
-        // Deleting an older snapshot for the same kind must not remove the newer replacement.
         reopened
-            .delete_stale_relay_warning_dismissals(&[dismissal_a_stale])
+            .delete_stale_relay_warning_dismissals(&[
+                dismissal_a2,
+                RelayWarningDismissalRecord {
+                    severity: "notice".into(),
+                    ..dismissal_a2_escalated.clone()
+                },
+                RelayWarningDismissalRecord {
+                    dismissed_at_unix: 1_000,
+                    ..dismissal_a2_escalated.clone()
+                },
+                RelayWarningDismissalRecord {
+                    expires_at_unix: 10_000,
+                    ..dismissal_a2_escalated.clone()
+                },
+            ])
             .unwrap();
-        assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 2);
+        assert_eq!(
+            reopened.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b.clone(), dismissal_a2_escalated.clone()]
+        );
         // Deleting the exact observed record removes it.
         reopened
             .delete_stale_relay_warning_dismissals(&[dismissal_a2_escalated])
             .unwrap();
-        assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 1);
+        assert_eq!(
+            reopened.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b]
+        );
         reopened.clear_relay_warning_dismissals().unwrap();
         assert!(reopened.relay_warning_dismissals().unwrap().is_empty());
 

@@ -1206,17 +1206,20 @@ mod tests {
             since: None,
         };
         let local_queries = recovery_queries_for_batch(&local_batch);
-        assert!(
-            local_queries
-                .iter()
-                .all(|query| query.kind != MUTE_LIST_KIND),
-            "mute lists are reconciled by BlockListSink, not finite directory queries"
-        );
-        assert_eq!(
-            local_queries.len(),
-            DIRECTORY_SYNC_LOCAL_ACCOUNT_KINDS.len() - 1
-        );
+        let mut kinds: Vec<_> = local_queries.iter().map(|query| query.kind).collect();
+        kinds.sort_unstable();
+        let mut expected = [
+            KIND_NOSTR_METADATA,
+            KIND_NOSTR_CONTACT_LIST,
+            KIND_NIP65_RELAY_LIST,
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            KIND_MARMOT_KEY_PACKAGE,
+        ];
+        expected.sort_unstable();
+        assert_eq!(kinds, expected);
         for query in &local_queries {
+            assert_eq!(query.authors, authors);
+            assert_eq!(query.reference, None);
             assert_eq!(query.limit, KEY_PACKAGE_READ_PAGE.max(authors.len()));
         }
 
