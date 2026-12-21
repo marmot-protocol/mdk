@@ -224,22 +224,34 @@ fn current_and_legacy_proof_domains_remain_separate() {
 
 #[test]
 fn invalid_new_signature_is_never_persisted_or_returned() {
-    struct InvalidSigner;
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let identity = Signer::new().identity();
+    struct InvalidSigner(Mutex<Option<Vec<u8>>>);
     impl AccountIdentityProofSigner for InvalidSigner {
         fn sign_account_identity_proof(
             &self,
-            _request: &AccountIdentityProofRequest,
+            request: &AccountIdentityProofRequest,
         ) -> Result<[u8; 64], String> {
+            *self.0.lock().unwrap() = Some(request.mls_signature_public_key.clone());
             Ok([0; 64])
         }
     }
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let identity = Signer::new().identity();
-    assert!(open_current(&store, SUITE, identity.clone(), &InvalidSigner).is_err());
+    let signer = InvalidSigner(Mutex::new(None));
+    let error = open_current(&store, SUITE, identity.clone(), &signer)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        "invalid account identity proof: proof signature does not verify for credential identity"
+    );
     let binding = store
         .account_device_signer(&MemberId::new(identity))
         .unwrap()
         .unwrap();
+    assert_eq!(
+        signer.0.into_inner().unwrap(),
+        Some(binding.mls_signature_public_key)
+    );
     assert_eq!(binding.account_identity_proof, None);
 }
 

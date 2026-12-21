@@ -1546,21 +1546,52 @@ mod tests {
             .unwrap();
         let content = transport_message(b"new-canonical-content", b"wire-bytes");
 
-        engine
-            .persist_openmls_wire_message_with_processed_transport_id(
+        let admit = |id: &MessageId| {
+            engine.persist_openmls_wire_message_with_processed_transport_id(
                 &content,
                 &second_group.id,
                 EpochId(3),
                 MessageState::Failed,
-                &transport_id,
+                id,
             )
-            .expect_err("a transport id cannot be reassigned across groups");
-
+        };
+        let assert_conflict = |error: super::StorageError| {
+            assert!(
+                matches!(&error, super::StorageError::Backend(reason) if reason == "processed transport id is already assigned to another group"),
+                "{error:?}"
+            );
+        };
+        let error =
+            admit(&transport_id).expect_err("a transport id cannot be reassigned across groups");
+        let super::EngineError::Storage(conflict) = error else {
+            panic!("expected a storage conflict, got {error:?}");
+        };
+        assert_conflict(conflict);
         assert!(matches!(
             storage.get_message(&content.id),
-            Err(cgka_traits::storage::StorageError::NotFound)
+            Err(super::StorageError::NotFound)
         ));
         assert!(storage.has_processed_transport_id(&transport_id).unwrap());
+        assert_conflict(
+            storage
+                .put_processed_transport_id(&second_group.id, &transport_id)
+                .expect_err("second group must not own the colliding transport id"),
+        );
+        storage
+            .put_processed_transport_id(&first_group_id, &transport_id)
+            .expect("first group still owns the transport id");
+
+        let fresh = MessageId::new(vec![0x92; 32]);
+        admit(&fresh).unwrap();
+        let stored = storage.get_message(&content.id).unwrap();
+        assert_eq!(stored.group_id, second_group.id);
+        assert_eq!(
+            StoredMessagePayload::decode(&stored.payload)
+                .unwrap()
+                .as_openmls_wire(),
+            Some(&content)
+        );
+        assert!(storage.has_processed_transport_id(&fresh).unwrap());
     }
 
     /// The commit-digest memo behind `deferred_peel_context`

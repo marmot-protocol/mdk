@@ -77,7 +77,11 @@ fn default_build_builder_rejects_non_default_max_past_epochs() {
         .max_past_epochs(1)
         .build();
     match result {
-        Err(EngineError::Other(_)) => {}
+        Err(EngineError::Other(reason)) => assert_eq!(
+            reason,
+            "max_past_epochs must equal the pinned v1 app-message window"
+        ),
+
         Ok(_) => panic!("normal builds must pin max_past_epochs to v1"),
         Err(err) => panic!("expected EngineError::Other, got {err:?}"),
     }

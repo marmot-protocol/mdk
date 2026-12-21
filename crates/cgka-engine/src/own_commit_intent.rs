@@ -782,5 +782,13 @@ mod tests {
             ),
             "an admin edit by an account that was not an admin"
         );
+        assert!(
+            !is_pure_self_step_down(
+                &ME,
+                &[admin_policy(&[ALICE, CAROL])],
+                &authored_against(&[ALICE, CAROL])
+            ),
+            "an unchanged policy cannot step down a non-admin"
+        );
     }
 }
