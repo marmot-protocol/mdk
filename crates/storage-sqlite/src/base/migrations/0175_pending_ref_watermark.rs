@@ -187,7 +187,10 @@ mod tests {
                 .execute(insert, params![gid(1).as_slice(), [0xffu8].as_slice()])
                 .unwrap();
             let error = run_through(&mut connection, 175).unwrap_err();
-            assert!(matches!(error, StorageError::Backend(_)));
+            assert!(
+                matches!(&error, StorageError::Backend(reason) if reason == "cannot establish legacy pending reference high-water: undecodable artifact"),
+                "{error:?}"
+            );
             let version: i64 = query_value(
                 &connection,
                 "SELECT max(version) FROM cgka_schema_migrations",
