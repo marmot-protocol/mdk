@@ -43,13 +43,14 @@ async fn a_read_back_past_the_bound_confirms_a_pending_commit() {
         FloorFixture::new("read-back", &[&sized, &blocking, &serving, &offline]).await;
     let adapter = RecordingAdapter::default();
     let mut runtime = fixture.runtime(alice, &adapter);
-    adapter.fail_endpoints_as(
-        vec![sized.clone(), blocking.clone(), serving.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    adapter.possibly_exposed(vec![sized.clone(), blocking.clone(), serving.clone()]);
     adapter.script_failures(
         sized.clone(),
-        vec![timed_out(&sized), strfry_too_large(&sized), strfry_too_large(&sized)],
+        vec![
+            timed_out(&sized),
+            strfry_too_large(&sized),
+            strfry_too_large(&sized),
+        ],
     );
     adapter.script_failures(
         blocking.clone(),
@@ -73,7 +74,11 @@ async fn a_read_back_past_the_bound_confirms_a_pending_commit() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS - 1);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert!(effects.pending.is_empty(), "{:?}", effects.pending);
-    assert!(adapter.read_backs().is_empty(), "{:?}", adapter.read_backs());
+    assert!(
+        adapter.read_backs().is_empty(),
+        "{:?}",
+        adapter.read_backs()
+    );
     assert_eq!(
         stored_status(&runtime, &sized),
         Some(FanoutTargetStatus::PossiblyExposed)
@@ -81,28 +86,37 @@ async fn a_read_back_past_the_bound_confirms_a_pending_commit() {
 
     fixture.wall.set(start + READ_BACK_BOUND_SECS + 20);
     runtime.resume_outbound_fanouts().await.unwrap();
-    assert!(adapter.read_backs().is_empty(), "{:?}", adapter.read_backs());
+    assert!(
+        adapter.read_backs().is_empty(),
+        "{:?}",
+        adapter.read_backs()
+    );
 
     fixture.wall.set(start + READ_BACK_BOUND_SECS - 1 + 60);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
 
     assert_eq!(
         adapter.read_backs(),
-        vec![(commit, vec![sized.clone(), blocking.clone(), serving.clone()])]
+        vec![(
+            commit,
+            vec![sized.clone(), blocking.clone(), serving.clone()]
+        )]
     );
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_confirmation(&effects.pending);
     let (fanout, index) = stored_fanout(&runtime, &serving);
     assert_eq!(fanout.mls_state(), FanoutMlsState::Confirmed);
-    assert_eq!(fanout.target_status(index), Some(FanoutTargetStatus::Accepted));
+    assert_eq!(
+        fanout.target_status(index),
+        Some(FanoutTargetStatus::Accepted)
+    );
     assert_eq!(
         fanout.target_acknowledgement(index),
         Some(cgka_traits::FanoutAcknowledgement::ReadBack)
     );
-    assert_eq!(stored_status(&runtime, &sized), Some(FanoutTargetStatus::Failed));
+    assert_eq!(
+        stored_status(&runtime, &sized),
+        Some(FanoutTargetStatus::Failed)
+    );
     assert_eq!(
         reported_refusals(&runtime, &fixture),
         vec![refused(&sized, too_large(None))]
@@ -134,11 +148,10 @@ async fn a_read_back_hit_confirms_without_a_resend() {
     let adapter = RecordingAdapter::default();
     let mut runtime = fixture.runtime(alice, &adapter);
     let audit_path = fixture.alice_path.with_extension("audit.jsonl");
-    runtime.audit_recorder().swap(v5_audit_recorder(&audit_path));
-    adapter.fail_endpoints_as(
-        vec![relay.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
+    adapter.possibly_exposed(vec![relay.clone()]);
     adapter.answer_read_backs(relay.clone(), TransportReadBack::Found);
     let start = fixture.wall.now().0;
     runtime.send(fixture.rename()).await.unwrap();
@@ -147,11 +160,7 @@ async fn a_read_back_hit_confirms_without_a_resend() {
     fixture.wall.set(start + HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_confirmation(&effects.pending);
     assert_eq!(adapter.read_backs().len(), 1, "{:?}", adapter.read_backs());
     assert_eq!(publishes_to(&adapter, &relay), 1);
     assert_eq!(runtime.pending_commit(&fixture.group_id).unwrap(), None);
@@ -174,7 +183,9 @@ async fn a_stuck_commit_is_audited_once() {
     adapter.answer_read_backs(relay.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);
     let audit_path = fixture.alice_path.with_extension("audit.jsonl");
-    runtime.audit_recorder().swap(v5_audit_recorder(&audit_path));
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     let start = fixture.wall.now().0;
     runtime.send(fixture.rename()).await.unwrap();
     let commit = adapter.publishes().last().unwrap().message.id.clone();
@@ -194,11 +205,7 @@ async fn a_stuck_commit_is_audited_once() {
     fixture.wall.set(start + 4 * HOUR);
     let effects = restarted.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_confirmation(&effects.pending);
     // Every read missed: the fifth send's `OK` confirmed it.
     assert_eq!(adapter.read_backs().len(), 4, "{:?}", adapter.read_backs());
     assert_eq!(publishes_to(&adapter, &relay), 5);
@@ -206,9 +213,7 @@ async fn a_stuck_commit_is_audited_once() {
         pending_commit_changes(&audit_path, &fixture.group_id, &commit),
         [("stuck".into(), HOUR)]
     );
-    assert!(
-        pending_commit_changes(&restarted_path, &fixture.group_id, &commit).is_empty()
-    );
+    assert!(pending_commit_changes(&restarted_path, &fixture.group_id, &commit).is_empty());
 }
 
 /// Proof 16: the bound counts from when the first attempt was sent, after its
@@ -221,10 +226,7 @@ async fn the_bound_counts_from_the_send_after_a_slow_size_check() {
     let (fixture, alice) = FloorFixture::new("read-back-slow-check", &[&relay]).await;
     let adapter = RecordingAdapter::default();
     let mut runtime = fixture.runtime(alice, &adapter);
-    adapter.fail_endpoints_as(
-        vec![relay.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    adapter.possibly_exposed(vec![relay.clone()]);
     adapter.answer_read_backs(relay.clone(), TransportReadBack::Found);
     let start = fixture.wall.now().0;
     let sent = start + READ_BACK_BOUND_SECS + 60;
@@ -236,7 +238,11 @@ async fn the_bound_counts_from_the_send_after_a_slow_size_check() {
     fixture.wall.set(sent + 60);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert!(effects.pending.is_empty(), "{:?}", effects.pending);
-    assert!(adapter.read_backs().is_empty(), "{:?}", adapter.read_backs());
+    assert!(
+        adapter.read_backs().is_empty(),
+        "{:?}",
+        adapter.read_backs()
+    );
     assert_eq!(publishes_to(&adapter, &relay), 2);
     // Stuck counts from the send too: the commit was staged eleven minutes ago.
     let pending = pending_commit(&runtime, &fixture);
@@ -259,10 +265,7 @@ async fn a_read_back_miss_changes_nothing() {
         let (fixture, alice) = FloorFixture::new("read-back-miss", &[&relay]).await;
         let adapter = RecordingAdapter::default();
         let mut runtime = fixture.runtime(alice, &adapter);
-        adapter.fail_endpoints_as(
-            vec![relay.clone()],
-            TransportEndpointFailureKind::PossiblyExposed,
-        );
+        adapter.possibly_exposed(vec![relay.clone()]);
         adapter.answer_read_backs(relay.clone(), answer);
         let start = fixture.wall.now().0;
         runtime.send(fixture.rename()).await.unwrap();
@@ -278,7 +281,11 @@ async fn a_read_back_miss_changes_nothing() {
                 .set(fixture.wall.now().0 + delay_ms.div_ceil(1_000).max(1));
             let published = adapter.publishes().len();
             let effects = runtime.resume_outbound_fanouts().await.unwrap();
-            assert!(effects.pending.is_empty(), "{answer:?}: {:?}", effects.pending);
+            assert!(
+                effects.pending.is_empty(),
+                "{answer:?}: {:?}",
+                effects.pending
+            );
             assert_eq!(adapter.publishes().len(), published + 1, "{answer:?}");
             sends.push(fixture.wall.now().0 - start);
         }
@@ -298,10 +305,18 @@ async fn a_read_back_miss_changes_nothing() {
             Some(FanoutTargetStatus::PossiblyExposed),
             "{answer:?}"
         );
-        assert_eq!(fanout.first_attempt_at_ms(), Some(start * 1_000), "{answer:?}");
+        assert_eq!(
+            fanout.first_attempt_at_ms(),
+            Some(start * 1_000),
+            "{answer:?}"
+        );
         let stuck = pending_commit(&runtime, &fixture);
         assert_eq!(stuck.state, PendingCommitState::Stuck, "{answer:?}");
-        assert_eq!(stuck.unconfirmed_endpoints, vec![relay.clone()], "{answer:?}");
+        assert_eq!(
+            stuck.unconfirmed_endpoints,
+            vec![relay.clone()],
+            "{answer:?}"
+        );
         assert!(stuck.owed_endpoints.is_empty(), "{answer:?}");
         assert!(stuck.refused_endpoints.is_empty(), "{answer:?}");
         schedules.push(sends);
@@ -326,24 +341,19 @@ async fn only_a_pending_commit_is_read_back() {
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_key_package = bob.fresh_key_package().await.unwrap();
     let inbox = TransportEndpoint("wss://read-bob-inbox.example".into());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://read-alice-inbox.example".into())])
-            .with_inbox_route(bob.self_id(), vec![inbox.clone()]);
+    let policy = StaticTransportRouting::new(vec![TransportEndpoint(
+        "wss://read-alice-inbox.example".into(),
+    )])
+    .with_inbox_route(bob.self_id(), vec![inbox.clone()]);
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![inbox.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    adapter.possibly_exposed(vec![inbox.clone()]);
     adapter.answer_read_backs(inbox.clone(), TransportReadBack::Found);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = timed_runtime(
-        recording_runtime(
-            session(dir.path().join("alice.sqlite"), &key, b"alice"),
-            adapter.clone(),
-            policy,
-        ),
+    let mut runtime = fanout_runtime(
+        session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        adapter.clone(),
+        policy,
         wall.clone(),
-        0,
     );
     let (_, effects) = runtime
         .create_group(group_request("read-back create", vec![bob_key_package]))
@@ -356,7 +366,11 @@ async fn only_a_pending_commit_is_read_back() {
 
     assert!(effects.pending.is_empty(), "{:?}", effects.pending);
     assert_eq!(publishes_to(&adapter, &inbox), 2);
-    assert!(adapter.read_backs().is_empty(), "{:?}", adapter.read_backs());
+    assert!(
+        adapter.read_backs().is_empty(),
+        "{:?}",
+        adapter.read_backs()
+    );
 }
 
 /// Rule 4 of mdk#2602 for the pending-commit read: the engine hides a
@@ -367,16 +381,7 @@ async fn only_a_pending_commit_is_read_back() {
 /// with `UnknownGroup`.
 #[tokio::test]
 async fn the_pending_commit_read_answers_only_for_a_live_group() {
-    let (fixture, alice) = FloorFixture::new(
-        "pending-commit-liveness",
-        &[
-            &TransportEndpoint("wss://echo-a.example".into()),
-            &TransportEndpoint("wss://echo-b.example".into()),
-        ],
-    )
-    .await;
-    let adapter = RecordingAdapter::default();
-    let commit = rename_left_pending(&fixture, alice, &adapter).await;
+    let (fixture, adapter, commit) = pending_echo_fixture("pending-commit-liveness").await;
 
     let mut runtime = reopened_seeded(&fixture, &adapter);
     let error = runtime.pending_commit(&fixture.group_id).unwrap_err();

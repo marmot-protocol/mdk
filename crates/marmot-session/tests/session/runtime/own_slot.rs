@@ -57,7 +57,10 @@ impl KeyPackagePublisher for DeletingKeyPackages {
         &self,
         withdrawal: &KeyPackageSlotWithdrawal,
     ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
-        self.slot_withdrawals.lock().unwrap().push(withdrawal.clone());
+        self.slot_withdrawals
+            .lock()
+            .unwrap()
+            .push(withdrawal.clone());
         Ok(KeyPackagePublishReceipt {
             accepted: withdrawal.endpoints.clone(),
             failed: Vec::new(),
@@ -95,19 +98,41 @@ fn foreign(byte: u8, created_at: u64) -> ForeignSlotPublication {
     }
 }
 
+struct OwnSlot {
+    key: SqlCipherKey,
+    wall: Arc<TestWallClock>,
+    publisher: DeletingKeyPackages,
+    dir: tempfile::TempDir,
+}
+
+impl OwnSlot {
+    fn new(label: &str) -> Self {
+        let dir = relaxed_storage_dir().unwrap();
+        Self {
+            key: raw_test_key(label),
+            wall: Arc::new(TestWallClock::new(unix_now())),
+            publisher: DeletingKeyPackages::default(),
+            dir,
+        }
+    }
+
+    fn open(
+        &self,
+    ) -> AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, DeletingKeyPackages> {
+        open_slot(
+            self.dir.path().join("alice.sqlite"),
+            &self.key,
+            self.publisher.clone(),
+            &self.wall,
+        )
+    }
+}
+
 #[tokio::test]
 async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign slot publication");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let mut runtime = open_slot(
-        dir.path().join("alice.sqlite"),
-        &key,
-        publisher.clone(),
-        &wall,
-    );
+    let slot = OwnSlot::new("kp foreign slot publication");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
     let published = slot_lifecycle(&runtime).authored_event_created_at.unwrap();
     assert!(!runtime.key_package_network_maintenance_due().unwrap());
@@ -124,10 +149,13 @@ async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
     // Resending the outranked event would change nothing.
     assert!(runtime.key_package_republish_falls_back().unwrap());
     runtime.run_due_maintenance().await.unwrap();
-    let publications = publisher.publications.publications();
+    let publications = slot.publisher.publications.publications();
     assert_eq!(publications.len(), 2);
     assert_ne!(publications[0].key_package, publications[1].key_package);
-    assert_eq!(publications[1].created_at, cgka_traits::Timestamp(now + 101));
+    assert_eq!(
+        publications[1].created_at,
+        cgka_traits::Timestamp(now + 101)
+    );
     assert!(!runtime.key_package_network_maintenance_due().unwrap());
     assert!(!runtime.key_package_republish_falls_back().unwrap());
 
@@ -138,35 +166,27 @@ async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
         .await
         .unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    let publications = publisher.publications.publications();
+    let publications = slot.publisher.publications.publications();
     assert_eq!(publications.len(), 3);
-    assert_eq!(publications[2].created_at, cgka_traits::Timestamp(now + 102));
-    assert!(publisher.deletions().is_empty());
+    assert_eq!(
+        publications[2].created_at,
+        cgka_traits::Timestamp(now + 102)
+    );
+    assert!(slot.publisher.deletions().is_empty());
 }
 
 #[tokio::test]
 async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_refreshes() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign slot future");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let open = || {
-        open_slot(
-            dir.path().join("alice.sqlite"),
-            &key,
-            publisher.clone(),
-            &wall,
-        )
-    };
-    let mut runtime = open();
+    let slot = OwnSlot::new("kp foreign slot future");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
     let published = slot_lifecycle(&runtime).authored_event_created_at.unwrap();
     let weekly = slot_lifecycle(&runtime).refresh_at;
 
     // A relay that accepts nothing leaves the slot as it was, and the
     // weekly refresh where it was.
-    publisher.refuse.store(true, Ordering::Relaxed);
+    slot.publisher.refuse.store(true, Ordering::Relaxed);
     let far = foreign(9, now + 10 * DAY);
     let outcome = runtime
         .replace_foreign_slot_publications(std::slice::from_ref(&far))
@@ -179,14 +199,14 @@ async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_r
     assert_eq!(slot_lifecycle(&runtime).refresh_at, weekly);
 
     // One request naming that event alone, at the current time.
-    publisher.refuse.store(false, Ordering::Relaxed);
+    slot.publisher.refuse.store(false, Ordering::Relaxed);
     let outcome = runtime
         .replace_foreign_slot_publications(std::slice::from_ref(&far))
         .await
         .unwrap();
     assert_eq!(outcome.deleted, 1);
     assert!(outcome.replacing);
-    let deletions = publisher.deletions();
+    let deletions = slot.publisher.deletions();
     assert_eq!(deletions.len(), 2);
     assert_eq!(deletions[1].account_id, runtime.session().self_id());
     assert_eq!(deletions[1].event_id, far.event_id);
@@ -200,10 +220,10 @@ async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_r
     // device's own publication: the far one never sets the next
     // publication's time.
     drop(runtime);
-    let mut runtime = open();
+    let mut runtime = slot.open();
     assert!(runtime.key_package_network_maintenance_due().unwrap());
     runtime.run_due_maintenance().await.unwrap();
-    let publications = publisher.publications.publications();
+    let publications = slot.publisher.publications.publications();
     assert_eq!(publications.len(), 2);
     assert_eq!(
         publications[1].created_at,
@@ -217,24 +237,16 @@ async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_r
 
     // The weekly refresh still runs.
     let refresh_at = slot_lifecycle(&runtime).refresh_at.unwrap();
-    wall.set(refresh_at.0);
+    slot.wall.set(refresh_at.0);
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(publisher.publications.publications().len(), 3);
+    assert_eq!(slot.publisher.publications.publications().len(), 3);
 }
 
 #[tokio::test]
 async fn a_foreign_publication_this_device_can_no_longer_outrank_is_dropped() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign slot clock back");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let mut runtime = open_slot(
-        dir.path().join("alice.sqlite"),
-        &key,
-        publisher.clone(),
-        &wall,
-    );
+    let slot = OwnSlot::new("kp foreign slot clock back");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
     runtime
         .replace_foreign_slot_publications(&[foreign(7, now + 200)])
@@ -244,30 +256,22 @@ async fn a_foreign_publication_this_device_can_no_longer_outrank_is_dropped() {
 
     // The clock went back before maintenance ran: the foreign publication is
     // now past what this device would sign. It is dropped, not a block.
-    wall.set(now - 150);
+    slot.wall.set(now - 150);
     runtime.run_due_maintenance().await.unwrap();
     assert_ne!(
         slot_lifecycle(&runtime).phase,
         cgka_traits::MaintenancePhase::ClockSkewBlocked
     );
-    let publications = publisher.publications.publications();
+    let publications = slot.publisher.publications.publications();
     assert_eq!(publications.len(), 2);
     assert_eq!(publications[1].created_at, cgka_traits::Timestamp(now + 1));
 }
 
 #[tokio::test]
 async fn paused_or_withdrawn_slots_ignore_foreign_publications() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign slot paused");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let mut runtime = open_slot(
-        dir.path().join("alice.sqlite"),
-        &key,
-        publisher.clone(),
-        &wall,
-    );
+    let slot = OwnSlot::new("kp foreign slot paused");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
 
     runtime.pause_maintenance();
@@ -286,25 +290,14 @@ async fn paused_or_withdrawn_slots_ignore_foreign_publications() {
         .await
         .unwrap();
     assert_eq!(outcome, ForeignSlotOutcome::default());
-    assert!(publisher.deletions().is_empty());
+    assert!(slot.publisher.deletions().is_empty());
 }
 
 #[tokio::test]
 async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp emptied slot");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let open = || {
-        open_slot(
-            dir.path().join("alice.sqlite"),
-            &key,
-            publisher.clone(),
-            &wall,
-        )
-    };
-    let mut runtime = open();
+    let slot = OwnSlot::new("kp emptied slot");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
     let accepted = TransportEndpoint(KEY_ENDPOINT.into());
     let refill = |runtime: &mut AccountDeviceRuntime<_, _, _>| {
@@ -314,12 +307,12 @@ async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
     };
 
     // A publication less than a day old waits, across a restart too.
-    wall.set(now + DAY - 1);
+    slot.wall.set(now + DAY - 1);
     assert!(!refill(&mut runtime));
     drop(runtime);
-    let mut runtime = open();
+    let mut runtime = slot.open();
     assert!(!refill(&mut runtime));
-    wall.set(now + DAY);
+    slot.wall.set(now + DAY);
 
     // A relay this device never published to, or nothing at all, owes it
     // nothing.
@@ -336,24 +329,27 @@ async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
     assert!(refill(&mut runtime));
     assert!(runtime.key_package_network_maintenance_due().unwrap());
     runtime.run_due_maintenance().await.unwrap();
-    let publications = publisher.publications.publications();
+    let publications = slot.publisher.publications.publications();
     assert_eq!(publications.len(), 2);
     assert_ne!(publications[0].key_package, publications[1].key_package);
-    assert_eq!(publications[1].created_at, cgka_traits::Timestamp(now + DAY));
+    assert_eq!(
+        publications[1].created_at,
+        cgka_traits::Timestamp(now + DAY)
+    );
 
     // Not again within the day, should the relay keep nothing.
-    wall.set(now + 2 * DAY - 1);
+    slot.wall.set(now + 2 * DAY - 1);
     assert!(!refill(&mut runtime));
     assert!(!runtime.key_package_network_maintenance_due().unwrap());
 
     // A replacement on its way fills the slot wherever it lands.
-    wall.set(now + 2 * DAY);
+    slot.wall.set(now + 2 * DAY);
     runtime
         .prepare_fresh_key_package(vec![accepted.clone()])
         .await
         .unwrap();
     assert!(!refill(&mut runtime));
-    assert!(publisher.deletions().is_empty());
+    assert!(slot.publisher.deletions().is_empty());
 }
 
 #[tokio::test]
@@ -427,18 +423,10 @@ async fn an_empty_slot_refill_takes_precedence_over_a_queued_replay() {
 
 #[tokio::test]
 async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign delete without lifecycle");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let mut runtime = open_slot(
-        dir.path().join("alice.sqlite"),
-        &key,
-        publisher.clone(),
-        &wall,
-    );
-    assert!(slot_lifecycle_opt(&runtime).is_none());
+    let slot = OwnSlot::new("kp foreign delete without lifecycle");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
+    assert!(runtime.key_package_maintenance_status().unwrap().is_none());
 
     let far = foreign(9, now + 10 * DAY);
     let outcome = runtime
@@ -450,28 +438,20 @@ async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle()
         outcome.deleted, 1,
         "foreign publication beyond skew must still be deleted without an existing lifecycle"
     );
-    assert_eq!(publisher.deletions().len(), 1);
-    assert_eq!(publisher.deletions()[0].event_id, far.event_id);
+    assert_eq!(slot.publisher.deletions().len(), 1);
+    assert_eq!(slot.publisher.deletions()[0].event_id, far.event_id);
 }
 
 #[tokio::test]
 async fn externally_exposed_slot_deletion_error_keeps_refresh_due() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp foreign delete exposed error");
-    let now = unix_now();
-    let wall = Arc::new(TestWallClock::new(now));
-    let publisher = DeletingKeyPackages::default();
-    let mut runtime = open_slot(
-        dir.path().join("alice.sqlite"),
-        &key,
-        publisher.clone(),
-        &wall,
-    );
+    let slot = OwnSlot::new("kp foreign delete exposed error");
+    let now = slot.wall.now().0;
+    let mut runtime = slot.open();
     runtime.publish_fresh_key_package().await.unwrap();
     let weekly = slot_lifecycle(&runtime).refresh_at.unwrap();
     assert!(weekly.0 > now);
 
-    publisher.exposed_error.store(true, Ordering::Relaxed);
+    slot.publisher.exposed_error.store(true, Ordering::Relaxed);
     let far = foreign(11, now + 10 * DAY);
     let outcome = runtime
         .replace_foreign_slot_publications(&[far])
@@ -485,17 +465,6 @@ async fn externally_exposed_slot_deletion_error_keeps_refresh_due() {
         "externally exposed deletion error must NOT restore future refresh_at"
     );
     assert!(runtime.key_package_network_maintenance_due().unwrap());
-}
-
-fn slot_lifecycle_opt<A, R, K>(
-    runtime: &AccountDeviceRuntime<A, R, K>,
-) -> Option<cgka_traits::KeyPackageLifecycleState>
-where
-    A: TransportAdapter,
-    R: TransportRoutingPolicy,
-    K: KeyPackagePublisher,
-{
-    runtime.key_package_maintenance_status().unwrap()
 }
 
 #[tokio::test]
@@ -523,7 +492,10 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     wall.set(now + DAY + 10);
     assert!(
         runtime
-            .refill_emptied_slot_for(DEFAULT_CIPHERSUITE_ID, &[TransportEndpoint(KEY_ENDPOINT.into())])
+            .refill_emptied_slot_for(
+                DEFAULT_CIPHERSUITE_ID,
+                &[TransportEndpoint(KEY_ENDPOINT.into())]
+            )
             .unwrap()
     );
     let secondary_flagged = slot_lifecycle_for(&runtime, PQ_ID);

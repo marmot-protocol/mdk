@@ -4,7 +4,6 @@ use cgka_traits::maintenance::{
     WelcomeCancelReason, WelcomeDeliveryProblem, WelcomeDeliveryState, WelcomeRelayCounts,
 };
 
-
 /// An invite's Welcome is listed from its first attempt: whom it is for, the
 /// commit that added them, and how its relays answered, by count. A retry a
 /// relay stores reads as `RelayAccepted`, and each attempt queues its group
@@ -26,7 +25,10 @@ async fn a_welcome_delivery_follows_its_attempts_until_a_relay_stores_it() {
     let delivery = delivery_of_id(&runtime, &welcome.id);
     assert_eq!(delivery.record.group_id, group_id);
     assert_eq!(delivery.record.recipient, recipient);
-    assert!(delivery.record.origin_commit_id.is_some(), "an invite's commit");
+    assert!(
+        delivery.record.origin_commit_id.is_some(),
+        "an invite's commit"
+    );
     assert_eq!(delivery.record.attempts, 1);
     assert_eq!(
         delivery.state,
@@ -181,11 +183,7 @@ async fn a_saved_acceptance_reads_as_sending_until_maintenance_marks_it_delivere
         welcome,
         ..
     } = owed_invite_welcome(dir.path()).await;
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let mut fanout = welcome_fanout(&runtime, &welcome).unwrap();
     for target in &mut fanout.targets {
         target.state = cgka_traits::maintenance::TransportFanoutAttemptState::Accepted;
     }
@@ -230,11 +228,7 @@ async fn a_pass_whose_delivery_record_cannot_be_read_leaves_its_retry_record_alo
         welcome,
         ..
     } = owed_invite_welcome(dir.path()).await;
-    let before = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let before = welcome_fanout(&runtime, &welcome).unwrap();
     owed_invite_database(dir.path())
         .execute_batch("UPDATE cgka_welcome_delivery_ledger SET record = x'00';")
         .unwrap();
@@ -338,7 +332,10 @@ async fn slow_relay_still_answering(invite: TwoInboxInvite) -> SlowRelay {
     } = invite;
     let (gate, welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
     let remaining = completed.take_remaining().unwrap();
-    runtime.finish_welcome_publish_task(completed).await.unwrap();
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
     SlowRelay {
         runtime,
         wall,
@@ -462,9 +459,11 @@ async fn a_remaining_pass_whose_delivery_record_cannot_be_read_writes_neither_re
         "the retry record is not saved without its counts"
     );
     let stored: Vec<u8> = database
-        .query_row("SELECT record FROM cgka_welcome_delivery_ledger", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT record FROM cgka_welcome_delivery_ledger",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(stored, vec![0], "the delivery record is not written");
     assert!(runtime.take_welcome_delivery_changes().is_empty());
@@ -472,7 +471,10 @@ async fn a_remaining_pass_whose_delivery_record_cannot_be_read_writes_neither_re
     let finished = &rows.last().unwrap()["event"];
     assert_eq!(finished["type"], "welcome_publish_finished", "{finished}");
     assert_eq!(finished["accepted_this_attempt_count"], 1, "{finished}");
-    assert_eq!(finished["results"][0]["status"], "acknowledged", "{finished}");
+    assert_eq!(
+        finished["results"][0]["status"], "acknowledged",
+        "{finished}"
+    );
     assert!(
         finished["accepted_total_count"].is_null(),
         "no stored total: {finished}"
@@ -568,7 +570,10 @@ impl InboxSealer for PowRecordingSealer {
         MockSealer.unseal(msg).await
     }
 
-    async fn seal_welcome(&self, welcome: &OutboundWelcome) -> Result<TransportMessage, PeelerError> {
+    async fn seal_welcome(
+        &self,
+        welcome: &OutboundWelcome,
+    ) -> Result<TransportMessage, PeelerError> {
         self.seal_welcome_with_pow(welcome, 0).await
     }
 
@@ -602,7 +607,10 @@ impl InboxSealer for PowRecordingSealer {
         if rewrap_material.is_none() {
             return Ok(None);
         }
-        self.rewrap_difficulties.lock().unwrap().push(pow_difficulty);
+        self.rewrap_difficulties
+            .lock()
+            .unwrap()
+            .push(pow_difficulty);
         Ok(Some(Self::tag_pow(message.clone(), pow_difficulty)))
     }
 
@@ -678,7 +686,10 @@ impl TransportAdapter for PowScriptAdapter {
         Ok(())
     }
 
-    async fn deactivate_account(&self, _account_id: &MemberId) -> Result<(), TransportAdapterError> {
+    async fn deactivate_account(
+        &self,
+        _account_id: &MemberId,
+    ) -> Result<(), TransportAdapterError> {
         Ok(())
     }
 
@@ -808,6 +819,56 @@ impl TransportAdapter for PowScriptAdapter {
     }
 }
 
+fn pow_sealer(
+    keys: &nostr::prelude::Keys,
+    wall: Arc<TestWallClock>,
+) -> Arc<transport_nostr_peeler::NostrInboxSealer> {
+    Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
+        Arc::new(keys.clone()),
+        wall,
+    ))
+}
+
+fn pow_session(
+    path: &std::path::Path,
+    key: &SqlCipherKey,
+    keys: nostr::prelude::Keys,
+    sealer: Arc<dyn InboxSealer>,
+) -> AccountDeviceSession {
+    let identity = keys.public_key().to_bytes().to_vec();
+    pow_session_with_identity(path, key, identity, keys, sealer)
+}
+
+fn pow_session_with_identity(
+    path: &std::path::Path,
+    key: &SqlCipherKey,
+    identity: Vec<u8>,
+    keys: nostr::prelude::Keys,
+    sealer: Arc<dyn InboxSealer>,
+) -> AccountDeviceSession {
+    let mut components = default_group_components();
+    components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
+    AccountDeviceSession::open(
+        SessionConfig::new(
+            path,
+            duplicate_test_key(key),
+            identity,
+            Box::new(MockPeeler),
+            sealer,
+        )
+        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner { keys }))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(FeatureRegistry::new())
+        .supported_app_components(components),
+    )
+    .unwrap()
+}
+
+fn pow_routing(carol: MemberId, inboxes: Vec<TransportEndpoint>) -> StaticTransportRouting {
+    StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example/".into())])
+        .with_inbox_route(carol, inboxes)
+}
+
 async fn invite_carol_with_pow_fixture(
     dir: &std::path::Path,
     adapter: PowScriptAdapter,
@@ -816,19 +877,10 @@ async fn invite_carol_with_pow_fixture(
     let key = raw_test_key("pow welcome delivery key");
     let sealer = Arc::new(PowRecordingSealer::new());
     let mut alice_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.join("alice.sqlite"),
-            duplicate_test_key(&key),
-            pad32(b"pow-alice"),
-            Box::new(MockPeeler),
-            sealer.clone(),
-        )
-        .legacy_compatibility_profile()
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"pow-alice"),
-        }))
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(default_group_components()),
+        mock_session_config(dir.join("alice.sqlite"), &key, b"pow-alice", sealer.clone())
+            .legacy_compatibility_profile()
+            .feature_registry(FeatureRegistry::new())
+            .supported_app_components(default_group_components()),
     )
     .unwrap();
     let mut bob = nostr_welcome_session(dir.join("bob.sqlite"), &key, b"pow-bob");
@@ -838,7 +890,6 @@ async fn invite_carol_with_pow_fixture(
     let carol_kp = carol.fresh_key_package().await.unwrap();
 
     let group_id = confirmed_fanout_group(&mut alice_session, "pow group", vec![bob_kp]).await;
-
     let routing = welcome_group_route(&group_id).with_inbox_route(carol_id.clone(), carol_inboxes);
 
     let wall = Arc::new(TestWallClock::new(300_000));
@@ -989,12 +1040,9 @@ async fn welcome_pow_mixed_with_other_failures_preserves_problem_classification(
         TransportEndpointRejectionCategory::Blocked,
     );
 
-    let (runtime, _, group_id, carol_id) = invite_carol_with_pow_fixture(
-        dir.path(),
-        adapter,
-        vec![pow_inbox.clone(), blocked_inbox],
-    )
-    .await;
+    let (runtime, _, group_id, carol_id) =
+        invite_carol_with_pow_fixture(dir.path(), adapter, vec![pow_inbox.clone(), blocked_inbox])
+            .await;
     let outcomes = runtime
         .welcome_delivery_outcomes(Some(&group_id), Some(&carol_id))
         .unwrap();
@@ -1047,7 +1095,10 @@ async fn welcome_pow_silent_relay_above_cap_remembers_cap_exceeded() {
             last_problem: Some(WelcomeDeliveryProblem::ProofOfWorkRequired)
         }
     );
-    assert_eq!(*sealer.rewrap_difficulties.lock().unwrap(), vec![16, 20, 22]);
+    assert_eq!(
+        *sealer.rewrap_difficulties.lock().unwrap(),
+        vec![16, 20, 22]
+    );
     assert!(
         adapter
             .cached_relay_pow_difficulty(&inbox)
@@ -1071,69 +1122,28 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let carol_keys = deterministic_nostr_keys(b"pow-real-carol");
     let inbox_a = TransportEndpoint("wss://real-silent-pow16-a.example/".into());
     let inbox_b = TransportEndpoint("wss://real-silent-pow16-b.example/".into());
-    let mut components = default_group_components();
-    components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-
-    let mut carol = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("carol.sqlite"),
-            duplicate_test_key(&key),
-            carol_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-                Arc::new(carol_keys.clone()),
-                Arc::new(TestWallClock::new(1_700_000_000)),
-            )),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: carol_keys.clone(),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let carol_sealer = pow_sealer(&carol_keys, Arc::new(TestWallClock::new(1_700_000_000)));
+    let mut carol = pow_session(
+        &dir.path().join("carol.sqlite"),
+        &key,
+        carol_keys.clone(),
+        carol_sealer,
+    );
     let carol_id = carol.self_id();
-    let carol_kp = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(vec![0x71; 32]),
-        }),
-        ..carol.fresh_key_package().await.unwrap()
-    };
+    let carol_kp = sourced_key_package(&mut carol, 0x71).await;
 
     // Pass 1: Alice creates a founding group while both of Carol's inbox relays
     // are unreachable, so the Welcome is sealed at PoW 0 and stored durably.
     let wall = Arc::new(TestWallClock::new(1_700_000_000));
-    let sealer1 = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer1 = pow_sealer(&alice_keys, wall.clone());
     let adapter1 = PowScriptAdapter::with_real_sealer(sealer1.clone());
     adapter1.mark_unreachable(inbox_a.clone());
     adapter1.mark_unreachable(inbox_b.clone());
 
-    let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-        "wss://alice-inbox.example/".into(),
-    )])
-    .with_inbox_route(carol_id.clone(), vec![inbox_a.clone(), inbox_b.clone()])
-    .required_acks(2);
+    let routing =
+        pow_routing(carol_id.clone(), vec![inbox_a.clone(), inbox_b.clone()]).required_acks(2);
 
-    let alice_session1 = AccountDeviceSession::open(
-        SessionConfig::new(
-            alice_db.clone(),
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer1.clone(),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys.clone(),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let alice_session1 = pow_session(&alice_db, &key, alice_keys.clone(), sealer1.clone());
     let mut runtime1 = fanout_runtime(
         alice_session1,
         adapter1.clone(),
@@ -1160,30 +1170,12 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     // Pass 2 (after restart): brand-new NostrInboxSealer with zero in-memory
     // cache. inbox_a now demands silent 16-bit PoW; inbox_b stays unreachable.
     wall.set(wall.now().0 + 600);
-    let sealer2 = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer2 = pow_sealer(&alice_keys, wall.clone());
     let adapter2 = PowScriptAdapter::with_real_sealer(sealer2.clone());
     adapter2.require_unadvertised_pow(inbox_a.clone(), 16);
     adapter2.mark_unreachable(inbox_b.clone());
 
-    let alice_session2 = AccountDeviceSession::open(
-        SessionConfig::new(
-            alice_db.clone(),
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer2.clone(),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys.clone(),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let alice_session2 = pow_session(&alice_db, &key, alice_keys.clone(), sealer2.clone());
     let mut runtime2 = fanout_runtime(
         alice_session2,
         adapter2.clone(),
@@ -1197,12 +1189,13 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let accepted_a = adapter2.inner.accepted_welcomes.lock().unwrap().clone();
     assert_eq!(accepted_a.len(), 1);
     assert!(sealer2.message_pow_difficulty(&accepted_a[0]) >= 16);
-    let carol_sealer = transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(carol_keys.clone()),
-        wall.clone(),
-    );
+    let carol_sealer =
+        transport_nostr_peeler::NostrInboxSealer::new(Arc::new(carol_keys.clone()), wall.clone());
     let peeled = carol_sealer.unseal(&accepted_a[0]).await.unwrap();
-    assert!(matches!(peeled.content, cgka_traits::ingest::PeeledContent::Welcome { .. }));
+    assert!(matches!(
+        peeled.content,
+        cgka_traits::ingest::PeeledContent::Welcome { .. }
+    ));
     let saved_fanout = runtime2
         .session()
         .transport_fanout(&welcome_id)
@@ -1222,33 +1215,19 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     // Because fanout.pow_message was persisted, inbox_b receives the >= 16-bit
     // event on its very first attempt without sending a 0-bit probe or re-mining.
     wall.set(wall.now().0 + 600);
-    let sealer3 = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer3 = pow_sealer(&alice_keys, wall.clone());
     let adapter3 = PowScriptAdapter::with_real_sealer(sealer3.clone());
     adapter3.require_unadvertised_pow(inbox_b.clone(), 16);
-    let alice_session3 = AccountDeviceSession::open(
-        SessionConfig::new(
-            alice_db,
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer3,
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components),
-    )
-    .unwrap();
+    let alice_session3 = pow_session(&alice_db, &key, alice_keys, sealer3);
     let mut runtime3 = fanout_runtime(alice_session3, adapter3.clone(), routing, wall);
     runtime3.run_due_maintenance().await.unwrap();
 
     let attempts3 = adapter3.inner.welcome_attempts.lock().unwrap().clone();
-    assert_eq!(attempts3.len(), 1, "inbox_b must accept persisted pow_message on attempt 1");
+    assert_eq!(
+        attempts3.len(),
+        1,
+        "inbox_b must accept persisted pow_message on attempt 1"
+    );
     assert_eq!(attempts3[0].0, inbox_b);
     assert!(attempts3[0].1 >= 16);
     let outcomes = runtime3
@@ -1283,7 +1262,9 @@ impl cgka_traits::peeler::InboxSealer for PausablePowSealer {
         welcome: &OutboundWelcome,
         pow_difficulty: u8,
     ) -> Result<(TransportMessage, Option<Vec<u8>>), PeelerError> {
-        self.inner.seal_welcome_for_pow(welcome, pow_difficulty).await
+        self.inner
+            .seal_welcome_for_pow(welcome, pow_difficulty)
+            .await
     }
 
     async fn rewrap_welcome_with_pow(
@@ -1334,57 +1315,30 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
         let adapter = PowScriptAdapter::default();
         adapter.require_pow(inbox.clone(), 16);
 
-        let mut components = default_group_components();
-        components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-        let mut carol = AccountDeviceSession::open(
-            SessionConfig::new(
-                dir.path().join("carol.sqlite"),
-                duplicate_test_key(&key),
-                pad32(b"adm-carol"),
-                Box::new(MockPeeler),
-                Arc::new(NostrWelcomeSealer),
-            )
-            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-                keys: deterministic_nostr_keys(b"adm-carol"),
-            }))
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(FeatureRegistry::new())
-            .supported_app_components(components.clone()),
-        )
-        .unwrap();
+        let mut carol = pow_session_with_identity(
+            &dir.path().join("carol.sqlite"),
+            &key,
+            pad32(b"adm-carol"),
+            deterministic_nostr_keys(b"adm-carol"),
+            Arc::new(NostrWelcomeSealer),
+        );
         let carol_id = carol.self_id();
-        let carol_kp = cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![0x72; 32]),
-            }),
-            ..carol.fresh_key_package().await.unwrap()
-        };
+        let carol_kp = sourced_key_package(&mut carol, 0x72).await;
 
         let wall = Arc::new(TestWallClock::new(1_700_000_000));
-        let alice_session = AccountDeviceSession::open(
-            SessionConfig::new(
-                dir.path().join("alice.sqlite"),
-                duplicate_test_key(&key),
-                pad32(b"adm-alice"),
-                Box::new(MockPeeler),
-                sealer,
-            )
-            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-                keys: deterministic_nostr_keys(b"adm-alice"),
-            }))
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(FeatureRegistry::new())
-            .supported_app_components(components),
-        )
-        .unwrap();
-        let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-            "wss://alice-inbox.example/".into(),
-        )])
-        .with_inbox_route(carol_id.clone(), vec![inbox.clone()]);
+        let alice_session = pow_session_with_identity(
+            &dir.path().join("alice.sqlite"),
+            &key,
+            pad32(b"adm-alice"),
+            deterministic_nostr_keys(b"adm-alice"),
+            sealer,
+        );
+        let routing = pow_routing(carol_id, vec![inbox.clone()]);
         let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall.clone());
         runtime.set_detached_welcome_waves(true);
 
-        let welcome_id = publish_pow_welcome(&mut runtime, "pow admission", carol_kp).await;
+        let welcome_id =
+            publish_pow_welcome(&mut runtime, "pow admission", carol_kp).await;
         let tasks = runtime.take_prepared_welcome_tasks();
         assert_eq!(tasks.len(), 1);
         let task = tasks.into_iter().next().unwrap();
@@ -1428,69 +1382,28 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     let alice_keys = deterministic_nostr_keys(b"preflight-alice");
     let carol_keys = deterministic_nostr_keys(b"preflight-carol");
     let inbox = TransportEndpoint("wss://tight-limit-pow.example/".into());
-    let mut components = default_group_components();
-    components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-
-    let mut carol = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("carol.sqlite"),
-            duplicate_test_key(&key),
-            carol_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-                Arc::new(carol_keys.clone()),
-                Arc::new(TestWallClock::new(1_700_000_000)),
-            )),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: carol_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let carol_sealer = pow_sealer(&carol_keys, Arc::new(TestWallClock::new(1_700_000_000)));
+    let mut carol = pow_session(
+        &dir.path().join("carol.sqlite"),
+        &key,
+        carol_keys,
+        carol_sealer,
+    );
     let carol_id = carol.self_id();
-    let carol_kp_measure = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(vec![0x73; 32]),
-        }),
-        ..carol.fresh_key_package().await.unwrap()
-    };
-    let carol_kp_pow = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(vec![0x74; 32]),
-        }),
-        ..carol.fresh_key_package().await.unwrap()
-    };
+    let carol_kp_measure = sourced_key_package(&mut carol, 0x73).await;
+    let carol_kp_pow = sourced_key_package(&mut carol, 0x74).await;
 
     let wall = Arc::new(TestWallClock::new(1_700_000_000));
-    let sealer = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer = pow_sealer(&alice_keys, wall.clone());
     let adapter = PowScriptAdapter::default();
-    let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-        "wss://alice-inbox.example/".into(),
-    )])
-    .with_inbox_route(carol_id.clone(), vec![inbox.clone()]);
+    let routing = pow_routing(carol_id.clone(), vec![inbox.clone()]);
 
-    let alice_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("alice.sqlite"),
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer.clone(),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components),
-    )
-    .unwrap();
+    let alice_session = pow_session(
+        &dir.path().join("alice.sqlite"),
+        &key,
+        alice_keys,
+        sealer.clone(),
+    );
     let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall);
 
     // Measure the exact 0-bit sealed Welcome length for this founding create.
@@ -1514,12 +1427,7 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
         .lock()
         .unwrap()
         .insert(inbox.clone(), base_len);
-    adapter
-        .inner
-        .cached_pow
-        .lock()
-        .unwrap()
-        .insert(inbox, 16);
+    adapter.inner.cached_pow.lock().unwrap().insert(inbox, 16);
 
     let err = runtime
         .prepare_create_group_with_optional_app_components_and_audit_context(
@@ -1562,66 +1470,25 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let inbox_a = TransportEndpoint("wss://pow-v5-a.example/".into());
     let inbox_b = TransportEndpoint("wss://pow-v5-b.example/".into());
     let wall = Arc::new(TestWallClock::new(1_700_000_000));
-    let mut components = default_group_components();
-    components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-
-    let mut carol = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("carol.sqlite"),
-            duplicate_test_key(&key),
-            carol_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-                Arc::new(carol_keys.clone()),
-                wall.clone(),
-            )),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: carol_keys.clone(),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let carol_sealer = pow_sealer(&carol_keys, wall.clone());
+    let mut carol = pow_session(
+        &dir.path().join("carol.sqlite"),
+        &key,
+        carol_keys,
+        carol_sealer,
+    );
     let carol_id = carol.self_id();
-    let carol_kp = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(vec![0x75; 32]),
-        }),
-        ..carol.fresh_key_package().await.unwrap()
-    };
+    let carol_kp = sourced_key_package(&mut carol, 0x75).await;
 
-    let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-        "wss://alice-inbox.example/".into(),
-    )])
-    .with_inbox_route(carol_id.clone(), vec![inbox_a.clone(), inbox_b.clone()]);
+    let routing = pow_routing(carol_id.clone(), vec![inbox_a.clone(), inbox_b.clone()]);
 
     // Pass 1: inbox_a demands 16-bit PoW, inbox_b is unreachable.
-    let sealer1 = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer1 = pow_sealer(&alice_keys, wall.clone());
     let adapter1 = PowScriptAdapter::with_real_sealer(sealer1.clone());
     adapter1.require_pow(inbox_a.clone(), 16);
     adapter1.mark_unreachable(inbox_b.clone());
 
-    let alice_session1 = AccountDeviceSession::open(
-        SessionConfig::new(
-            alice_db.clone(),
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer1.clone(),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys.clone(),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let alice_session1 = pow_session(&alice_db, &key, alice_keys.clone(), sealer1.clone());
     let mut runtime1 = fanout_runtime(
         alice_session1,
         adapter1.clone(),
@@ -1638,7 +1505,10 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let accepted_a = adapter1.inner.accepted_welcomes.lock().unwrap().clone();
     assert_eq!(accepted_a.len(), 1);
     let mined_id = accepted_a[0].id.clone();
-    assert_ne!(mined_id, canonical_id, "mined PoW event has a new outer event id");
+    assert_ne!(
+        mined_id, canonical_id,
+        "mined PoW event has a new outer event id"
+    );
     assert!(sealer1.message_pow_difficulty(&accepted_a[0]) >= 16);
 
     let canonical_ref = marmot_forensics::v5::NostrEventRef::from_validated_event_id(
@@ -1675,7 +1545,11 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         2,
         "expected Attempt 1 (canonical) + reactive PoW retry (mined): {started1:?}"
     );
-    assert_eq!(finished1.len(), 2, "expected two finished rows: {finished1:?}");
+    assert_eq!(
+        finished1.len(),
+        2,
+        "expected two finished rows: {finished1:?}"
+    );
 
     // Attempt 1 row: canonical outer_event_ref, truthfully reports inbox_a `pow` refusal.
     assert_eq!(started1[0]["event"]["op_id"], canonical_op_id);
@@ -1723,28 +1597,10 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
 
     // Pass 2 (after restart): inbox_b comes online and receives the persisted pow_message.
     wall.set(wall.now().0 + 600);
-    let sealer2 = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer2 = pow_sealer(&alice_keys, wall.clone());
     let adapter2 = PowScriptAdapter::with_real_sealer(sealer2.clone());
     adapter2.require_unadvertised_pow(inbox_b.clone(), 16);
-    let alice_session2 = AccountDeviceSession::open(
-        SessionConfig::new(
-            alice_db,
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer2,
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components),
-    )
-    .unwrap();
+    let alice_session2 = pow_session(&alice_db, &key, alice_keys, sealer2);
     let mut runtime2 = fanout_runtime(alice_session2, adapter2, routing, wall);
     runtime2
         .audit_recorder()
@@ -1769,10 +1625,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         mined_ref.as_str(),
         "post-restart pass sending fanout.pow_message must log mined outer_event_ref"
     );
-    assert_eq!(
-        finished2[0]["event"]["outer_event_ref"],
-        mined_ref.as_str()
-    );
+    assert_eq!(finished2[0]["event"]["outer_event_ref"], mined_ref.as_str());
     let r2_inbox_b = finished2[0]["event"]["results"]
         .as_array()
         .unwrap()
@@ -1797,40 +1650,17 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     let inbox_slow_pow = TransportEndpoint("wss://pow-rem-slow.example/".into());
     let inbox_offline = TransportEndpoint("wss://pow-rem-offline.example/".into());
     let wall = Arc::new(TestWallClock::new(1_700_000_000));
-    let mut components = default_group_components();
-    components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-
-    let mut carol = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("carol.sqlite"),
-            duplicate_test_key(&key),
-            carol_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-                Arc::new(carol_keys.clone()),
-                wall.clone(),
-            )),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: carol_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components.clone()),
-    )
-    .unwrap();
+    let carol_sealer = pow_sealer(&carol_keys, wall.clone());
+    let mut carol = pow_session(
+        &dir.path().join("carol.sqlite"),
+        &key,
+        carol_keys,
+        carol_sealer,
+    );
     let carol_id = carol.self_id();
-    let carol_kp = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(vec![0x76; 32]),
-        }),
-        ..carol.fresh_key_package().await.unwrap()
-    };
+    let carol_kp = sourced_key_package(&mut carol, 0x76).await;
 
-    let sealer = Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        wall.clone(),
-    ));
+    let sealer = pow_sealer(&alice_keys, wall.clone());
     let slow_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let adapter = PowScriptAdapter::with_real_sealer(sealer.clone());
     adapter
@@ -1842,10 +1672,7 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     adapter.require_pow(inbox_slow_pow.clone(), 16);
     adapter.mark_unreachable(inbox_offline.clone());
 
-    let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-        "wss://alice-inbox.example/".into(),
-    )])
-    .with_inbox_route(
+    let routing = pow_routing(
         carol_id,
         vec![
             inbox_fast.clone(),
@@ -1854,22 +1681,12 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
         ],
     );
 
-    let alice_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("alice.sqlite"),
-            duplicate_test_key(&key),
-            alice_keys.public_key().to_bytes().to_vec(),
-            Box::new(MockPeeler),
-            sealer.clone(),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: alice_keys,
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(FeatureRegistry::new())
-        .supported_app_components(components),
-    )
-    .unwrap();
+    let alice_session = pow_session(
+        &dir.path().join("alice.sqlite"),
+        &key,
+        alice_keys,
+        sealer.clone(),
+    );
     let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall);
     runtime
         .audit_recorder()
@@ -1888,7 +1705,10 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     let remaining = completed
         .take_remaining()
         .expect("inbox_slow_pow must remain in RemainingPass");
-    runtime.finish_welcome_publish_task(completed).await.unwrap();
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
 
     let fanout_after_pass1 = runtime
         .session()

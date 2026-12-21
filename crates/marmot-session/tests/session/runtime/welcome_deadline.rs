@@ -51,10 +51,7 @@ fn reopened_owed_invite_unaudited(
 /// activity is recent enough to stay listed after it.
 async fn owed_invite_tried_now(dir: &std::path::Path) -> OwedInviteWelcome {
     let mut owed = owed_invite_welcome(dir).await;
-    owed.adapter.fail_endpoints_as(
-        vec![TransportEndpoint("wss://carol-inbox.example".into())],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    owed.adapter.unavailable(vec![TransportEndpoint("wss://carol-inbox.example".into())]);
     owed.wall.set(unix_now());
     owed.runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -70,6 +67,41 @@ fn expired_rows(audit: &std::path::Path) -> Vec<serde_json::Value> {
         .into_iter()
         .filter(|row| row["event"]["type"] == "welcome_withdrawn")
         .collect()
+}
+
+async fn invite_at_risk(
+    dir: &std::path::Path,
+) -> (WithdrawalRuntime, GroupId, TransportMessage, Timestamp) {
+    let OwedInviteWelcome {
+        runtime,
+        group_id,
+        welcome,
+        ..
+    } = owed_invite_tried_now(dir).await;
+    let deadline = welcome_deadline(&runtime, &welcome);
+    (runtime, group_id, welcome, deadline)
+}
+
+fn mark_expiry(runtime: &WithdrawalRuntime, welcome: &TransportMessage, deadline: Timestamp) {
+    assert_eq!(
+        runtime
+            .session()
+            .expire_sent_welcome(&welcome.id, deadline)
+            .unwrap(),
+        Some(WelcomeExpiry::Unrecorded)
+    );
+}
+
+async fn retry_owed_welcome(runtime: &mut WithdrawalRuntime, welcome: &TransportMessage) {
+    let (_, task) = runtime
+        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
+        .unwrap()
+        .expect("the Welcome is owed");
+    assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
+    runtime
+        .finish_welcome_publish_task(task.run().await)
+        .await
+        .unwrap();
 }
 
 /// Every path that publishes an owed Welcome, asked for `welcome`: the
@@ -111,10 +143,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
         unreachable!("the fixture's Welcome")
     };
-    adapter.fail_endpoints_as(
-        vec![TransportEndpoint("wss://carol-inbox.example".into())],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![TransportEndpoint("wss://carol-inbox.example".into())]);
     // Retried, unanswered, until the deadline.
     wall.set(staged_before);
     runtime.run_due_maintenance().await.unwrap();
@@ -150,11 +179,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
         vec![(group_id.clone(), recipient)]
     );
     assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none(),
+        welcome_fanout(&runtime, &welcome).is_none(),
         "maintenance drops the expired Welcome's retry record"
     );
     let audit = owed_invite_audit_path(dir.path());
@@ -188,8 +213,13 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     assert!(restarted.take_welcome_delivery_changes().is_empty());
     drop(restarted);
 
-    let mut unaudited =
-        reopened_owed_invite_unaudited(dir.path(), &group_id, &welcome, adapter.clone(), deadline.0 + 120);
+    let mut unaudited = reopened_owed_invite_unaudited(
+        dir.path(),
+        &group_id,
+        &welcome,
+        adapter.clone(),
+        deadline.0 + 120,
+    );
     ask_every_publisher(&mut unaudited, &welcome).await;
     assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(unaudited.take_welcome_delivery_changes().is_empty());
@@ -208,7 +238,12 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     );
     ask_every_publisher(&mut set_back, &welcome).await;
     assert!(staged_welcome_publishes(&adapter).is_empty());
-    assert!(set_back.outstanding_welcome_deliveries().unwrap().is_empty());
+    assert!(
+        set_back
+            .outstanding_welcome_deliveries()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         delivery_of_id(&set_back, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable {
@@ -229,13 +264,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
 #[tokio::test]
 async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start() {
     let dir = relaxed_storage_dir().unwrap();
-    let OwedInviteWelcome {
-        runtime,
-        group_id,
-        welcome,
-        ..
-    } = owed_invite_tried_now(dir.path()).await;
-    let deadline = welcome_deadline(&runtime, &welcome);
+    let (runtime, group_id, welcome, deadline) = invite_at_risk(dir.path()).await;
     let ended = delivery_of_id(&runtime, &welcome.id).record.last_problem;
     drop(runtime);
     let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
@@ -283,8 +312,13 @@ async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start
     assert!(staged_welcome_publishes(&adapter).is_empty());
     drop(next);
 
-    for (at, name) in [(deadline.0 + 120, "later"), (deadline.0 - 3_600, "set back")] {
-        let audit = dir.path().join(format!("{}-audit-v5.jsonl", name.replace(' ', "-")));
+    for (at, name) in [
+        (deadline.0 + 120, "later"),
+        (deadline.0 - 3_600, "set back"),
+    ] {
+        let audit = dir
+            .path()
+            .join(format!("{}-audit-v5.jsonl", name.replace(' ', "-")));
         let mut again =
             reopened_owed_invite(dir.path(), &group_id, &welcome, adapter.clone(), at, &audit);
         ask_every_publisher(&mut again, &welcome).await;
@@ -306,21 +340,9 @@ async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start
 #[tokio::test]
 async fn a_stop_between_the_expiry_mark_and_its_record_is_recorded_once_on_the_next_start() {
     let dir = relaxed_storage_dir().unwrap();
-    let OwedInviteWelcome {
-        runtime,
-        group_id,
-        welcome,
-        ..
-    } = owed_invite_tried_now(dir.path()).await;
-    let deadline = welcome_deadline(&runtime, &welcome);
+    let (runtime, group_id, welcome, deadline) = invite_at_risk(dir.path()).await;
     // All a stop right after the mark leaves.
-    assert_eq!(
-        runtime
-            .session()
-            .expire_sent_welcome(&welcome.id, deadline)
-            .unwrap(),
-        Some(WelcomeExpiry::Unrecorded)
-    );
+    mark_expiry(&runtime, &welcome, deadline);
     drop(runtime);
     let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
         unreachable!("the fixture's Welcome")
@@ -372,13 +394,7 @@ async fn a_stop_between_the_expiry_mark_and_its_record_is_recorded_once_on_the_n
 #[tokio::test]
 async fn an_acceptance_saved_before_the_deadline_delivers_the_welcome_after_it() {
     let dir = relaxed_storage_dir().unwrap();
-    let OwedInviteWelcome {
-        runtime,
-        group_id,
-        welcome,
-        ..
-    } = owed_invite_tried_now(dir.path()).await;
-    let deadline = welcome_deadline(&runtime, &welcome);
+    let (runtime, group_id, welcome, deadline) = invite_at_risk(dir.path()).await;
     save_welcome_acceptance(&runtime, &welcome);
     drop(runtime);
 
@@ -502,14 +518,17 @@ async fn a_welcome_owed_before_the_upgrade_ends_on_the_first_run_past_the_window
             .session()
             .sent_welcome_deliver_until(&welcome.id)
             .unwrap(),
-        Some(Timestamp(
-            welcome.timestamp.0 + SEVEN_DAYS
-        ))
+        Some(Timestamp(welcome.timestamp.0 + SEVEN_DAYS))
     );
     ask_every_publisher(&mut upgraded, &welcome).await;
 
     assert!(staged_welcome_publishes(&adapter).is_empty());
-    assert!(upgraded.outstanding_welcome_deliveries().unwrap().is_empty());
+    assert!(
+        upgraded
+            .outstanding_welcome_deliveries()
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         upgraded
             .welcome_delivery_outcomes(None, None)
@@ -533,7 +552,12 @@ async fn a_welcome_owed_before_the_upgrade_ends_on_the_first_run_past_the_window
     );
     ask_every_publisher(&mut set_back, &welcome).await;
     assert!(staged_welcome_publishes(&adapter).is_empty());
-    assert!(set_back.outstanding_welcome_deliveries().unwrap().is_empty());
+    assert!(
+        set_back
+            .outstanding_welcome_deliveries()
+            .unwrap()
+            .is_empty()
+    );
     assert!(expired_rows(&audit).is_empty());
 }
 
@@ -582,11 +606,7 @@ async fn the_startup_pass_respects_a_relays_backoff() {
     // A retry record that also names a relay never asked: the startup pass
     // asks that one alone, still inside the other's backoff.
     let untried = TransportEndpoint("wss://carol-second-inbox.example".into());
-    let mut fanout = restarted
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("the retry record");
+    let mut fanout = welcome_fanout(&restarted, &welcome).expect("the retry record");
     let mut second = fanout.targets[0].clone();
     second.endpoint = untried.clone();
     second.state = cgka_traits::TransportFanoutAttemptState::Unattempted;
@@ -606,15 +626,7 @@ async fn the_startup_pass_respects_a_relays_backoff() {
         300_015,
         &audit,
     );
-    let (_, task) = restarted
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the Welcome is owed");
-    assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
-    restarted
-        .finish_welcome_publish_task(task.run().await)
-        .await
-        .unwrap();
+    retry_owed_welcome(&mut restarted, &welcome).await;
     let asked = mixed
         .publishes()
         .into_iter()
@@ -637,15 +649,7 @@ async fn the_startup_pass_respects_a_relays_backoff() {
         300_020,
         &audit,
     );
-    let (_, task) = restarted
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the Welcome is owed");
-    assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
-    restarted
-        .finish_welcome_publish_task(task.run().await)
-        .await
-        .unwrap();
+    retry_owed_welcome(&mut restarted, &welcome).await;
     assert_eq!(staged_welcome_publishes(&adapter), vec![welcome]);
 }
 
@@ -713,7 +717,7 @@ async fn an_unreadable_row_in_one_group_stops_no_other_groups_welcome() {
         ..
     } = owed_invite_welcome(dir.path()).await;
     let (other, _) = runtime
-        .create_group(fanout_request("other", vec![]))
+        .create_group(group_request("other", Vec::new()))
         .await
         .unwrap();
     assert_ne!(other, group_id);
@@ -729,15 +733,7 @@ async fn an_unreadable_row_in_one_group_stops_no_other_groups_welcome() {
         300_100,
         &dir.path().join("restart-audit-v5.jsonl"),
     );
-    let (_, task) = restarted
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the healthy group's Welcome is owed");
-    assert_eq!(task.message_ids(), std::slice::from_ref(&welcome.id));
-    restarted
-        .finish_welcome_publish_task(task.run().await)
-        .await
-        .unwrap();
+    retry_owed_welcome(&mut restarted, &welcome).await;
     restarted.run_due_maintenance().await.unwrap();
     assert_eq!(staged_welcome_publishes(&adapter), vec![welcome]);
 }
@@ -748,20 +744,8 @@ async fn an_unreadable_row_in_one_group_stops_no_other_groups_welcome() {
 #[tokio::test]
 async fn an_unrecorded_expiry_in_a_group_that_reads_again_is_recorded_then() {
     let dir = relaxed_storage_dir().unwrap();
-    let OwedInviteWelcome {
-        runtime,
-        group_id,
-        welcome,
-        ..
-    } = owed_invite_tried_now(dir.path()).await;
-    let deadline = welcome_deadline(&runtime, &welcome);
-    assert_eq!(
-        runtime
-            .session()
-            .expire_sent_welcome(&welcome.id, deadline)
-            .unwrap(),
-        Some(WelcomeExpiry::Unrecorded)
-    );
+    let (runtime, group_id, welcome, deadline) = invite_at_risk(dir.path()).await;
+    mark_expiry(&runtime, &welcome, deadline);
     drop(runtime);
     let unreadable = plant_unreadable_failed_row(dir.path(), &group_id);
 
@@ -818,10 +802,7 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
 
     // Case 1: Held by durable TransportFanout backoff after relay refusal.
     let now = wall.now().0;
-    adapter.fail_endpoints_as(
-        vec![TransportEndpoint("wss://carol-inbox.example".into())],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![TransportEndpoint("wss://carol-inbox.example".into())]);
     runtime.run_due_maintenance().await.unwrap();
     let due = runtime.maintenance_due(&[]).unwrap();
     assert!(
@@ -829,7 +810,8 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
         "fanout-backed watched Welcome must not keep 15 s retry_while_owed armed: {due:?}"
     );
     assert!(
-        due.at.is_some_and(|at| at.0 >= now + 30 && at.0 <= deadline.0),
+        due.at
+            .is_some_and(|at| at.0 >= now + 30 && at.0 <= deadline.0),
         "fanout-backed watched Welcome should wake at its backoff: {due:?}"
     );
 
@@ -879,10 +861,7 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
     // actionable again.
     drop(no_route);
     let detached_adapter = RecordingAdapter::default();
-    detached_adapter.fail_endpoints_as(
-        vec![TransportEndpoint("wss://carol-inbox.example".into())],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    detached_adapter.unavailable(vec![TransportEndpoint("wss://carol-inbox.example".into())]);
     let mut detached = reopened_owed_invite_unaudited(
         dir.path(),
         &group_id,

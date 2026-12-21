@@ -11,6 +11,26 @@ fn without_key_package_generation_revision(
     serde_json::from_value(value).unwrap()
 }
 
+fn upgrade_runtime<K: KeyPackagePublisher>(
+    database: &std::path::Path,
+    key: &SqlCipherKey,
+    policy: StaticTransportRouting,
+    publisher: K,
+    wall: Arc<TestWallClock>,
+) -> AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, K> {
+    AccountDeviceRuntime::new(
+        current_session(database, key, b"alice"),
+        RecordingAdapter::default(),
+        policy,
+        publisher,
+    )
+    .with_maintenance_sources(
+        wall,
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(7)),
+    )
+}
+
 #[tokio::test]
 async fn key_package_generation_upgrade_retries_across_restart_and_rotates_only_once() {
     use cgka_traits::maintenance::KEY_PACKAGE_GENERATION_REVISION;
@@ -21,31 +41,22 @@ async fn key_package_generation_upgrade_retries_across_restart_and_rotates_only_
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
     let publisher = FlakyKeyPackages::new(0);
     let wall = Arc::new(TestWallClock::new(50_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
+    let mut runtime = upgrade_runtime(
+        &database,
+        &key,
         policy.clone(),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(7)),
     );
     let old_package = runtime.publish_fresh_key_package().await.unwrap();
-    let mut before = without_key_package_generation_revision(
-        &runtime.key_package_maintenance_status().unwrap().unwrap(),
-    );
+    let mut before = without_key_package_generation_revision(&slot_lifecycle(&runtime));
     assert!(
         before.upgrade_rotation_recorded,
         "the old boolean alone cannot trigger this migration"
     );
     assert_eq!(before.generation_revision, 0);
     before.publication_targets[0].state = cgka_traits::TransportFanoutAttemptState::Unattempted;
-    runtime
-        .session()
-        .put_key_package_lifecycle(&before)
-        .unwrap();
+    save_lifecycle(&runtime, &before);
     assert!(
         !runtime.key_package_has_pending_fanout().unwrap(),
         "superseded generator bytes must not fan out"
@@ -54,7 +65,7 @@ async fn key_package_generation_upgrade_retries_across_restart_and_rotates_only_
     assert!(runtime.key_package_maintenance_requires_catch_up().unwrap());
     *publisher.remaining_failures.lock().unwrap() = 1;
     runtime.run_due_maintenance().await.unwrap();
-    let failed = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let failed = slot_lifecycle(&runtime);
     assert_eq!(
         failed.generation_revision, 0,
         "failure must not complete the migration"
@@ -70,21 +81,17 @@ async fn key_package_generation_upgrade_retries_across_restart_and_rotates_only_
     drop(runtime);
 
     wall.set(50_060);
-    let mut restarted = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
+    let mut restarted = upgrade_runtime(
+        &database,
+        &key,
         policy.clone(),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(7)),
     );
     // Pause still permits completion of this already prepared current-revision artifact.
     restarted.pause_maintenance();
     restarted.run_due_maintenance().await.unwrap();
-    let promoted = restarted.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&restarted);
     assert_eq!(
         promoted.generation_revision,
         KEY_PACKAGE_GENERATION_REVISION
@@ -128,17 +135,7 @@ async fn key_package_generation_upgrade_retries_across_restart_and_rotates_only_
         cgka_traits::IngestOutcome::Ignored { .. }
     ));
     drop(restarted);
-    let mut reopened = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
-        publisher.clone(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(7)),
-    );
+    let mut reopened = upgrade_runtime(&database, &key, policy, publisher.clone(), wall);
     assert!(!reopened.key_package_generation_upgrade_due().unwrap());
     reopened.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -159,16 +156,12 @@ async fn key_package_generation_upgrade_supersedes_old_pending_bundles_without_d
             .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
         let publisher = RecordingKeyPackages::default();
         let wall = Arc::new(TestWallClock::new(50_000));
-        let mut runtime = AccountDeviceRuntime::new(
-            current_session(database.clone(), &key, b"alice"),
-            RecordingAdapter::default(),
+        let mut runtime = upgrade_runtime(
+            &database,
+            &key,
             policy.clone(),
             publisher.clone(),
-        )
-        .with_maintenance_sources(
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(7)),
         );
         runtime
             .prepare_fresh_key_package(
@@ -176,9 +169,7 @@ async fn key_package_generation_upgrade_supersedes_old_pending_bundles_without_d
             )
             .await
             .unwrap();
-        let mut old = without_key_package_generation_revision(
-            &runtime.key_package_maintenance_status().unwrap().unwrap(),
-        );
+        let mut old = without_key_package_generation_revision(&slot_lifecycle(&runtime));
         let pending = old.pending_replacement.as_mut().unwrap();
         if !signed {
             pending.signed_event = None;
@@ -188,19 +179,9 @@ async fn key_package_generation_upgrade_supersedes_old_pending_bundles_without_d
         pending.targets[0].last_attempt_at = Some(Timestamp(50_000));
         pending.targets[0].attempt_count = 1;
         let old_pending = pending.clone();
-        runtime.session().put_key_package_lifecycle(&old).unwrap();
+        save_lifecycle(&runtime, &old);
         drop(runtime);
-        let mut restarted = AccountDeviceRuntime::new(
-            current_session(database, &key, b"alice"),
-            RecordingAdapter::default(),
-            policy,
-            publisher.clone(),
-        )
-        .with_maintenance_sources(
-            wall,
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(7)),
-        );
+        let mut restarted = upgrade_runtime(&database, &key, policy, publisher.clone(), wall);
         assert!(restarted.key_package_generation_upgrade_due().unwrap());
         assert!(restarted.key_package_network_maintenance_due().unwrap());
         restarted.pause_maintenance();
@@ -217,7 +198,7 @@ async fn key_package_generation_upgrade_supersedes_old_pending_bundles_without_d
         assert!(publisher.publications().is_empty());
         restarted.resume_maintenance();
         restarted.run_due_maintenance().await.unwrap();
-        let upgraded = restarted.key_package_maintenance_status().unwrap().unwrap();
+        let upgraded = slot_lifecycle(&restarted);
         assert_eq!(
             upgraded.generation_revision,
             KEY_PACKAGE_GENERATION_REVISION
@@ -322,28 +303,22 @@ async fn key_package_generation_upgrade_requires_ack_and_resumes_remaining_fanou
         RecordingKeyPackages::default(),
     );
     initial.publish_fresh_key_package().await.unwrap();
-    let old = without_key_package_generation_revision(
-        &initial.key_package_maintenance_status().unwrap().unwrap(),
-    );
-    initial.session().put_key_package_lifecycle(&old).unwrap();
+    let old = without_key_package_generation_revision(&slot_lifecycle(&initial));
+    save_lifecycle(&initial, &old);
     drop(initial);
     // Use the actual authoring time to stay within the monotonic event skew guard.
     let now = old.authored_event_created_at.unwrap().0;
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = UpgradeAckKeyPackages::default();
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
+    let mut runtime = upgrade_runtime(
+        &database,
+        &key,
         policy.clone(),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(7)),
     );
     runtime.run_due_maintenance().await.unwrap();
-    let unacknowledged = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let unacknowledged = slot_lifecycle(&runtime);
     assert_eq!(unacknowledged.generation_revision, 0);
     assert_eq!(
         unacknowledged.current_key_package_ref,
@@ -352,7 +327,7 @@ async fn key_package_generation_upgrade_requires_ack_and_resumes_remaining_fanou
     let replacement = unacknowledged.pending_replacement.unwrap();
     wall.set(now + 60);
     runtime.run_due_maintenance().await.unwrap();
-    let acknowledged = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let acknowledged = slot_lifecycle(&runtime);
     assert_eq!(
         acknowledged.generation_revision,
         KEY_PACKAGE_GENERATION_REVISION
@@ -365,19 +340,9 @@ async fn key_package_generation_upgrade_requires_ack_and_resumes_remaining_fanou
     assert_eq!(publisher.0.publications()[0], publisher.0.publications()[1]);
     drop(runtime);
     wall.set(now + 180);
-    let mut restarted = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
-        publisher.clone(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(7)),
-    );
+    let mut restarted = upgrade_runtime(&database, &key, policy, publisher.clone(), wall);
     restarted.run_due_maintenance().await.unwrap();
-    let finished = restarted.key_package_maintenance_status().unwrap().unwrap();
+    let finished = slot_lifecycle(&restarted);
     assert_eq!(
         finished.generation_revision,
         KEY_PACKAGE_GENERATION_REVISION

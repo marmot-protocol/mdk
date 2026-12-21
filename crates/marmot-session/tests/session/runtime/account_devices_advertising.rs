@@ -27,16 +27,7 @@ fn account_devices_config(
     if upgraded {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
     }
-    SessionConfig::new(
-        path,
-        duplicate_test_key(key),
-        pad32(account),
-        Box::new(MockPeeler),
-        Arc::new(MockSealer),
-    )
-    .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-        keys: deterministic_nostr_keys(account),
-    }))
+    mock_session_config(path, key, account, Arc::new(MockSealer))
     .protocol_profile(ProtocolProfile::Current)
     .supported_app_components(components)
 }
@@ -241,24 +232,11 @@ async fn an_upgrade_refreshes_each_existing_leaf_at_its_own_random_time() {
     // Bob accepts both self-updates. Alice's leaf now advertises
     // account-devices and everything each group requires, and neither group
     // requires account-devices.
-    let commits: Vec<_> = adapter
-        .publishes()
-        .into_iter()
-        .map(|publish| publish.message)
-        .filter(|message| matches!(message.envelope, TransportEnvelope::GroupMessage { .. }))
-        .collect();
+    let commits: Vec<_> = group_publications(&adapter).collect();
     assert_eq!(commits.len(), 2);
     for commit in commits {
         // Held for convergence settlement like any Commit, then applied.
-        let ingested = bob.ingest(commit).await.unwrap();
-        assert!(
-            matches!(
-                ingested.outcome,
-                cgka_traits::IngestOutcome::Buffered { .. } | cgka_traits::IngestOutcome::Processed
-            ),
-            "{:?}",
-            ingested.outcome
-        );
+        ingest_device_commit(&mut bob, commit).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(
         cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
@@ -321,14 +299,31 @@ async fn a_device_that_does_not_advertise_account_devices_still_joins() {
     }
 }
 
+fn group_publications(adapter: &RecordingAdapter) -> impl Iterator<Item = TransportMessage> {
+    adapter
+        .publishes()
+        .into_iter()
+        .map(|publish| publish.message)
+        .filter(|message| matches!(message.envelope, TransportEnvelope::GroupMessage { .. }))
+}
+
+async fn ingest_device_commit(bob: &mut AccountDeviceSession, commit: TransportMessage) {
+    let ingested = bob.ingest(commit).await.unwrap();
+    assert!(
+        matches!(
+            ingested.outcome,
+            cgka_traits::IngestOutcome::Buffered { .. } | cgka_traits::IngestOutcome::Processed
+        ),
+        "{:?}",
+        ingested.outcome
+    );
+}
+
 type AdvertisingRuntime =
     AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>;
 
 fn contention_deadline(runtime: &AdvertisingRuntime, group_id: &GroupId) -> Timestamp {
-    let obligations = runtime
-        .session()
-        .maintenance_obligations_for_group(group_id)
-        .unwrap();
+    let obligations = group_obligations(runtime, group_id);
     assert_eq!(obligations.len(), 1);
     obligations[0]
         .not_before
@@ -370,13 +365,10 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     drop(alice);
 
     let adapter = RecordingAdapter::default();
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![TransportEndpoint("wss://group.example".into())],
-        );
+    let routing = one_ack_routing(
+        &group_id,
+        vec![TransportEndpoint("wss://group.example".into())],
+    );
     let mut runtime = AccountDeviceRuntime::new(
         account_devices_session(&alice_database, &key, b"alice", true),
         adapter.clone(),
@@ -436,12 +428,7 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
         Some(Refusal::AlreadyRequired)
     );
 
-    let commits: Vec<_> = adapter
-        .publishes()
-        .into_iter()
-        .map(|publish| publish.message)
-        .filter(|message| matches!(message.envelope, TransportEnvelope::GroupMessage { .. }))
-        .collect();
+    let commits: Vec<_> = group_publications(&adapter).collect();
     assert_eq!(commits.len(), 2);
     for commit in commits {
         bob.ingest(commit).await.unwrap();

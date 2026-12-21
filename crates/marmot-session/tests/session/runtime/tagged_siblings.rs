@@ -279,16 +279,10 @@ mod tagged_siblings {
     /// metadata writes on that same id.
     #[tokio::test]
     async fn roster_user_edits_require_fresh_ids_and_non_user_edits_preserve_them() {
-        use cgka_traits::app_components::decode_device_roster_v1;
         use marmot_session::{AccountError, DeviceRosterEdit};
 
         fn read(device: &Device, group: &GroupId, slot: &DeviceSlotId) -> DeviceEntryV1 {
-            let bytes = device
-                .runtime
-                .app_component(group, DEVICE_ROSTER_COMPONENT_ID)
-                .unwrap()
-                .unwrap();
-            decode_device_roster_v1(&bytes).unwrap().devices[slot].clone()
+            roster(&device.runtime, group).devices[slot].clone()
         }
 
         let dir = relaxed_storage_dir().unwrap();
@@ -368,6 +362,28 @@ mod tagged_siblings {
         .unwrap()
     }
 
+    async fn reject_unknown_slot(phone: &mut Device, group: &GroupId) -> DeviceSlotId {
+        let not_me = [9; 32];
+        phone
+            .runtime
+            .reject_device_slots(
+                group,
+                &[],
+                vec![(
+                    not_me,
+                    RejectedSlotV1 {
+                        reason: RejectedSlotReasonV1::NotMe,
+                        rejected_at: NOW,
+                        tag_signature_key: None,
+                    },
+                )],
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        not_me
+    }
+
     /// Make the actual unlink commit that removes this sibling and records its
     /// previously authenticated tag key, rather than seeding a roster row.
     async fn remove_sibling(
@@ -426,24 +442,7 @@ mod tagged_siblings {
         let (mut phone, laptop, group) = tagged_phone_and_laptop(&dir).await;
         let own = own_slot(&phone);
         let removed = own_slot(&laptop);
-        let not_me = [9; 32];
-        phone
-            .runtime
-            .reject_device_slots(
-                &group,
-                &[],
-                vec![(
-                    not_me,
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::NotMe,
-                        rejected_at: NOW,
-                        tag_signature_key: None,
-                    },
-                )],
-                Default::default(),
-            )
-            .await
-            .unwrap();
+        let not_me = reject_unknown_slot(&mut phone, &group).await;
         let before = roster(&phone.runtime, &group);
         let published = group_messages(&phone).len();
         for protected in [own, removed, not_me] {
@@ -652,24 +651,7 @@ mod tagged_siblings {
 
         let removed = own_slot(&laptop);
         remove_sibling(&mut phone, &laptop, &group, NOW).await;
-        let not_me = [9; 32];
-        phone
-            .runtime
-            .reject_device_slots(
-                &group,
-                &[],
-                vec![(
-                    not_me,
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::NotMe,
-                        rejected_at: NOW,
-                        tag_signature_key: None,
-                    },
-                )],
-                Default::default(),
-            )
-            .await
-            .unwrap();
+        let not_me = reject_unknown_slot(&mut phone, &group).await;
         let before = roster(&phone.runtime, &group);
         let published = group_messages(&phone).len();
         let wall = Arc::new(TestWallClock::new(NOW));
@@ -822,10 +804,7 @@ mod tagged_siblings {
         );
         let before = group_messages(adder).len();
         let pin = adder.runtime.epoch_pin(device_group).unwrap();
-        adder.adapter.fail_endpoints_as(
-            vec![TransportEndpoint(RELAY.into()), secondary.clone()],
-            TransportEndpointFailureKind::PossiblyExposed,
-        );
+        adder.adapter.possibly_exposed(vec![TransportEndpoint(RELAY.into()), secondary.clone()]);
         let first = adder
             .runtime
             .send(SendIntent::AppMessage {
@@ -854,10 +833,7 @@ mod tagged_siblings {
                 .as_deref(),
             Some(carrier.as_slice())
         );
-        adder.adapter.fail_endpoints_as(
-            vec![secondary],
-            TransportEndpointFailureKind::PossiblyExposed,
-        );
+        adder.adapter.possibly_exposed(vec![secondary]);
         wall.set(wall.0.load(Ordering::SeqCst) + 3_600);
         let effects = adder.runtime.resume_outbound_fanouts().await.unwrap();
         assert!(
@@ -876,78 +852,58 @@ mod tagged_siblings {
             .runtime
             .acknowledge_published_app_messages(&effects.published_app_messages)
             .unwrap();
-        let fanouts = adder
-            .runtime
-            .outbound_fanouts_for_group(device_group)
-            .unwrap();
-        assert_eq!(fanouts.len(), 1);
-        assert_eq!(fanouts[0].outcome().accepted_targets, 1);
-        assert_eq!(fanouts[0].outcome().outstanding_targets, 1);
-        assert_eq!(
-            adder
-                .runtime
-                .rearm_sibling_welcome(
-                    &owed.id,
-                    &carrier,
-                    Timestamp(NOW),
-                    &roster(&adder.runtime, device_group),
-                )
-                .unwrap(),
-            marmot_session::SiblingWelcomeResendOutcome::Held,
-            "a delivered carrier must finish its frozen secondary before repair",
-        );
-        assert_eq!(
-            adder
+        let assert_held = |adder: &mut Device, accepted, outstanding, reason: &str| {
+            let fanouts = adder
                 .runtime
                 .outbound_fanouts_for_group(device_group)
-                .unwrap(),
-            fanouts
-        );
-        assert!(
-            adder
-                .runtime
-                .owed_sibling_welcomes(Timestamp(NOW))
-                .unwrap()
-                .is_empty()
+                .unwrap();
+            assert_eq!(fanouts.len(), 1);
+            assert_eq!(fanouts[0].outcome().accepted_targets, accepted);
+            assert_eq!(fanouts[0].outcome().outstanding_targets, outstanding);
+            assert_eq!(
+                adder
+                    .runtime
+                    .rearm_sibling_welcome(
+                        &owed.id,
+                        &carrier,
+                        Timestamp(NOW),
+                        &roster(&adder.runtime, device_group)
+                    )
+                    .unwrap(),
+                marmot_session::SiblingWelcomeResendOutcome::Held,
+                "{reason}",
+            );
+            assert_eq!(
+                adder
+                    .runtime
+                    .outbound_fanouts_for_group(device_group)
+                    .unwrap(),
+                fanouts
+            );
+            assert!(
+                adder
+                    .runtime
+                    .owed_sibling_welcomes(Timestamp(NOW))
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        assert_held(
+            adder,
+            1,
+            1,
+            "a delivered carrier must finish its frozen secondary before repair",
         );
         adder
             .adapter
-            .fail_endpoints_as(Vec::new(), TransportEndpointFailureKind::PossiblyExposed);
+            .possibly_exposed(Vec::new());
         wall.set(wall.0.load(Ordering::SeqCst) + 3_600);
         let settled = adder.runtime.resume_outbound_fanouts().await.unwrap();
-        let accepted = adder
-            .runtime
-            .outbound_fanouts_for_group(device_group)
-            .unwrap();
-        assert_eq!(accepted.len(), 1);
-        assert_eq!(accepted[0].outcome().accepted_targets, 2);
-        assert_eq!(accepted[0].outcome().outstanding_targets, 0);
-        assert_eq!(
-            adder
-                .runtime
-                .rearm_sibling_welcome(
-                    &owed.id,
-                    &carrier,
-                    Timestamp(NOW),
-                    &roster(&adder.runtime, device_group),
-                )
-                .unwrap(),
-            marmot_session::SiblingWelcomeResendOutcome::Held,
+        assert_held(
+            adder,
+            2,
+            0,
             "a fully accepted carrier must await its host acknowledgement before repair",
-        );
-        assert_eq!(
-            adder
-                .runtime
-                .outbound_fanouts_for_group(device_group)
-                .unwrap(),
-            accepted
-        );
-        assert!(
-            adder
-                .runtime
-                .owed_sibling_welcomes(Timestamp(NOW))
-                .unwrap()
-                .is_empty()
         );
         adder
             .runtime

@@ -30,6 +30,22 @@ fn group_delivery(
     }
 }
 
+async fn pending_echo_fixture(
+    name: &'static str,
+) -> (FloorFixture, RecordingAdapter, TransportMessage) {
+    let (fixture, alice) = FloorFixture::new(
+        name,
+        &[
+            &TransportEndpoint("wss://echo-a.example".into()),
+            &TransportEndpoint("wss://echo-b.example".into()),
+        ],
+    )
+    .await;
+    let adapter = RecordingAdapter::default();
+    let commit = rename_left_pending(&fixture, alice, &adapter).await;
+    (fixture, adapter, commit)
+}
+
 /// Proofs 5 and 14: one relay's publish was ambiguous and the other refused
 /// it outright, so the commit waits. Its echo from the refusing relay, in
 /// another spelling of that relay's URL, confirms it; the relay is
@@ -43,7 +59,9 @@ async fn an_own_echo_from_a_target_relay_confirms_a_pending_commit() {
     let adapter = RecordingAdapter::default();
     let mut runtime = fixture.runtime(alice, &adapter);
     let audit_path = fixture.alice_path.with_extension("audit.jsonl");
-    runtime.audit_recorder().swap(v5_audit_recorder(&audit_path));
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     // An earlier message of Alice's own, delivered before the commit.
     let alice_hex = hex::encode(runtime.session().self_id().as_slice());
     let earlier = runtime
@@ -64,7 +82,10 @@ async fn an_own_echo_from_a_target_relay_confirms_a_pending_commit() {
 
     let sent = runtime.send(fixture.rename()).await.unwrap();
     assert!(sent.pending.is_empty(), "{:?}", sent.pending);
-    assert_eq!(stored_status(&runtime, &refusing), Some(FanoutTargetStatus::Failed));
+    assert_eq!(
+        stored_status(&runtime, &refusing),
+        Some(FanoutTargetStatus::Failed)
+    );
     let commit = adapter.publishes().last().unwrap().message.clone();
     assert_ne!(commit.id, earlier.id);
 
@@ -73,7 +94,11 @@ async fn an_own_echo_from_a_target_relay_confirms_a_pending_commit() {
     for (message, endpoint, case) in [
         (&earlier, Some("wss://echo-b.example"), "another own event"),
         (&rewrapped, Some("wss://echo-b.example"), "another event id"),
-        (&commit, Some("wss://echo-elsewhere.example"), "not a target"),
+        (
+            &commit,
+            Some("wss://echo-elsewhere.example"),
+            "not a target",
+        ),
         (&commit, None, "no relay"),
     ] {
         let delivery = group_delivery(&runtime, &fixture, message, endpoint);
@@ -87,12 +112,20 @@ async fn an_own_echo_from_a_target_relay_confirms_a_pending_commit() {
             "{case}"
         );
         assert!(
-            matches!(stored_fanout(&runtime, &refusing).0.mls_state(), FanoutMlsState::Pending(_)),
+            matches!(
+                stored_fanout(&runtime, &refusing).0.mls_state(),
+                FanoutMlsState::Pending(_)
+            ),
             "{case}"
         );
     }
 
-    let delivery = group_delivery(&runtime, &fixture, &commit, Some("wss://ECHO-B.example:443/"));
+    let delivery = group_delivery(
+        &runtime,
+        &fixture,
+        &commit,
+        Some("wss://ECHO-B.example:443/"),
+    );
     // The account holds this event too, but a host must still pass this copy.
     assert!(runtime.takes_own_echo(&delivery).unwrap());
     let ingested = runtime.ingest_delivery(&delivery).await.unwrap();
@@ -103,14 +136,13 @@ async fn an_own_echo_from_a_target_relay_confirms_a_pending_commit() {
             category: cgka_traits::ingest::InputRejectionCategory::OwnEcho
         }
     );
-    assert!(
-        matches!(ingested.effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        ingested.effects.pending
-    );
+    assert_one_confirmation(&ingested.effects.pending);
     let (fanout, index) = stored_fanout(&runtime, &refusing);
     assert_eq!(fanout.mls_state(), FanoutMlsState::Confirmed);
-    assert_eq!(fanout.target_status(index), Some(FanoutTargetStatus::Accepted));
+    assert_eq!(
+        fanout.target_status(index),
+        Some(FanoutTargetStatus::Accepted)
+    );
     assert_eq!(
         fanout.target_acknowledgement(index),
         Some(cgka_traits::FanoutAcknowledgement::Echo)
@@ -142,21 +174,25 @@ async fn an_acknowledged_commit_below_its_goal_is_not_audited_stuck() {
     let (mut fixture, alice) = FloorFixture::new("own-echo-goal", &[&echoing, &silent]).await;
     fixture.policy = fixture.policy.clone().required_acks(2);
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![echoing.clone(), silent.clone()],
-        TransportEndpointFailureKind::PossiblyExposed,
-    );
+    adapter.possibly_exposed(vec![echoing.clone(), silent.clone()]);
     adapter.answer_read_backs(silent.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);
     let audit_path = fixture.alice_path.with_extension("audit.jsonl");
-    runtime.audit_recorder().swap(v5_audit_recorder(&audit_path));
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     let start = fixture.wall.now().0;
     let sent = runtime.send(fixture.rename()).await.unwrap();
     assert!(sent.pending.is_empty(), "{:?}", sent.pending);
     let commit = adapter.publishes().last().unwrap().message.clone();
 
     fixture.wall.set(start + READ_BACK_BOUND_SECS + 60);
-    let delivery = group_delivery(&runtime, &fixture, &commit, Some("wss://echo-goal-a.example"));
+    let delivery = group_delivery(
+        &runtime,
+        &fixture,
+        &commit,
+        Some("wss://echo-goal-a.example"),
+    );
     let ingested = runtime.ingest_delivery(&delivery).await.unwrap();
 
     assert_eq!(
@@ -164,11 +200,7 @@ async fn an_acknowledged_commit_below_its_goal_is_not_audited_stuck() {
         vec![(commit.id.clone(), vec![silent.clone()])],
         "the other relay is still read back"
     );
-    assert!(
-        matches!(ingested.effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        ingested.effects.pending
-    );
+    assert_one_confirmation(&ingested.effects.pending);
     assert_eq!(
         pending_commit_changes(&audit_path, &fixture.group_id, &commit.id),
         [("echo_confirmed".into(), READ_BACK_BOUND_SECS + 60)]
@@ -202,7 +234,10 @@ fn reopened_seeded(fixture: &FloorFixture, adapter: &RecordingAdapter) -> FloorR
         fixture.alice_seed,
     );
     let runtime = fixture.runtime(reopened, adapter);
-    assert_eq!(runtime.unhydrated_group_ids(), vec![fixture.group_id.clone()]);
+    assert_eq!(
+        runtime.unhydrated_group_ids(),
+        vec![fixture.group_id.clone()]
+    );
     runtime
 }
 
@@ -213,13 +248,7 @@ fn reopened_seeded(fixture: &FloorFixture, adapter: &RecordingAdapter) -> FloorR
 #[tokio::test]
 async fn an_own_echo_confirms_a_commit_a_previous_process_left_pending() {
     let refusing = TransportEndpoint("wss://echo-b.example".into());
-    let (fixture, alice) = FloorFixture::new(
-        "own-echo-restart",
-        &[&TransportEndpoint("wss://echo-a.example".into()), &refusing],
-    )
-    .await;
-    let adapter = RecordingAdapter::default();
-    let commit = rename_left_pending(&fixture, alice, &adapter).await;
+    let (fixture, adapter, commit) = pending_echo_fixture("own-echo-restart").await;
     let mut runtime = reopened_seeded(&fixture, &adapter);
     let delivery = group_delivery(&runtime, &fixture, &commit, Some("wss://echo-b.example"));
     assert!(runtime.takes_own_echo(&delivery).unwrap());
@@ -231,11 +260,7 @@ async fn an_own_echo_confirms_a_commit_a_previous_process_left_pending() {
 
     let ingested = runtime.ingest_delivery(&delivery).await.unwrap();
     assert!(runtime.unhydrated_group_ids().is_empty());
-    assert!(
-        matches!(ingested.effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        ingested.effects.pending
-    );
+    assert_one_confirmation(&ingested.effects.pending);
     let (fanout, index) = stored_fanout(&runtime, &refusing);
     assert_eq!(fanout.mls_state(), FanoutMlsState::Confirmed);
     assert_eq!(
@@ -249,16 +274,7 @@ async fn an_own_echo_confirms_a_commit_a_previous_process_left_pending() {
 /// ingest's effects, not left for a later one.
 #[tokio::test]
 async fn an_own_echo_whose_group_fails_to_hydrate_announces_the_quarantine() {
-    let (fixture, alice) = FloorFixture::new(
-        "own-echo-quarantine",
-        &[
-            &TransportEndpoint("wss://echo-a.example".into()),
-            &TransportEndpoint("wss://echo-b.example".into()),
-        ],
-    )
-    .await;
-    let adapter = RecordingAdapter::default();
-    let commit = rename_left_pending(&fixture, alice, &adapter).await;
+    let (fixture, adapter, commit) = pending_echo_fixture("own-echo-quarantine").await;
     // The group's OpenMLS state is lost between the processes; its Marmot
     // record and stored fanouts are not.
     openmls_state::lose_openmls_group_state(
@@ -271,7 +287,11 @@ async fn an_own_echo_whose_group_fails_to_hydrate_announces_the_quarantine() {
     assert!(runtime.takes_own_echo(&delivery).unwrap());
 
     let ingested = runtime.ingest_delivery(&delivery).await.unwrap();
-    assert!(ingested.effects.pending.is_empty(), "{:?}", ingested.effects.pending);
+    assert!(
+        ingested.effects.pending.is_empty(),
+        "{:?}",
+        ingested.effects.pending
+    );
     assert!(
         ingested.effects.events.iter().any(|event| matches!(
             event,

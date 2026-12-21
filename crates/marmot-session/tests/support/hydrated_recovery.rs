@@ -7,7 +7,13 @@ enum RecoveryFixtureMode {
     Confirmed,
     Superseded,
     Terminal,
-    #[cfg_attr(not(feature = "test-policy-overrides"), expect(dead_code, reason = "only policy-override tests queue a recovery grant"))]
+    #[cfg_attr(
+        not(feature = "test-policy-overrides"),
+        expect(
+            dead_code,
+            reason = "only policy-override tests queue a recovery grant"
+        )
+    )]
     Queued,
 }
 
@@ -125,12 +131,12 @@ async fn hydrated_recovery_fixture(
             peers.push((build(name.as_bytes(), peer_storage.clone()), peer_storage));
         }
     }
-    let (a, _) = alice.create_group(fanout_request("A", vec![])).unwrap();
+    let (a, _) = alice.create_group(group_request("A", vec![])).unwrap();
     let mut members = vec![bob.fresh_key_package().unwrap()];
     for (peer, _) in &mut peers {
         members.push(peer.fresh_key_package().unwrap());
     }
-    let (b, created) = alice.create_group(fanout_request("B", members)).unwrap();
+    let (b, created) = alice.create_group(group_request("B", members)).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("founding group")
     };
@@ -188,7 +194,8 @@ async fn hydrated_recovery_fixture(
         welcomes,
         pending,
         msg,
-    } = alice.send(recovery).unwrap() else {
+    } = alice.send(recovery).unwrap()
+    else {
         panic!("native recovery")
     };
     let sealed = seal_native_welcomes(&welcomes).await;
@@ -235,13 +242,7 @@ async fn hydrated_recovery_fixture(
             )
             .await
             .unwrap();
-        assert!(
-            runtime
-                .session()
-                .transport_fanout(&welcome.id)
-                .unwrap()
-                .is_some()
-        );
+        assert!(welcome_fanout(&runtime, &welcome).is_some());
         drop(runtime);
         alice = build(b"hydrated-alice", storage.clone());
         alice.hydrate_all_stored_groups().unwrap();

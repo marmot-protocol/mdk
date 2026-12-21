@@ -106,8 +106,14 @@ async fn every_pass_over_a_welcome_records_its_publish_rows() {
         kinds(retry),
         ["welcome_publish_started", "welcome_publish_finished"]
     );
-    assert_eq!(retry[0]["event"]["attempt_id"], retry[1]["event"]["attempt_id"]);
-    assert_ne!(retry[0]["event"]["attempt_id"], first[1]["event"]["attempt_id"]);
+    assert_eq!(
+        retry[0]["event"]["attempt_id"],
+        retry[1]["event"]["attempt_id"]
+    );
+    assert_ne!(
+        retry[0]["event"]["attempt_id"],
+        first[1]["event"]["attempt_id"]
+    );
     assert_eq!(retry[0]["event"]["op_id"], first[0]["event"]["op_id"]);
     assert_eq!(retry[1]["event"]["policy"], "met");
     assert_eq!(retry[1]["event"]["retained_state"], "completed");
@@ -139,7 +145,10 @@ async fn a_retry_after_the_policy_was_met_keeps_the_stored_acceptance() {
         },
         effects,
     ) = invite_carol_through(dir.path(), adapter, vec![first, second.clone()]).await;
-    assert!(effects.welcome_failures.is_empty(), "one relay met the policy");
+    assert!(
+        effects.welcome_failures.is_empty(),
+        "one relay met the policy"
+    );
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
     adapter.error_for_endpoints(vec![second]);
 
@@ -202,7 +211,10 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_with_reasons(
         TransportEndpointFailureKind::NotExposed,
-        vec![(inbox.clone(), "relay endpoint refused by the host-safety rule")],
+        vec![(
+            inbox.clone(),
+            "relay endpoint refused by the host-safety rule",
+        )],
     );
     let OwedInviteWelcome {
         mut runtime,
@@ -212,10 +224,7 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
         welcome,
     } = owed_invite_welcome_through(dir.path(), adapter).await;
     let exposed = |runtime: &WithdrawalRuntime| {
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
+        welcome_fanout(runtime, &welcome)
             .expect("the Welcome keeps its retry record")
             .possible_exposure
     };
@@ -313,12 +322,7 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
 
     let invite = SendIntent::Invite {
         group_id: group_id.clone(),
-        key_packages: vec![cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![0x78; 32]),
-            }),
-            ..carol.fresh_key_package().await.unwrap()
-        }],
+        key_packages: vec![sourced_key_package(&mut carol, 0x78).await],
         initial_admins: Vec::new(),
     };
     let effects = if host_accepts_first {
@@ -361,7 +365,10 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
         "host accepts first: {host_accepts_first}, {rows:?}"
     );
     assert_eq!(rows[1]["event"]["reason"], "commit_too_large");
-    assert_eq!(rows[1]["event"]["oversized_size_class"], "from_64_to_128_kib");
+    assert_eq!(
+        rows[1]["event"]["oversized_size_class"],
+        "from_64_to_128_kib"
+    );
     assert_eq!(rows[0]["event"]["op_id"], rows[1]["event"]["op_id"]);
 }
 
@@ -401,22 +408,13 @@ async fn a_too_large_welcome_is_named_and_its_sibling_invitee_is_withdrawn() {
     runtime
         .audit_recorder()
         .swap(v5_audit_recorder(&audit_path));
-    let sourced = |key_package: cgka_traits::engine::KeyPackage, marker: u8| {
-        cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![marker; 32]),
-            }),
-            ..key_package
-        }
-    };
-
     let refused = runtime
         .confirm_host_change_without_publish_with_audit_context(
             SendIntent::Invite {
                 group_id: group_id.clone(),
                 key_packages: vec![
-                    sourced(carol.fresh_key_package().await.unwrap(), 0x7a),
-                    sourced(dave.fresh_key_package().await.unwrap(), 0x7b),
+                    sourced_key_package(&mut carol, 0x7a).await,
+                    sourced_key_package(&mut dave, 0x7b).await,
                 ],
                 initial_admins: Vec::new(),
             },
@@ -553,13 +551,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
     wall.set(300_000 + 24 * 60 * 60 + 600);
     runtime.run_due_maintenance().await.unwrap();
 
-    assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(welcome_fanout(&runtime, &welcome).is_none());
     assert_eq!(staged_welcome_publishes(&adapter).len(), sent);
     let rows = welcome_rows(dir.path(), &welcome, &group_id);
     assert_eq!(kinds(&rows[recorded..]), ["welcome_withdrawn"]);
@@ -596,7 +588,10 @@ async fn a_pass_whose_bookkeeping_fails_records_the_relays_answers() {
         ["welcome_publish_started", "welcome_publish_finished"]
     );
     let finished = &retry[1]["event"];
-    assert_eq!(finished["results"][0]["status"], "acknowledged", "{finished}");
+    assert_eq!(
+        finished["results"][0]["status"], "acknowledged",
+        "{finished}"
+    );
     assert_eq!(finished["accepted_total_count"], serde_json::Value::Null);
     assert_eq!(finished["policy"], "unknown");
     assert_eq!(finished["retained_state"], "unknown");
@@ -624,18 +619,20 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
             ..
         },
         _,
-    ) = invite_carol_through(dir.path(), adapter, vec![primary.clone(), secondary.clone()]).await;
+    ) = invite_carol_through(
+        dir.path(),
+        adapter,
+        vec![primary.clone(), secondary.clone()],
+    )
+    .await;
 
     let deliver_until = runtime
         .session()
         .sent_welcome_deliver_until(&welcome.id)
         .unwrap()
         .expect("invite Welcome carries a 7-day delivery deadline");
-    let fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("failed Welcome persisted its retry fanout");
+    let fanout =
+        welcome_fanout(&runtime, &welcome).expect("failed Welcome persisted its retry fanout");
     assert_eq!(
         fanout.bounded_until,
         Some(deliver_until),
@@ -649,11 +646,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
         wall.set(now);
         runtime.run_due_maintenance().await.unwrap();
     }
-    let before_24h = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let before_24h = welcome_fanout(&runtime, &welcome).unwrap();
     let attempts_before_24h = before_24h.targets[0].attempt_count;
     assert!(attempts_before_24h >= 8);
 
@@ -667,11 +660,8 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
     now = 300_000 + 24 * 60 * 60 + 3_600;
     wall.set(now);
     runtime.run_due_maintenance().await.unwrap();
-    let after_24h = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("unmet Welcome fanout must survive past 24h");
+    let after_24h =
+        welcome_fanout(&runtime, &welcome).expect("unmet Welcome fanout must survive past 24h");
     assert_eq!(after_24h.bounded_until, Some(deliver_until));
     assert_eq!(
         after_24h.targets[0].attempt_count,
@@ -701,10 +691,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
         runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
         "primary inbox acceptance settled the Welcome"
     );
-    let clamped = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
+    let clamped = welcome_fanout(&runtime, &welcome)
         .expect("secondary catch-up record stays retained for 24h after policy met");
     assert_eq!(
         clamped.bounded_until,
@@ -718,11 +705,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
     wall.set(met_at + 24 * 60 * 60);
     runtime.run_due_maintenance().await.unwrap();
     assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none(),
+        welcome_fanout(&runtime, &welcome).is_none(),
         "dead secondary inbox catch-up must retire after 24h"
     );
     assert_eq!(staged_welcome_publishes(&adapter).len(), publishes_when_met);
@@ -766,7 +749,10 @@ async fn maintenance_welcome_retry_detaches_when_detached_welcome_waves_enabled(
     );
     let task = tasks.into_iter().next().unwrap();
     let completed = task.run().await;
-    runtime.finish_welcome_publish_task(completed).await.unwrap();
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
 
     assert_eq!(
         staged_welcome_publishes(&adapter).len(),
