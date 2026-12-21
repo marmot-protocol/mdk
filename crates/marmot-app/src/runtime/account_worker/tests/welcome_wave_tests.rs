@@ -40,7 +40,15 @@ async fn hold_founding_wave(alice: &Alice<0>, bob: &marmot_account::AccountSumma
     alice
         .relay
         .block_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = alice
+    let group = create_founding_group(alice, bob).await;
+    timeout(SETTLE, alice.relay.wait_for_blocked_publish())
+        .await
+        .expect("the founding Welcome reaches its relays");
+    group
+}
+
+async fn create_founding_group(alice: &Alice<0>, bob: &marmot_account::AccountSummary) -> GroupId {
+    alice
         .runtime
         .create_group(
             "alice",
@@ -51,11 +59,7 @@ async fn hold_founding_wave(alice: &Alice<0>, bob: &marmot_account::AccountSumma
         .await
         .unwrap()
         .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, alice.relay.wait_for_blocked_publish())
-        .await
-        .expect("the founding Welcome reaches its relays");
-    group
+        .expect("eligible fixture members")
 }
 
 /// Send a `Drain` to alice's worker, answered once every wave it started
@@ -1210,12 +1214,28 @@ async fn a_read_whose_wave_settles_as_shutdown_begins_is_answered() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+// After the relay takes the hold, only its pending publish owns the release.
+async fn held_publish(
+    dir: &tempfile::TempDir,
+) -> (crate::MarmotAppRuntime, std::sync::Weak<Notify>) {
+    let (alice, bob) = alice_and_bob(dir).await;
+    let (entered, release) = alice
+        .relay
+        .hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let pending = Arc::downgrade(&release);
+    drop(release);
+    create_founding_group(&alice, &bob).await;
+    timeout(SETTLE, entered.notified()).await.unwrap();
+    assert!(pending.upgrade().is_some());
+    (alice.runtime, pending)
+}
+
 /// L2, sign-out: a held wave doesn't hold the sign-out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_out_ends_a_held_wave() {
     let dir = tempfile::tempdir().unwrap();
-    let (Alice { runtime, .. }, _) = held_founding_wave(&dir).await;
-    timeout(
+    let (runtime, pending) = held_publish(&dir).await;
+    let outcome = timeout(
         SETTLE,
         runtime.sign_out(
             "alice",
@@ -1227,6 +1247,11 @@ async fn sign_out_ends_a_held_wave() {
     .await
     .expect("sign-out ends the held wave")
     .unwrap();
+    assert!(outcome.local_cleanup.completed);
+    super::writer_hold_tests::until("the relay drops the held Welcome", || {
+        pending.upgrade().is_none()
+    })
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1234,11 +1259,15 @@ async fn sign_out_ends_a_held_wave() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unlinking_ends_a_held_wave() {
     let dir = tempfile::tempdir().unwrap();
-    let (Alice { runtime, .. }, _) = held_founding_wave(&dir).await;
+    let (runtime, pending) = held_publish(&dir).await;
     timeout(SETTLE, runtime.accounts().unlink_device_for_test("alice"))
         .await
         .expect("unlinking ends the held wave")
         .unwrap();
+    super::writer_hold_tests::until("the relay drops the held Welcome", || {
+        pending.upgrade().is_none()
+    })
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1465,6 +1494,15 @@ async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
         .with_test_relay_client(relay.clone());
     let runtime = crate::MarmotAppRuntime::new(app);
     let mut events = runtime.subscribe();
+    let attempts = || {
+        relay
+            .attempted_events()
+            .into_iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+    let attempts_before = attempts();
+    assert!(attempts_before > 0);
     let sent_before = gift_wraps_published(&relay);
     let (entered, release) = hold_after_notice_drain(&account.account_id_hex);
     let reconciled = tokio::spawn({
@@ -1491,6 +1529,11 @@ async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
         ),
         "announced before the first turn after startup retry: {announced:?}"
     );
+    timeout(SETTLE, drain(&runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts(), attempts_before);
     assert_eq!(gift_wraps_published(&relay), sent_before);
     close(&runtime).await;
 }
