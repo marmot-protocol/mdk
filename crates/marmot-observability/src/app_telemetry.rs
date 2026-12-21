@@ -31,90 +31,174 @@ const APP_DURATION_BUCKET_BOUNDS_MS: [u64; 27] = [
     10000, 15000, 20000, 30000, 60000, 120000, 300000,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppPerformanceOperation {
-    AppStart,
-    DirectorySubscriptionSync,
-    AccountReconcile,
-    AccountOpen,
-    AccountWorkerReadiness,
-    AccountSessionOpen,
-    AccountGroupHydration,
-    AccountProfileLoad,
-    AccountTransportActivation,
-    AccountSubscriptionRegistration,
-    AccountCatchUp,
-    AccountSync,
-    AccountSetupAdvisoryStep,
-    AccountBootstrapRelayAndFollowPublish,
-    AccountDefaultProfilePublish,
-    AccountInitialKeyPackagePublish,
+// One row links the recorder to its snapshot field and precise histogram sum.
+// Retired fields still appear in snapshots but have no recording operation.
+macro_rules! app_operations {
+    ($($($(#[$attr:meta])* $variant:ident)? => $field:ident, $metric:ident;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum AppPerformanceOperation {
+            $($($(#[$attr])* $variant,)?)+
+        }
+
+        #[cfg(feature = "app-performance-telemetry")]
+        #[derive(Clone, Debug, Default)]
+        struct AppPerformanceTelemetryInner {
+            $($field: AppPerformanceOperationTelemetry,)+
+        }
+
+        #[cfg(feature = "app-performance-telemetry")]
+        impl AppPerformanceTelemetryInner {
+            fn operation(&mut self, operation: AppPerformanceOperation) -> &mut AppPerformanceOperationTelemetry {
+                match operation {
+                    $($(AppPerformanceOperation::$variant => &mut self.$field,)?)+
+                }
+            }
+        }
+
+        #[cfg(feature = "app-performance-telemetry")]
+        impl AppPerformanceTelemetry {
+            fn snapshot_with_sums(&self, mut sums: Option<&mut DurationSums>) -> AppPerformanceSnapshot {
+                let inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (sqlcipher_migration_probe_runs, sqlcipher_migration_probe_skips) =
+                    SQLCIPHER_PROBE_COUNTERS.get().map_or((0, 0), |read| read());
+                let runtime_operations = self.runtime.snapshot_with_sums(sums.as_deref_mut());
+                // Keep each public operation and its precise export sum in the same capture.
+                AppPerformanceSnapshot {
+                    runtime_operations,
+                    sqlcipher_migration_probe_runs,
+                    sqlcipher_migration_probe_skips,
+                    $($field: {
+                        if let Some(sums) = sums.as_deref_mut() {
+                            sums.insert(crate::metric_names::$metric, inner.$field.duration_ms.sum_us);
+                        }
+                        inner.$field.snapshot()
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+app_operations! {
+    AppStart => app_start, APP_START_DURATION;
+    DirectorySubscriptionSync => directory_subscription_sync, APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION;
+    AccountReconcile => account_reconcile, APP_ACCOUNT_RECONCILE_DURATION;
+    AccountOpen => account_open, APP_ACCOUNT_OPEN_DURATION;
+    AccountWorkerReadiness => account_worker_readiness, APP_ACCOUNT_WORKER_READINESS_DURATION;
+    AccountSessionOpen => account_session_open, APP_ACCOUNT_SESSION_OPEN_DURATION;
+    AccountGroupHydration => account_group_hydration, APP_ACCOUNT_GROUP_HYDRATION_DURATION;
+    AccountProfileLoad => account_profile_load, APP_ACCOUNT_PROFILE_LOAD_DURATION;
+    AccountTransportActivation => account_transport_activation,
+        APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION;
+    AccountSubscriptionRegistration => account_subscription_registration,
+        APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION;
+    AccountCatchUp => account_catch_up, APP_ACCOUNT_CATCH_UP_DURATION;
+    AccountSync => account_sync, APP_ACCOUNT_SYNC_DURATION;
+    AccountSetupAdvisoryStep => account_setup_advisory_step, APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION;
+    AccountBootstrapRelayAndFollowPublish => account_bootstrap_relay_and_follow_publish,
+        APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION;
+    AccountDefaultProfilePublish => account_default_profile_publish,
+        APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION;
+    AccountInitialKeyPackagePublish => account_initial_key_package_publish,
+        APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION;
     /// Time during which the initial KeyPackage publication and initial sync
     /// overlap. The setup-priority path deliberately serializes them, so its
     /// successful sample is zero; a non-zero sample would mean a future path
     /// allowed both network phases to run concurrently.
-    AccountInitialSyncOverlap,
-    AccountSetupIdentityLocal,
-    AccountSetupStorageLocal,
-    AccountSetupProfileLocal,
-    AccountSetupKeyPackageLocal,
-    AccountSetupLocalReadyHandoff,
-    AccountSetupNetworkReady,
-    InboundDeliveryProjection,
-    OutboundMessageSend,
-    OutboundMessageQueueWait,
-    OutboundMessageLocalProjection,
-    OutboundMessageLocalAccept,
-    OutboundMessagePublish,
-    OutboundMessageResponse,
-    HostOutboundMessageVisible,
-    HostInboundMessageVisible,
-
-    GroupCreateQueueWait,
-    GroupCreateKeyPackageLookup,
-    GroupMemberKeyPackagePrewarm,
-    GroupCreateKeyPackageNetworkResolution,
-    GroupCreateImagePreprocess,
-    GroupCreateImageUpload,
-    GroupCreateMlsPreparePersist,
-    GroupCreatePendingWelcomeIndex,
-    GroupCreateWelcomePublish,
-    GroupCreateLocalProjectionSave,
-    GroupCreateResponseHandoff,
-    GroupCreateSubscriptionRefresh,
-    GroupCreatePostMutationCatchUp,
-    GroupCreateTotalCallerLatency,
-    GroupInviteMembers,
-    GroupInviteKeyPackageLookup,
-    GroupInviteRoutingRefresh,
-    GroupInvitePreSendSync,
-    GroupInviteEnginePublish,
-    GroupInviteLocalRefresh,
-    GroupInviteNotificationTrigger,
-    GroupInviteWelcomePublish,
-    GroupInvitePostMutationCatchUp,
-    GroupPromoteAdmin,
-    GroupDetailsRead,
-    GroupConversationSnapshotRead,
-    ChatListRowRead,
-    ExistingDirectConversationRead,
-    GroupMlsStateRead,
-    GroupRosterRead,
-    GroupAcceptInvite,
-    MediaUpload,
-    MediaDownload,
-    MediaDownloadQueueWait,
-    MediaDownloadPreparation,
-    MediaDownloadHostSetup,
-    MediaDownloadResponseHeaders,
-    MediaDownloadFirstByte,
-    MediaDownloadBodyTransfer,
-    MediaDownloadLocatorFailover,
-    MediaDownloadCiphertextVerify,
-    MediaDownloadDecrypt,
-    MediaDownloadPlaintextVerify,
-    HostSplashReady,
-    HostForegroundLocalReady,
+    AccountInitialSyncOverlap => account_initial_sync_overlap,
+        APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION;
+    AccountSetupIdentityLocal => account_setup_identity_local,
+        APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION;
+    AccountSetupStorageLocal => account_setup_storage_local, APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION;
+    AccountSetupProfileLocal => account_setup_profile_local, APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION;
+    AccountSetupKeyPackageLocal => account_setup_key_package_local,
+        APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION;
+    AccountSetupLocalReadyHandoff => account_setup_local_ready_handoff,
+        APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION;
+    AccountSetupNetworkReady => account_setup_network_ready, APP_ACCOUNT_SETUP_NETWORK_READY_DURATION;
+    InboundDeliveryProjection => inbound_delivery_projection, APP_INBOUND_DELIVERY_PROJECTION_DURATION;
+    OutboundMessageSend => outbound_message_send, APP_OUTBOUND_MESSAGE_SEND_DURATION;
+    OutboundMessageQueueWait => outbound_message_queue_wait, APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION;
+    OutboundMessageLocalProjection => outbound_message_local_projection,
+        APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION;
+    OutboundMessageLocalAccept => outbound_message_local_accept,
+        APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION;
+    OutboundMessagePublish => outbound_message_publish, APP_OUTBOUND_MESSAGE_PUBLISH_DURATION;
+    OutboundMessageResponse => outbound_message_response, APP_OUTBOUND_MESSAGE_RESPONSE_DURATION;
+    HostOutboundMessageVisible => host_outbound_message_visible,
+        APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION;
+    HostInboundMessageVisible => host_inbound_message_visible,
+        APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION;
+    GroupCreateQueueWait => group_create_queue_wait, APP_GROUP_CREATE_QUEUE_WAIT_DURATION;
+    GroupCreateKeyPackageLookup => group_create_key_package_lookup,
+        APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION;
+    GroupMemberKeyPackagePrewarm => group_member_key_package_prewarm,
+        APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION;
+     => group_create_key_package_cache_reuse, APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION;
+    GroupCreateKeyPackageNetworkResolution => group_create_key_package_network_resolution,
+        APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION;
+    GroupCreateImagePreprocess => group_create_image_preprocess,
+        APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION;
+    GroupCreateImageUpload => group_create_image_upload, APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION;
+    GroupCreateMlsPreparePersist => group_create_mls_prepare_persist,
+        APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION;
+    GroupCreatePendingWelcomeIndex => group_create_pending_welcome_index,
+        APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION;
+    GroupCreateWelcomePublish => group_create_welcome_publish,
+        APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION;
+    GroupCreateLocalProjectionSave => group_create_local_projection_save,
+        APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION;
+    GroupCreateResponseHandoff => group_create_response_handoff,
+        APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION;
+    GroupCreateSubscriptionRefresh => group_create_subscription_refresh,
+        APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION;
+    GroupCreatePostMutationCatchUp => group_create_post_mutation_catch_up,
+        APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION;
+    GroupCreateTotalCallerLatency => group_create_total_caller_latency,
+        APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION;
+    GroupInviteMembers => group_invite_members, APP_GROUP_INVITE_MEMBERS_DURATION;
+    GroupInviteKeyPackageLookup => group_invite_key_package_lookup,
+        APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION;
+    GroupInviteRoutingRefresh => group_invite_routing_refresh,
+        APP_GROUP_INVITE_ROUTING_REFRESH_DURATION;
+    GroupInvitePreSendSync => group_invite_pre_send_sync, APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION;
+    GroupInviteEnginePublish => group_invite_engine_publish, APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION;
+    GroupInviteLocalRefresh => group_invite_local_refresh, APP_GROUP_INVITE_LOCAL_REFRESH_DURATION;
+    GroupInviteNotificationTrigger => group_invite_notification_trigger,
+        APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION;
+    GroupInviteWelcomePublish => group_invite_welcome_publish,
+        APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION;
+    GroupInvitePostMutationCatchUp => group_invite_post_mutation_catch_up,
+        APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION;
+    GroupPromoteAdmin => group_promote_admin, APP_GROUP_PROMOTE_ADMIN_DURATION;
+    GroupDetailsRead => group_details_read, APP_GROUP_DETAILS_READ_DURATION;
+    GroupConversationSnapshotRead => group_conversation_snapshot_read,
+        APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION;
+    ChatListRowRead => chat_list_row_read, APP_CHAT_LIST_ROW_READ_DURATION;
+    ExistingDirectConversationRead => existing_direct_conversation_read,
+        APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION;
+    GroupMlsStateRead => group_mls_state_read, APP_GROUP_MLS_STATE_READ_DURATION;
+    GroupRosterRead => group_roster_read, APP_GROUP_ROSTER_READ_DURATION;
+    GroupAcceptInvite => group_accept_invite, APP_GROUP_ACCEPT_INVITE_DURATION;
+    MediaUpload => media_upload, APP_MEDIA_UPLOAD_DURATION;
+    MediaDownload => media_download, APP_MEDIA_DOWNLOAD_DURATION;
+    MediaDownloadQueueWait => media_download_queue_wait, APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION;
+    MediaDownloadPreparation => media_download_preparation, APP_MEDIA_DOWNLOAD_PREPARATION_DURATION;
+    MediaDownloadHostSetup => media_download_host_setup, APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION;
+    MediaDownloadResponseHeaders => media_download_response_headers,
+        APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION;
+    MediaDownloadFirstByte => media_download_first_byte, APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION;
+    MediaDownloadBodyTransfer => media_download_body_transfer,
+        APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION;
+    MediaDownloadLocatorFailover => media_download_locator_failover,
+        APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION;
+    MediaDownloadCiphertextVerify => media_download_ciphertext_verify,
+        APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION;
+    MediaDownloadDecrypt => media_download_decrypt, APP_MEDIA_DOWNLOAD_DECRYPT_DURATION;
+    MediaDownloadPlaintextVerify => media_download_plaintext_verify,
+        APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION;
+    HostSplashReady => host_splash_ready, APP_HOST_SPLASH_READY_DURATION;
+    HostForegroundLocalReady => host_foreground_local_ready, APP_HOST_FOREGROUND_LOCAL_READY_DURATION;
 }
 
 /// Host-app milestones accepted by [`AppPerformanceTelemetry::record_host_performance`].
@@ -526,90 +610,6 @@ pub struct AppPerformanceTelemetry {
 
 #[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug, Default)]
-struct AppPerformanceTelemetryInner {
-    app_start: AppPerformanceOperationTelemetry,
-    directory_subscription_sync: AppPerformanceOperationTelemetry,
-    account_reconcile: AppPerformanceOperationTelemetry,
-    account_open: AppPerformanceOperationTelemetry,
-    account_worker_readiness: AppPerformanceOperationTelemetry,
-    account_session_open: AppPerformanceOperationTelemetry,
-    account_group_hydration: AppPerformanceOperationTelemetry,
-    account_profile_load: AppPerformanceOperationTelemetry,
-    account_transport_activation: AppPerformanceOperationTelemetry,
-    account_subscription_registration: AppPerformanceOperationTelemetry,
-    account_catch_up: AppPerformanceOperationTelemetry,
-    account_sync: AppPerformanceOperationTelemetry,
-    account_setup_advisory_step: AppPerformanceOperationTelemetry,
-    account_bootstrap_relay_and_follow_publish: AppPerformanceOperationTelemetry,
-    account_default_profile_publish: AppPerformanceOperationTelemetry,
-    account_initial_key_package_publish: AppPerformanceOperationTelemetry,
-    account_initial_sync_overlap: AppPerformanceOperationTelemetry,
-    account_setup_identity_local: AppPerformanceOperationTelemetry,
-    account_setup_storage_local: AppPerformanceOperationTelemetry,
-    account_setup_profile_local: AppPerformanceOperationTelemetry,
-    account_setup_key_package_local: AppPerformanceOperationTelemetry,
-    account_setup_local_ready_handoff: AppPerformanceOperationTelemetry,
-    account_setup_network_ready: AppPerformanceOperationTelemetry,
-    inbound_delivery_projection: AppPerformanceOperationTelemetry,
-    outbound_message_send: AppPerformanceOperationTelemetry,
-    outbound_message_queue_wait: AppPerformanceOperationTelemetry,
-    outbound_message_local_projection: AppPerformanceOperationTelemetry,
-    outbound_message_local_accept: AppPerformanceOperationTelemetry,
-    outbound_message_publish: AppPerformanceOperationTelemetry,
-    outbound_message_response: AppPerformanceOperationTelemetry,
-    host_outbound_message_visible: AppPerformanceOperationTelemetry,
-    host_inbound_message_visible: AppPerformanceOperationTelemetry,
-
-    group_create_queue_wait: AppPerformanceOperationTelemetry,
-    group_create_key_package_lookup: AppPerformanceOperationTelemetry,
-    group_member_key_package_prewarm: AppPerformanceOperationTelemetry,
-    group_create_key_package_cache_reuse: AppPerformanceOperationTelemetry,
-    group_create_key_package_network_resolution: AppPerformanceOperationTelemetry,
-    group_create_image_preprocess: AppPerformanceOperationTelemetry,
-    group_create_image_upload: AppPerformanceOperationTelemetry,
-    group_create_mls_prepare_persist: AppPerformanceOperationTelemetry,
-    group_create_pending_welcome_index: AppPerformanceOperationTelemetry,
-    group_create_welcome_publish: AppPerformanceOperationTelemetry,
-    group_create_local_projection_save: AppPerformanceOperationTelemetry,
-    group_create_response_handoff: AppPerformanceOperationTelemetry,
-    group_create_subscription_refresh: AppPerformanceOperationTelemetry,
-    group_create_post_mutation_catch_up: AppPerformanceOperationTelemetry,
-    group_create_total_caller_latency: AppPerformanceOperationTelemetry,
-    group_invite_members: AppPerformanceOperationTelemetry,
-    group_invite_key_package_lookup: AppPerformanceOperationTelemetry,
-    group_invite_routing_refresh: AppPerformanceOperationTelemetry,
-    group_invite_pre_send_sync: AppPerformanceOperationTelemetry,
-    group_invite_engine_publish: AppPerformanceOperationTelemetry,
-    group_invite_local_refresh: AppPerformanceOperationTelemetry,
-    group_invite_notification_trigger: AppPerformanceOperationTelemetry,
-    group_invite_welcome_publish: AppPerformanceOperationTelemetry,
-    group_invite_post_mutation_catch_up: AppPerformanceOperationTelemetry,
-    group_promote_admin: AppPerformanceOperationTelemetry,
-    group_details_read: AppPerformanceOperationTelemetry,
-    group_conversation_snapshot_read: AppPerformanceOperationTelemetry,
-    chat_list_row_read: AppPerformanceOperationTelemetry,
-    existing_direct_conversation_read: AppPerformanceOperationTelemetry,
-    group_mls_state_read: AppPerformanceOperationTelemetry,
-    group_roster_read: AppPerformanceOperationTelemetry,
-    group_accept_invite: AppPerformanceOperationTelemetry,
-    media_upload: AppPerformanceOperationTelemetry,
-    media_download: AppPerformanceOperationTelemetry,
-    media_download_queue_wait: AppPerformanceOperationTelemetry,
-    media_download_preparation: AppPerformanceOperationTelemetry,
-    media_download_host_setup: AppPerformanceOperationTelemetry,
-    media_download_response_headers: AppPerformanceOperationTelemetry,
-    media_download_first_byte: AppPerformanceOperationTelemetry,
-    media_download_body_transfer: AppPerformanceOperationTelemetry,
-    media_download_locator_failover: AppPerformanceOperationTelemetry,
-    media_download_ciphertext_verify: AppPerformanceOperationTelemetry,
-    media_download_decrypt: AppPerformanceOperationTelemetry,
-    media_download_plaintext_verify: AppPerformanceOperationTelemetry,
-    host_splash_ready: AppPerformanceOperationTelemetry,
-    host_foreground_local_ready: AppPerformanceOperationTelemetry,
-}
-
-#[cfg(feature = "app-performance-telemetry")]
-#[derive(Clone, Debug, Default)]
 struct AppPerformanceOperationTelemetry {
     attempts: u64,
     successes: u64,
@@ -619,22 +619,11 @@ struct AppPerformanceOperationTelemetry {
 }
 
 #[cfg(feature = "app-performance-telemetry")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct DurationHistogram {
     buckets: [u64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
     overflow: u64,
     sum_us: u64,
-}
-
-#[cfg(feature = "app-performance-telemetry")]
-impl Default for DurationHistogram {
-    fn default() -> Self {
-        Self {
-            buckets: [0; APP_DURATION_BUCKET_BOUNDS_MS.len()],
-            overflow: 0,
-            sum_us: 0,
-        }
-    }
 }
 
 #[cfg(feature = "app-performance-telemetry")]
@@ -690,12 +679,10 @@ impl AppPerformanceOperationTelemetry {
     fn record_with_failure(
         &mut self,
         duration: Duration,
-        success: bool,
         failure: Option<SyncFailureClassification>,
     ) {
-        self.record(duration, success);
-        if !success {
-            let classification = failure.unwrap_or(SyncFailureClassification::UNKNOWN);
+        self.record(duration, failure.is_none());
+        if let Some(classification) = failure {
             *self
                 .failure_classifications
                 .entry(classification)
@@ -842,276 +829,7 @@ impl AppPerformanceTelemetry {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match operation {
-            AppPerformanceOperation::AppStart => inner.app_start.record(duration, success),
-            AppPerformanceOperation::DirectorySubscriptionSync => {
-                inner.directory_subscription_sync.record(duration, success)
-            }
-            AppPerformanceOperation::AccountReconcile => {
-                inner.account_reconcile.record(duration, success);
-            }
-            AppPerformanceOperation::AccountOpen => inner.account_open.record(duration, success),
-            AppPerformanceOperation::AccountWorkerReadiness => {
-                inner.account_worker_readiness.record(duration, success);
-            }
-            AppPerformanceOperation::AccountSessionOpen => {
-                inner.account_session_open.record(duration, success);
-            }
-            AppPerformanceOperation::AccountGroupHydration => {
-                inner.account_group_hydration.record(duration, success);
-            }
-            AppPerformanceOperation::AccountProfileLoad => {
-                inner.account_profile_load.record(duration, success);
-            }
-            AppPerformanceOperation::AccountTransportActivation => {
-                inner.account_transport_activation.record(duration, success);
-            }
-            AppPerformanceOperation::AccountSubscriptionRegistration => {
-                inner
-                    .account_subscription_registration
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::AccountCatchUp | AppPerformanceOperation::AccountSync => {}
-            AppPerformanceOperation::AccountSetupAdvisoryStep => {
-                inner.account_setup_advisory_step.record(duration, success)
-            }
-            AppPerformanceOperation::AccountBootstrapRelayAndFollowPublish => inner
-                .account_bootstrap_relay_and_follow_publish
-                .record(duration, success),
-            AppPerformanceOperation::AccountDefaultProfilePublish => inner
-                .account_default_profile_publish
-                .record(duration, success),
-            AppPerformanceOperation::AccountInitialKeyPackagePublish => inner
-                .account_initial_key_package_publish
-                .record(duration, success),
-            AppPerformanceOperation::AccountInitialSyncOverlap => {
-                inner.account_initial_sync_overlap.record(duration, success)
-            }
-            AppPerformanceOperation::AccountSetupIdentityLocal => {
-                inner.account_setup_identity_local.record(duration, success)
-            }
-            AppPerformanceOperation::AccountSetupStorageLocal => {
-                inner.account_setup_storage_local.record(duration, success)
-            }
-            AppPerformanceOperation::AccountSetupProfileLocal => {
-                inner.account_setup_profile_local.record(duration, success)
-            }
-            AppPerformanceOperation::AccountSetupKeyPackageLocal => inner
-                .account_setup_key_package_local
-                .record(duration, success),
-            AppPerformanceOperation::AccountSetupLocalReadyHandoff => inner
-                .account_setup_local_ready_handoff
-                .record(duration, success),
-            AppPerformanceOperation::AccountSetupNetworkReady => {
-                inner.account_setup_network_ready.record(duration, success)
-            }
-            AppPerformanceOperation::OutboundMessageQueueWait => {
-                inner.outbound_message_queue_wait.record(duration, success);
-            }
-            AppPerformanceOperation::OutboundMessageLocalProjection => {
-                inner
-                    .outbound_message_local_projection
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::OutboundMessageLocalAccept => {
-                inner
-                    .outbound_message_local_accept
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::OutboundMessagePublish => {
-                inner.outbound_message_publish.record(duration, success);
-            }
-            AppPerformanceOperation::OutboundMessageResponse => {
-                inner.outbound_message_response.record(duration, success);
-            }
-            AppPerformanceOperation::HostOutboundMessageVisible => {
-                inner
-                    .host_outbound_message_visible
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::HostInboundMessageVisible => {
-                inner.host_inbound_message_visible.record(duration, success);
-            }
-            AppPerformanceOperation::InboundDeliveryProjection => {
-                inner.inbound_delivery_projection.record(duration, success);
-            }
-            AppPerformanceOperation::OutboundMessageSend => {
-                inner.outbound_message_send.record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateQueueWait => {
-                inner.group_create_queue_wait.record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateKeyPackageLookup => {
-                inner
-                    .group_create_key_package_lookup
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupMemberKeyPackagePrewarm => {
-                inner
-                    .group_member_key_package_prewarm
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateKeyPackageNetworkResolution => {
-                inner
-                    .group_create_key_package_network_resolution
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateImagePreprocess => {
-                inner
-                    .group_create_image_preprocess
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateImageUpload => {
-                inner.group_create_image_upload.record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateMlsPreparePersist => {
-                inner
-                    .group_create_mls_prepare_persist
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreatePendingWelcomeIndex => {
-                inner
-                    .group_create_pending_welcome_index
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateWelcomePublish => {
-                inner.group_create_welcome_publish.record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateLocalProjectionSave => {
-                inner
-                    .group_create_local_projection_save
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateResponseHandoff => {
-                inner
-                    .group_create_response_handoff
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateSubscriptionRefresh => {
-                inner
-                    .group_create_subscription_refresh
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreatePostMutationCatchUp => {
-                inner
-                    .group_create_post_mutation_catch_up
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupCreateTotalCallerLatency => {
-                inner
-                    .group_create_total_caller_latency
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteMembers => {
-                inner.group_invite_members.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteKeyPackageLookup => {
-                inner
-                    .group_invite_key_package_lookup
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteRoutingRefresh => {
-                inner.group_invite_routing_refresh.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInvitePreSendSync => {
-                inner.group_invite_pre_send_sync.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteEnginePublish => {
-                inner.group_invite_engine_publish.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteLocalRefresh => {
-                inner.group_invite_local_refresh.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteNotificationTrigger => {
-                inner
-                    .group_invite_notification_trigger
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupInviteWelcomePublish => {
-                inner.group_invite_welcome_publish.record(duration, success);
-            }
-            AppPerformanceOperation::GroupInvitePostMutationCatchUp => {
-                inner
-                    .group_invite_post_mutation_catch_up
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupPromoteAdmin => {
-                inner.group_promote_admin.record(duration, success);
-            }
-            AppPerformanceOperation::GroupDetailsRead => {
-                inner.group_details_read.record(duration, success);
-            }
-            AppPerformanceOperation::GroupConversationSnapshotRead => {
-                inner
-                    .group_conversation_snapshot_read
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::ChatListRowRead => {
-                inner.chat_list_row_read.record(duration, success);
-            }
-            AppPerformanceOperation::ExistingDirectConversationRead => {
-                inner
-                    .existing_direct_conversation_read
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::GroupMlsStateRead => {
-                inner.group_mls_state_read.record(duration, success);
-            }
-            AppPerformanceOperation::GroupRosterRead => {
-                inner.group_roster_read.record(duration, success);
-            }
-            AppPerformanceOperation::GroupAcceptInvite => {
-                inner.group_accept_invite.record(duration, success);
-            }
-            AppPerformanceOperation::MediaUpload => inner.media_upload.record(duration, success),
-            AppPerformanceOperation::MediaDownload => {
-                inner.media_download.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadQueueWait => {
-                inner.media_download_queue_wait.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadPreparation => {
-                inner.media_download_preparation.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadHostSetup => {
-                inner.media_download_host_setup.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadResponseHeaders => {
-                inner
-                    .media_download_response_headers
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadFirstByte => {
-                inner.media_download_first_byte.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadBodyTransfer => {
-                inner.media_download_body_transfer.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadLocatorFailover => {
-                inner
-                    .media_download_locator_failover
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadCiphertextVerify => {
-                inner
-                    .media_download_ciphertext_verify
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadDecrypt => {
-                inner.media_download_decrypt.record(duration, success);
-            }
-            AppPerformanceOperation::MediaDownloadPlaintextVerify => {
-                inner
-                    .media_download_plaintext_verify
-                    .record(duration, success);
-            }
-            AppPerformanceOperation::HostSplashReady => {
-                inner.host_splash_ready.record(duration, success);
-            }
-            AppPerformanceOperation::HostForegroundLocalReady => {
-                inner.host_foreground_local_ready.record(duration, success);
-            }
-        }
+        inner.operation(operation).record(duration, success);
     }
 
     /// Record a terminal account-open, sync or invite acceptance result with its bounded failure
@@ -1169,7 +887,7 @@ impl AppPerformanceTelemetry {
             AppPerformanceOperation::GroupAcceptInvite => &mut inner.group_accept_invite,
             _ => return,
         };
-        target.record_with_failure(duration, failure.is_none(), failure);
+        target.record_with_failure(duration, failure);
     }
 
     /// Record one approved host-app milestone without accepting arbitrary
@@ -1191,37 +909,15 @@ impl AppPerformanceTelemetry {
             HostPerformanceOutcome::Unavailable => runtime::Outcome::NotReady,
         };
         let success = matches!(outcome, HostPerformanceOutcome::Success);
+        let record = |operation| self.record(operation, duration, success);
+        use AppPerformanceOperation as App;
         let runtime_operation = match operation {
             Host::ConversationLocalVisible => Runtime::HostConversationLocalVisible,
             Host::ConversationComposerReady => Runtime::HostConversationComposerReady,
-            Host::OutboundMessageVisible => {
-                self.record(
-                    AppPerformanceOperation::HostOutboundMessageVisible,
-                    duration,
-                    success,
-                );
-                return;
-            }
-            Host::InboundMessageVisible => {
-                self.record(
-                    AppPerformanceOperation::HostInboundMessageVisible,
-                    duration,
-                    success,
-                );
-                return;
-            }
-            Host::SplashReady => {
-                self.record(AppPerformanceOperation::HostSplashReady, duration, success);
-                return;
-            }
-            Host::ForegroundLocalReady => {
-                self.record(
-                    AppPerformanceOperation::HostForegroundLocalReady,
-                    duration,
-                    success,
-                );
-                return;
-            }
+            Host::OutboundMessageVisible => return record(App::HostOutboundMessageVisible),
+            Host::InboundMessageVisible => return record(App::HostInboundMessageVisible),
+            Host::SplashReady => return record(App::HostSplashReady),
+            Host::ForegroundLocalReady => return record(App::HostForegroundLocalReady),
             Host::LinuxStartupBeforeVault => Runtime::HostLinuxStartupBeforeVault,
             Host::LinuxStartupAfterVault => Runtime::HostLinuxStartupAfterVault,
             Host::WindowInit => Runtime::HostWindowInit,
@@ -1280,113 +976,6 @@ impl AppPerformanceTelemetry {
         (snapshot, sums)
     }
 
-    #[cfg(feature = "app-performance-telemetry")]
-    fn snapshot_with_sums(&self, mut sums: Option<&mut DurationSums>) -> AppPerformanceSnapshot {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (sqlcipher_migration_probe_runs, sqlcipher_migration_probe_skips) =
-            SQLCIPHER_PROBE_COUNTERS.get().map_or((0, 0), |read| read());
-        let runtime_operations = self.runtime.snapshot_with_sums(sums.as_deref_mut());
-        // Keep each public operation and its precise export sum in the same capture.
-        macro_rules! snapshot {
-            ($($field:ident => $metric:ident),* $(,)?) => {
-                AppPerformanceSnapshot {
-                    runtime_operations,
-                    sqlcipher_migration_probe_runs,
-                    sqlcipher_migration_probe_skips,
-                    $($field: {
-                        if let Some(sums) = sums.as_deref_mut() {
-                            sums.insert(crate::metric_names::$metric, inner.$field.duration_ms.sum_us);
-                        }
-                        inner.$field.snapshot()
-                    },)*
-                }
-            };
-        }
-        snapshot! {
-            app_start => APP_START_DURATION,
-            directory_subscription_sync => APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION,
-            account_reconcile => APP_ACCOUNT_RECONCILE_DURATION,
-            account_open => APP_ACCOUNT_OPEN_DURATION,
-            account_worker_readiness => APP_ACCOUNT_WORKER_READINESS_DURATION,
-            account_session_open => APP_ACCOUNT_SESSION_OPEN_DURATION,
-            account_group_hydration => APP_ACCOUNT_GROUP_HYDRATION_DURATION,
-            account_profile_load => APP_ACCOUNT_PROFILE_LOAD_DURATION,
-            account_transport_activation => APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION,
-            account_subscription_registration => APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION,
-            account_catch_up => APP_ACCOUNT_CATCH_UP_DURATION,
-            account_sync => APP_ACCOUNT_SYNC_DURATION,
-            account_setup_advisory_step => APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION,
-            account_bootstrap_relay_and_follow_publish => APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION,
-            account_default_profile_publish => APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION,
-            account_initial_key_package_publish => APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION,
-            account_initial_sync_overlap => APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION,
-            account_setup_identity_local => APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION,
-            account_setup_storage_local => APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION,
-            account_setup_profile_local => APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION,
-            account_setup_key_package_local => APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION,
-            account_setup_local_ready_handoff => APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION,
-            account_setup_network_ready => APP_ACCOUNT_SETUP_NETWORK_READY_DURATION,
-            inbound_delivery_projection => APP_INBOUND_DELIVERY_PROJECTION_DURATION,
-            outbound_message_send => APP_OUTBOUND_MESSAGE_SEND_DURATION,
-            outbound_message_queue_wait => APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION,
-            outbound_message_local_projection => APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION,
-            outbound_message_local_accept => APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION,
-            outbound_message_publish => APP_OUTBOUND_MESSAGE_PUBLISH_DURATION,
-            outbound_message_response => APP_OUTBOUND_MESSAGE_RESPONSE_DURATION,
-            host_outbound_message_visible => APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION,
-            host_inbound_message_visible => APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION,
-            group_create_queue_wait => APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
-            group_create_key_package_lookup => APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
-            group_member_key_package_prewarm => APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION,
-            group_create_key_package_cache_reuse => APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION,
-            group_create_key_package_network_resolution => APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION,
-            group_create_image_preprocess => APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION,
-            group_create_image_upload => APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
-            group_create_mls_prepare_persist => APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
-            group_create_pending_welcome_index => APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION,
-            group_create_welcome_publish => APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
-            group_create_local_projection_save => APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
-            group_create_response_handoff => APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION,
-            group_create_subscription_refresh => APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
-            group_create_post_mutation_catch_up => APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
-            group_create_total_caller_latency => APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
-            group_invite_members => APP_GROUP_INVITE_MEMBERS_DURATION,
-            group_invite_key_package_lookup => APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION,
-            group_invite_routing_refresh => APP_GROUP_INVITE_ROUTING_REFRESH_DURATION,
-            group_invite_pre_send_sync => APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION,
-            group_invite_engine_publish => APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION,
-            group_invite_local_refresh => APP_GROUP_INVITE_LOCAL_REFRESH_DURATION,
-            group_invite_notification_trigger => APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION,
-            group_invite_welcome_publish => APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION,
-            group_invite_post_mutation_catch_up => APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION,
-            group_promote_admin => APP_GROUP_PROMOTE_ADMIN_DURATION,
-            group_details_read => APP_GROUP_DETAILS_READ_DURATION,
-            group_conversation_snapshot_read => APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION,
-            chat_list_row_read => APP_CHAT_LIST_ROW_READ_DURATION,
-            existing_direct_conversation_read => APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION,
-            group_mls_state_read => APP_GROUP_MLS_STATE_READ_DURATION,
-            group_roster_read => APP_GROUP_ROSTER_READ_DURATION,
-            group_accept_invite => APP_GROUP_ACCEPT_INVITE_DURATION,
-            media_upload => APP_MEDIA_UPLOAD_DURATION,
-            media_download => APP_MEDIA_DOWNLOAD_DURATION,
-            media_download_queue_wait => APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
-            media_download_preparation => APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
-            media_download_host_setup => APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
-            media_download_response_headers => APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
-            media_download_first_byte => APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
-            media_download_body_transfer => APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION,
-            media_download_locator_failover => APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
-            media_download_ciphertext_verify => APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
-            media_download_decrypt => APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
-            media_download_plaintext_verify => APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
-            host_splash_ready => APP_HOST_SPLASH_READY_DURATION,
-            host_foreground_local_ready => APP_HOST_FOREGROUND_LOCAL_READY_DURATION,
-        }
-    }
-
     /// Return an empty snapshot. This build does not collect app performance metrics.
     #[cfg(not(feature = "app-performance-telemetry"))]
     pub fn snapshot(&self) -> AppPerformanceSnapshot {
@@ -1410,33 +999,23 @@ pub async fn bounded_advisory_step<F: Future>(
     let _ = telemetry;
     #[cfg(feature = "app-performance-telemetry")]
     let started = Instant::now();
-    match tokio::time::timeout(cap, future).await {
-        Ok(value) => {
-            #[cfg(feature = "app-performance-telemetry")]
-            telemetry.record(
-                AppPerformanceOperation::AccountSetupAdvisoryStep,
-                started.elapsed(),
-                true,
-            );
-            Some(value)
-        }
-        Err(_) => {
-            tracing::debug!(
-                target: "marmot_observability::app_telemetry",
-                method = "bounded_advisory_step",
-                step,
-                cap_ms = cap.as_millis() as u64,
-                "advisory account-setup step hit its time cap"
-            );
-            #[cfg(feature = "app-performance-telemetry")]
-            telemetry.record(
-                AppPerformanceOperation::AccountSetupAdvisoryStep,
-                started.elapsed(),
-                false,
-            );
-            None
-        }
+    let result = tokio::time::timeout(cap, future).await;
+    if result.is_err() {
+        tracing::debug!(
+            target: "marmot_observability::app_telemetry",
+            method = "bounded_advisory_step",
+            step,
+            cap_ms = cap.as_millis() as u64,
+            "advisory account-setup step hit its time cap"
+        );
     }
+    #[cfg(feature = "app-performance-telemetry")]
+    telemetry.record(
+        AppPerformanceOperation::AccountSetupAdvisoryStep,
+        started.elapsed(),
+        result.is_ok(),
+    );
+    result.ok()
 }
 
 #[cfg(all(test, not(feature = "app-performance-telemetry")))]
@@ -1496,31 +1075,16 @@ mod tests {
     fn records_success_failure_counts_and_duration_buckets() {
         let telemetry = AppPerformanceTelemetry::default();
 
-        telemetry.record(
-            AppPerformanceOperation::AppStart,
-            Duration::from_millis(50),
-            true,
-        );
-        telemetry.record(
-            AppPerformanceOperation::AppStart,
-            Duration::from_millis(400_000),
-            false,
-        );
-        telemetry.record(
-            AppPerformanceOperation::GroupInviteMembers,
-            Duration::from_millis(750),
-            true,
-        );
-        telemetry.record(
-            AppPerformanceOperation::AccountTransportActivation,
-            Duration::from_millis(5_000),
-            false,
-        );
-        telemetry.record(
-            AppPerformanceOperation::AccountSubscriptionRegistration,
-            Duration::from_millis(250),
-            true,
-        );
+        use AppPerformanceOperation as Op;
+        for (operation, millis, success) in [
+            (Op::AppStart, 50, true),
+            (Op::AppStart, 400_000, false),
+            (Op::GroupInviteMembers, 750, true),
+            (Op::AccountTransportActivation, 5_000, false),
+            (Op::AccountSubscriptionRegistration, 250, true),
+        ] {
+            telemetry.record(operation, Duration::from_millis(millis), success);
+        }
 
         let snapshot = telemetry.snapshot();
         assert_eq!(snapshot.app_start.attempts, 2);
@@ -1664,24 +1228,9 @@ mod tests {
         // neither earlier registrations nor later snapshots can interfere.
         const CHILD: &str = "MDK_SQLCIPHER_PROBE_COUNTER_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "app_telemetry::tests::snapshot_reads_latest_process_probe_counters",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
-                "the isolated snapshot test must actually execute"
+            crate::run_isolated_test(
+                CHILD,
+                "app_telemetry::tests::snapshot_reads_latest_process_probe_counters",
             );
             return;
         }
@@ -1727,71 +1276,48 @@ mod tests {
     #[test]
     fn records_account_open_stage_operations() {
         let telemetry = AppPerformanceTelemetry::default();
+        use AppPerformanceOperation as Op;
         for (operation, duration_ms) in [
-            (AppPerformanceOperation::AccountWorkerReadiness, 10),
-            (AppPerformanceOperation::AccountSessionOpen, 120),
-            (AppPerformanceOperation::AccountGroupHydration, 80),
-            (AppPerformanceOperation::AccountProfileLoad, 15),
-            (
-                AppPerformanceOperation::AccountBootstrapRelayAndFollowPublish,
-                55,
-            ),
-            (AppPerformanceOperation::AccountDefaultProfilePublish, 35),
-            (AppPerformanceOperation::AccountInitialKeyPackagePublish, 25),
-            (AppPerformanceOperation::AccountInitialSyncOverlap, 0),
-            (AppPerformanceOperation::AccountSetupIdentityLocal, 1),
-            (AppPerformanceOperation::AccountSetupStorageLocal, 2),
-            (AppPerformanceOperation::AccountSetupProfileLocal, 3),
-            (AppPerformanceOperation::AccountSetupKeyPackageLocal, 4),
-            (AppPerformanceOperation::AccountSetupLocalReadyHandoff, 5),
-            (AppPerformanceOperation::AccountSetupNetworkReady, 6),
+            (Op::AccountWorkerReadiness, 10),
+            (Op::AccountSessionOpen, 120),
+            (Op::AccountGroupHydration, 80),
+            (Op::AccountProfileLoad, 15),
+            (Op::AccountBootstrapRelayAndFollowPublish, 55),
+            (Op::AccountDefaultProfilePublish, 35),
+            (Op::AccountInitialKeyPackagePublish, 25),
+            (Op::AccountInitialSyncOverlap, 0),
+            (Op::AccountSetupIdentityLocal, 1),
+            (Op::AccountSetupStorageLocal, 2),
+            (Op::AccountSetupProfileLocal, 3),
+            (Op::AccountSetupKeyPackageLocal, 4),
+            (Op::AccountSetupLocalReadyHandoff, 5),
+            (Op::AccountSetupNetworkReady, 6),
         ] {
             telemetry.record(operation, Duration::from_millis(duration_ms), true);
         }
 
         let snapshot = telemetry.snapshot();
-        assert_eq!(snapshot.account_worker_readiness.duration_ms.sum_ms, 10);
+        let check = |stage: &AppPerformanceOperationSnapshot, ms: u64| {
+            assert_eq!(stage.duration_ms.sum_ms, ms);
+        };
+        check(&snapshot.account_worker_readiness, 10);
         assert_eq!(snapshot.account_session_open.successes, 1);
-        assert_eq!(snapshot.account_session_open.duration_ms.sum_ms, 120);
+        check(&snapshot.account_session_open, 120);
         assert_eq!(snapshot.account_group_hydration.successes, 1);
-        assert_eq!(snapshot.account_group_hydration.duration_ms.sum_ms, 80);
+        check(&snapshot.account_group_hydration, 80);
         assert_eq!(snapshot.account_profile_load.successes, 1);
-        assert_eq!(snapshot.account_profile_load.duration_ms.sum_ms, 15);
-        assert_eq!(
-            snapshot
-                .account_bootstrap_relay_and_follow_publish
-                .duration_ms
-                .sum_ms,
-            55
-        );
-        assert_eq!(
-            snapshot.account_default_profile_publish.duration_ms.sum_ms,
-            35
-        );
-        assert_eq!(
-            snapshot
-                .account_initial_key_package_publish
-                .duration_ms
-                .sum_ms,
-            25
-        );
+        check(&snapshot.account_profile_load, 15);
+        check(&snapshot.account_bootstrap_relay_and_follow_publish, 55);
+        check(&snapshot.account_default_profile_publish, 35);
+        check(&snapshot.account_initial_key_package_publish, 25);
         assert_eq!(snapshot.account_initial_sync_overlap.successes, 1);
-        assert_eq!(snapshot.account_initial_sync_overlap.duration_ms.sum_ms, 0);
-        assert_eq!(snapshot.account_setup_identity_local.duration_ms.sum_ms, 1);
-        assert_eq!(snapshot.account_setup_storage_local.duration_ms.sum_ms, 2);
-        assert_eq!(snapshot.account_setup_profile_local.duration_ms.sum_ms, 3);
-        assert_eq!(
-            snapshot.account_setup_key_package_local.duration_ms.sum_ms,
-            4
-        );
-        assert_eq!(
-            snapshot
-                .account_setup_local_ready_handoff
-                .duration_ms
-                .sum_ms,
-            5
-        );
-        assert_eq!(snapshot.account_setup_network_ready.duration_ms.sum_ms, 6);
+        check(&snapshot.account_initial_sync_overlap, 0);
+        check(&snapshot.account_setup_identity_local, 1);
+        check(&snapshot.account_setup_storage_local, 2);
+        check(&snapshot.account_setup_profile_local, 3);
+        check(&snapshot.account_setup_key_package_local, 4);
+        check(&snapshot.account_setup_local_ready_handoff, 5);
+        check(&snapshot.account_setup_network_ready, 6);
     }
 
     #[test]
@@ -1926,22 +1452,14 @@ mod tests {
     #[test]
     fn records_each_closed_host_performance_operation() {
         let telemetry = AppPerformanceTelemetry::default();
-        for (operation, duration_ms, outcome) in [
-            (
-                HostPerformanceOperation::SplashReady,
-                100,
-                HostPerformanceOutcome::Success,
-            ),
-            (
-                HostPerformanceOperation::ForegroundLocalReady,
-                200,
-                HostPerformanceOutcome::Success,
-            ),
+        for (operation, duration_ms) in [
+            (HostPerformanceOperation::SplashReady, 100),
+            (HostPerformanceOperation::ForegroundLocalReady, 200),
         ] {
             telemetry.record_host_performance(
                 operation,
                 Duration::from_millis(duration_ms),
-                outcome,
+                HostPerformanceOutcome::Success,
             );
         }
 
@@ -1953,9 +1471,19 @@ mod tests {
     }
 
     #[cfg(feature = "product-analytics-export")]
+    fn product_telemetry() -> (crate::ProductAnalytics, AppPerformanceTelemetry) {
+        let (collector, clock) = crate::configured();
+        crate::grant(&collector);
+        clock
+            .mono
+            .store(1_000, std::sync::atomic::Ordering::Relaxed);
+        let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
+        (collector, telemetry)
+    }
+
+    #[cfg(feature = "product-analytics-export")]
     #[test]
     fn performance_recording_forwards_only_reviewed_product_operations() {
-        use crate::product_analytics::fixtures::{configured, grant};
         use AppPerformanceOperation as Op;
 
         for (operation, event, name) in [
@@ -2041,12 +1569,7 @@ mod tests {
             (Op::AccountSetupLocalReadyHandoff, "", ""),
         ] {
             for success in [true, false] {
-                let (collector, clock) = configured();
-                grant(&collector);
-                clock
-                    .mono
-                    .store(1_000, std::sync::atomic::Ordering::Relaxed);
-                let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
+                let (collector, telemetry) = product_telemetry();
                 let recorder = crate::PerformanceRecorder::from(&telemetry);
                 if matches!(operation, Op::AccountOpen | Op::GroupAcceptInvite) {
                     recorder.record_classified_result(
@@ -2095,7 +1618,6 @@ mod tests {
     #[cfg(feature = "product-analytics-export")]
     #[test]
     fn media_recording_forwards_closed_kinds_without_raw_mime_values() {
-        use crate::product_analytics::fixtures::{configured, grant};
         use AppPerformanceOperation as Op;
 
         for (operation, name) in [
@@ -2111,12 +1633,7 @@ mod tests {
                 ("text/private-format;name=secret", "document"),
                 ("application/private-format;name=secret", "other"),
             ] {
-                let (collector, clock) = configured();
-                grant(&collector);
-                clock
-                    .mono
-                    .store(1_000, std::sync::atomic::Ordering::Relaxed);
-                let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
+                let (collector, telemetry) = product_telemetry();
                 let recorder = crate::PerformanceRecorder::from(&telemetry);
                 for success in [true, false] {
                     recorder.record_media(operation, Duration::from_millis(25), success, mime);
@@ -2163,7 +1680,6 @@ mod tests {
     #[cfg(feature = "product-analytics-export")]
     #[test]
     fn classified_sync_recording_forwards_bounded_failure_attributes() {
-        use crate::product_analytics::fixtures::{configured, grant};
         use SyncErrorClass as Class;
         use SyncFailureStage as Stage;
 
@@ -2236,12 +1752,7 @@ mod tests {
                 (AppPerformanceOperation::AccountSync, "background"),
                 (AppPerformanceOperation::AccountCatchUp, "foreground"),
             ] {
-                let (collector, clock) = configured();
-                grant(&collector);
-                clock
-                    .mono
-                    .store(1_000, std::sync::atomic::Ordering::Relaxed);
-                let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
+                let (collector, telemetry) = product_telemetry();
                 let recorder = crate::PerformanceRecorder::from(&telemetry);
                 recorder.record_classified_result(operation, Duration::from_millis(50), None);
                 recorder.record_classified_result(

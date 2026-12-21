@@ -17,12 +17,10 @@ impl ProductAnalytics {
         if !permit.valid() {
             return;
         }
-        let (config, batch, expires) = {
-            let mut s = self.lock();
-            if !permit.valid() || !Self::enabled(&s) {
+        let (endpoint, key, batch, expires) = {
+            let Some(mut s) = self.observation_state(Some(permit), None) else {
                 return;
-            }
-            self.advance(&mut s);
+            };
             let mut batch = Vec::new();
             let mut expires = Duration::MAX;
             for _ in 0..25 {
@@ -38,7 +36,12 @@ impl ProductAnalytics {
                     break;
                 }
             }
-            (s.config.clone(), batch, expires)
+            (
+                s.config.events_endpoint.clone(),
+                s.config.app_key.clone(),
+                batch,
+                expires,
+            )
         };
         if batch.is_empty() {
             return;
@@ -49,10 +52,10 @@ impl ProductAnalytics {
             count: batch.len() as u64,
             accepted: false,
         };
-        let Some(endpoint) = config.events_endpoint else {
+        let Some(endpoint) = endpoint else {
             return;
         };
-        let Some(key) = config.app_key else {
+        let Some(key) = key else {
             return;
         };
         for attempt in 0..=3 {
