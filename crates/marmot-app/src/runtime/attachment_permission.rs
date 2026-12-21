@@ -178,6 +178,11 @@ pub(crate) fn deployment_trusted_avatar_origins(config: &MarmotAppConfig) -> Vec
 impl Permissions {
     /// A poisoned update revokes all approvals once; a fresh host generation can
     /// recover. Never silently disable the runtime for its remaining lifetime.
+    ///
+    /// Do not hold this mutex across SQLite work except where the epoch fence
+    /// requires it (`with_policy_revocation`, `with_conditional_policy_revocation`,
+    /// and the `HostManaged` holders): `PermissionLease::allowed()` acquires it
+    /// on Tokio worker threads.
     fn lock(&self) -> MutexGuard<'_, HashMap<Vec<u8>, Permission>> {
         match self.0.lock() {
             Ok(map) => map,
@@ -188,6 +193,11 @@ impl Permissions {
                 map
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_locked_for_test(&self) -> bool {
+        matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
     /// Effective OS network class for `store` under `mode`.
@@ -336,10 +346,50 @@ impl Permissions {
         self.lock().get(store).map_or(0, |p| p.revocation_epoch)
     }
 
-    /// Bump the store's revocation epoch so any in-flight automatic transfer
-    /// lease immediately observes revocation before its next network poll.
-    pub(super) fn note_policy_revocation(&self, store: &[u8], account_id: &str) {
+    /// Run `write` and publish a bumped revocation epoch while holding the
+    /// permissions lock. Updating the epoch only after `write` succeeds keeps
+    /// live leases valid if the SQLite transaction rolls back, while holding
+    /// the lock across both steps ensures no worker pass holding an older epoch
+    /// can lease rows resumed by `write`.
+    ///
+    /// Durable policy/trust writers run their SQLite mutation and row
+    /// pause/resume atomically in one transaction under this lock and publish
+    /// the bumped epoch only on commit; fail-closed runtime transitions
+    /// (`begin_network_class_update`, `begin_attachment_permission_update`)
+    /// revoke in-memory approval first even if persistence fails.
+    pub(super) fn with_policy_revocation<T, E>(
+        &self,
+        store: &[u8],
+        account_id: &str,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut map = self.lock();
+        let value = write()?;
+        Self::bump_revocation_epoch_locked(&mut map, store, account_id);
+        Ok(value)
+    }
+
+    /// Like [`Self::with_policy_revocation`], publishing the bumped revocation
+    /// epoch only when the committed transaction returned `Ok(true)`.
+    pub(super) fn with_conditional_policy_revocation<E>(
+        &self,
+        store: &[u8],
+        account_id: &str,
+        write: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let mut map = self.lock();
+        let changed = write()?;
+        if changed {
+            Self::bump_revocation_epoch_locked(&mut map, store, account_id);
+        }
+        Ok(changed)
+    }
+
+    fn bump_revocation_epoch_locked(
+        map: &mut HashMap<Vec<u8>, Permission>,
+        store: &[u8],
+        account_id: &str,
+    ) {
         let entry = map.entry(store.to_vec()).or_insert_with(|| Permission {
             account_id: account_id.to_owned(),
             generation: None,
@@ -528,18 +578,15 @@ impl MarmotAppRuntime {
             let account = app.account_home().account(&account_reference)?;
             let store = storage.app_storage().attachment_store_identity()?;
             let now = crate::unix_now_seconds();
-            storage
-                .app_storage()
-                .set_automatic_fetch_policy(&policy, now)?;
-            shared
-                .attachment_permissions
-                .note_policy_revocation(&store, &account.account_id_hex);
-            storage.app_storage().pause_automatic_attachments(now)?;
-            if policy.host_policy == AutoFetchHostPolicy::AllowSenderLocators {
-                storage
-                    .app_storage()
-                    .resume_untrusted_host_attachments(now)?;
-            }
+            shared.attachment_permissions.with_policy_revocation(
+                &store,
+                &account.account_id_hex,
+                || {
+                    storage
+                        .app_storage()
+                        .set_automatic_fetch_policy(&policy, now)
+                },
+            )?;
             let avatar_filter = shared.attachment_permissions.avatar_work_filter(
                 &store,
                 &account.account_id_hex,
@@ -568,6 +615,7 @@ impl MarmotAppRuntime {
             if account.signed_out {
                 return Err(AppError::AttachmentAccountSignedOut);
             }
+            let now = crate::unix_now_seconds();
             {
                 let mut map = shared.attachment_permissions.lock();
                 let next_epoch = map
@@ -585,7 +633,6 @@ impl MarmotAppRuntime {
                     },
                 );
             }
-            let now = crate::unix_now_seconds();
             storage.app_storage().pause_automatic_attachments(now)?;
             refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             Ok(generation)
@@ -664,18 +711,28 @@ impl MarmotAppRuntime {
         let account_reference = account_ref.to_owned();
         self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let account = app.account_home().account(&account_reference)?;
+            let store = storage.app_storage().attachment_store_identity()?;
             let now = crate::unix_now_seconds();
-            let changed = storage
-                .app_storage()
-                .set_trusted_fetch_sender(&canonical, trusted, now)?;
+            let changed = if !trusted {
+                shared
+                    .attachment_permissions
+                    .with_conditional_policy_revocation(&store, &account.account_id_hex, || {
+                        storage.app_storage().with_transaction(|| {
+                            let changed = storage
+                                .app_storage()
+                                .set_trusted_fetch_sender(&canonical, false, now)?;
+                            if changed {
+                                storage.app_storage().pause_automatic_attachments(now)?;
+                            }
+                            Ok::<_, cgka_traits::storage::StorageError>(changed)
+                        })
+                    })?
+            } else {
+                storage
+                    .app_storage()
+                    .set_trusted_fetch_sender(&canonical, true, now)?
+            };
             if changed {
-                let store = storage.app_storage().attachment_store_identity()?;
-                if !trusted {
-                    shared
-                        .attachment_permissions
-                        .note_policy_revocation(&store, &account.account_id_hex);
-                    storage.app_storage().pause_automatic_attachments(now)?;
-                }
                 refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             }
             Ok(changed)
@@ -690,14 +747,20 @@ impl MarmotAppRuntime {
         let account_reference = account_ref.to_owned();
         self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let account = app.account_home().account(&account_reference)?;
-            let changed = storage.app_storage().clear_trusted_fetch_senders()?;
+            let store = storage.app_storage().attachment_store_identity()?;
+            let now = crate::unix_now_seconds();
+            let changed = shared
+                .attachment_permissions
+                .with_conditional_policy_revocation(&store, &account.account_id_hex, || {
+                    storage.app_storage().with_transaction(|| {
+                        let changed = storage.app_storage().clear_trusted_fetch_senders()?;
+                        if changed {
+                            storage.app_storage().pause_automatic_attachments(now)?;
+                        }
+                        Ok::<_, cgka_traits::storage::StorageError>(changed)
+                    })
+                })?;
             if changed {
-                let store = storage.app_storage().attachment_store_identity()?;
-                let now = crate::unix_now_seconds();
-                shared
-                    .attachment_permissions
-                    .note_policy_revocation(&store, &account.account_id_hex);
-                storage.app_storage().pause_automatic_attachments(now)?;
                 refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             }
             Ok(changed)

@@ -4560,3 +4560,906 @@ async fn automatic_size_cap_vs_explicit_hard_ceiling_status_and_promotion() {
     );
     reopened.shutdown_and_close().await.unwrap();
 }
+
+fn assert_app_failed_with<T>(result: Result<T, AppError>, message: &str) {
+    match result {
+        Err(AppError::Storage(cgka_traits::storage::StorageError::Backend(actual)))
+            if actual.contains(message) => {}
+        Err(other) => panic!("expected storage backend error naming {message:?}, got {other:?}"),
+        Ok(_) => panic!("expected storage backend error naming {message:?}, got success"),
+    }
+}
+
+/// Regression test (#4714): `set_automatic_fetch_policy` holds the
+/// `attachment_permissions` lock across the storage transaction and publishes a
+/// bumped revocation epoch only after commit, so a rolled-back write keeps live
+/// leases valid while a committed switch rejects pre-switch epochs for resumed
+/// rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_automatic_fetch_policy_bumps_epoch_before_resumed_rows_can_lease() {
+    use crate::{
+        AutoFetchHostPolicy, AutomaticFetchPolicy, PolicyBlockReason, RuntimeNetworkClass,
+    };
+    use storage_sqlite::AttachmentTransferState;
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"epoch fence payload");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+    let job = app_storage
+        .claim_attachment_acquisition(&asset, now, now + 60)
+        .unwrap()
+        .unwrap();
+    app_storage
+        .block_attachment_untrusted_host(&job, now + 1)
+        .unwrap();
+
+    let target = automatic_target();
+    let before = runtime
+        .attachment_transfer_snapshot("alice", &group, vec![target.clone()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(before.state, AttachmentTransferState::PolicyBlocked);
+    assert_eq!(
+        before.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let old_policy = app_storage.automatic_fetch_policy().unwrap();
+    let old_epoch = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let original_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            crate::AttachmentAcquisitionMode::NativeAutomatic,
+            old_policy,
+            "image/png",
+            old_epoch,
+        )
+        .expect("pre-switch lease must succeed");
+    assert!(original_lease.allowed());
+
+    let allow_sender = AutomaticFetchPolicy {
+        host_policy: AutoFetchHostPolicy::AllowSenderLocators,
+        ..AutomaticFetchPolicy::default()
+    };
+
+    // If the SQLite policy write rolls back, the revocation epoch must NOT
+    // advance and existing in-flight leases must remain valid.
+    let fault_conn = retention_fault_connection(&app);
+    fault_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_policy_resume
+             BEFORE UPDATE ON attachment_acquisition
+             WHEN OLD.state = 4 AND OLD.untrusted_host_blocked = 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected policy resume fault');
+             END;",
+        )
+        .unwrap();
+    // Pin the fence: `with_policy_revocation` holds the permissions mutex
+    // across the storage write and bumps the epoch before releasing it.
+    let fence_store = b"fence-pin-store";
+    let fence_before = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(fence_store);
+    let probe_perms = runtime.shared.attachment_permissions.clone();
+    runtime
+        .shared
+        .attachment_permissions
+        .with_policy_revocation(fence_store, "alice", || {
+            assert!(
+                probe_perms.is_locked_for_test(),
+                "with_policy_revocation must hold permissions lock across write"
+            );
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_ne!(
+        runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(fence_store),
+        fence_before
+    );
+    assert!(
+        !probe_perms.is_locked_for_test(),
+        "with_policy_revocation must release permissions lock after bump"
+    );
+
+    let failed = runtime
+        .set_automatic_fetch_policy("alice", allow_sender)
+        .await;
+    assert_app_failed_with(failed, "injected policy resume fault");
+    assert_eq!(
+        app_storage.automatic_fetch_policy().unwrap().host_policy,
+        AutoFetchHostPolicy::TrustedServersOnly
+    );
+    assert_eq!(
+        runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id),
+        old_epoch,
+        "rolled-back policy write must not advance revocation epoch"
+    );
+    assert!(
+        original_lease.allowed(),
+        "rolled-back policy write must keep existing in-flight lease valid"
+    );
+    assert!(
+        runtime
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::NativeAutomatic,
+                old_policy,
+                "image/png",
+                old_epoch,
+            )
+            .is_some(),
+        "old epoch must still acquire a lease after rolled-back policy write"
+    );
+    fault_conn
+        .execute_batch("DROP TRIGGER fail_policy_resume;")
+        .unwrap();
+    drop(fault_conn);
+
+    runtime
+        .set_automatic_fetch_policy("alice", allow_sender)
+        .await
+        .unwrap();
+
+    // Resumed row is now queued, the original lease is revoked, and any worker
+    // pass still holding `old_epoch` is rejected by `lease_if_unchanged`.
+    assert!(
+        !original_lease.allowed(),
+        "committed policy write must revoke existing in-flight lease"
+    );
+    let after = runtime
+        .attachment_transfer_snapshot("alice", &group, vec![target])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(after.state, AttachmentTransferState::Queued);
+    assert_eq!(after.policy_block_reason, None);
+    assert_eq!(
+        app_storage
+            .attachment_transfer_candidates(crate::unix_now_seconds() + 1, 8, true)
+            .unwrap(),
+        vec![asset]
+    );
+    assert!(
+        runtime
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::NativeAutomatic,
+                old_policy,
+                "image/png",
+                old_epoch,
+            )
+            .is_none(),
+        "stale pre-switch epoch must fail lease_if_unchanged for resumed row"
+    );
+    let new_epoch = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    assert_ne!(new_epoch, old_epoch);
+    assert!(
+        runtime
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::NativeAutomatic,
+                allow_sender,
+                "image/png",
+                new_epoch,
+            )
+            .is_some()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Regression test (#4714): on account worker startup, accounts already set to
+/// `AllowSenderLocators` heal pre-upgrade stranded `UntrustedHost` rows (even
+/// with stale `permission_paused = 1`) back to `Queued` while leaving exhausted
+/// automatic-history rows parked as `RetryExhausted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_startup_heals_pre_upgrade_stranded_untrusted_host_rows() {
+    use crate::{
+        AutoFetchHostPolicy, AutomaticFetchPolicy, PolicyBlockReason, RuntimeNetworkClass,
+    };
+    use storage_sqlite::AttachmentTransferState;
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"startup heal body");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+
+    // Seed a second attachment message for the exhausted control row.
+    let stranded_target = automatic_target();
+    let exhausted_msg_id = "44".repeat(32);
+    app_storage
+        .record_app_event(&StoredAppEvent {
+            group_id_hex: GROUP.into(),
+            message_id_hex: exhausted_msg_id.clone(),
+            source_message_id_hex: Some(exhausted_msg_id.clone()),
+            source_epoch: Some(3),
+            direction: "received".into(),
+            sender: "33".repeat(32),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![reference.imeta_tag()],
+            recorded_at: 20,
+            received_at: 20,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let allow_sender = AutomaticFetchPolicy {
+        host_policy: AutoFetchHostPolicy::AllowSenderLocators,
+        ..AutomaticFetchPolicy::default()
+    };
+    runtime
+        .set_automatic_fetch_policy("alice", allow_sender)
+        .await
+        .unwrap();
+
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+    // Simulate pre-upgrade stranded state under AllowSenderLocators:
+    // - stranded_target: eligible automatic-history row stranded in state=4 with
+    //   untrusted_host_blocked=1 and stale permission_paused=1.
+    // - exhausted_msg_id: exhausted automatic-history row (acquisition_attempts=4).
+    let connection = retention_fault_connection(&client.app);
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE attachment_acquisition
+                 SET state=4, due=NULL, untrusted_host_blocked=1, permission_paused=1,
+                     automatic_history=1, acquisition_attempts=2, network_attempts=10
+                 WHERE message_id_hex=?1",
+                [&stranded_target.message_id_hex],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE attachment_acquisition
+                 SET state=4, due=NULL, untrusted_host_blocked=1, permission_paused=1,
+                     automatic_history=1, acquisition_attempts=4, network_attempts=10
+                 WHERE message_id_hex=?1",
+                [&exhausted_msg_id],
+            )
+            .unwrap(),
+        1
+    );
+
+    let exhausted_target = crate::AttachmentLocalTarget {
+        message_id_hex: exhausted_msg_id.clone(),
+        source_message_id_hex: exhausted_msg_id.clone(),
+        attachment_index: 0,
+    };
+    let before = runtime
+        .attachment_transfer_snapshot(
+            "alice",
+            &group,
+            vec![stranded_target.clone(), exhausted_target.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        before[0].as_ref().unwrap().state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        before[0].as_ref().unwrap().policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+    assert_eq!(
+        before[1].as_ref().unwrap().state,
+        AttachmentTransferState::RetryExhausted
+    );
+    assert_eq!(before[1].as_ref().unwrap().policy_block_reason, None);
+
+    // Run a single startup pass on a fresh worker Admission: heals the eligible
+    // stranded row back to Queued and leaves the exhausted row in RetryExhausted.
+    let (http, _completions) = context();
+    let mut restarted = Admission::default();
+    run_transfer_pass(
+        TransferPass::Startup(&mut client),
+        &runtime.shared,
+        &http,
+        &mut restarted,
+    )
+    .unwrap();
+    assert!(restarted.attempts_reclaimed);
+
+    let after = runtime
+        .attachment_transfer_snapshot(
+            "alice",
+            &group,
+            vec![stranded_target.clone(), exhausted_target],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after[0].as_ref().unwrap().state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(after[0].as_ref().unwrap().policy_block_reason, None);
+    let healed_flags: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT state, untrusted_host_blocked, permission_paused
+             FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&stranded_target.message_id_hex],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(healed_flags, (0, 0, 0));
+    drop(connection);
+    assert_eq!(
+        app_storage
+            .attachment_transfer_candidates(crate::unix_now_seconds() + 1, 8, true)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert_eq!(
+        after[1].as_ref().unwrap().state,
+        AttachmentTransferState::RetryExhausted
+    );
+    assert_eq!(after[1].as_ref().unwrap().policy_block_reason, None);
+    runtime.shutdown_and_close().await.unwrap();
+
+    // Under TrustedServersOnly, worker startup must leave a stranded row parked.
+    let dir_trusted = tempfile::tempdir().unwrap();
+    AccountHome::open(dir_trusted.path())
+        .create_account("alice")
+        .unwrap();
+    let app_trusted = MarmotApp::with_relay_and_config(
+        dir_trusted.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime_trusted = app_trusted.runtime();
+    let mut client_trusted = app_trusted.client("alice").await.unwrap();
+    let storage_trusted = app_trusted.account_storage("alice").unwrap();
+    let app_storage_trusted = storage_trusted.app_storage();
+    seed(&storage_trusted, &reference, false);
+    let now_trusted = crate::unix_now_seconds();
+    admit_demands(&app_storage_trusted, now_trusted, true).unwrap();
+    let conn_trusted = retention_fault_connection(&client_trusted.app);
+    assert_eq!(
+        conn_trusted
+            .execute(
+                "UPDATE attachment_acquisition
+                 SET state=4, due=NULL, untrusted_host_blocked=1, permission_paused=1,
+                     automatic_history=1, acquisition_attempts=2, network_attempts=10
+                 WHERE message_id_hex=?1",
+                [&automatic_target().message_id_hex],
+            )
+            .unwrap(),
+        1
+    );
+    drop(conn_trusted);
+    let (http_trusted, _completions_trusted) = context();
+    let mut restarted_trusted = Admission::default();
+    run_transfer_pass(
+        TransferPass::Startup(&mut client_trusted),
+        &runtime_trusted.shared,
+        &http_trusted,
+        &mut restarted_trusted,
+    )
+    .unwrap();
+    assert!(restarted_trusted.attempts_reclaimed);
+    let trusted_after = runtime_trusted
+        .attachment_transfer_snapshot("alice", &group, vec![automatic_target()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(trusted_after.state, AttachmentTransferState::PolicyBlocked);
+    assert_eq!(
+        trusted_after.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+    runtime_trusted.shutdown_and_close().await.unwrap();
+}
+
+/// Regression test (#4714): `set_trusted_fetch_sender(..., false)` and
+/// `clear_trusted_fetch_senders` wrap the trust delete and
+/// `pause_automatic_attachments` in one SQLite transaction under the
+/// permissions lock so a pause failure rolls back the trust delete (allowing
+/// retry) without advancing the revocation epoch, and a subsequent commit
+/// removes trust and revokes live leases atomically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_sender_removal_and_clear_roll_back_on_pause_failure() {
+    use crate::{AutoFetchSenderAudience, AutomaticFetchPolicy, RuntimeNetworkClass};
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"trust rollback");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+
+    let trusted_only = AutomaticFetchPolicy {
+        sender_audience: AutoFetchSenderAudience::TrustedOnly,
+        ..AutomaticFetchPolicy::default()
+    };
+    runtime
+        .set_automatic_fetch_policy("alice", trusted_only)
+        .await
+        .unwrap();
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+
+    let bob = "55".repeat(32);
+    assert!(
+        runtime
+            .set_trusted_fetch_sender("alice", bob.clone(), true)
+            .await
+            .unwrap()
+    );
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let old_epoch = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let live_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            crate::AttachmentAcquisitionMode::NativeAutomatic,
+            trusted_only,
+            "image/png",
+            old_epoch,
+        )
+        .expect("initial lease must succeed");
+    assert!(live_lease.allowed());
+
+    let fault_conn = retention_fault_connection(&app);
+    fault_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_pause_on_trust_revoke
+             BEFORE UPDATE ON attachment_acquisition
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected trust pause fault');
+             END;",
+        )
+        .unwrap();
+
+    // 1. Removing a trusted sender rolls back both the delete and epoch bump on pause failure.
+    assert_app_failed_with(
+        runtime
+            .set_trusted_fetch_sender("alice", bob.clone(), false)
+            .await,
+        "injected trust pause fault",
+    );
+    assert_eq!(
+        runtime.trusted_fetch_senders("alice").await.unwrap(),
+        vec![bob.clone()],
+        "trust delete must roll back when pause_automatic_attachments fails"
+    );
+    assert_eq!(
+        runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id),
+        old_epoch
+    );
+    assert!(live_lease.allowed());
+
+    // 2. Clearing all trusted senders also rolls back both the delete and epoch bump.
+    assert_app_failed_with(
+        runtime.clear_trusted_fetch_senders("alice").await,
+        "injected trust pause fault",
+    );
+    assert_eq!(
+        runtime.trusted_fetch_senders("alice").await.unwrap(),
+        vec![bob.clone()]
+    );
+    assert_eq!(
+        runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id),
+        old_epoch
+    );
+    assert!(live_lease.allowed());
+
+    // 3. After clearing the fault, retrying removal succeeds, deletes trust, and revokes the lease.
+    fault_conn
+        .execute_batch("DROP TRIGGER fail_pause_on_trust_revoke;")
+        .unwrap();
+    drop(fault_conn);
+
+    assert!(
+        runtime
+            .set_trusted_fetch_sender("alice", bob.clone(), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .trusted_fetch_senders("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!live_lease.allowed());
+    assert_ne!(
+        runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id),
+        old_epoch
+    );
+
+    // 4. Clearing trusted senders commits delete + pause + lease revocation atomically.
+    assert!(
+        runtime
+            .set_trusted_fetch_sender("alice", bob, true)
+            .await
+            .unwrap()
+    );
+    let mid_epoch = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let second_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            crate::AttachmentAcquisitionMode::NativeAutomatic,
+            trusted_only,
+            "image/png",
+            mid_epoch,
+        )
+        .expect("second lease must succeed");
+    assert!(second_lease.allowed());
+    assert!(runtime.clear_trusted_fetch_senders("alice").await.unwrap());
+    assert!(
+        runtime
+            .trusted_fetch_senders("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!second_lease.allowed());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Contract test: `begin_network_class_update` and
+/// `begin_attachment_permission_update` fail closed on runtime approval and
+/// invalidate outstanding generations even if `pause_automatic_attachments`
+/// fails in SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_network_and_permission_updates_fail_closed_on_pause_failure() {
+    use crate::{AttachmentAutomaticPermission, AutomaticFetchPolicy, RuntimeNetworkClass};
+
+    // 1. begin_network_class_update (NativeAutomatic).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            native_loopback_config(),
+        );
+        let runtime = app.runtime();
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        let (mut reference, _) =
+            crate::media::tests::attachment_worker_fixture(b"network fail closed");
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+        }];
+        reference.media_type = "image/png".into();
+        seed(&storage, &reference, false);
+
+        let gen_1 = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_1, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+        let now = crate::unix_now_seconds();
+        admit_demands(&app_storage, now, true).unwrap();
+
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let policy = app_storage.automatic_fetch_policy().unwrap();
+        let epoch_1 = runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id);
+        let lease_1 = runtime
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::NativeAutomatic,
+                policy,
+                "image/png",
+                epoch_1,
+            )
+            .expect("lease before transition must succeed");
+        assert!(lease_1.allowed());
+
+        // Inject a pause failure: begin_network_class_update fails, yet the live
+        // lease is revoked immediately.
+        let fault_conn = retention_fault_connection(&app);
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pause_network
+                 BEFORE UPDATE ON attachment_acquisition
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected network pause fault');
+                 END;",
+            )
+            .unwrap();
+        assert_app_failed_with(
+            runtime.begin_network_class_update("alice").await,
+            "injected network pause fault",
+        );
+        assert!(
+            !lease_1.allowed(),
+            "begin_network_class_update must revoke live leases even when pause fails"
+        );
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_pause_network;")
+            .unwrap();
+
+        // Now verify an outstanding pending generation is ALSO invalidated on a
+        // subsequent begin_network_class_update whose pause fails.
+        let gen_pending = runtime.begin_network_class_update("alice").await.unwrap();
+        // Reset row back to state=0 so pause_automatic_attachments touches it again.
+        fault_conn
+            .execute(
+                "UPDATE attachment_acquisition SET state=0, due=?1, permission_paused=0",
+                [now as i64],
+            )
+            .unwrap();
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pause_network_gen
+                 BEFORE UPDATE ON attachment_acquisition
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected network pause fault 2');
+                 END;",
+            )
+            .unwrap();
+        assert_app_failed_with(
+            runtime.begin_network_class_update("alice").await,
+            "injected network pause fault 2",
+        );
+        assert!(
+            !runtime
+                .set_runtime_network_class("alice", gen_pending, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap(),
+            "pending generation must be invalidated when begin_network_class_update fails on pause"
+        );
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_pause_network_gen;")
+            .unwrap();
+        drop(fault_conn);
+        runtime.shutdown_and_close().await.unwrap();
+    }
+
+    // 2. begin_attachment_permission_update (HostManaged).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let mut config = native_loopback_config();
+        config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::HostManaged;
+        let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+        let runtime = app.runtime();
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        let (mut reference, _) =
+            crate::media::tests::attachment_worker_fixture(b"host managed fail closed");
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+        }];
+        reference.media_type = "image/png".into();
+        seed(&storage, &reference, false);
+
+        let all_allowed = AttachmentAutomaticPermission {
+            images: true,
+            videos: true,
+            audio: true,
+            files: true,
+        };
+        let gen_1 = runtime
+            .begin_attachment_permission_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .set_attachment_automatic_permission("alice", gen_1, all_allowed)
+                .await
+                .unwrap()
+        );
+        let now = crate::unix_now_seconds();
+        admit_demands(&app_storage, now, true).unwrap();
+
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let epoch_1 = runtime
+            .shared
+            .attachment_permissions
+            .revocation_epoch(&store_id);
+        let lease_1 = runtime
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::HostManaged,
+                AutomaticFetchPolicy::default(),
+                "image/png",
+                epoch_1,
+            )
+            .expect("host-managed lease before transition must succeed");
+        assert!(lease_1.allowed());
+
+        let fault_conn = retention_fault_connection(&app);
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pause_perm
+                 BEFORE UPDATE ON attachment_acquisition
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected perm pause fault');
+                 END;",
+            )
+            .unwrap();
+        assert_app_failed_with(
+            runtime.begin_attachment_permission_update("alice").await,
+            "injected perm pause fault",
+        );
+        assert!(
+            !lease_1.allowed(),
+            "begin_attachment_permission_update must revoke live leases even when pause fails"
+        );
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_pause_perm;")
+            .unwrap();
+
+        let gen_pending = runtime
+            .begin_attachment_permission_update("alice")
+            .await
+            .unwrap();
+        fault_conn
+            .execute(
+                "UPDATE attachment_acquisition SET state=0, due=?1, permission_paused=0",
+                [now as i64],
+            )
+            .unwrap();
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pause_perm_gen
+                 BEFORE UPDATE ON attachment_acquisition
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected perm pause fault 2');
+                 END;",
+            )
+            .unwrap();
+        assert_app_failed_with(
+            runtime.begin_attachment_permission_update("alice").await,
+            "injected perm pause fault 2",
+        );
+        assert!(
+            !runtime
+                .set_attachment_automatic_permission("alice", gen_pending, all_allowed)
+                .await
+                .unwrap(),
+            "pending generation must be invalidated when begin_attachment_permission_update fails on pause"
+        );
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_pause_perm_gen;")
+            .unwrap();
+        drop(fault_conn);
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}

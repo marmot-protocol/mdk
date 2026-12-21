@@ -1324,6 +1324,13 @@ pub(super) fn run_transfer_pass(
         if app_storage.resume_attachment_acquisitions(now, 64)? == 64 {
             return Ok(true);
         }
+        // Heal pre-upgrade automatic rows stranded in state 4 with
+        // untrusted_host_blocked=1 (and possibly stale permission_paused=1)
+        // on accounts already configured for AllowSenderLocators in one
+        // atomic statement.
+        if app_storage.resume_untrusted_host_attachments_if_allowed(now)? > 0 {
+            shared.attachment_updates.state_changed();
+        }
         admission.attempts_reclaimed = true;
     }
     let policy = app_storage.attachment_download_policy(

@@ -194,14 +194,19 @@ impl SqliteAppStorage {
         }
     }
 
-    /// Persist the account's durable automatic fetch policy.
+    /// Persist the account's durable automatic fetch policy, pause active
+    /// automatic attachment work, and re-admit eligible `UntrustedHost`-parked
+    /// rows when `host_policy == AllowSenderLocators` in one transaction so
+    /// concurrent attempt settlement cannot observe the new policy before
+    /// in-flight rows are marked `permission_paused = 1`.
     pub fn set_automatic_fetch_policy(
         &self,
         policy: &AutomaticFetchPolicy,
         now: u64,
     ) -> StorageResult<()> {
-        self.lock()?
-            .execute(
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            conn.execute(
                 "INSERT INTO automatic_fetch_policy(
                      id, images, videos, audio, files, remote_avatars, sender_audience, host_policy, updated_at
                  ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -226,7 +231,13 @@ impl SqliteAppStorage {
                 ],
             )
             .storage()?;
-        Ok(())
+            drop(conn);
+            self.pause_automatic_attachments(now)?;
+            if policy.host_policy == AutoFetchHostPolicy::AllowSenderLocators {
+                self.resume_untrusted_host_attachments(now)?;
+            }
+            Ok(())
+        })
     }
 
     /// List all explicitly trusted sender pubkeys for this account, sorted ascending.

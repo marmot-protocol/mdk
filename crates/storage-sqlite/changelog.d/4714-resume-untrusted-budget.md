@@ -1,0 +1,4 @@
+### Fixed
+
+- Prevent in-flight automatic attachments from stranding in `PolicyBlocked(UntrustedHost)` or losing their fourth automatic-history claim refund into `RetryExhausted` across `AllowSenderLocators` switches by making `SqliteAppStorage::set_automatic_fetch_policy` atomically persist the policy, pause active automatic attachment work, and resume eligible `UntrustedHost` rows in one transaction, and by checking host policy, retry budgets, `body_completed`, and `retry_not_before` (while clearing stale `permission_paused` on state-4 parks) in `block_attachment_untrusted_host` (`#4714`).
+- Skip exhausted automatic-history rows (`acquisition_attempts >= 4` or `network_attempts >= 64`) in `SqliteAppStorage::resume_untrusted_host_attachments` while clearing stale `permission_paused` on re-admitted rows (`#4714`).

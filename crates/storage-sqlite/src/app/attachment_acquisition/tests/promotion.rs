@@ -970,3 +970,790 @@ fn cap_raise_readmission_guards_and_state4_projection_scope() {
     assert_eq!(malformed_status.state, AttachmentTransferState::Queued);
     assert_eq!(malformed_status.policy_block_reason, None);
 }
+
+/// Switching host policy to `AllowSenderLocators` via
+/// `resume_untrusted_host_attachments` re-admits only eligible automatic
+/// untrusted-host blocks (live `automatic_history = 0` or unexhausted
+/// `automatic_history = 1`), preserving `retry_not_before` and clearing stale
+/// `permission_paused`, while skipping exhausted automatic-history rows and
+/// cancelled, explicit, completed, storage-blocked, or size-blocked rows.
+#[test]
+fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
+    for (label, clause, expected_state, expected_reason) in [
+        (
+            "cancelled",
+            "cancelled=1,state=4,due=NULL,untrusted_host_blocked=1",
+            AttachmentTransferState::Cancelled,
+            None,
+        ),
+        (
+            "explicit",
+            "explicit_request=1,state=4,due=NULL,untrusted_host_blocked=1",
+            AttachmentTransferState::Failed,
+            None,
+        ),
+        (
+            "body_completed",
+            "body_completed=1,automatic_history=1,state=4,due=NULL,untrusted_host_blocked=1",
+            AttachmentTransferState::CompletedUnretained,
+            None,
+        ),
+        (
+            "storage_blocked",
+            "storage_blocked_headroom=1024,state=4,due=NULL,untrusted_host_blocked=1",
+            AttachmentTransferState::StorageBlocked,
+            None,
+        ),
+        (
+            "size_blocked",
+            "size_blocked_max=64,state=4,due=NULL,untrusted_host_blocked=1",
+            AttachmentTransferState::PolicyBlocked,
+            Some(crate::PolicyBlockReason::SizeLimit),
+        ),
+    ] {
+        let (store, app, asset) = requested(label);
+        execute(
+            &store,
+            &format!("UPDATE attachment_acquisition SET {clause} WHERE token=?1"),
+            [&asset.token],
+        );
+        let before = transfer(&app, label, true);
+        assert_eq!(before.state, expected_state, "{label} before resume");
+        assert_eq!(
+            before.policy_block_reason, expected_reason,
+            "{label} reason before resume"
+        );
+
+        assert_eq!(
+            app.resume_untrusted_host_attachments(20).unwrap(),
+            0,
+            "{label} must not be re-admitted"
+        );
+        let (stored_state, due, untrusted_blocked): (i64, Option<i64>, i64) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state,due,untrusted_host_blocked FROM attachment_acquisition WHERE token=?1",
+                [&asset.token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (stored_state, due, untrusted_blocked),
+            (4, None, 1),
+            "{label} must stay parked in state 4 off the due index"
+        );
+        assert!(candidates(&app, 100, true).is_empty(), "{label}");
+        assert_no_claim(&app, &asset, 100, 200);
+        let after = transfer(&app, label, true);
+        assert_eq!(after.state, expected_state, "{label} after resume");
+        assert_eq!(
+            after.policy_block_reason, expected_reason,
+            "{label} reason after resume"
+        );
+    }
+
+    // Mixed table exercising the real claim + block_attachment_untrusted_host path:
+    // live (automatic_history=0, regardless of counter values) and unexhausted
+    // automatic-history rows resume (respecting retry_not_before and clearing
+    // stale permission_paused), while exhausted automatic-history rows stay
+    // parked off the due index as RetryExhausted.
+    let (store, app) = memory();
+
+    seed(&store, "live-host-blocked");
+    let live_asset = request(&app, "live-host-blocked");
+    let live_job = claim(&app, &live_asset, 12, 100);
+    app.block_attachment_untrusted_host(&live_job, 13).unwrap();
+
+    seed(&store, "live-high-counters");
+    let live_high_asset = request(&app, "live-high-counters");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=0,acquisition_attempts=4,network_attempts=64,state=4,due=NULL,untrusted_host_blocked=1 WHERE token=?1",
+        [&live_high_asset.token],
+    );
+
+    seed(&store, "unexhausted-history");
+    let unexhausted_asset = request(&app, "unexhausted-history");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=2,network_attempts=63 WHERE token=?1",
+        [&unexhausted_asset.token],
+    );
+    let unexhausted_job = claim(&app, &unexhausted_asset, 12, 100);
+    // claim incremented acquisition_attempts to 3 (< 4) while network_attempts is 63 (< 64).
+    app.block_attachment_untrusted_host(&unexhausted_job, 13)
+        .unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET permission_paused=1,retry_not_before=35 WHERE token=?1",
+        [&unexhausted_asset.token],
+    );
+
+    seed(&store, "exhausted-acq-history");
+    let exhausted_acq_asset = request(&app, "exhausted-acq-history");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=3,network_attempts=10 WHERE token=?1",
+        [&exhausted_acq_asset.token],
+    );
+    let exhausted_acq_job = claim(&app, &exhausted_acq_asset, 12, 100);
+    // claim incremented acquisition_attempts to 4 (exhausted).
+    app.block_attachment_untrusted_host(&exhausted_acq_job, 13)
+        .unwrap();
+
+    seed(&store, "exhausted-net-history");
+    let exhausted_net_asset = request(&app, "exhausted-net-history");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=1,network_attempts=63 WHERE token=?1",
+        [&exhausted_net_asset.token],
+    );
+    let exhausted_net_job = claim(&app, &exhausted_net_asset, 12, 100);
+    // Final network attempt spends the 64-attempt network budget before parking.
+    assert!(
+        app.begin_attachment_network_attempt(&exhausted_net_job, 12)
+            .unwrap()
+    );
+    app.block_attachment_untrusted_host(&exhausted_net_job, 13)
+        .unwrap();
+
+    for label in [
+        "live-host-blocked",
+        "live-high-counters",
+        "unexhausted-history",
+    ] {
+        let status = transfer(&app, label, true);
+        assert_eq!(
+            status.state,
+            AttachmentTransferState::PolicyBlocked,
+            "{label}"
+        );
+        assert_eq!(
+            status.policy_block_reason,
+            Some(crate::PolicyBlockReason::UntrustedHost),
+            "{label}"
+        );
+    }
+    for label in ["exhausted-acq-history", "exhausted-net-history"] {
+        let status = transfer(&app, label, true);
+        assert_eq!(
+            status.state,
+            AttachmentTransferState::RetryExhausted,
+            "{label}"
+        );
+        assert_eq!(status.policy_block_reason, None, "{label}");
+    }
+
+    assert_eq!(app.resume_untrusted_host_attachments(20).unwrap(), 3);
+
+    for label in [
+        "live-host-blocked",
+        "live-high-counters",
+        "unexhausted-history",
+    ] {
+        let status = transfer(&app, label, true);
+        assert_eq!(status.state, AttachmentTransferState::Queued, "{label}");
+        assert_eq!(status.policy_block_reason, None, "{label}");
+    }
+    let unexhausted_row: (i64, Option<i64>, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&unexhausted_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(unexhausted_row, (0, Some(35), 0, 0));
+
+    let due_at_20 = candidates(&app, 20, true);
+    assert_eq!(due_at_20.len(), 2);
+    assert!(due_at_20.contains(&live_asset));
+    assert!(due_at_20.contains(&live_high_asset));
+    assert_eq!(candidates(&app, 34, true).len(), 2);
+    let due_at_35 = candidates(&app, 35, true);
+    assert_eq!(due_at_35.len(), 3);
+    assert!(due_at_35.contains(&unexhausted_asset));
+    let _claimed_unexhausted = claim(&app, &unexhausted_asset, 35, 135);
+
+    for (label, asset) in [
+        ("exhausted-acq-history", &exhausted_acq_asset),
+        ("exhausted-net-history", &exhausted_net_asset),
+    ] {
+        let stored: (i64, Option<i64>, i64) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state,due,untrusted_host_blocked FROM attachment_acquisition WHERE token=?1",
+                [&asset.token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (4, None, 1), "{label} must stay parked");
+        let status = transfer(&app, label, true);
+        assert_eq!(
+            status.state,
+            AttachmentTransferState::RetryExhausted,
+            "{label}"
+        );
+        assert_eq!(status.policy_block_reason, None, "{label}");
+        assert_no_claim(&app, asset, 100, 200);
+    }
+
+    // retry_attachment_acquisition clears untrusted_host_blocked so a later
+    // terminal failure projects Failed rather than stale PolicyBlocked(UntrustedHost).
+    let (_store, app, retried) = requested("retry-clears-host-block");
+    let first_job = claim(&app, &retried, 12, 100);
+    app.block_attachment_untrusted_host(&first_job, 13).unwrap();
+    assert!(app.retry_attachment_acquisition(&retried, 20).unwrap());
+    let second_job = claim(&app, &retried, 20, 120);
+    assert!(app.fail_attachment_acquisition(&second_job, None).unwrap());
+    let failed = transfer(&app, "retry-clears-host-block", true);
+    assert_eq!(failed.state, AttachmentTransferState::Failed);
+    assert_eq!(failed.policy_block_reason, None);
+    assert_eq!(app.resume_untrusted_host_attachments(25).unwrap(), 0);
+
+    // Malformed non-state-4 row with untrusted_host_blocked does not project
+    // PolicyBlocked and is not touched by resume_untrusted_host_attachments.
+    let (store, app, malformed) = requested("malformed-untrusted-state0");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET state=0,untrusted_host_blocked=1 WHERE token=?1",
+        [&malformed.token],
+    );
+    let malformed_status = transfer(&app, "malformed-untrusted-state0", true);
+    assert_eq!(malformed_status.state, AttachmentTransferState::Queued);
+    assert_eq!(malformed_status.policy_block_reason, None);
+    assert_eq!(app.resume_untrusted_host_attachments(20).unwrap(), 0);
+}
+
+/// Settling `block_attachment_untrusted_host` after a mid-flight switch to
+/// `AllowSenderLocators` or mid-flight explicit promotion requeues eligible
+/// rows at `max(now, retry_not_before)` (refunding a policy-paused 4th
+/// automatic-history claim on host-policy switch), keeps exhausted or
+/// `body_completed` rows parked off the due index as
+/// `RetryExhausted`/`CompletedUnretained`, and always clears stale
+/// `permission_paused` on state-4 parks.
+#[test]
+fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
+    // 1. Mid-flight switch to AllowSenderLocators: live and refunded 4th-claim
+    //    automatic rows requeue at max(now, retry_not_before) with
+    //    permission_paused=0 and untrusted_host_blocked=0, while exhausted and
+    //    body_completed rows stay parked in state 4 with untrusted_host_blocked=0.
+    let (store, app) = memory();
+    let allow_sender_policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..crate::AutomaticFetchPolicy::default()
+    };
+
+    seed(&store, "live-auto-host");
+    let live_asset = request(&app, "live-auto-host");
+    let live_job = claim(&app, &live_asset, 12, 100);
+
+    seed(&store, "fourth-paused-host");
+    let fourth_asset = request(&app, "fourth-paused-host");
+    let fourth_job = claim(&app, &fourth_asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=4,network_attempts=10 WHERE token=?1",
+        [&fourth_asset.token],
+    );
+
+    seed(&store, "exhausted-net-host");
+    let net_exhausted_asset = request(&app, "exhausted-net-host");
+    let net_exhausted_job = claim(&app, &net_exhausted_asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=4,network_attempts=64 WHERE token=?1",
+        [&net_exhausted_asset.token],
+    );
+
+    seed(&store, "completed-auto-host");
+    let completed_asset = request(&app, "completed-auto-host");
+    let completed_job = claim(&app, &completed_asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=1,network_attempts=1 WHERE token=?1",
+        [&completed_asset.token],
+    );
+    assert!(
+        app.mark_attachment_body_completed(&completed_job, 12)
+            .unwrap()
+    );
+
+    // Also include already-parked UntrustedHost rows (one eligible, one
+    // exhausted) to confirm set_automatic_fetch_policy atomically persists the
+    // policy, pauses in-flight rows (setting permission_paused=1 and
+    // retry_not_before = 13 + 15 = 28), resumes eligible parked rows, and skips
+    // exhausted parked rows in a single call.
+    seed(&store, "parked-eligible-host");
+    let parked_eligible_asset = request(&app, "parked-eligible-host");
+    let parked_eligible_job = claim(&app, &parked_eligible_asset, 11, 100);
+    app.block_attachment_untrusted_host(&parked_eligible_job, 12)
+        .unwrap();
+
+    seed(&store, "parked-exhausted-host");
+    let parked_exhausted_asset = request(&app, "parked-exhausted-host");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=3,network_attempts=10 WHERE token=?1",
+        [&parked_exhausted_asset.token],
+    );
+    let parked_exhausted_job = claim(&app, &parked_exhausted_asset, 11, 100);
+    app.block_attachment_untrusted_host(&parked_exhausted_job, 12)
+        .unwrap();
+
+    app.set_automatic_fetch_policy(&allow_sender_policy, 13)
+        .unwrap();
+
+    assert_eq!(
+        transfer(&app, "parked-eligible-host", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(
+        candidates(&app, 13, true),
+        vec![parked_eligible_asset.clone()]
+    );
+    assert_eq!(
+        transfer(&app, "parked-exhausted-host", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+    assert_no_claim(&app, &parked_exhausted_asset, 100, 200);
+
+    // Unpaused 4th automatic-history attempt gets no refund even under AllowSenderLocators.
+    seed(&store, "exhausted-unpaused-host");
+    let unpaused_exhausted_asset = request(&app, "exhausted-unpaused-host");
+    let unpaused_exhausted_job = claim(&app, &unpaused_exhausted_asset, 13, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=4,network_attempts=10,permission_paused=0 WHERE token=?1",
+        [&unpaused_exhausted_asset.token],
+    );
+
+    app.block_attachment_untrusted_host(&live_job, 14).unwrap();
+    let live_row: (i64, Option<i64>, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&live_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(live_row, (0, Some(28), 0, 0));
+    assert_eq!(
+        transfer(&app, "live-auto-host", true).state,
+        AttachmentTransferState::Queued
+    );
+
+    app.block_attachment_untrusted_host(&fourth_job, 14)
+        .unwrap();
+    let fourth_row: (i64, Option<i64>, i64, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,acquisition_attempts,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&fourth_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(fourth_row, (0, Some(28), 0, 3, 0));
+    assert_eq!(
+        transfer(&app, "fourth-paused-host", true).state,
+        AttachmentTransferState::Queued
+    );
+
+    assert_eq!(
+        candidates(&app, 27, true),
+        vec![parked_eligible_asset.clone()]
+    );
+    let due_at_28 = candidates(&app, 28, true);
+    assert_eq!(due_at_28.len(), 3);
+    assert!(due_at_28.contains(&parked_eligible_asset));
+    assert!(due_at_28.contains(&live_asset));
+    assert!(due_at_28.contains(&fourth_asset));
+    let _retried_fourth = claim(&app, &fourth_asset, 28, 128);
+    assert_eq!(budget(&store, &fourth_asset).1, 4);
+
+    for (label, job, asset, expected_state, expected_attempts) in [
+        (
+            "exhausted-net-host",
+            &net_exhausted_job,
+            &net_exhausted_asset,
+            AttachmentTransferState::RetryExhausted,
+            4,
+        ),
+        (
+            "exhausted-unpaused-host",
+            &unpaused_exhausted_job,
+            &unpaused_exhausted_asset,
+            AttachmentTransferState::RetryExhausted,
+            4,
+        ),
+        (
+            "completed-auto-host",
+            &completed_job,
+            &completed_asset,
+            AttachmentTransferState::CompletedUnretained,
+            1,
+        ),
+    ] {
+        app.block_attachment_untrusted_host(job, 14).unwrap();
+        let stored: (i64, Option<i64>, i64, i64, i64) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state,due,untrusted_host_blocked,permission_paused,acquisition_attempts FROM attachment_acquisition WHERE token=?1",
+                [&asset.token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            (4, None, 0, 0, expected_attempts),
+            "{label} must stay parked with cleared host/pause flags"
+        );
+        let status = transfer(&app, label, true);
+        assert_eq!(status.state, expected_state, "{label}");
+        assert_eq!(status.policy_block_reason, None, "{label}");
+        assert_no_claim(&app, asset, 100, 200);
+    }
+
+    // 2. Under TrustedServersOnly, a policy-paused automatic attempt that parks
+    //    for UntrustedHost clears stale permission_paused=1 on state 4.
+    let (store, app, paused_host_asset) = requested("trusted-only-paused-park");
+    let paused_host_job = claim(&app, &paused_host_asset, 12, 100);
+    app.pause_automatic_attachments(13).unwrap();
+    app.block_attachment_untrusted_host(&paused_host_job, 14)
+        .unwrap();
+    let parked_row: (i64, Option<i64>, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&paused_host_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(parked_row, (4, None, 1, 0));
+    let parked_status = transfer(&app, "trusted-only-paused-park", true);
+    assert_eq!(parked_status.state, AttachmentTransferState::PolicyBlocked);
+    assert_eq!(
+        parked_status.policy_block_reason,
+        Some(crate::PolicyBlockReason::UntrustedHost)
+    );
+
+    // 3. Mid-flight explicit promotion preserves retry_not_before on eligible rows
+    //    and keeps exhausted or body_completed rows parked off the due index.
+    let (store, app) = memory();
+    seed(&store, "promoted-eligible-host");
+    let promoted_asset = request(&app, "promoted-eligible-host");
+    let promoted_job = claim(&app, &promoted_asset, 12, 100);
+    app.pause_automatic_attachments(13).unwrap();
+    assert!(app.promote_attachment_demand(&promoted_asset, 14).unwrap());
+    app.block_attachment_untrusted_host(&promoted_job, 15)
+        .unwrap();
+    let promoted_row: (i64, Option<i64>, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&promoted_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(promoted_row, (0, Some(28), 0, 0));
+    assert!(candidates(&app, 27, false).is_empty());
+    assert_eq!(candidates(&app, 28, false), vec![promoted_asset]);
+
+    for (label, budget_sql, complete_body, expected_state) in [
+        (
+            "promoted-acq-exhausted-host",
+            "automatic_history=1,acquisition_attempts=4,network_attempts=10",
+            false,
+            AttachmentTransferState::RetryExhausted,
+        ),
+        (
+            "promoted-net-exhausted-host",
+            "automatic_history=1,acquisition_attempts=2,network_attempts=64",
+            false,
+            AttachmentTransferState::RetryExhausted,
+        ),
+        (
+            "promoted-completed-host",
+            "automatic_history=1,acquisition_attempts=1,network_attempts=1",
+            true,
+            AttachmentTransferState::CompletedUnretained,
+        ),
+    ] {
+        seed(&store, label);
+        let asset = request(&app, label);
+        let job = claim(&app, &asset, 30, 130);
+        execute(
+            &store,
+            &format!("UPDATE attachment_acquisition SET {budget_sql} WHERE token=?1"),
+            [&asset.token],
+        );
+        assert!(app.promote_attachment_demand(&asset, 31).unwrap());
+        if complete_body {
+            assert!(app.mark_attachment_body_completed(&job, 31).unwrap());
+        }
+        app.block_attachment_untrusted_host(&job, 32).unwrap();
+        let stored: (i64, Option<i64>, i64, i64) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state,due,untrusted_host_blocked,permission_paused FROM attachment_acquisition WHERE token=?1",
+                [&asset.token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            (4, None, 0, 0),
+            "{label} must stay parked off the due index"
+        );
+        assert!(!app.park_attachment_admission(&asset, 1024, 32).unwrap());
+        let status = transfer(&app, label, true);
+        assert_eq!(status.state, expected_state, "{label}");
+        assert_eq!(status.policy_block_reason, None, "{label}");
+        assert!(!candidates(&app, 100, false).contains(&asset));
+        assert_no_claim(&app, &asset, 100, 200);
+    }
+}
+
+/// `set_automatic_fetch_policy` writes `automatic_fetch_policy`, pauses active
+/// automatic attachment rows, and resumes eligible `UntrustedHost` rows in one
+/// SQLite transaction: aborting either the pause or the resume step rolls back
+/// the policy write (and any earlier row update) so concurrent
+/// `block_attachment_untrusted_host` settlement on a 4th automatic-history
+/// claim can never observe `AllowSenderLocators` with `permission_paused = 0`.
+#[test]
+fn set_automatic_fetch_policy_is_atomic_with_pause_and_resume() {
+    let (store, app) = memory();
+
+    seed(&store, "atomic-fourth-claim");
+    let fourth_asset = request(&app, "atomic-fourth-claim");
+    let fourth_job = claim(&app, &fourth_asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=4,network_attempts=10 WHERE token=?1",
+        [&fourth_asset.token],
+    );
+
+    seed(&store, "atomic-parked-host");
+    let parked_asset = request(&app, "atomic-parked-host");
+    let parked_job = claim(&app, &parked_asset, 11, 100);
+    app.block_attachment_untrusted_host(&parked_job, 12)
+        .unwrap();
+
+    let allow_sender_policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..crate::AutomaticFetchPolicy::default()
+    };
+
+    // 1. Abort the pause UPDATE inside set_automatic_fetch_policy to prove the
+    //    automatic_fetch_policy UPSERT shares the same SQLite transaction and
+    //    rolls back completely on failure.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER abort_pause_for_atomicity_test
+             BEFORE UPDATE ON attachment_acquisition
+             WHEN OLD.state = 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected pause failure');
+             END;",
+        )
+        .unwrap();
+    assert_failed_with(
+        app.set_automatic_fetch_policy(&allow_sender_policy, 13),
+        "injected pause failure",
+    );
+    assert_eq!(
+        app.automatic_fetch_policy().unwrap().host_policy,
+        crate::AutoFetchHostPolicy::TrustedServersOnly
+    );
+    let fourth_after_pause_abort: (i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT permission_paused,retry_not_before FROM attachment_acquisition WHERE token=?1",
+            [&fourth_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fourth_after_pause_abort, (0, 0));
+    let parked_after_pause_abort: (i64, Option<i64>, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked FROM attachment_acquisition WHERE token=?1",
+            [&parked_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(parked_after_pause_abort, (4, None, 1));
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.abort_pause_for_atomicity_test;")
+        .unwrap();
+
+    // 2. Abort the resume UPDATE inside set_automatic_fetch_policy to prove
+    //    BOTH the policy UPSERT and the earlier pause UPDATE roll back cleanly.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER abort_resume_for_atomicity_test
+             BEFORE UPDATE ON attachment_acquisition
+             WHEN OLD.state = 4 AND OLD.untrusted_host_blocked = 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected resume failure');
+             END;",
+        )
+        .unwrap();
+    assert_failed_with(
+        app.set_automatic_fetch_policy(&allow_sender_policy, 13),
+        "injected resume failure",
+    );
+    assert_eq!(
+        app.automatic_fetch_policy().unwrap().host_policy,
+        crate::AutoFetchHostPolicy::TrustedServersOnly
+    );
+    let fourth_after_resume_abort: (i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT permission_paused,retry_not_before FROM attachment_acquisition WHERE token=?1",
+            [&fourth_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fourth_after_resume_abort, (0, 0));
+    let parked_after_resume_abort: (i64, Option<i64>, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked FROM attachment_acquisition WHERE token=?1",
+            [&parked_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(parked_after_resume_abort, (4, None, 1));
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.abort_resume_for_atomicity_test;")
+        .unwrap();
+
+    // 3. Without injected failures, the single atomic call sets
+    //    host_policy=AllowSenderLocators, marks the live 4th claim
+    //    permission_paused=1, and resumes the parked eligible row, so settling
+    //    the 4th claim via block_attachment_untrusted_host refunds and requeues
+    //    it instead of stranding it in RetryExhausted.
+    app.set_automatic_fetch_policy(&allow_sender_policy, 13)
+        .unwrap();
+    assert_eq!(
+        transfer(&app, "atomic-parked-host", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 13, true), vec![parked_asset]);
+
+    app.block_attachment_untrusted_host(&fourth_job, 14)
+        .unwrap();
+    let row: (i64, Option<i64>, i64, i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,acquisition_attempts,permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&fourth_asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (0, Some(28), 0, 3, 0));
+    assert_eq!(
+        transfer(&app, "atomic-fourth-claim", true).state,
+        AttachmentTransferState::Queued
+    );
+}
+
+/// `resume_untrusted_host_attachments_if_allowed` heals eligible stranded rows
+/// in one autocommit statement only when `automatic_fetch_policy.host_policy`
+/// is `AllowSenderLocators`, leaving rows parked under default/explicit
+/// `TrustedServersOnly` and skipping exhausted automatic-history rows.
+#[test]
+fn resume_untrusted_host_if_allowed_respects_persisted_host_policy() {
+    let (store, app) = memory();
+
+    seed(&store, "stranded-eligible");
+    let eligible = request(&app, "stranded-eligible");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=4,due=NULL,untrusted_host_blocked=1,permission_paused=1,
+             automatic_history=1,acquisition_attempts=2,network_attempts=10
+         WHERE token=?1",
+        [&eligible.token],
+    );
+
+    seed(&store, "stranded-exhausted");
+    let exhausted = request(&app, "stranded-exhausted");
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=4,due=NULL,untrusted_host_blocked=1,permission_paused=1,
+             automatic_history=1,acquisition_attempts=4,network_attempts=10
+         WHERE token=?1",
+        [&exhausted.token],
+    );
+
+    // Default (no automatic_fetch_policy row -> TrustedServersOnly): leaves rows parked.
+    assert_eq!(
+        app.resume_untrusted_host_attachments_if_allowed(20)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        transfer(&app, "stranded-eligible", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Explicitly persisted TrustedServersOnly: still leaves rows parked.
+    app.set_automatic_fetch_policy(&crate::AutomaticFetchPolicy::default(), 21)
+        .unwrap();
+    assert_eq!(
+        app.resume_untrusted_host_attachments_if_allowed(22)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        transfer(&app, "stranded-eligible", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Persisted AllowSenderLocators (simulating pre-upgrade stranded rows):
+    // heals only the eligible row and leaves the exhausted row in RetryExhausted.
+    execute(
+        &store,
+        "UPDATE automatic_fetch_policy SET host_policy=?1 WHERE id=1",
+        [crate::AutoFetchHostPolicy::AllowSenderLocators as i64],
+    );
+    assert_eq!(
+        app.resume_untrusted_host_attachments_if_allowed(23)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        transfer(&app, "stranded-eligible", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 23, true), vec![eligible]);
+    assert_eq!(
+        transfer(&app, "stranded-exhausted", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+}
