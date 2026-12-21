@@ -260,7 +260,17 @@ fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
 /// failure). Hydrate must leave a member-removing staged commit untouched.
 #[test]
 fn reopen_preserves_deferred_selfremove_auto_commit() {
+    for with_fanout in [false, true] {
+        reopen_selfremove(with_fanout);
+    }
+}
+
+fn reopen_selfremove(with_fanout: bool) {
     use cgka_traits::ingest::IngestOutcome;
+    use cgka_traits::{
+        OutboundFanout, StorageProvider as _, TransportEndpoint, TransportPublishRequest,
+        TransportPublishTarget,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
@@ -276,6 +286,7 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
     };
     let group_id;
     let bob_member_id;
+    let publication;
 
     // ── Phase 1: create + confirm a 3-member group, then ingest bob's
     //    SelfRemove so alice schedules then stages an auto-commit, and "crash"
@@ -338,7 +349,32 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         );
         // The staged auto-commit exists but has NOT been resolved
         // (confirm/fail). "Crash" by dropping alice with it still pending.
-        assert_eq!(alice.drain_auto_publish().len(), 1);
+        let mut staged = alice.drain_auto_publish();
+        assert_eq!(staged.len(), 1);
+        publication = staged.pop().unwrap();
+        if with_fanout {
+            let TransportEnvelope::GroupMessage { transport_group_id } = &publication.msg.envelope
+            else {
+                panic!("expected a group commit");
+            };
+            let fanout = OutboundFanout::stage(
+                TransportPublishRequest {
+                    account_id: alice.self_id(),
+                    target: TransportPublishTarget::Group {
+                        group_id: group_id.clone(),
+                        transport_group_id: transport_group_id.clone(),
+                        endpoints: vec![TransportEndpoint("wss://leave.example".into())],
+                    },
+                    message: publication.msg.clone(),
+                    required_acks: 1,
+                },
+                Some(publication.pending),
+                Some(group_id.clone()),
+                0,
+            )
+            .unwrap();
+            alice.put_outbound_fanout(&fanout).unwrap();
+        }
         drop(alice);
     }
 
@@ -351,11 +387,31 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         "forward-projected leave persisted across the crash"
     );
 
-    let mut alice = build_selfremove_client(reopened_store, b"alice-dsr");
+    let load_native = || {
+        openmls::group::MlsGroup::load(
+            reopened_store.mls_storage(),
+            &openmls::group::GroupId::from_slice(group_id.as_slice()),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let assert_staged = || {
+        let native = load_native();
+        assert_eq!(native.epoch().as_u64(), 1);
+        let mut proposals = native.pending_commit().unwrap().queued_proposals();
+        assert!(matches!(
+            proposals.next().unwrap().proposal(),
+            openmls::prelude::Proposal::SelfRemove
+        ));
+        assert!(proposals.next().is_none());
+    };
+    assert_staged();
+    let mut alice = build_selfremove_client(reopened_store.clone(), b"alice-dsr");
     alice
         .hydrate_all_stored_groups()
         .expect("hydrate must not error on a deferred selfremove");
 
+    assert_staged();
     let events = alice.drain_events();
     assert!(
         !events
@@ -371,4 +427,23 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         !members.iter().any(|m| m.id == bob_member_id),
         "bob must not be re-added by recovery; got {members:?}"
     );
+    if with_fanout {
+        let mut fanouts = alice.outbound_fanouts().unwrap();
+        assert_eq!(fanouts.len(), 1);
+        let fanout = &mut fanouts[0];
+        assert_eq!(fanout.request().message, publication.msg);
+        assert_eq!(fanout.pending_ref(), Some(publication.pending));
+        fanout.mark_attempt_started_at(0, 100).unwrap();
+        alice.put_outbound_fanout(fanout).unwrap();
+        fanout.mark_target_accepted(0).unwrap();
+        alice
+            .confirm_published_fanout(publication.pending, fanout)
+            .unwrap();
+        let merged = load_native();
+        assert!(merged.pending_commit().is_none());
+        assert_eq!(merged.epoch().as_u64(), 2);
+        let roster = checked_committed_roster(&alice, &reopened_store, &group_id);
+        assert_eq!(roster.members.ids().len(), 2);
+        assert!(!roster.members.ids().contains(&bob_member_id));
+    }
 }
