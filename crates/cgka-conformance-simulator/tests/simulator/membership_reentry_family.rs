@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cgka_conformance_simulator::{
     MEMBERSHIP_REENTRY_FAMILY, MEMBERSHIP_REENTRY_GENERATOR_VERSION, ScenarioStep,
     TraceExpectation, compile_scenario, generate_family_case, generate_membership_reentry_case,
-    generate_membership_reentry_family, run_generated_case_report,
+    generate_membership_reentry_family,
 };
 
 const COMPLETE_CATALOG_CASES: usize = 10;
@@ -226,20 +226,6 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
 async fn ordinary_catalog_passes_strict_runtime_oracles() {
     for case_index in 0..COMPLETE_CATALOG_CASES as u64 {
         let case = generate_membership_reentry_case(2026, case_index);
-        let report = run_generated_case_report(&case, None)
-            .await
-            .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
+        super::canonical_scenarios::assert_strict_generated_case(&case).await;
     }
 }

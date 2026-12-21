@@ -15,24 +15,25 @@ use cgka_conformance_simulator::{
     replay_engine_bytes, run_report,
 };
 
+fn expected_strict_command() -> ReportCommand {
+    ReportCommand::Run(ReportArgs {
+        input: ReportInput::GeneratedFamily {
+            family: "send-leave/v1".into(),
+            seed: 0,
+            cases: 1,
+        },
+        out: PathBuf::from("target/cgka-conformance-simulator-reports"),
+        strict_oracle: true,
+        storage_mode: HarnessStorageMode::InMemorySqlite,
+        capture_sensitive_replay: false,
+        minimization_budget: Default::default(),
+    })
+}
+
 #[test]
 fn parse_defaults_to_send_leave_family() {
     let command = parse_report_command(Vec::new()).expect("default args parse");
-    assert_eq!(
-        command,
-        ReportCommand::Run(ReportArgs {
-            input: ReportInput::GeneratedFamily {
-                family: "send-leave/v1".into(),
-                seed: 0,
-                cases: 1,
-            },
-            out: PathBuf::from("target/cgka-conformance-simulator-reports"),
-            strict_oracle: true,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
-    );
+    assert_eq!(command, expected_strict_command());
 }
 
 #[test]
@@ -337,21 +338,7 @@ fn parse_strict_oracle_report_args() {
     ])
     .expect("strict oracle args parse");
 
-    assert_eq!(
-        command,
-        ReportCommand::Run(ReportArgs {
-            input: ReportInput::GeneratedFamily {
-                family: "send-leave/v1".into(),
-                seed: 0,
-                cases: 1,
-            },
-            out: PathBuf::from("target/cgka-conformance-simulator-reports"),
-            strict_oracle: true,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
-    );
+    assert_eq!(command, expected_strict_command());
 }
 
 #[test]

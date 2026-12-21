@@ -1088,20 +1088,10 @@ pub enum AuditEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_kind: Option<String>,
         deliveries: u64,
-        /// Receives this drain dropped without ingesting: a relay echo of this
-        /// device's own publish, or an event already in the seen index. Split
-        /// out from `deliveries` because the two answer different questions —
-        /// a long drain with a high `deliveries` count was doing work, while
-        /// one with a high `skipped` count was being held open by traffic
-        /// carrying no new history. Optional only so rows written before this
-        /// field existed stay readable; absent means "not recorded", not zero.
+        /// Same skipped receives and absent-value semantics as the completed replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skipped: Option<u64>,
-        /// The subset of `deliveries` the engine refused under a local resource
-        /// bound and therefore did not retain; see
-        /// [`Self::SyncDrain::refused`]. `deliveries - refused` is what this
-        /// replay durably recovered, so a replay whose two counts are equal
-        /// re-fetched history it could not keep and recovered nothing.
+        /// Locally refused deliveries, counted as in the completed replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<u64>,
         local_epoch_before: u64,
@@ -2059,8 +2049,31 @@ fn stamp_system_human_action(
     Some(context)
 }
 
-impl ForensicRecorder for JsonlRecorder {
-    fn record(&self, record: AuditRecord) {
+impl JsonlRecorder {
+    fn prepare_record(&self, inner: &mut JsonlInner) -> std::io::Result<()> {
+        self.ensure_safe_writer(inner)?;
+        // Seal before the first row after a quiet day, so a fresh event does
+        // not extend the lifetime of the preceding day's records.
+        if inner.source_prefix_pending {
+            inner.source_prefix_pending = false;
+            if let Some(source) = inner.retained_source_context.clone() {
+                Self::write_record(
+                    inner,
+                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
+                );
+                inner.repeated_source_bytes = inner.active_bytes;
+            }
+        }
+        if inner.active_bytes == inner.repeated_source_bytes {
+            inner.active_started_at = SystemTime::now();
+        }
+        self.try_roll_segment(inner, Instant::now());
+        self.ensure_safe_writer(inner)?;
+        Self::try_report_pending_capture_loss(inner);
+        Ok(())
+    }
+
+    fn append_record(&self, write: impl FnOnce(&mut JsonlInner) -> bool) {
         // Poisoning means a prior `record()` panicked while holding the lock.
         // The inner state (writer + seq + engine_id) is plain data — no
         // partially-mutated invariant survives across the panic boundary that
@@ -2075,74 +2088,26 @@ impl ForensicRecorder for JsonlRecorder {
         if inner.recording_finished {
             return;
         }
-        if self.ensure_safe_writer(&mut inner).is_err() {
+        if self.prepare_record(&mut inner).is_err() {
             return;
         }
-        // Seal before the first row after a quiet day, so a fresh event does
-        // not extend the lifetime of the preceding day's records.
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        Self::try_report_pending_capture_loss(&mut inner);
         let before = inner.health.clone();
-        if Self::write_record(&mut inner, record) {
+        if write(&mut inner) {
             inner.seal_retry_after = None;
             self.try_roll_segment(&mut inner, Instant::now());
         } else {
             Self::remember_failed_attempt(&mut inner, &before);
         }
     }
+}
+
+impl ForensicRecorder for JsonlRecorder {
+    fn record(&self, record: AuditRecord) {
+        self.append_record(|inner| Self::write_record(inner, record));
+    }
 
     fn record_v5_event(&self, group_ref: Option<crate::v5::GroupRef>, event: crate::v5::Event) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.recording_finished {
-            return;
-        }
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        Self::try_report_pending_capture_loss(&mut inner);
-        let before = inner.health.clone();
-        if Self::write_v5_event(&mut inner, group_ref, event) {
-            inner.seal_retry_after = None;
-            self.try_roll_segment(&mut inner, Instant::now());
-        } else {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
+        self.append_record(|inner| Self::write_v5_event(inner, group_ref, event));
     }
 
     fn finish_v5_recording(&self, reason: crate::v5::RecordingStopReason) {
@@ -2156,29 +2121,11 @@ impl ForensicRecorder for JsonlRecorder {
         // The observed clean-close boundary is terminal even if its row
         // cannot be written. A later record must not follow it.
         inner.recording_finished = true;
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
         // A quiet shutdown must not refresh a month-old file's retention
         // clock merely by appending its terminal row.
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
+        if self.prepare_record(&mut inner).is_err() {
             return;
         }
-        Self::try_report_pending_capture_loss(&mut inner);
         let before = inner.health.clone();
         if !Self::write_v5_event(
             &mut inner,

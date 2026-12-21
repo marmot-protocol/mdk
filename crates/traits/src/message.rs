@@ -774,20 +774,13 @@ fn encode_stored_message_payload_v2(
             rewrap_material: Some(rewrap_material),
         } => {
             out.push(21);
-            encode_transport_message(message, &mut out)?;
-            encode_option(origin_commit_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
-            })?;
-            encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value, out, "Welcome KeyPackageRef")
-            })?;
-            encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                out.extend_from_slice(&value.0.to_be_bytes());
-                Ok(())
-            })?;
-            encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-            })?;
+            encode_outbound_welcome_header(message, origin_commit_id.as_ref(), &mut out)?;
+            encode_welcome_options(
+                key_package_ref.as_ref(),
+                *deliver_until,
+                key_package_event_id.as_ref(),
+                &mut out,
+            )?;
             encode_option(expiry.as_ref(), &mut out, |value, out| {
                 out.push(welcome_expiry_byte(*value));
                 Ok(())
@@ -807,22 +800,13 @@ fn encode_stored_message_payload_v2(
             rewrap_material: Some(rewrap_material),
         } => {
             out.push(22);
-            encode_transport_message(message, &mut out)?;
-            encode_var_bytes(
-                origin_commit_id.as_slice(),
+            encode_staged_welcome_header(message, origin_commit_id, &mut out)?;
+            encode_welcome_options(
+                key_package_ref.as_ref(),
+                *deliver_until,
+                key_package_event_id.as_ref(),
                 &mut out,
-                "staged Welcome origin commit id",
             )?;
-            encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value, out, "Welcome KeyPackageRef")
-            })?;
-            encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                out.extend_from_slice(&value.0.to_be_bytes());
-                Ok(())
-            })?;
-            encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-            })?;
             encode_var_bytes(rewrap_material, &mut out, "staged Welcome rewrap material")?;
         }
         // An external-reference OutboundWelcome takes variant 19 so every optional
@@ -838,20 +822,13 @@ fn encode_stored_message_payload_v2(
             rewrap_material: None,
         } => {
             out.push(19);
-            encode_transport_message(message, &mut out)?;
-            encode_option(origin_commit_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
-            })?;
-            encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value, out, "Welcome KeyPackageRef")
-            })?;
-            encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                out.extend_from_slice(&value.0.to_be_bytes());
-                Ok(())
-            })?;
-            encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-            })?;
+            encode_outbound_welcome_header(message, origin_commit_id.as_ref(), &mut out)?;
+            encode_welcome_options(
+                key_package_ref.as_ref(),
+                *deliver_until,
+                key_package_event_id.as_ref(),
+                &mut out,
+            )?;
             encode_option(expiry.as_ref(), &mut out, |value, out| {
                 out.push(welcome_expiry_byte(*value));
                 Ok(())
@@ -872,17 +849,14 @@ fn encode_stored_message_payload_v2(
             rewrap_material: None,
         } => {
             out.push(16);
-            encode_transport_message(message, &mut out)?;
-            encode_option(origin_commit_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
-            })?;
-            encode_welcome_expired_tail(
+            encode_outbound_welcome_header(message, origin_commit_id.as_ref(), &mut out)?;
+            encode_welcome_options(
                 key_package_ref.as_ref(),
                 *deliver_until,
                 key_package_event_id.as_ref(),
-                *expiry,
                 &mut out,
             )?;
+            out.push(welcome_expiry_byte(*expiry));
         }
         // A Welcome that names its KeyPackage's event takes the variant
         // that carries every optional field; one that does not keeps the
@@ -898,10 +872,7 @@ fn encode_stored_message_payload_v2(
             rewrap_material: None,
         } => {
             out.push(14);
-            encode_transport_message(message, &mut out)?;
-            encode_option(origin_commit_id.as_ref(), &mut out, |value, out| {
-                encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
-            })?;
+            encode_outbound_welcome_header(message, origin_commit_id.as_ref(), &mut out)?;
             encode_welcome_full_tail(
                 key_package_ref.as_ref(),
                 *deliver_until,
@@ -918,12 +889,7 @@ fn encode_stored_message_payload_v2(
             rewrap_material: None,
         } => {
             out.push(15);
-            encode_transport_message(message, &mut out)?;
-            encode_var_bytes(
-                origin_commit_id.as_slice(),
-                &mut out,
-                "staged Welcome origin commit id",
-            )?;
+            encode_staged_welcome_header(message, origin_commit_id, &mut out)?;
             encode_welcome_full_tail(
                 key_package_ref.as_ref(),
                 *deliver_until,
@@ -948,13 +914,11 @@ fn encode_stored_message_payload_v2(
                 out.push(13);
                 encode_transport_message(message, &mut out)?;
                 encode_var_bytes(origin.as_slice(), &mut out, "Welcome origin commit id")?;
-                encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                    encode_var_bytes(value, out, "Welcome KeyPackageRef")
-                })?;
-                encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                    out.extend_from_slice(&value.0.to_be_bytes());
-                    Ok(())
-                })?;
+                encode_welcome_delivery_options(
+                    key_package_ref.as_ref(),
+                    *deliver_until,
+                    &mut out,
+                )?;
                 return Ok(out);
             }
             out.push(match (key_package_ref, deliver_until) {
@@ -978,12 +942,7 @@ fn encode_stored_message_payload_v2(
                 (Some(_), None) => 7,
                 (None, None) => 5,
             });
-            encode_transport_message(message, &mut out)?;
-            encode_var_bytes(
-                origin_commit_id.as_slice(),
-                &mut out,
-                "staged Welcome origin commit id",
-            )?;
+            encode_staged_welcome_header(message, origin_commit_id, &mut out)?;
             encode_welcome_tail(key_package_ref.as_ref(), *deliver_until, &mut out)?;
         }
         StoredMessagePayload::OpenMlsWire(message) => {
@@ -1121,16 +1080,12 @@ fn encode_stored_message_payload_v2(
                     UnsealedWelcomeOrigin::LegacyCreate => out.push(2),
                     UnsealedWelcomeOrigin::ConfirmedCommit(_) => unreachable!(),
                 }
-                encode_option(key_package_ref.as_ref(), &mut out, |value, out| {
-                    encode_var_bytes(value, out, "Welcome KeyPackageRef")
-                })?;
-                encode_option(deliver_until.as_ref(), &mut out, |value, out| {
-                    out.extend_from_slice(&value.0.to_be_bytes());
-                    Ok(())
-                })?;
-                encode_option(key_package_event_id.as_ref(), &mut out, |value, out| {
-                    encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-                })?;
+                encode_welcome_options(
+                    key_package_ref.as_ref(),
+                    *deliver_until,
+                    key_package_event_id.as_ref(),
+                    &mut out,
+                )?;
                 if let Some(expiry) = expiry {
                     if *origin != UnsealedWelcomeOrigin::Founding {
                         return Err(invalid("expiry mark on a non-founding unsealed Welcome"));
@@ -1295,7 +1250,7 @@ fn decode_stored_message_payload_v2(
             )),
             rewrap_material: None,
         },
-        16 => StoredMessagePayload::OutboundWelcome {
+        variant @ (16 | 19 | 21) => StoredMessagePayload::OutboundWelcome {
             message: decoder.transport_message()?,
             origin_commit_id: decoder.option(|decoder| {
                 Ok(MessageId::new(
@@ -1311,54 +1266,25 @@ fn decode_stored_message_payload_v2(
                     decoder.var_bytes("Welcome KeyPackage event id")?,
                 ))
             })?,
-            expiry: Some(decoder.welcome_expiry()?),
-            ratchet_tree_blob_sha256: None,
-            rewrap_material: None,
+            expiry: if variant == 16 {
+                Some(decoder.welcome_expiry()?)
+            } else {
+                decoder.option(|decoder| decoder.welcome_expiry())?
+            },
+            ratchet_tree_blob_sha256: match variant {
+                16 => None,
+                19 => Some(decoder.fixed_32("ratchet_tree blob sha256")?),
+                _ => decoder.option(|decoder| decoder.fixed_32("ratchet_tree blob sha256"))?,
+            },
+            rewrap_material: if variant == 21 {
+                Some(decoder.var_bytes("Welcome rewrap material")?)
+            } else {
+                None
+            },
         },
         17 => decoder.unsealed_welcome(false)?,
         18 => decoder.unsealed_welcome(true)?,
-        19 => StoredMessagePayload::OutboundWelcome {
-            message: decoder.transport_message()?,
-            origin_commit_id: decoder.option(|decoder| {
-                Ok(MessageId::new(
-                    decoder.var_bytes("Welcome origin commit id")?,
-                ))
-            })?,
-            key_package_ref: decoder
-                .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
-            deliver_until: decoder
-                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
-            key_package_event_id: decoder.option(|decoder| {
-                Ok(MessageId::new(
-                    decoder.var_bytes("Welcome KeyPackage event id")?,
-                ))
-            })?,
-            expiry: decoder.option(|decoder| decoder.welcome_expiry())?,
-            ratchet_tree_blob_sha256: Some(decoder.fixed_32("ratchet_tree blob sha256")?),
-            rewrap_material: None,
-        },
         20 => decoder.unsealed_extended_welcome(false)?,
-        21 => StoredMessagePayload::OutboundWelcome {
-            message: decoder.transport_message()?,
-            origin_commit_id: decoder.option(|decoder| {
-                Ok(MessageId::new(
-                    decoder.var_bytes("Welcome origin commit id")?,
-                ))
-            })?,
-            key_package_ref: decoder
-                .option(|decoder| decoder.var_bytes("Welcome KeyPackageRef"))?,
-            deliver_until: decoder
-                .option(|decoder| Ok(Timestamp(decoder.u64("Welcome delivery deadline")?)))?,
-            key_package_event_id: decoder.option(|decoder| {
-                Ok(MessageId::new(
-                    decoder.var_bytes("Welcome KeyPackage event id")?,
-                ))
-            })?,
-            expiry: decoder.option(|decoder| decoder.welcome_expiry())?,
-            ratchet_tree_blob_sha256: decoder
-                .option(|decoder| decoder.fixed_32("ratchet_tree blob sha256"))?,
-            rewrap_material: Some(decoder.var_bytes("Welcome rewrap material")?),
-        },
         22 => StoredMessagePayload::StagedInviteWelcome {
             message: decoder.transport_message()?,
             origin_commit_id: MessageId::new(decoder.var_bytes("staged Welcome origin commit id")?),
@@ -1430,6 +1356,44 @@ fn encode_welcome_tail(
     Ok(())
 }
 
+fn encode_outbound_welcome_header(
+    message: &TransportMessage,
+    origin_commit_id: Option<&MessageId>,
+    out: &mut Vec<u8>,
+) -> Result<(), StoredMessagePayloadCodecError> {
+    encode_transport_message(message, out)?;
+    encode_option(origin_commit_id, out, |value, out| {
+        encode_var_bytes(value.as_slice(), out, "Welcome origin commit id")
+    })
+}
+
+fn encode_staged_welcome_header(
+    message: &TransportMessage,
+    origin_commit_id: &MessageId,
+    out: &mut Vec<u8>,
+) -> Result<(), StoredMessagePayloadCodecError> {
+    encode_transport_message(message, out)?;
+    encode_var_bytes(
+        origin_commit_id.as_slice(),
+        out,
+        "staged Welcome origin commit id",
+    )
+}
+
+fn encode_welcome_delivery_options(
+    key_package_ref: Option<&Vec<u8>>,
+    deliver_until: Option<Timestamp>,
+    out: &mut Vec<u8>,
+) -> Result<(), StoredMessagePayloadCodecError> {
+    encode_option(key_package_ref, out, |value, out| {
+        encode_var_bytes(value, out, "Welcome KeyPackageRef")
+    })?;
+    encode_option(deliver_until.as_ref(), out, |value, out| {
+        out.extend_from_slice(&value.0.to_be_bytes());
+        Ok(())
+    })
+}
+
 /// The fields after a Welcome's message and origin in variants 14 and 15:
 /// an optional KeyPackageRef, an optional delivery deadline, then the
 /// KeyPackage's event id.
@@ -1439,13 +1403,7 @@ fn encode_welcome_full_tail(
     key_package_event_id: &MessageId,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
-    encode_option(key_package_ref, out, |value, out| {
-        encode_var_bytes(value, out, "Welcome KeyPackageRef")
-    })?;
-    encode_option(deliver_until.as_ref(), out, |value, out| {
-        out.extend_from_slice(&value.0.to_be_bytes());
-        Ok(())
-    })?;
+    encode_welcome_delivery_options(key_package_ref, deliver_until, out)?;
     encode_var_bytes(
         key_package_event_id.as_slice(),
         out,
@@ -1453,27 +1411,16 @@ fn encode_welcome_full_tail(
     )
 }
 
-/// The fields after an expired Welcome's message and origin in variant 16: an optional KeyPackageRef, an optional delivery deadline, an
-/// optional KeyPackage event id, then its mark (1 unrecorded, 2 recorded).
-fn encode_welcome_expired_tail(
+fn encode_welcome_options(
     key_package_ref: Option<&Vec<u8>>,
     deliver_until: Option<Timestamp>,
     key_package_event_id: Option<&MessageId>,
-    expiry: WelcomeExpiry,
     out: &mut Vec<u8>,
 ) -> Result<(), StoredMessagePayloadCodecError> {
-    encode_option(key_package_ref, out, |value, out| {
-        encode_var_bytes(value, out, "Welcome KeyPackageRef")
-    })?;
-    encode_option(deliver_until.as_ref(), out, |value, out| {
-        out.extend_from_slice(&value.0.to_be_bytes());
-        Ok(())
-    })?;
+    encode_welcome_delivery_options(key_package_ref, deliver_until, out)?;
     encode_option(key_package_event_id, out, |value, out| {
         encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-    })?;
-    out.push(welcome_expiry_byte(expiry));
-    Ok(())
+    })
 }
 
 fn welcome_expiry_byte(expiry: WelcomeExpiry) -> u8 {
@@ -1508,16 +1455,7 @@ fn encode_unsealed_extended_tail(
             encode_var_bytes(id.as_slice(), out, "unsealed Welcome origin commit id")?;
         }
     }
-    encode_option(key_package_ref, out, |value, out| {
-        encode_var_bytes(value, out, "Welcome KeyPackageRef")
-    })?;
-    encode_option(deliver_until.as_ref(), out, |value, out| {
-        out.extend_from_slice(&value.0.to_be_bytes());
-        Ok(())
-    })?;
-    encode_option(key_package_event_id, out, |value, out| {
-        encode_var_bytes(value.as_slice(), out, "Welcome KeyPackage event id")
-    })?;
+    encode_welcome_options(key_package_ref, deliver_until, key_package_event_id, out)?;
     encode_option(expiry.as_ref(), out, |value, out| {
         if *origin != UnsealedWelcomeOrigin::Founding {
             return Err(invalid("expiry mark on a non-founding unsealed Welcome"));

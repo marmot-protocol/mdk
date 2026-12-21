@@ -2125,13 +2125,21 @@ fn automatic_request_can_readmit_eligible_parked_work_without_replacing_identity
     assert_eq!(state.state, AttachmentTransferState::Queued);
 }
 
-#[test]
-fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
-    let (_store, app, asset) = requested_automatically("one");
-    let job = claim(&app, &asset, 12, 100);
+fn final_automatic_attempt(
+    app: &SqliteAppStorage,
+    asset: &AttachmentAssetRef,
+) -> AttachmentAcquisition {
+    let job = claim(app, asset, 12, 100);
     for _ in 0..64 {
         assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
     }
+    job
+}
+
+#[test]
+fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
+    let (_store, app, asset) = requested_automatically("one");
+    let job = final_automatic_attempt(&app, &asset);
     assert_no_claim(&app, &asset, 13, 200);
     assert!(app.attachment_transfer_is_active(&job, 13).unwrap());
     assert!(app.mark_attachment_body_completed(&job, 13).unwrap());
@@ -2315,10 +2323,7 @@ fn attachment_preparation_deferral_backs_off_then_fails_until_explicit_retry() {
 #[test]
 fn automatic_transport_budget_counts_each_attempt_and_keeps_size_cause_visible() {
     let (_store, app, asset) = requested_automatically("one");
-    let job = claim(&app, &asset, 12, 100);
-    for _ in 0..64 {
-        assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
-    }
+    let job = final_automatic_attempt(&app, &asset);
     assert!(!app.begin_attachment_network_attempt(&job, 12).unwrap());
     app.block_attachment_size_policy(&job, 64, 12).unwrap();
     assert_transfer(&app, "one", true, AttachmentTransferState::PolicyBlocked);

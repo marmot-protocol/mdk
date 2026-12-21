@@ -30,13 +30,15 @@ impl SecretStore for Store {
         Ok(())
     }
 }
-#[test]
-fn c_screen_handles_preflight_timeout_concurrent_commands_and_close() {
-    let _guard = crate::memory::audit::test_lock();
-    #[cfg(feature = "alloc-audit")]
-    let before = crate::memory::audit::live_allocations();
-    // Declare the host context before the client so it outlives the callback runtime on failure.
-    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<(MarmotStatus, bool)>();
+
+pub(crate) fn loopback_client(
+    policy: marmot_uniffi::RelayPolicyFfi,
+) -> (
+    tempfile::TempDir,
+    nostr_sdk::local_relay::MockRelay,
+    MarmotClient,
+    String,
+) {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -50,7 +52,7 @@ fn c_screen_handles_preflight_timeout_concurrent_commands_and_close() {
     let kit = Marmot::new_with_options(
         dir.path().to_str().unwrap().into(),
         vec![url.clone()],
-        marmot_uniffi::RelayPolicyFfi::AllowLoopback,
+        policy,
         Some(Arc::new(Store::default())),
         marmot_uniffi::marmot_deployment_white_noise(),
     )
@@ -67,6 +69,18 @@ fn c_screen_handles_preflight_timeout_concurrent_commands_and_close() {
         )
         .unwrap()
         .account_id_hex;
+    (dir, relay, client, account)
+}
+
+#[test]
+fn c_screen_handles_preflight_timeout_concurrent_commands_and_close() {
+    let _guard = crate::memory::audit::test_lock();
+    #[cfg(feature = "alloc-audit")]
+    let before = crate::memory::audit::live_allocations();
+    // Declare the host context before the client so it outlives the callback runtime on failure.
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<(MarmotStatus, bool)>();
+    let (_dir, relay, client, account) =
+        loopback_client(marmot_uniffi::RelayPolicyFfi::AllowLoopback);
     for name in ["One", "Two"] {
         client
             .block_on(
@@ -239,36 +253,8 @@ fn c_filtered_query_node_arrays_reach_window_ids_and_revalidation() {
     let _guard = crate::memory::audit::test_lock();
     #[cfg(feature = "alloc-audit")]
     let before = crate::memory::audit::live_allocations();
-    let dir = tempfile::tempdir().unwrap();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let relay = rt
-        .block_on(nostr_sdk::local_relay::MockRelay::run())
-        .unwrap();
-    let url = rt.block_on(relay.url()).to_string();
-    let kit = Marmot::new_with_options(
-        dir.path().to_str().unwrap().into(),
-        vec![url.clone()],
-        marmot_uniffi::RelayPolicyFfi::AllowLoopback,
-        Some(Arc::new(Store::default())),
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .unwrap();
-    let client = MarmotClient {
-        runtime: rt,
-        marmot: kit,
-    };
-    let account = client
-        .block_on(
-            client
-                .marmot
-                .create_identity(vec![url.clone()], vec![url], Vec::new()),
-        )
-        .unwrap()
-        .account_id_hex;
+    let (_dir, relay, client, account) =
+        loopback_client(marmot_uniffi::RelayPolicyFfi::AllowLoopback);
     let groups = ["One", "Two"].map(|name| {
         client
             .block_on(
@@ -486,36 +472,8 @@ fn c_conversation_window_ownership_timeout_and_revision_operations() {
     let _guard = crate::memory::audit::test_lock();
     #[cfg(feature = "alloc-audit")]
     let before = crate::memory::audit::live_allocations();
-    let dir = tempfile::tempdir().unwrap();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let relay = rt
-        .block_on(nostr_sdk::local_relay::MockRelay::run())
-        .unwrap();
-    let url = rt.block_on(relay.url()).to_string();
-    let kit = Marmot::new_with_options(
-        dir.path().to_str().unwrap().into(),
-        vec![url.clone()],
-        marmot_uniffi::RelayPolicyFfi::AllowLoopback,
-        Some(Arc::new(Store::default())),
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .unwrap();
-    let client = MarmotClient {
-        runtime: rt,
-        marmot: kit,
-    };
-    let account = client
-        .block_on(
-            client
-                .marmot
-                .create_identity(vec![url.clone()], vec![url], Vec::new()),
-        )
-        .unwrap()
-        .account_id_hex;
+    let (_dir, relay, client, account) =
+        loopback_client(marmot_uniffi::RelayPolicyFfi::AllowLoopback);
     let group = client
         .block_on(client.marmot.create_group(
             account.clone(),

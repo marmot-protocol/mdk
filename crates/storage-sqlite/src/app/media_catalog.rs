@@ -392,6 +392,20 @@ impl SlotPublication {
     }
 }
 
+impl SqliteAppStorage {
+    pub(crate) fn publication_transaction<T>(
+        &self,
+        publish: impl FnOnce(&Connection) -> StorageResult<T>,
+    ) -> CatalogResult<T> {
+        self.connection
+            .with_transaction(|| {
+                let conn = self.lock()?;
+                publish(&conn)
+            })
+            .map_err(catalog_error)
+    }
+}
+
 impl PublishTarget for SlotPublication {
     fn superseded(&self) -> CatalogResult<bool> {
         run_retrying_busy(&self.storage, |conn| self.slot_gone(conn))
@@ -403,20 +417,16 @@ impl PublishTarget for SlotPublication {
         digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ExistingOutcome> {
-        self.storage
-            .connection
-            .with_transaction(|| {
-                let conn = self.storage.lock()?;
-                commit_existing_in(
-                    &conn,
-                    category,
-                    digest,
-                    present,
-                    &|conn| self.slot_gone(conn),
-                    &|conn, id| attach_slot(conn, &self.token, id),
-                )
-            })
-            .map_err(catalog_error)
+        self.storage.publication_transaction(|conn| {
+            commit_existing_in(
+                conn,
+                category,
+                digest,
+                present,
+                &|conn| self.slot_gone(conn),
+                &|conn, id| attach_slot(conn, &self.token, id),
+            )
+        })
     }
 
     fn commit_ready(
@@ -426,21 +436,17 @@ impl PublishTarget for SlotPublication {
         digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ReadyOutcome> {
-        self.storage
-            .connection
-            .with_transaction(|| {
-                let conn = self.storage.lock()?;
-                commit_ready_in(
-                    &conn,
-                    id,
-                    category,
-                    digest,
-                    present,
-                    &|conn| self.slot_gone(conn),
-                    &|conn, id| attach_slot(conn, &self.token, id),
-                )
-            })
-            .map_err(catalog_error)
+        self.storage.publication_transaction(|conn| {
+            commit_ready_in(
+                conn,
+                id,
+                category,
+                digest,
+                present,
+                &|conn| self.slot_gone(conn),
+                &|conn, id| attach_slot(conn, &self.token, id),
+            )
+        })
     }
 }
 
@@ -453,6 +459,28 @@ impl SqliteAppStorage {
         digest: &[u8; 32],
     ) -> StorageResult<Option<FileId>> {
         Ok(ready_twin(&*self.lock()?, category, digest, None)?.map(|(id, _)| id))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct MediaFixture {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) store: crate::SqliteAccountStorage,
+    pub(crate) media: media_store::MediaStore<SqliteMediaCatalog>,
+}
+
+#[cfg(test)]
+impl MediaFixture {
+    pub(crate) fn from_store(dir: tempfile::TempDir, store: crate::SqliteAccountStorage) -> Self {
+        let media = media_store::MediaStore::new(
+            dir.path().join(media_store::MEDIA_DIRECTORY),
+            SqliteMediaCatalog::new(store.app_storage()),
+        );
+        Self { dir, store, media }
+    }
+
+    pub(crate) fn app(&self) -> SqliteAppStorage {
+        self.store.app_storage()
     }
 }
 

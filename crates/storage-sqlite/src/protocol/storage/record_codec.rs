@@ -1088,7 +1088,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn serialization(message: impl Into<String>) -> StorageError {
+pub(super) fn serialization(message: impl Into<String>) -> StorageError {
     StorageError::Serialization(message.into())
 }
 

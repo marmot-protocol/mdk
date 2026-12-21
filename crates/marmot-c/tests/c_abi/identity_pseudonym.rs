@@ -6,11 +6,11 @@ use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::secret_store_client::LabelVault;
 use marmot_c::commands::{
     marmot_account_id_hex, marmot_default_profile_pseudonym, marmot_normalize_member_ref,
     marmot_random_profile_pseudonym,
 };
-use marmot_c::secret_store::{MarmotSecretStore, MarmotSecretStoreStatus};
 use marmot_c::types::group::{MarmotMemberRef, marmot_member_ref_free};
 use marmot_c::{
     MarmotClient, MarmotStatus, marmot_client_free, marmot_client_new_with_secret_store,
@@ -23,96 +23,26 @@ include!(concat!(
     "/../marmot-app/tests/support/identity_reference_vectors.rs"
 ));
 
-static ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+struct IdentityVault;
+
+impl LabelVault for IdentityVault {
+    fn entries() -> &'static Mutex<Vec<(String, String)>> {
+        static ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        &ENTRIES
+    }
+}
+
 static DESTROYED: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "C" fn has(_user_data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
-    let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap().to_owned();
-    let present = ENTRIES.lock().unwrap().iter().any(|(k, _)| *k == key);
-    unsafe { out.write(u8::from(present)) };
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn write_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-    secret: *const c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let secret = unsafe { CStr::from_ptr(secret) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    ENTRIES.lock().unwrap().push((label, secret));
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn load_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-    out: *mut *mut c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let found = ENTRIES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(k, _)| *k == label)
-        .map(|(_, secret)| secret.clone());
-    let Some(secret) = found else {
-        return MarmotSecretStoreStatus::NotFound as u32;
-    };
-    unsafe { out.write(CString::new(secret).unwrap().into_raw()) };
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn remove_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    ENTRIES.lock().unwrap().retain(|(k, _)| *k != label);
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn free_secret(_user_data: *mut c_void, secret: *mut c_char) {
-    drop(unsafe { CString::from_raw(secret) });
-}
 
 unsafe extern "C" fn destroy(_user_data: *mut c_void) {
     DESTROYED.store(true, Ordering::SeqCst);
-}
-
-fn host_store() -> MarmotSecretStore {
-    MarmotSecretStore {
-        user_data: ptr::null_mut(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(destroy),
-    }
 }
 
 fn open_client(root: &tempfile::TempDir) -> *mut MarmotClient {
     let root_path = CString::new(root.path().to_str().expect("utf-8 temp path")).unwrap();
     let relay = CString::new("wss://relay.example.org").unwrap();
     let relays = [relay.as_ptr()];
-    let store = host_store();
+    let store = IdentityVault::store(ptr::null_mut(), destroy);
     let mut client: *mut MarmotClient = ptr::null_mut();
     let status = unsafe {
         marmot_client_new_with_secret_store(
@@ -271,6 +201,44 @@ fn cursor_pairs_and_limits_are_validated_before_account_lookup() {
     let group = c"abababababababababababababababab";
     let message = CString::new("cd".repeat(32)).unwrap();
     let cursor = CString::new("ef".repeat(32)).unwrap();
+    let check = |present, id, limit, expected| {
+        let mut votes = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                marmot_c::commands::marmot_poll_votes(
+                    client,
+                    c"absent".as_ptr(),
+                    group.as_ptr(),
+                    message.as_ptr(),
+                    present,
+                    7,
+                    id,
+                    limit,
+                    &mut votes,
+                )
+            },
+            expected
+        );
+        assert!(votes.is_null());
+        let mut edits = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                marmot_c::commands::marmot_message_edit_history(
+                    client,
+                    c"absent".as_ptr(),
+                    group.as_ptr(),
+                    message.as_ptr(),
+                    present,
+                    7,
+                    id,
+                    limit,
+                    &mut edits,
+                )
+            },
+            expected
+        );
+        assert!(edits.is_null());
+    };
     // Valid borrowed strings isolate the paired-cursor and 1..=100 guards.
     for (present, id, limit) in [
         (0, cursor.as_ptr(), 1),
@@ -278,80 +246,10 @@ fn cursor_pairs_and_limits_are_validated_before_account_lookup() {
         (0, ptr::null(), 0),
         (0, ptr::null(), 101),
     ] {
-        let mut votes = ptr::dangling_mut();
-        assert_eq!(
-            unsafe {
-                marmot_c::commands::marmot_poll_votes(
-                    client,
-                    c"absent".as_ptr(),
-                    group.as_ptr(),
-                    message.as_ptr(),
-                    present,
-                    7,
-                    id,
-                    limit,
-                    &mut votes,
-                )
-            },
-            MarmotStatus::InvalidArgument
-        );
-        assert!(votes.is_null());
-        let mut edits = ptr::dangling_mut();
-        assert_eq!(
-            unsafe {
-                marmot_c::commands::marmot_message_edit_history(
-                    client,
-                    c"absent".as_ptr(),
-                    group.as_ptr(),
-                    message.as_ptr(),
-                    present,
-                    7,
-                    id,
-                    limit,
-                    &mut edits,
-                )
-            },
-            MarmotStatus::InvalidArgument
-        );
-        assert!(edits.is_null());
+        check(present, id, limit, MarmotStatus::InvalidArgument);
     }
     for (present, id, limit) in [(0, ptr::null(), 1), (255, cursor.as_ptr(), 100)] {
-        let mut votes = ptr::dangling_mut();
-        assert_eq!(
-            unsafe {
-                marmot_c::commands::marmot_poll_votes(
-                    client,
-                    c"absent".as_ptr(),
-                    group.as_ptr(),
-                    message.as_ptr(),
-                    present,
-                    7,
-                    id,
-                    limit,
-                    &mut votes,
-                )
-            },
-            MarmotStatus::UnknownAccount
-        );
-        assert!(votes.is_null());
-        let mut edits = ptr::dangling_mut();
-        assert_eq!(
-            unsafe {
-                marmot_c::commands::marmot_message_edit_history(
-                    client,
-                    c"absent".as_ptr(),
-                    group.as_ptr(),
-                    message.as_ptr(),
-                    present,
-                    7,
-                    id,
-                    limit,
-                    &mut edits,
-                )
-            },
-            MarmotStatus::UnknownAccount
-        );
-        assert!(edits.is_null());
+        check(present, id, limit, MarmotStatus::UnknownAccount);
     }
     assert_eq!(unsafe { marmot_client_shutdown(client) }, MarmotStatus::Ok);
     unsafe { marmot_client_free(client) };

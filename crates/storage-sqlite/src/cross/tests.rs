@@ -1809,35 +1809,10 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
 #[test]
 fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
     use crate::base::test_support::sample_group;
-    use crate::{
-        ChatListQuery, SelfMembership, StoredAccountGroup, StoredAccountState, StoredAppEvent,
-    };
+    use crate::{ChatListQuery, StoredAccountGroup, StoredAccountState, StoredAppEvent};
 
     let no_mentions = |_plaintext: &str, _tags: &[Vec<String>]| false;
-    let mk_group = |group_id_hex: &str| StoredAccountGroup {
-        group_id_hex: group_id_hex.to_owned(),
-        endpoint: String::new(),
-        profile_name: String::new(),
-        profile_description: String::new(),
-        image_hash_hex: String::new(),
-        image_key_hex: String::new(),
-        image_nonce_hex: String::new(),
-        image_upload_key_hex: String::new(),
-        image_media_type: None,
-        admin_keys_hex: String::new(),
-        archived: false,
-        pending_confirmation: false,
-        member_count: None,
-        direct_member_ids_hex: None,
-        presentation_member_ids_hex: None,
-        welcomer_account_id_hex: None,
-        via_welcome_message_id_hex: None,
-        nostr_routing_last_epoch: 0,
-        prior_nostr_routes: Vec::new(),
-        self_membership: SelfMembership::Member,
-        reinitialized: false,
-        components: Vec::new(),
-    };
+    let mk_group = StoredAccountGroup::test_member;
     let mk_msg = |group_id_hex: &str, id: &str, epoch: u64, at: u64, text: &str| StoredAppEvent {
         origin_commit_id: Some(format!("commit-{id}")),
         source_message_id_hex: Some(format!("src-{id}")),

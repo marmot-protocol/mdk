@@ -1360,7 +1360,7 @@ impl<S: StorageProvider> Engine<S> {
 mod tests {
     use super::RowEpochs;
     use crate::engine::EngineBuilder;
-    use crate::engine::test_support::{SeedProofSigner, signing_key};
+    use crate::engine::test_support::{SeedProofSigner, legacy_group, signing_key};
     use cgka_traits::error::PeelerError;
     use cgka_traits::group_context::GroupContextSnapshot;
     use cgka_traits::ingest::PeeledMessage;
@@ -1425,28 +1425,7 @@ mod tests {
 
         let group_id = GroupId::new(vec![7u8; 16]);
         storage
-            .put_group(&cgka_traits::group::Group {
-                id: group_id.clone(),
-                name: "store-test".into(),
-                description: String::new(),
-                epoch: EpochId(3),
-                members: vec![],
-                required_capabilities: Default::default(),
-                protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
-                removed: false,
-                unrecoverable: false,
-                disbanded: None,
-                join_epoch: EpochId(0),
-                local_copy_install_epoch: EpochId(0),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized: None,
-                reinit_origin: None,
-            })
+            .put_group(&legacy_group(&group_id, 3, "store-test"))
             .unwrap();
         (storage, engine, group_id)
     }

@@ -159,21 +159,7 @@ impl SqliteAppStorage {
                 params![u64_to_i64(active_cutoff)?, u64_to_i64(consumed_cutoff)?],
             )
             .storage()?;
-            tx.execute_cached(
-                "DELETE FROM app_prepared_group_image_upload
-                 WHERE upload_id IN (
-                     SELECT upload_id FROM app_prepared_group_image_upload
-                     WHERE state = 'consumed'
-                     ORDER BY updated_at DESC, upload_id DESC
-                     LIMIT -1 OFFSET ?1
-                 )",
-                params![
-                    i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
-                        StorageError::Serialization("prepared image bound is invalid".into())
-                    })?
-                ],
-            )
-            .storage()?;
+            trim_consumed_uploads(tx)?;
             let active_count: i64 = tx
                 .query_row_cached(
                     "SELECT COUNT(*) FROM app_prepared_group_image_upload WHERE state != 'consumed'",
@@ -453,24 +439,28 @@ impl SqliteAppStorage {
                     ));
                 }
             }
-            tx.execute_cached(
-                "DELETE FROM app_prepared_group_image_upload
-                 WHERE upload_id IN (
-                     SELECT upload_id FROM app_prepared_group_image_upload
-                     WHERE state = 'consumed'
-                     ORDER BY updated_at DESC, upload_id DESC
-                     LIMIT -1 OFFSET ?1
-                 )",
-                params![
-                    i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
-                        StorageError::Serialization("prepared image bound is invalid".into())
-                    })?
-                ],
-            )
-            .storage()?;
-            Ok(())
+            trim_consumed_uploads(tx)
         })
     }
+}
+
+fn trim_consumed_uploads(tx: &rusqlite::Connection) -> StorageResult<()> {
+    tx.execute_cached(
+        "DELETE FROM app_prepared_group_image_upload
+         WHERE upload_id IN (
+             SELECT upload_id FROM app_prepared_group_image_upload
+             WHERE state = 'consumed'
+             ORDER BY updated_at DESC, upload_id DESC
+             LIMIT -1 OFFSET ?1
+         )",
+        params![
+            i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
+                StorageError::Serialization("prepared image bound is invalid".into())
+            })?
+        ],
+    )
+    .storage()?;
+    Ok(())
 }
 
 type RawPreparedGroupImageUpload = (

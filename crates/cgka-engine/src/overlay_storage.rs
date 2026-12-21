@@ -187,6 +187,17 @@ impl<M> Clone for OverlayMlsState<M> {
 }
 
 impl<M> OverlayMlsState<M> {
+    fn proposal_queue_snapshot(
+        &self,
+        key: &[u8],
+    ) -> (Option<ProposalQueueOverlay>, Option<Arc<M>>, bool) {
+        (
+            self.proposal_queues.get(key).cloned(),
+            self.group_overrides.get(key).cloned(),
+            self.deleted_groups.contains(key),
+        )
+    }
+
     fn clear_group_deltas(&mut self, group_key: &[u8]) {
         self.group_values
             .retain(|(_, gk), _| gk.as_slice() != group_key);
@@ -743,14 +754,8 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         group_id: &GroupId,
     ) -> Result<Vec<ProposalRef>, Self::Error> {
         let gk = Self::encode_key(group_id)?;
-        let (queue_overlay, override_store, deleted) = {
-            let state = self.lock_state();
-            (
-                state.proposal_queues.get(&gk).cloned(),
-                state.group_overrides.get(&gk).cloned(),
-                state.deleted_groups.contains(&gk),
-            )
-        };
+        let (queue_overlay, override_store, deleted) =
+            self.lock_state().proposal_queue_snapshot(&gk);
         if deleted && queue_overlay.is_none() {
             return Ok(Vec::new());
         }
@@ -787,14 +792,8 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         group_id: &GroupId,
     ) -> Result<Vec<(ProposalRef, QueuedProposal)>, Self::Error> {
         let gk = Self::encode_key(group_id)?;
-        let (queue_overlay, override_store, deleted) = {
-            let state = self.lock_state();
-            (
-                state.proposal_queues.get(&gk).cloned(),
-                state.group_overrides.get(&gk).cloned(),
-                state.deleted_groups.contains(&gk),
-            )
-        };
+        let (queue_overlay, override_store, deleted) =
+            self.lock_state().proposal_queue_snapshot(&gk);
         if deleted && queue_overlay.is_none() {
             return Ok(Vec::new());
         }
@@ -1219,6 +1218,35 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
 
 // ── Optional sub-store overlays ─────────────────────────────────────────────
 
+fn merge_overlay<K: Eq + std::hash::Hash + Clone, T: Clone>(
+    base: Vec<T>,
+    overlay: HashMap<K, Option<T>>,
+    key: impl Fn(&T) -> &K,
+) -> Vec<T> {
+    if overlay.is_empty() {
+        return base;
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in base {
+        let id = key(&item);
+        seen.insert(id.clone());
+        match overlay.get(id) {
+            Some(Some(updated)) => out.push(updated.clone()),
+            Some(None) => {}
+            None => out.push(item),
+        }
+    }
+    for (id, entry) in overlay {
+        if !seen.contains(&id)
+            && let Some(item) = entry
+        {
+            out.push(item);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Default)]
 struct OverlayMaintenanceState {
     key_package_lifecycles: HashMap<u16, KeyPackageLifecycleState>,
@@ -1334,27 +1362,11 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_maintenance_obligations(&self) -> StorageResult<Vec<MaintenanceObligation>> {
         let overlay = self.lock_state().obligations.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_maintenance_obligations();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_maintenance_obligations()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base_store().list_maintenance_obligations()?,
+            overlay,
+            |item| &item.id,
+        ))
     }
 
     fn list_maintenance_obligations_for_group(
@@ -1394,27 +1406,11 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_group_evolutions(&self) -> StorageResult<Vec<DurableGroupEvolution>> {
         let overlay = self.lock_state().evolutions.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_group_evolutions();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_group_evolutions()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base_store().list_group_evolutions()?,
+            overlay,
+            |item| &item.id,
+        ))
     }
 
     fn list_group_evolutions_for_group(
@@ -1452,27 +1448,11 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
         let overlay = self.lock_state().transport_fanouts.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_transport_fanouts();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_transport_fanouts()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base_store().list_transport_fanouts()?,
+            overlay,
+            |item| &item.id,
+        ))
     }
 
     fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
@@ -1562,27 +1542,11 @@ impl<S: StorageProvider> PrivateKeyPackageStorage for OverlayPrivateKeyPackage<'
 
     fn list_issued_private_key_packages(&self) -> StorageResult<Vec<IssuedPrivateKeyPackage>> {
         let overlay = self.lock_state().records.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_issued_private_key_packages();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_issued_private_key_packages()? {
-            seen.insert(item.key_package_ref.clone());
-            match overlay.get(&item.key_package_ref) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (k, entry) in overlay {
-            if !seen.contains(&k)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base_store().list_issued_private_key_packages()?,
+            overlay,
+            |item| &item.key_package_ref,
+        ))
     }
 
     fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()> {
@@ -3736,27 +3700,11 @@ impl<S: StorageProvider> DeviceGroupWelcomeStorage for OverlayStorage<'_, S> {
         &self,
     ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
         let overlay = self.lock_marmot().device_group_welcome_expectations.clone();
-        if overlay.is_empty() {
-            return self.base.device_group_welcome_expectations();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.device_group_welcome_expectations()? {
-            seen.insert(item.group_id.clone());
-            match overlay.get(&item.group_id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (gid, entry) in overlay {
-            if !seen.contains(&gid)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base.device_group_welcome_expectations()?,
+            overlay,
+            |item| &item.group_id,
+        ))
     }
 
     fn delete_device_group_welcome_expectation(&self, group_id: &GroupId) -> StorageResult<bool> {
@@ -3804,27 +3752,11 @@ impl<S: StorageProvider> KeyPackageBundleStorage for OverlayStorage<'_, S> {
 
     fn list_welcome_wrap_keys(&self) -> StorageResult<Vec<LocalWelcomeWrapKey>> {
         let overlay = self.lock_marmot().welcome_wrap_keys.clone();
-        if overlay.is_empty() {
-            return self.base.list_welcome_wrap_keys();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.list_welcome_wrap_keys()? {
-            seen.insert(item.key_package_ref.clone());
-            match overlay.get(&item.key_package_ref) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (k, entry) in overlay {
-            if !seen.contains(&k)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_overlay(
+            self.base.list_welcome_wrap_keys()?,
+            overlay,
+            |item| &item.key_package_ref,
+        ))
     }
 
     fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {

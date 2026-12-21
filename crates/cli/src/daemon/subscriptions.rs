@@ -2,6 +2,37 @@
 
 use super::*;
 
+async fn reject_subscription(stream: &mut UnixStream, message: String) {
+    let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
+    let _ = write_stream_end(stream).await;
+}
+
+async fn subscription_inputs<T>(
+    stream: &mut UnixStream,
+    defaults: &DaemonDefaults,
+    cli: &Cli,
+    args: Result<T, String>,
+    runtime: Option<marmot_app::MarmotAppRuntime>,
+) -> Option<(
+    T,
+    marmot_account::AccountSummary,
+    marmot_app::MarmotAppRuntime,
+)> {
+    let (args, account) =
+        match args.and_then(|args| daemon_account(defaults, cli).map(|account| (args, account))) {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                reject_subscription(stream, message).await;
+                return None;
+            }
+        };
+    let Some(runtime) = runtime else {
+        reject_subscription(stream, "app runtime is not running".to_owned()).await;
+        return None;
+    };
+    Some((args, account, runtime))
+}
+
 pub(crate) async fn handle_messages_subscription(
     stream: &mut UnixStream,
     defaults: &DaemonDefaults,
@@ -13,29 +44,15 @@ pub(crate) async fn handle_messages_subscription(
     if is_timeline_messages_subscribe(&cli) {
         return handle_timeline_messages_subscription(stream, defaults, runtime, cli).await;
     }
-    let (group_id, kinds, limit) = match messages_subscribe_args(&cli) {
-        Ok(args) => args,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let account = match daemon_account(defaults, &cli) {
-        Ok(account) => account,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let Some(runtime) = runtime else {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err("app runtime is not running".to_owned()),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+    let Some(((group_id, kinds, limit), account, runtime)) = subscription_inputs(
+        stream,
+        defaults,
+        &cli,
+        messages_subscribe_args(&cli),
+        runtime,
+    )
+    .await
+    else {
         return Ok(());
     };
     let mut runtime_subscription = match runtime
@@ -51,9 +68,7 @@ pub(crate) async fn handle_messages_subscription(
     {
         Ok(subscription) => subscription,
         Err(err) => {
-            let _ =
-                write_stream_response(stream, &DaemonStreamResponse::err(err.to_string())).await;
-            let _ = write_stream_end(stream).await;
+            reject_subscription(stream, err.to_string()).await;
             return Ok(());
         }
     };
@@ -163,29 +178,15 @@ pub(crate) async fn handle_timeline_messages_subscription(
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (group_id, limit) = match timeline_messages_subscribe_args(&cli) {
-        Ok(args) => args,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let account = match daemon_account(defaults, &cli) {
-        Ok(account) => account,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let Some(runtime) = runtime else {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err("app runtime is not running".to_owned()),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+    let Some(((group_id, limit), account, runtime)) = subscription_inputs(
+        stream,
+        defaults,
+        &cli,
+        timeline_messages_subscribe_args(&cli),
+        runtime,
+    )
+    .await
+    else {
         return Ok(());
     };
     let mut runtime_subscription = match runtime
@@ -205,9 +206,7 @@ pub(crate) async fn handle_timeline_messages_subscription(
     {
         Ok(subscription) => subscription,
         Err(err) => {
-            let _ =
-                write_stream_response(stream, &DaemonStreamResponse::err(err.to_string())).await;
-            let _ = write_stream_end(stream).await;
+            reject_subscription(stream, err.to_string()).await;
             return Ok(());
         }
     };
@@ -329,29 +328,9 @@ pub(crate) async fn handle_chats_subscription(
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let include_archived = match chats_subscribe_args(&cli) {
-        Ok(include_archived) => include_archived,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let account = match daemon_account(defaults, &cli) {
-        Ok(account) => account,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let Some(runtime) = runtime else {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err("app runtime is not running".to_owned()),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+    let Some((include_archived, account, runtime)) =
+        subscription_inputs(stream, defaults, &cli, chats_subscribe_args(&cli), runtime).await
+    else {
         return Ok(());
     };
     let mut subscription = match runtime
@@ -360,9 +339,7 @@ pub(crate) async fn handle_chats_subscription(
     {
         Ok(subscription) => subscription,
         Err(err) => {
-            let _ =
-                write_stream_response(stream, &DaemonStreamResponse::err(err.to_string())).await;
-            let _ = write_stream_end(stream).await;
+            reject_subscription(stream, err.to_string()).await;
             return Ok(());
         }
     };
@@ -437,29 +414,15 @@ pub(crate) async fn handle_group_state_subscription(
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let group_id = match group_state_subscribe_args(&cli) {
-        Ok(group_id) => group_id,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let account = match daemon_account(defaults, &cli) {
-        Ok(account) => account,
-        Err(message) => {
-            let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
-            let _ = write_stream_end(stream).await;
-            return Ok(());
-        }
-    };
-    let Some(runtime) = runtime else {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err("app runtime is not running".to_owned()),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+    let Some((group_id, account, runtime)) = subscription_inputs(
+        stream,
+        defaults,
+        &cli,
+        group_state_subscribe_args(&cli),
+        runtime,
+    )
+    .await
+    else {
         return Ok(());
     };
     let mut subscription = match runtime
@@ -468,9 +431,7 @@ pub(crate) async fn handle_group_state_subscription(
     {
         Ok(subscription) => subscription,
         Err(err) => {
-            let _ =
-                write_stream_response(stream, &DaemonStreamResponse::err(err.to_string())).await;
-            let _ = write_stream_end(stream).await;
+            reject_subscription(stream, err.to_string()).await;
             return Ok(());
         }
     };
@@ -515,32 +476,18 @@ pub(crate) async fn handle_notifications_subscription(
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if notifications_subscribe_args(&cli).is_err() {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err(
-                "notifications subscribe requires wn notifications subscribe".to_owned(),
-            ),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+    if let Err(message) = notifications_subscribe_args(&cli) {
+        reject_subscription(stream, message).await;
         return Ok(());
     }
     let Some(runtime) = runtime else {
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::err("app runtime is not running".to_owned()),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
+        reject_subscription(stream, "app runtime is not running".to_owned()).await;
         return Ok(());
     };
     let mut subscription = match runtime.subscribe_notifications() {
         Ok(subscription) => subscription,
         Err(err) => {
-            let _ =
-                write_stream_response(stream, &DaemonStreamResponse::err(err.to_string())).await;
-            let _ = write_stream_end(stream).await;
+            reject_subscription(stream, err.to_string()).await;
             return Ok(());
         }
     };

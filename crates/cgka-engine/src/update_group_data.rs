@@ -11,8 +11,9 @@ use cgka_traits::app_components::{
     encode_device_roster_update_v1,
 };
 use cgka_traits::engine::SendResult;
-use cgka_traits::engine_state::{EpochState, StagedCommitHandle};
+use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::EngineError;
+use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId};
@@ -37,6 +38,51 @@ enum AppDataCommitPurpose {
 }
 
 impl<S: StorageProvider> Engine<S> {
+    pub(crate) fn validate_own_commit_profile(
+        &self,
+        group: &MlsGroup,
+        staged: &openmls::group::StagedCommit,
+    ) -> Result<(), EngineError> {
+        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+            staged,
+            group,
+            self.identity.self_id(),
+            group.ciphersuite(),
+        )?;
+        crate::app_components::validate_current_profile_invariants_for_staged_commit(
+            group,
+            staged,
+            group.own_leaf_index(),
+        )
+    }
+
+    pub(crate) fn wrap_evolution_commit(
+        &self,
+        commit_bytes: &[u8],
+        pre_commit_ctx: &GroupContextSnapshot,
+        group_id: &GroupId,
+    ) -> Result<TransportMessage, EngineError> {
+        let wrapped = self
+            .peeler
+            .wrap_group_message(
+                &EncryptedPayload {
+                    ciphertext: commit_bytes.to_vec(),
+                    aad: vec![],
+                },
+                pre_commit_ctx,
+            )
+            .map_err(EngineError::Peeler)?;
+        Ok(TransportMessage {
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: pre_commit_ctx
+                    .transport_group_id()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| group_id.as_slice().to_vec()),
+            },
+            ..wrapped
+        })
+    }
+
     pub(crate) fn do_send_update_group_data(
         &mut self,
         group_id: GroupId,
@@ -515,17 +561,7 @@ impl<S: StorageProvider> Engine<S> {
                     }),
             )
             .collect::<Vec<_>>();
-        let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
-        let staged = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
-        let prepared_pending = self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            pre_commit_epoch,
-            new_epoch,
-            staged,
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            self.current_audit_context.clone(),
-        )?;
-        let pending_ref = prepared_pending.pending_ref();
+        let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
             let commit_out = match purpose {
@@ -620,40 +656,12 @@ impl<S: StorageProvider> Engine<S> {
                 self.identity.self_id(),
                 staged_commit,
             )?;
-            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                staged_commit,
-                &mls_group,
-                self.identity.self_id(),
-                mls_group.ciphersuite(),
-            )?;
-            crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                &mls_group,
-                staged_commit,
-                mls_group.own_leaf_index(),
-            )?;
+            self.validate_own_commit_profile(&mls_group, staged_commit)?;
             let commit_bytes = commit_out
                 .tls_serialize_detached()
                 .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
 
-            let wrapped = self
-                .peeler
-                .wrap_group_message(
-                    &EncryptedPayload {
-                        ciphertext: commit_bytes.clone(),
-                        aad: vec![],
-                    },
-                    &pre_commit_ctx,
-                )
-                .map_err(EngineError::Peeler)?;
-            let wrapped = TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: pre_commit_ctx
-                        .transport_group_id()
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| group_id.as_slice().to_vec()),
-                },
-                ..wrapped
-            };
+            let wrapped = self.wrap_evolution_commit(&commit_bytes, &pre_commit_ctx, &group_id)?;
             // Derive the app projection before writing any outbound rows. The
             // synchronous staging unit commits both before installing pending state.
             let mut group = self.live_group_record_in(storage, &group_id)?;
@@ -677,22 +685,7 @@ impl<S: StorageProvider> Engine<S> {
         })?;
         self.sent_message_ids.insert(wrapped.id.clone());
         self.sent_message_ids.insert(content_id);
-        self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-        self.audit_group(
-            &group_id,
-            crate::audit_helpers::epoch_state_changed_event(
-                Some("stable"),
-                "pending_publish",
-                new_epoch,
-                "begin_pending",
-                Some(pending_ref),
-                Some(crate::audit_helpers::pending_kind_str(
-                    crate::epoch_manager::PendingKind::GroupEvolution,
-                )),
-            ),
-        );
-        self.track_pending_origin_commit(pending_ref, wrapped.id.clone());
+        let pending_ref = self.install_membership_publish(&group_id, prepared_pending, &wrapped);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {

@@ -368,58 +368,34 @@ pub fn generate_membership_reentry_case(seed: u64, case_index: u64) -> Generated
             assert_client_state(&mut steps, victim, epoch, clients.len());
             probe_after_readd(&mut steps, &delivery_order, victim, case_index, 0);
         }
-        ReentryArm::SelfLeaveMultiCommitterReentry => {
+        ReentryArm::SelfLeaveMultiCommitterReentry
+        | ReentryArm::SelfLeavePartialMultiCommitterReentry => {
             steps.push(ScenarioStep::Leave {
                 client: victim.into(),
             });
             steps.push(ScenarioStep::DeliverAll);
 
-            // Every remaining member observes the standalone SelfRemove before
-            // any resulting commit is delivered. Each therefore stages and
-            // publishes a legitimate sibling commit for the same next epoch,
-            // matching the production incident's unrelated-incumbent fork.
             let incumbents = delivery_order_without(&delivery_order, victim);
+            let committers = if arm == ReentryArm::SelfLeavePartialMultiCommitterReentry {
+                // Only a seed-selected handful of incumbents reach their delayed
+                // auto-commit before the first sibling commit arrives. The rest
+                // ingest one of those commits before their timer fires and follow
+                // the winner directly. This preserves the production-shaped
+                // partial-impact timing in which most members progress while a
+                // few early committers must rewind and replay the shared proposal.
+                let count = rng.gen_range(2..=4).min(incumbents.len());
+                &incumbents[..count]
+            } else {
+                // Every remaining member observes the standalone SelfRemove before
+                // any resulting commit is delivered. Each therefore stages and
+                // publishes a legitimate sibling commit for the same next epoch,
+                // matching the production incident's unrelated-incumbent fork.
+                &incumbents[..]
+            };
             steps.push(ScenarioStep::Tick {
-                clients: incumbents.clone(),
+                clients: committers.to_vec(),
             });
-            for incumbent in &incumbents {
-                steps.push(accept_all_outbound(incumbent));
-            }
-            settle_twice(&mut steps, &delivery_order);
-            epoch += 1;
-            for incumbent in &incumbents {
-                assert_client_state(&mut steps, incumbent, epoch, clients.len() - 1);
-            }
-            epoch = readd_and_probe(
-                &mut steps,
-                &mut expected,
-                &clients,
-                &delivery_order,
-                victim,
-                case_index,
-                0,
-                epoch,
-            );
-        }
-        ReentryArm::SelfLeavePartialMultiCommitterReentry => {
-            steps.push(ScenarioStep::Leave {
-                client: victim.into(),
-            });
-            steps.push(ScenarioStep::DeliverAll);
-
-            // Only a seed-selected handful of incumbents reach their delayed
-            // auto-commit before the first sibling commit arrives. The rest
-            // ingest one of those commits before their timer fires and follow
-            // the winner directly. This preserves the production-shaped
-            // partial-impact timing in which most members progress while a
-            // few early committers must rewind and replay the shared proposal.
-            let incumbents = delivery_order_without(&delivery_order, victim);
-            let committer_count = rng.gen_range(2..=4).min(incumbents.len());
-            let early_committers = incumbents[..committer_count].to_vec();
-            steps.push(ScenarioStep::Tick {
-                clients: early_committers.clone(),
-            });
-            for incumbent in &early_committers {
+            for incumbent in committers {
                 steps.push(accept_all_outbound(incumbent));
             }
             settle_twice(&mut steps, &delivery_order);

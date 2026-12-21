@@ -261,10 +261,19 @@ async fn shutdown_and_close_survives_a_call_dropped_before_its_task_runs() {
     drop(reopened);
 }
 
-#[tokio::test]
-async fn remove_account_updates_list_accounts() {
+fn fresh_kit_with_account() -> (
+    tempfile::TempDir,
+    Arc<Marmot>,
+    marmot_account::AccountSummary,
+) {
     let (tmp, kit) = fresh_kit();
     let account = create_account(&tmp);
+    (tmp, kit, account)
+}
+
+#[tokio::test]
+async fn remove_account_updates_list_accounts() {
+    let (_tmp, kit, account) = fresh_kit_with_account();
     assert_eq!(kit.list_accounts().expect("list accounts").len(), 1);
 
     kit.remove_account(account.label.clone())
@@ -573,8 +582,7 @@ async fn profile_image_upload_binding_is_public_and_requires_a_known_account() {
 
 #[tokio::test]
 async fn profile_image_download_binding_maps_invalid_url_to_typed_error() {
-    let (tmp, kit) = fresh_kit();
-    let account = create_account(&tmp);
+    let (_tmp, kit, account) = fresh_kit_with_account();
 
     let error = kit
         .download_profile_image(
@@ -920,8 +928,7 @@ async fn audit_log_settings_binding_round_trips() {
 
 #[test]
 fn audit_log_binding_lists_local_jsonl_logs() {
-    let (tmp, kit) = fresh_kit();
-    let account = create_account(&tmp);
+    let (tmp, kit, account) = fresh_kit_with_account();
     let audit_path = AccountHome::open_with_keychain(
         tmp.path(),
         marmot_uniffi::marmot_deployment_white_noise().keychain_service,

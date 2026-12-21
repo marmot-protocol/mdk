@@ -31,7 +31,7 @@ use cgka_traits::storage::MessageStorage;
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::{EpochId, MemberId};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
+pub(super) fn pad32(name: &[u8]) -> Vec<u8> {
     // MIP-01 admin pubkeys MUST be 32 bytes. Test identities get
     // zero-padded to 32 so engine-layer admin tracking works without
     // breaking ergonomic test names.
@@ -49,7 +49,7 @@ fn application_selector(sender: &str) -> ScenarioMessageSelectorV2 {
     }
 }
 
-fn selfremove_registry() -> FeatureRegistry {
+pub(super) fn selfremove_registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
     r.register(
         Feature("self-remove"),
@@ -62,7 +62,7 @@ fn selfremove_registry() -> FeatureRegistry {
     r
 }
 
-async fn openmls_projection_messages(
+pub(super) async fn openmls_projection_messages(
     client: &HarnessClient,
     messages: Vec<TransportMessage>,
 ) -> Vec<TransportMessage> {
@@ -75,7 +75,7 @@ async fn openmls_projection_messages(
     out
 }
 
-fn self_remove_client(seed: &[u8], bus: &TransportBus) -> HarnessClient {
+pub(super) fn self_remove_client(seed: &[u8], bus: &TransportBus) -> HarnessClient {
     ClientBuilder::new(pad32(seed))
         .registry(selfremove_registry())
         .attach(bus)
@@ -1415,22 +1415,26 @@ fn bounded_convergence_pressure_family_generates_the_declared_campaign_shape() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bounded_convergence_pressure_family_settles_every_seeded_permutation() {
     for case in &generate_bounded_convergence_pressure_family(2026, 6) {
-        let report = run_generated_case_report(case, None)
-            .await
-            .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
+        assert_strict_generated_case(case).await;
     }
+}
+
+pub(super) async fn assert_strict_generated_case(case: &GeneratedScenarioCase) {
+    let report = run_generated_case_report(case, None)
+        .await
+        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+    assert!(
+        report.expectation_failures.is_empty(),
+        "{} expectation failures: {:#?}",
+        case.scenario.name,
+        report.expectation_failures
+    );
+    assert!(
+        report.invariant_failures.is_empty(),
+        "{} invariant failures: {:#?}",
+        case.scenario.name,
+        report.invariant_failures
+    );
 }
 
 #[tokio::test]
