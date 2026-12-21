@@ -659,16 +659,47 @@ fn attachment_job_candidate_pages_and_expiry_cleanup_use_bounded_indexes() {
         request(&app, &id);
     }
     assert_eq!(app.due_attachment_acquisitions(12, 1).unwrap().len(), 1);
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    thread_local! {
+        static DUE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, _) = event {
+                    let sql = statement.sql();
+                    if sql.contains("FROM attachment_acquisition") {
+                        DUE.with_borrow_mut(|due| due.push(sql.into_owned()));
+                    }
+                }
+            }),
+        )
+        .unwrap();
     assert_eq!(app.due_attachment_acquisitions(12, 64).unwrap().len(), 64);
-    assert!(app.due_attachment_acquisitions(12, 65).is_err());
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    let queries = DUE.with_borrow_mut(std::mem::take);
+    let [due] = queries.as_slice() else {
+        panic!("expected one due query, got {}", queries.len());
+    };
+    assert_failed_with(
+        app.due_attachment_acquisitions(12, 65),
+        "invalid attachment job page limit",
+    );
     let conn = store.lock().unwrap();
     for (query, index) in [
         (
-            "EXPLAIN QUERY PLAN SELECT token FROM attachment_acquisition WHERE due<=?1 ORDER BY due,token LIMIT 64",
+            &format!("EXPLAIN QUERY PLAN {due}"),
             "attachment_acquisition_due",
         ),
         (
-            "EXPLAIN QUERY PLAN SELECT token FROM attachment_acquisition WHERE expires_at<=?1 ORDER BY expires_at,token LIMIT 64",
+            &format!("EXPLAIN QUERY PLAN {EXPIRED_ACQUISITION_PRUNE}"),
             "attachment_acquisition_expiry",
         ),
         // The idle probes run on every attachment pass (mdk#2923); a scan
@@ -911,9 +942,9 @@ fn chunk_publication_failing_mid_body_commits_nothing() {
         "CREATE TEMP TRIGGER fail_second_chunk BEFORE INSERT ON main.retained_attachment_chunks
          WHEN NEW.offset>0 BEGIN SELECT RAISE(ABORT,'injected chunk failure'); END;",
     );
-    assert!(
-        app.complete_attachment_acquisition(&job, &body, 12, 1 << 30)
-            .is_err()
+    assert_failed_with(
+        app.complete_attachment_acquisition(&job, &body, 12, 1 << 30),
+        "injected chunk failure",
     );
     let rows: i64 = scalar(
         &store,
@@ -2008,7 +2039,9 @@ fn automatic_network_budget_survives_progress_reopen_and_repeated_demand() {
         let app = store.app_storage();
         let now = 12 + attempt;
         let job = claim(&app, &reference, now, 100);
-        assert!(app.begin_attachment_network_attempt(&job, now).unwrap());
+        for _ in 0..2 {
+            assert!(app.begin_attachment_network_attempt(&job, now).unwrap());
+        }
         assert!(
             checkpoint(
                 &store.app_storage(),
@@ -2032,6 +2065,12 @@ fn automatic_network_budget_survives_progress_reopen_and_repeated_demand() {
             .app_storage()
             .resume_attachment_acquisitions(now + 1, 64)
             .unwrap();
+        let starts: i64 = scalar(
+            &store,
+            "SELECT network_attempts FROM attachment_acquisition WHERE token=?1",
+            [&reference.token],
+        );
+        assert_eq!(starts, 2 * (attempt as i64 + 1));
     }
     let app = store.app_storage();
     assert_no_claim(&app, &reference, 100, 200);
@@ -3654,8 +3693,22 @@ fn attachment_work_schedule_names_the_earliest_timed_candidate() {
     assert_eq!(next(true), Some(100), "the lease end");
     assert!(app.fail_attachment_acquisition(&job, Some(50)).unwrap());
     assert_eq!(next(true), Some(50), "the retry");
+    seed(&store, "two");
+    let two = request(&app, "two");
+    assert_eq!(next(true), Some(11), "new request before retry");
+    let other = claim(&app, &two, 12, 100);
+    assert_eq!(next(true), Some(50), "retry before later lease");
+    assert!(app.fail_attachment_acquisition(&other, Some(40)).unwrap());
+    assert_eq!(next(true), Some(40), "second job retries first");
+    let other = claim(&app, &two, 40, 100);
+    assert!(app.fail_attachment_acquisition(&other, Some(75)).unwrap());
+    assert_eq!(next(true), Some(50), "first job retries first");
     let job = claim(&app, &one, 50, 100);
     app.complete_attachment_acquisition(&job, BODY, 50, 10000)
+        .unwrap();
+    assert_eq!(next(true), Some(75), "remaining retry");
+    let job = claim(&app, &two, 75, 100);
+    app.complete_attachment_acquisition(&job, BODY, 75, 10000)
         .unwrap();
     assert_eq!(next(true), None, "published");
     assert!(!app.attachment_work_schedule(true).unwrap().polling);
