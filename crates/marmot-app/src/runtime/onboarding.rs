@@ -1523,28 +1523,27 @@ pub(crate) fn onboarding_defers_key_package_maintenance(
 
 impl MarmotApp {
     /// Relays an earlier setup call saved for this account, which a resumed
-    /// setup uses whatever its caller passes: those its lists will name, and
-    /// those chosen for lookup or first publication.
+    /// setup uses whatever its caller passes.
     pub(crate) fn saved_setup_relays(
         &self,
         account_ref: &str,
-    ) -> Result<(Vec<String>, Vec<String>), AppError> {
+    ) -> Result<crate::selected_relays::SavedSetupRelays, AppError> {
         let records = SetupRecords::new(self);
         let account = records.resolve(account_ref)?;
-        let mut declared = Vec::new();
-        let mut selected = Vec::new();
+        let mut relays = crate::selected_relays::SavedSetupRelays::default();
         if let Some(bytes) = self.account_home().account_setup_context(&account.label)? {
             let saved = serde_json::from_slice::<super::GeneratedAccountSetupContext>(&bytes)?;
-            declared.extend(saved.default_relays);
-            declared.extend(saved.inbox_relays);
-            selected.extend(saved.bootstrap_relays);
+            relays.declared.extend(saved.default_relays);
+            relays.declared.extend(saved.inbox_relays);
+            relays.selected.extend(saved.bootstrap_relays);
+            relays.indexers.extend(saved.discovery_relays);
         }
         if let Some(checkpoint) = records.read_onboarding_checkpoint_for(&account)? {
-            declared.extend(checkpoint.options.default_relays);
-            declared.extend(checkpoint.options.inbox_relays);
-            selected.extend(checkpoint.options.discovery_relays);
+            relays.declared.extend(checkpoint.options.default_relays);
+            relays.declared.extend(checkpoint.options.inbox_relays);
+            relays.selected.extend(checkpoint.options.discovery_relays);
         }
-        Ok((declared, selected))
+        Ok(relays)
     }
 }
 

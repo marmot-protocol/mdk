@@ -133,7 +133,8 @@ pub struct AccountSetupDestinationFfi {
     pub declared: bool,
     /// The host chose this relay for lookup or for the first publication.
     pub selected: bool,
-    /// The deployment lists this relay as a public indexer. Without
+    /// The deployment lists this relay as a public indexer, or did when an
+    /// unfinished setup saved its relays. Without
     /// `declared` or `selected`, setup contacts it only for that reason.
     pub public_indexer: bool,
 }

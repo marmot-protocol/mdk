@@ -18,9 +18,18 @@ pub struct AccountSetupDestination {
     pub declared: bool,
     /// The host chose this relay for lookup or for the first publication.
     pub selected: bool,
-    /// The deployment lists this relay as a public indexer. Without
+    /// The deployment lists this relay as a public indexer, or did when an
+    /// unfinished setup saved its relays. Without
     /// `declared` or `selected`, setup contacts it only for that reason.
     pub public_indexer: bool,
+}
+
+/// The relays an unfinished setup saved, by why it contacts them.
+#[derive(Debug, Default)]
+pub(crate) struct SavedSetupRelays {
+    pub(crate) declared: Vec<String>,
+    pub(crate) selected: Vec<String>,
+    pub(crate) indexers: Vec<String>,
 }
 
 impl MarmotApp {
@@ -109,13 +118,16 @@ impl MarmotApp {
         mut selected_relays: Vec<TransportEndpoint>,
         mut selected_relays_only: bool,
     ) -> Result<Vec<AccountSetupDestination>, AppError> {
+        let mut indexer_relays = self.discovery_indexer_relays();
         if let Some(account_ref) = account_ref {
-            let (declared, selected) = self.saved_setup_relays(account_ref)?;
-            declared_relays.extend(declared.into_iter().map(TransportEndpoint));
-            selected_relays.extend(selected.into_iter().map(TransportEndpoint));
+            let saved = self.saved_setup_relays(account_ref)?;
+            declared_relays.extend(saved.declared.into_iter().map(TransportEndpoint));
+            selected_relays.extend(saved.selected.into_iter().map(TransportEndpoint));
+            // The deployment may have changed since setup saved its indexers.
+            indexer_relays.extend(saved.indexers.into_iter().map(TransportEndpoint));
             selected_relays_only |= self.account_selected_relays_only(account_ref)?;
         }
-        let indexers = self.dialable_endpoints(self.discovery_indexer_relays());
+        let indexers = self.dialable_endpoints(indexer_relays);
         let mut destinations: Vec<AccountSetupDestination> = Vec::new();
         let mut add = |endpoint: String, declared: bool, selected: bool| {
             if let Some(known) = destinations.iter_mut().find(|d| d.endpoint == endpoint) {

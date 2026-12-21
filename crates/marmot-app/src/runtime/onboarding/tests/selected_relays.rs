@@ -414,6 +414,34 @@ async fn setup_destinations_include_the_choices_an_unfinished_setup_saved() {
             .collect::<Vec<_>>();
         assert_eq!(destinations, [vec!["wss://new.example"], saved].concat());
     }
+
+    // Setup saved an indexer the deployment no longer lists. Only an
+    // unrestricted resume would still publish there.
+    let old = "wss://old-indexer.example";
+    let mut context: serde_json::Value = serde_json::from_slice(
+        &app.account_home()
+            .account_setup_context(&generated)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    context["discovery_relays"] = serde_json::json!([old]);
+    app.account_home()
+        .set_account_setup_context(&generated, &serde_json::to_vec(&context).unwrap())
+        .unwrap();
+    for restricted in [true, false] {
+        app.set_account_selected_relays_only(&generated, restricted)
+            .unwrap();
+        let previewed = app
+            .account_setup_destinations(Some(&generated), vec![], vec![], false)
+            .unwrap()
+            .into_iter()
+            .find(|destination| destination.endpoint == old);
+        assert_eq!(
+            previewed.map(|destination| destination.public_indexer),
+            (!restricted).then_some(true)
+        );
+    }
     runtime.shutdown_and_close().await.unwrap();
 }
 
