@@ -408,6 +408,32 @@ async fn only_the_writer_writes_and_at_most_daily() {
     );
 
     age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
+    let published = pointers_published(&devices.relay);
+    let uploaded = blossom.uploaders.lock().unwrap().len();
+    due_now(&devices.laptop);
+    assert_eq!(devices.laptop.drive_backup_pass().await, None);
+    let schedule = alice_storage(&devices.laptop_app)
+        .backup_schedule()
+        .unwrap();
+    assert!(schedule.next_pass_at > unix_now_seconds());
+    assert_eq!(schedule.failed_passes, 0);
+    assert_eq!(pointers_published(&devices.relay), published);
+    assert_eq!(blossom.uploaders.lock().unwrap().len(), uploaded);
+    assert_eq!(held(&blossom), written.1);
+    assert_eq!(
+        roster(&devices.laptop, &group).account.backup_writer,
+        Some(slot_of(&devices.phone))
+    );
+
+    due_now(&devices.phone);
+    assert_eq!(devices.phone.drive_backup_pass().await, None);
+    assert_eq!(pointers_published(&devices.relay), published + 1);
+    assert!(blossom.uploaders.lock().unwrap().len() > uploaded);
+    let newest = pointer(&devices.relay, &words.public).remove(0);
+    assert!(held(&blossom).contains(&newest.head.sha256));
+    assert!(!written.1.contains(&newest.head.sha256));
+
+    age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
     devices.phone.turn_off_backups().await.unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let written = (pointers_published(&devices.relay), held(&blossom));
@@ -1097,94 +1123,87 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
     let (devices, _chat, words) = lone_writer(&blossom).await;
     let (mut phone, relay, key) = (devices.phone, devices.relay, words.public);
 
-    let victim_bytes = b"victim blob on configured server".to_vec();
-    let victim_hash = hex::encode(Sha256::digest(&victim_bytes));
-    blossom
-        .blobs
-        .lock()
-        .unwrap()
-        .insert(victim_hash.clone(), victim_bytes.clone());
+    let store = |bytes: Vec<u8>| {
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+        blossom.blobs.lock().unwrap().insert(sha256.clone(), bytes);
+        BlobLocator {
+            sha256,
+            size,
+            server: blossom.url.clone(),
+        }
+    };
+    let victim = store(b"victim blob on configured server".to_vec());
+    let control = store(b"retired state from a readable backup".to_vec());
     let wrong_public = recovery_v2_tagged_public_key(
         &RustCrypto::default(),
         &[0x99; RECOVERY_V2_ENTROPY_LEN],
         RecoveryKeyHpkeSuite::DEFAULT_V2,
     )
     .unwrap();
-    let mut unauth_index = BackupIndex::new(100, &slot_of(&phone));
-    unauth_index.small_state = Some(BlobLocator {
-        sha256: victim_hash.clone(),
-        size: victim_bytes.len() as u64,
-        server: blossom.url.clone(),
-    });
-    let unauth_id = [0xee; 16];
-    let unauth_head = BackupHead::seal(
-        unauth_id,
-        &ArchiveKey::generate(RecoveryKeyVersion::V2),
-        &wrong_public,
-        &unauth_index,
-    )
-    .unwrap()
-    .encode();
-    let unauth_head_hash = hex::encode(Sha256::digest(&unauth_head));
-    let unauth_head_len = unauth_head.len() as u64;
-    blossom
-        .blobs
-        .lock()
-        .unwrap()
-        .insert(unauth_head_hash.clone(), unauth_head);
-    let mut full_listing = Vec::new();
-    for index in 1..=MAX_POINTER_BACKUPS as u8 {
-        let id = [index; 16];
+    let mut listing = Vec::new();
+    for number in 1..=MAX_POINTER_BACKUPS as u8 {
+        let id = [number; 16];
+        let mut index = BackupIndex::new(u64::from(number), &slot_of(&phone));
+        let public = match number {
+            1 => {
+                index.small_state = Some(victim.clone());
+                &wrong_public
+            }
+            2 => {
+                index.small_state = Some(control.clone());
+                &key
+            }
+            _ => &wrong_public,
+        };
         let head = BackupHead::seal(
             id,
             &ArchiveKey::generate(RecoveryKeyVersion::V2),
-            &key,
-            &BackupIndex::new(1_000 + u64::from(index), &slot_of(&phone)),
+            public,
+            &index,
         )
-        .unwrap()
-        .encode();
-        let head_hash = hex::encode(Sha256::digest(&head));
-        let head_len = head.len() as u64;
-        blossom
-            .blobs
-            .lock()
-            .unwrap()
-            .insert(head_hash.clone(), head);
-        full_listing.push(PointerEntry::new(
+        .unwrap();
+        listing.push(PointerEntry::new(
             &id,
-            1_000 + u64::from(index),
-            BlobLocator {
-                sha256: head_hash,
-                size: head_len,
-                server: blossom.url.clone(),
-            },
+            index.written_at,
+            store(head.encode()),
         ));
     }
-    // Replace the oldest slot with the unauthenticated head so adding one new
-    // backup forces it past MAX_POINTER_BACKUPS and into `dropped`.
-    full_listing[0] = PointerEntry::new(
-        &unauth_id,
-        100,
-        BlobLocator {
-            sha256: unauth_head_hash,
-            size: unauth_head_len,
-            server: blossom.url.clone(),
-        },
-    );
-    publish_pointer(&phone, &relay, &key, full_listing).await;
+    let unauth = listing[0].clone();
+    let readable = listing[1].clone();
+    publish_pointer(&phone, &relay, &key, listing).await;
 
     due_now(&phone);
-    phone.drive_backup_pass().await;
-    assert!(
-        !condemned(&phone, &key).contains(&victim_hash),
-        "blobs from an unauthenticated BackupIndex must never be condemned"
+    assert_eq!(phone.drive_backup_pass().await, None);
+    assert!(blossom.reads.lock().unwrap().contains(&unauth.head.sha256));
+    let mut listed = pointer(&relay, &key);
+    assert_eq!(listed.len(), MAX_POINTER_BACKUPS);
+    assert_eq!(listed.last(), Some(&unauth));
+    assert!(!listed.contains(&readable));
+    assert_eq!(
+        condemned(&phone, &key),
+        BTreeSet::from([readable.head.sha256, control.sha256.clone()])
+    );
+
+    listed[0].written_at -= 2 * DAY;
+    publish_pointer(&phone, &relay, &key, listed).await;
+    blossom.reads.lock().unwrap().clear();
+    deletes_due_now(&phone, &key);
+    due_now(&phone);
+    assert_eq!(phone.drive_backup_pass().await, None);
+    assert!(!held(&blossom).contains(&control.sha256));
+    assert!(blossom.reads.lock().unwrap().contains(&unauth.head.sha256));
+    assert!(!ids(&pointer(&relay, &key)).contains(&unauth.id));
+    assert_eq!(
+        condemned(&phone, &key),
+        BTreeSet::from([unauth.head.sha256.clone()])
     );
     deletes_due_now(&phone, &key);
-    phone.drive_backup_pass().await;
-    assert!(
-        blossom.blobs.lock().unwrap().contains_key(&victim_hash),
-        "victim blob named only in an unauthenticated BackupIndex must never be deleted"
-    );
+    assert_eq!(phone.drive_backup_pass().await, None);
+    let remaining = held(&blossom);
+    assert!(!remaining.contains(&unauth.head.sha256));
+    assert!(remaining.contains(&victim.sha256));
+    assert!(condemned(&phone, &key).is_empty());
 }
 
 fn condemn_live_head(
@@ -1240,10 +1259,30 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     let published_before = pointers_published(&devices.relay);
     due_now(&devices.phone);
     deletes_due_now(&devices.phone, &words.public);
+    let ledger = alice_storage(&devices.phone_app);
+    let pending = ledger
+        .due_condemned_backup_blobs(&words.public, ANY_TIME)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sha256, first.head.sha256);
+    assert_eq!(
+        ledger.next_condemned_backup_try(&words.public).unwrap(),
+        Some(0)
+    );
     assert_eq!(
         devices.phone.drive_backup_pass().await,
         Some("device_group_refused"),
         "partial discovery (any_complete without complete) must refuse the pass"
+    );
+    assert_eq!(
+        ledger
+            .due_condemned_backup_blobs(&words.public, ANY_TIME)
+            .unwrap(),
+        pending
+    );
+    assert_eq!(
+        ledger.next_condemned_backup_try(&words.public).unwrap(),
+        Some(0)
     );
     assert!(
         blossom.deleters.lock().unwrap().is_empty(),
