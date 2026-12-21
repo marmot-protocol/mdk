@@ -756,7 +756,7 @@ pub enum Event {
     Operational(Box<OperationalEvent>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WelcomeEvent {
     AppUpdateOutcome(AppUpdateOutcome),
@@ -779,32 +779,53 @@ enum WelcomeEvent {
     GroupAddedLeaves(GroupAddedLeaves),
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WelcomeEventRef<'a> {
+    AppUpdateOutcome(&'a AppUpdateOutcome),
+    RuntimePublicationOutcome(&'a RuntimePublicationOutcome),
+    RecordingSessionStarted(&'a RecordingSessionStarted),
+    RecordingSessionStopped(&'a RecordingSessionStopped),
+    RecordingCaptureLoss(&'a RecordingCaptureLoss),
+    WelcomePrepared(&'a WelcomePrepared),
+    WelcomePublishStarted(&'a WelcomePublishStarted),
+    WelcomePublishFinished(&'a WelcomePublishFinished),
+    WelcomePublishNotStarted(&'a WelcomePublishNotStarted),
+    WelcomeWithdrawn(&'a WelcomeWithdrawn),
+    WelcomeEventSize(&'a WelcomeEventSize),
+    WelcomeObserved(&'a WelcomeObserved),
+    WelcomeUnwrapped(&'a WelcomeUnwrapped),
+    WelcomeJoinFinished(&'a WelcomeJoinFinished),
+    AppGroupUpdateFinished(&'a AppGroupUpdateFinished),
+    GroupBaseline(&'a GroupBaseline),
+    GroupBaselineInventory(&'a GroupBaselineInventory),
+    GroupAddedLeaves(&'a GroupAddedLeaves),
+}
+
 impl Serialize for Event {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         let welcome = match self {
-            Event::AppUpdateOutcome(e) => WelcomeEvent::AppUpdateOutcome(e.clone()),
-            Event::RuntimePublicationOutcome(e) => {
-                WelcomeEvent::RuntimePublicationOutcome(e.clone())
-            }
-            Event::RecordingSessionStarted(e) => WelcomeEvent::RecordingSessionStarted(e.clone()),
-            Event::RecordingSessionStopped(e) => WelcomeEvent::RecordingSessionStopped(e.clone()),
-            Event::RecordingCaptureLoss(e) => WelcomeEvent::RecordingCaptureLoss(e.clone()),
-            Event::WelcomePrepared(e) => WelcomeEvent::WelcomePrepared(e.clone()),
-            Event::WelcomePublishStarted(e) => WelcomeEvent::WelcomePublishStarted(e.clone()),
-            Event::WelcomePublishFinished(e) => WelcomeEvent::WelcomePublishFinished(e.clone()),
-            Event::WelcomePublishNotStarted(e) => WelcomeEvent::WelcomePublishNotStarted(e.clone()),
-            Event::WelcomeWithdrawn(e) => WelcomeEvent::WelcomeWithdrawn(e.clone()),
-            Event::WelcomeEventSize(e) => WelcomeEvent::WelcomeEventSize(e.clone()),
-            Event::WelcomeObserved(e) => WelcomeEvent::WelcomeObserved(e.clone()),
-            Event::WelcomeUnwrapped(e) => WelcomeEvent::WelcomeUnwrapped(e.clone()),
-            Event::WelcomeJoinFinished(e) => WelcomeEvent::WelcomeJoinFinished(e.clone()),
-            Event::AppGroupUpdateFinished(e) => WelcomeEvent::AppGroupUpdateFinished(e.clone()),
-            Event::GroupBaseline(e) => WelcomeEvent::GroupBaseline(e.clone()),
-            Event::GroupBaselineInventory(e) => WelcomeEvent::GroupBaselineInventory(e.clone()),
-            Event::GroupAddedLeaves(e) => WelcomeEvent::GroupAddedLeaves(e.clone()),
+            Event::AppUpdateOutcome(e) => WelcomeEventRef::AppUpdateOutcome(e),
+            Event::RuntimePublicationOutcome(e) => WelcomeEventRef::RuntimePublicationOutcome(e),
+            Event::RecordingSessionStarted(e) => WelcomeEventRef::RecordingSessionStarted(e),
+            Event::RecordingSessionStopped(e) => WelcomeEventRef::RecordingSessionStopped(e),
+            Event::RecordingCaptureLoss(e) => WelcomeEventRef::RecordingCaptureLoss(e),
+            Event::WelcomePrepared(e) => WelcomeEventRef::WelcomePrepared(e),
+            Event::WelcomePublishStarted(e) => WelcomeEventRef::WelcomePublishStarted(e),
+            Event::WelcomePublishFinished(e) => WelcomeEventRef::WelcomePublishFinished(e),
+            Event::WelcomePublishNotStarted(e) => WelcomeEventRef::WelcomePublishNotStarted(e),
+            Event::WelcomeWithdrawn(e) => WelcomeEventRef::WelcomeWithdrawn(e),
+            Event::WelcomeEventSize(e) => WelcomeEventRef::WelcomeEventSize(e),
+            Event::WelcomeObserved(e) => WelcomeEventRef::WelcomeObserved(e),
+            Event::WelcomeUnwrapped(e) => WelcomeEventRef::WelcomeUnwrapped(e),
+            Event::WelcomeJoinFinished(e) => WelcomeEventRef::WelcomeJoinFinished(e),
+            Event::AppGroupUpdateFinished(e) => WelcomeEventRef::AppGroupUpdateFinished(e),
+            Event::GroupBaseline(e) => WelcomeEventRef::GroupBaseline(e),
+            Event::GroupBaselineInventory(e) => WelcomeEventRef::GroupBaselineInventory(e),
+            Event::GroupAddedLeaves(e) => WelcomeEventRef::GroupAddedLeaves(e),
             Event::Operational(e) => return e.serialize(serializer),
         };
         welcome.serialize(serializer)

@@ -2468,7 +2468,7 @@ impl JsonlRecorder {
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_millis();
-        crate::v5::Record::new(crate::v5::RecordFields {
+        crate::v5::Record::encode_validated(crate::v5::RecordFields {
             schema_version: crate::v5::SchemaVersion::V5,
             source_ref: inner.source_ref.clone(),
             session_id: inner.session_id.clone(),
@@ -2479,8 +2479,6 @@ impl JsonlRecorder {
             group_ref,
             event,
         })
-        .ok()?
-        .to_json()
         .ok()
     }
 
