@@ -679,7 +679,7 @@ where
             !eps.is_empty()
                 && eps.iter().all(|ep| {
                     limits
-                        .max_event_bytes(ep)
+                        .effective_max_event_bytes(ep)
                         .is_some_and(|limit| estimated_event_bytes > limit)
                         || limits
                             .max_content_bytes(ep)

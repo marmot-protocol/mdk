@@ -1875,11 +1875,15 @@ async fn small_learned_too_large_preserves_direct_and_queued_invite_admission() 
     let app = crate::MarmotApp::with_relays_and_config(
         dir.path(),
         vec!["wss://relay.example".into()],
+        // Classical ciphersuite keeps a 2-member inline Welcome under 64 KiB
+        // (and > 4,095 bytes) so this test exercises the <= 64 KiB learned-bound
+        // floor on direct invites instead of PQ (~77 KiB) Welcomes.
         crate::MarmotAppConfig::white_noise()
             .with_allow_loopback_relay_endpoints(true)
-            .with_open_ranking_provider(None, Vec::new()),
+            .with_open_ranking_provider(None, Vec::new())
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     )
-    .with_test_relay_client(scripted);
+    .with_test_relay_client(scripted.clone());
     let mut lists = nostr_directory::AccountRelayListStatus::empty();
     lists.inbox.created_at = crate::unix_now_seconds() + 60;
     lists.inbox.relays = vec!["wss://inbox.example".into()];
@@ -1918,6 +1922,19 @@ async fn small_learned_too_large_preserves_direct_and_queued_invite_admission() 
     assert!(
         direct.is_ok(),
         "small direct invite must not be rejected after a 4 KiB TooLarge bound: {direct:?}"
+    );
+    let welcome_event_bytes = scripted
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == 1059)
+        .map(|event| serde_json::to_vec(event).unwrap().len())
+        .max()
+        .expect("direct invite must publish a kind-1059 Welcome");
+    assert!(
+        welcome_event_bytes > 4_095 && welcome_event_bytes <= LEARNED_EVENT_SIZE_FLOOR_BYTES,
+        "test Welcome ({welcome_event_bytes} bytes) must sit above the 4,095-byte learned bound and within the 64 KiB floor"
     );
 }
 

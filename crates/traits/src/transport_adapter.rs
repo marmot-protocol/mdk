@@ -2709,14 +2709,32 @@ impl dyn EventSizeLimits + '_ {
         (!fits_one).then(|| EventSizeClass::of_bytes(event_len))
     }
 
+    fn endpoint_inline_explicitly_admitted(
+        &self,
+        endpoint: &TransportEndpoint,
+        event_len: usize,
+        content_len: usize,
+    ) -> bool {
+        self.max_event_bytes(endpoint)
+            .is_some_and(|limit| event_len <= limit)
+            && self
+                .learned_max_event_bytes(endpoint)
+                .is_none_or(|limit| event_len <= limit)
+            && self
+                .max_content_bytes(endpoint)
+                .is_none_or(|limit| content_len <= limit)
+    }
+
     /// Whether every eligible (non-`welcome_ineligible`) reachable endpoint of
-    /// `target` explicitly advertises room for `(event_len, content_len)`.
+    /// `target` explicitly advertises room for `(event_len, content_len)` and
+    /// has no stricter runtime-learned `TooLarge` bound rejecting `event_len`.
     ///
     /// Returns `false` when no eligible endpoint exists or when any eligible
     /// endpoint has an unknown `max_event_bytes` limit (`None`), or rejects
-    /// `event_len` or `content_len`. Used to gate inline fallback after a
-    /// transient Blossom upload failure so oversized Welcomes never fall back
-    /// silently onto unknown-limit relays.
+    /// `event_len` (by advertised or learned bound) or `content_len`. Used to
+    /// gate inline fallback after a transient Blossom upload failure so
+    /// oversized Welcomes never fall back silently onto unknown-limit relays or
+    /// relays that already rejected that size.
     pub fn welcome_inline_explicitly_admitted(
         &self,
         event_len: usize,
@@ -2730,13 +2748,7 @@ impl dyn EventSizeLimits + '_ {
                 continue;
             }
             saw_eligible = true;
-            let fits_event = self
-                .max_event_bytes(endpoint)
-                .is_some_and(|limit| event_len <= limit);
-            let fits_content = self
-                .max_content_bytes(endpoint)
-                .is_none_or(|limit| content_len <= limit);
-            if !fits_event || !fits_content {
+            if !self.endpoint_inline_explicitly_admitted(endpoint, event_len, content_len) {
                 return false;
             }
         }
@@ -2744,7 +2756,8 @@ impl dyn EventSizeLimits + '_ {
     }
 
     /// Whether every reachable endpoint of a group `target` explicitly
-    /// advertises room for `(event_len, content_len)` (used for sibling
+    /// advertises room for `(event_len, content_len)` and has no stricter
+    /// runtime-learned `TooLarge` bound rejecting `event_len` (used for sibling
     /// Welcomes delivered as group messages on the device group).
     pub fn group_inline_explicitly_admitted(
         &self,
@@ -2757,11 +2770,7 @@ impl dyn EventSizeLimits + '_ {
             return false;
         }
         endpoints.iter().all(|endpoint| {
-            self.max_event_bytes(endpoint)
-                .is_some_and(|limit| event_len <= limit)
-                && self
-                    .max_content_bytes(endpoint)
-                    .is_none_or(|limit| content_len <= limit)
+            self.endpoint_inline_explicitly_admitted(endpoint, event_len, content_len)
         })
     }
 }
@@ -5176,5 +5185,123 @@ mod tests {
             &target(&["wss://auth-big.example"]),
         ));
         assert!(!dyn_big.welcome_inline_explicitly_admitted(100_000, 99_000, &target(&[])));
+    }
+
+    #[test]
+    fn inline_explicit_admission_respects_learned_too_large_bounds() {
+        struct LearnedAndKnownLimits {
+            known: std::collections::HashMap<String, usize>,
+            learned: std::collections::HashMap<String, usize>,
+            content: std::collections::HashMap<String, usize>,
+            ineligible: std::collections::HashSet<String>,
+        }
+        impl EventSizeLimits for LearnedAndKnownLimits {
+            fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.known.get(endpoint.as_str()).copied()
+            }
+            fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.learned.get(endpoint.as_str()).copied()
+            }
+            fn max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.content.get(endpoint.as_str()).copied()
+            }
+            fn welcome_ineligible(&self, endpoint: &TransportEndpoint) -> bool {
+                self.ineligible.contains(endpoint.as_str())
+            }
+        }
+        let inbox_target = |urls: &[&str]| TransportPublishTarget::Inbox {
+            recipient: MemberId::new(vec![1; 32]),
+            endpoints: urls
+                .iter()
+                .map(|url| TransportEndpoint((*url).to_owned()))
+                .collect(),
+        };
+        let group_target = |urls: &[&str]| TransportPublishTarget::Group {
+            group_id: GroupId::new(vec![2; 16]),
+            transport_group_id: vec![3; 32],
+            endpoints: urls
+                .iter()
+                .map(|url| TransportEndpoint((*url).to_owned()))
+                .collect(),
+        };
+        let limits = LearnedAndKnownLimits {
+            known: [
+                ("wss://adv-tight-learned.example".to_owned(), 512 * 1024),
+                ("wss://adv-big.example".to_owned(), 512 * 1024),
+                ("wss://adv-content-capped.example".to_owned(), 512 * 1024),
+                ("wss://auth-tight.example".to_owned(), 512 * 1024),
+            ]
+            .into_iter()
+            .collect(),
+            learned: [
+                ("wss://adv-tight-learned.example".to_owned(), 90 * 1024),
+                ("wss://unknown-learned-big.example".to_owned(), 256 * 1024),
+                ("wss://auth-tight.example".to_owned(), 64 * 1024),
+            ]
+            .into_iter()
+            .collect(),
+            content: [("wss://adv-content-capped.example".to_owned(), 64 * 1024)]
+                .into_iter()
+                .collect(),
+            ineligible: ["wss://auth-tight.example".to_owned()]
+                .into_iter()
+                .collect(),
+        };
+        let dyn_limits: &dyn EventSizeLimits = &limits;
+
+        // A tighter learned TooLarge bound (90 KiB) blocks explicit inline admission
+        // on a 512 KiB-advertised relay for both inbox and group Welcomes.
+        assert!(!dyn_limits.welcome_inline_explicitly_admitted(
+            120 * 1024,
+            110 * 1024,
+            &inbox_target(&["wss://adv-tight-learned.example"]),
+        ));
+        assert!(!dyn_limits.group_inline_explicitly_admitted(
+            120 * 1024,
+            110 * 1024,
+            &group_target(&["wss://adv-tight-learned.example"]),
+        ));
+
+        // Events within both advertised (512 KiB) and learned (90 KiB) bounds are admitted.
+        assert!(dyn_limits.welcome_inline_explicitly_admitted(
+            80 * 1024,
+            75 * 1024,
+            &inbox_target(&["wss://adv-tight-learned.example"]),
+        ));
+        assert!(dyn_limits.group_inline_explicitly_admitted(
+            80 * 1024,
+            75 * 1024,
+            &group_target(&["wss://adv-tight-learned.example"]),
+        ));
+
+        // A learned bound without an advertised limit never grants explicit admission.
+        assert!(!dyn_limits.welcome_inline_explicitly_admitted(
+            80 * 1024,
+            75 * 1024,
+            &inbox_target(&["wss://unknown-learned-big.example"]),
+        ));
+        assert!(!dyn_limits.group_inline_explicitly_admitted(
+            80 * 1024,
+            75 * 1024,
+            &group_target(&["wss://unknown-learned-big.example"]),
+        ));
+
+        // Ineligible auth-required relays do not block inbox explicit admission, while
+        // group explicit admission still checks every group relay and content caps.
+        assert!(dyn_limits.welcome_inline_explicitly_admitted(
+            120 * 1024,
+            110 * 1024,
+            &inbox_target(&["wss://adv-big.example", "wss://auth-tight.example"]),
+        ));
+        assert!(!dyn_limits.group_inline_explicitly_admitted(
+            120 * 1024,
+            110 * 1024,
+            &group_target(&["wss://adv-big.example", "wss://adv-content-capped.example"]),
+        ));
+        assert!(!dyn_limits.group_inline_explicitly_admitted(
+            120 * 1024,
+            110 * 1024,
+            &group_target(&[]),
+        ));
     }
 }
