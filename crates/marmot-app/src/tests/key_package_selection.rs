@@ -2522,7 +2522,7 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
     )
     .await
     .unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2578,7 +2578,7 @@ async fn a_losing_same_second_relay_list_is_still_a_tie() {
         )
         .await;
         if marker == "write" {
-            assert_eq!(source_ids(&result.unwrap().key_packages), vec![compatible]);
+            assert_selected_source(result.unwrap(), compatible);
         } else {
             assert!(
                 matches!(
@@ -2637,7 +2637,7 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
     )
     .await
     .unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2673,7 +2673,7 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         .push(compatible.clone());
     let compatible = compatible.id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2726,7 +2726,7 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
     tie_directory_relay_list(&fetcher, &bob, &tied);
     let compatible = serve_on_tied_relay(&fetcher, &added[0]).id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2752,7 +2752,7 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
     tie_directory_relay_list(&fetcher, &bob, &["wss://tied.example"]);
     let compatible = serve_on_tied_relay(&fetcher, "wss://tied.example").id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -4514,4 +4514,10 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
     );
 
     app.close_storage().unwrap();
+}
+fn assert_selected_source(
+    resolved: nostr_directory::ResolvedMemberKeyPackages,
+    compatible: String,
+) {
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
 }

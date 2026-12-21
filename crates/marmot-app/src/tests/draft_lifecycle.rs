@@ -2,6 +2,38 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+fn draft_fixture(
+    name: &str,
+) -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+        AppClient,
+        GroupId,
+        String,
+    ),
+> {
+    crate::client::boxed(move || async move {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
+            .with_test_relay_client(relay.clone());
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let hex = hex::encode(group.as_slice());
+        (dir, relay, app, client, group, hex)
+    })
+}
+
 /// The window keeps only its latest snapshot, so a refresh queued before the
 /// change may be observed on its own; wait for the window that reflects it.
 async fn next_window_where(
@@ -17,21 +49,7 @@ async fn next_window_where(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_send_acceptance_is_durable_before_relay_io_and_survives_cancellation() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("draft", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let hex = hex::encode(group.as_slice());
+    let (_dir, relay, app, mut client, group, hex) = draft_fixture("draft").await;
     app.save_message_draft("alice", &hex, "send this", None, vec![])
         .unwrap();
     let selected = app.selected_message_draft("alice", &hex).unwrap();
@@ -93,20 +111,7 @@ async fn draft_send_acceptance_is_durable_before_relay_io_and_survives_cancellat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn editing_after_submission_preserves_the_newer_draft_and_sends_captured_content() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("draft", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let hex = hex::encode(group.as_slice());
+    let (_dir, _, app, mut client, group, hex) = draft_fixture("draft").await;
     let initial = app.selected_message_draft("alice", &hex).unwrap();
     let old = app
         .save_message_draft_if_revision("alice", &initial.revision, "old content", None, vec![])
@@ -161,20 +166,7 @@ async fn editing_after_submission_preserves_the_newer_draft_and_sends_captured_c
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_metadata_and_conditional_commands_remain_available_through_runtime() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("draft", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let hex = hex::encode(group.as_slice());
+    let (_dir, _, app, client, group, hex) = draft_fixture("draft").await;
     drop(client);
     let runtime = MarmotAppRuntime::new(app.clone());
     let reply = "aa".repeat(32);
@@ -216,20 +208,7 @@ async fn draft_metadata_and_conditional_commands_remain_available_through_runtim
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_draft_reply_validates_references_before_clearing() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("media", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let hex = hex::encode(group.as_slice());
+    let (_dir, _, app, mut client, group, hex) = draft_fixture("media").await;
     let reply = "aa".repeat(32);
     app.save_message_draft(
         "alice",
@@ -341,20 +320,7 @@ async fn attachment_draft_reply_validates_references_before_clearing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_conflict_and_missing_group_have_distinct_codes() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://draft.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("draft", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let hex = hex::encode(group.as_slice());
+    let (_dir, _, app, _client, _, hex) = draft_fixture("draft").await;
     let initial = app.selected_message_draft("alice", &hex).unwrap();
     app.save_message_draft("alice", &hex, "edit", None, vec![])
         .unwrap();

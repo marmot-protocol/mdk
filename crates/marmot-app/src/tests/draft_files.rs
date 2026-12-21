@@ -53,6 +53,28 @@ fn file_request(path: &std::path::Path, len: u64) -> crate::MessageDraftAttachme
     }
 }
 
+fn new_draft(dir: &tempfile::TempDir) -> impl Future<Output = (MarmotApp, GroupId, String)> {
+    crate::client::boxed(move || async move {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = open_app(dir.path());
+        let group = group_fixture(&app).await;
+        let group_hex = hex::encode(group.as_slice());
+        (app, group, group_hex)
+    })
+}
+
+#[track_caller]
+fn assert_draft_cleared(app: &MarmotApp, group_hex: &str) {
+    assert!(
+        app.selected_message_draft("alice", group_hex)
+            .unwrap()
+            .draft
+            .is_none()
+    );
+}
+
 /// The staged files the group's draft owns now.
 fn draft_files(app: &MarmotApp, group_hex: &str) -> Vec<media_store::FileId> {
     app.account_storage("alice")
@@ -105,12 +127,7 @@ async fn read_all(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_staged_draft_file_survives_saves_and_restart_and_sends_with_the_draft() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = open_app(dir.path());
-    let group = group_fixture(&app).await;
-    let group_hex = hex::encode(group.as_slice());
+    let (app, group, group_hex) = new_draft(&dir).await;
     let source_dir = tempfile::tempdir().unwrap();
     let plain = (0..(300 * 1024 + 7))
         .map(|i| (i % 251) as u8)
@@ -251,12 +268,7 @@ async fn a_staged_draft_file_survives_saves_and_restart_and_sends_with_the_draft
         .send_message_draft("alice", &group, revision, references)
         .await
         .unwrap();
-    assert!(
-        app.selected_message_draft("alice", &group_hex)
-            .unwrap()
-            .draft
-            .is_none()
-    );
+    assert_draft_cleared(&app, &group_hex);
     assert!(
         released(&app, &files),
         "sending the draft released its file"
@@ -272,12 +284,7 @@ async fn a_staged_draft_file_survives_saves_and_restart_and_sends_with_the_draft
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staging_refuses_oversize_and_cancelled_copies_and_saves_release_files() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = open_app(dir.path());
-    let group = group_fixture(&app).await;
-    let group_hex = hex::encode(group.as_slice());
+    let (app, _, group_hex) = new_draft(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
     let source_dir = tempfile::tempdir().unwrap();
     let media_files = || {
@@ -425,12 +432,7 @@ async fn staging_refuses_oversize_and_cancelled_copies_and_saves_release_files()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admission() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = open_app(dir.path());
-    let group = group_fixture(&app).await;
-    let group_hex = hex::encode(group.as_slice());
+    let (app, group, group_hex) = new_draft(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let jpeg =
@@ -515,12 +517,7 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
         )
         .await
         .unwrap();
-    assert!(
-        app.selected_message_draft("alice", &group_hex)
-            .unwrap()
-            .draft
-            .is_none()
-    );
+    assert_draft_cleared(&app, &group_hex);
 
     // 2. Inline draft save strips EXIF immediately on ingress.
     let inline = app
@@ -629,12 +626,7 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
         )
         .await
         .unwrap();
-    assert!(
-        app.selected_message_draft("alice", &group_hex)
-            .unwrap()
-            .draft
-            .is_none()
-    );
+    assert_draft_cleared(&app, &group_hex);
 
     // 4. Saving an inline draft with a malformed JPEG preserves the user's text
     // while upload staging still fails closed before any bytes leave the device.
