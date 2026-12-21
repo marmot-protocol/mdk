@@ -310,7 +310,7 @@
       "sleep": 4
     },
     "crates/marmot-app/src/tests/replaceable_delivery.rs": {
-      "sleep": 3
+      "sleep": 1
     },
     "crates/marmot-app/src/user_blocks.rs": {
       "short_timeout": 1
