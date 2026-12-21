@@ -169,8 +169,8 @@ fn transport_and_app_event_error_display_do_not_expose_pubkeys() {
     assert!(!inactive.to_string().contains(&pubkey));
 
     let mismatch = MarmotAppEventError::PubkeyMismatch {
-        expected: pubkey.clone(),
+        expected: pubkey,
         found: "dd".repeat(32),
     };
-    assert!(!mismatch.to_string().contains(&pubkey));
+    assert_eq!(mismatch.to_string(), "marmot app event pubkey mismatch");
 }

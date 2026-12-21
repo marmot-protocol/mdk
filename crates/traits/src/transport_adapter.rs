@@ -2909,9 +2909,19 @@ mod tests {
     fn restored_connectivity_wakes_every_retryable_target_and_keeps_attempt_counts() {
         let mut fanout = failed_attempts(&[
             (Kind::PossiblyExposed, false),
-            (Kind::RetryableUnavailable, false),
+            (Kind::RetryableUnavailable, true),
             (Kind::TerminalRejected, false),
         ]);
+
+        let statuses = [
+            FanoutTargetStatus::PossiblyExposed,
+            FanoutTargetStatus::RetryableUnavailable,
+            FanoutTargetStatus::Failed,
+        ];
+        for (index, status) in statuses.into_iter().enumerate() {
+            assert_eq!(fanout.target_status(index), Some(status));
+            assert_eq!(fanout.target_last_attempt_at_ms(index), Some(100));
+        }
 
         assert_eq!(fanout.wake_targets_for_restored_connectivity(), 2);
         assert_eq!(fanout.target_last_attempt_at_ms(0), None);
@@ -2921,12 +2931,10 @@ mod tests {
             Some(100),
             "a terminal rejection is never retried"
         );
-        assert_eq!(
-            fanout.target_status(0),
-            Some(FanoutTargetStatus::PossiblyExposed),
-            "the wake keeps the exposure record for duplicate accounting"
-        );
-        assert_eq!(fanout.target_attempt_count(0), 1);
+        for (index, status) in statuses.into_iter().enumerate() {
+            assert_eq!(fanout.target_status(index), Some(status));
+            assert_eq!(fanout.target_attempt_count(index), 1);
+        }
         assert_eq!(
             fanout.wake_targets_for_restored_connectivity(),
             0,
@@ -4146,6 +4154,8 @@ mod tests {
         assert!(report(1, 0, 1).met_required_acks());
         assert!(!report(1, 1, 2).met_required_acks());
         assert!(report(2, 0, 2).met_required_acks());
+        assert!(report(3, 0, 2).met_required_acks());
+        assert!(report(2, 0, 0).met_required_acks());
     }
 
     #[test]

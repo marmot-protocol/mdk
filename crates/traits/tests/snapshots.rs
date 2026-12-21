@@ -941,8 +941,10 @@ fn key_package_profile_is_persisted_and_old_records_default_to_legacy() {
 #[test]
 fn key_package_equality_and_hash_include_protocol_profile_but_not_source() {
     use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
     let legacy = KeyPackage::new(vec![1, 2, 3]);
+    let other = KeyPackage::new(vec![1, 2, 4]);
     let legacy_with_source =
         KeyPackage::with_source_event_id(vec![1, 2, 3], MessageId::new(vec![4; 32]));
     let current = KeyPackage::new(vec![1, 2, 3]).with_protocol_profile(ProtocolProfile::Current);
@@ -955,9 +957,15 @@ fn key_package_equality_and_hash_include_protocol_profile_but_not_source() {
         legacy, current,
         "application-profile metadata must remain visible to equality"
     );
+    assert_ne!(legacy, other);
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    let legacy_hash = hasher.hash_one(&legacy);
+    assert_eq!(legacy_hash, hasher.hash_one(&legacy_with_source));
+    assert_ne!(legacy_hash, hasher.hash_one(&current));
+    assert_ne!(legacy_hash, hasher.hash_one(&other));
     assert_eq!(
-        HashSet::from([legacy, legacy_with_source, current]).len(),
-        2,
+        HashSet::from([legacy, legacy_with_source, current, other]).len(),
+        3,
         "hashing must use the same identity fields as equality"
     );
 }
