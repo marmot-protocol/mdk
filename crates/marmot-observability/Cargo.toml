@@ -13,9 +13,8 @@ default = []
 app-performance-telemetry = []
 product-analytics-export = []
 # Opt-in relay-telemetry OTLP exporter wire encoding and HTTP push. The
-# privacy-critical mapping and opt-in gate stay in the default build; this
-# feature only adds the OTLP protobuf dependencies and the push transport.
-otlp-export = ["dep:opentelemetry-proto", "dep:prost"]
+# privacy-critical mapping and opt-in gate stay in the default build.
+otlp-export = []
 # The diagnostics test fixtures and hooks marmot-app's tests use. Enable only
 # as a dev-dependency.
 test-support = []
@@ -24,8 +23,6 @@ test-support = []
 cgka-traits.workspace = true
 hex.workspace = true
 marmot-forensics.workspace = true
-opentelemetry-proto = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -43,6 +40,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 nostr-sdk = { workspace = true, features = ["local-relay"] }
+opentelemetry-proto.workspace = true
+prost.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 transport-nostr = { workspace = true, features = ["test-support"] }

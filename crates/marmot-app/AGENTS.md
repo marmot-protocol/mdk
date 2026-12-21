@@ -1718,7 +1718,7 @@ cargo test -p marmot-app -p marmot-app-tests
 cargo nextest run -p marmot-app-tests --test app -E 'test(/^partial_sync_summary::/)' --features test-policy-overrides
 # Accelerated recovery/retry scenarios (also enabled by workspace CI):
 cargo test -p marmot-app -p marmot-app-tests --features test-policy-overrides
-# Opt-in OTLP exporter wire encoding and push (heavy deps behind a feature):
+# Opt-in OTLP exporter wire encoding and push:
 cargo test -p marmot-app -p marmot-app-tests --features otlp-export
 ```
 
