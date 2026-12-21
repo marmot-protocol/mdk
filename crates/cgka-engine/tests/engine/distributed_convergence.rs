@@ -3386,10 +3386,6 @@ fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
 /// A within-horizon losing commit stays `ConvergenceDeferred` with
 /// `NonSelectedEligibleBranch` on both historical-rewind and no-rewind routes,
 /// allowing reconsideration in a later pass.
-///
-/// The four fixed-identity rewind fixtures above exercise Bob's late winning
-/// commit. This test owns the mirrored direction on both routes: apply the
-/// winner first, then admit the loser within the rewind horizon.
 #[test]
 fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
     let mut alice = client(b"alice");
@@ -3398,7 +3394,13 @@ fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
     let mut david = client(b"david");
     let mut eve = client(b"eve");
 
-    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "u6-probe");
+    let (mut frank, frank_storage) = client_and_storage(b"frank");
+    let group_id = joined_group(
+        "u6-probe",
+        vec![bob.self_id()],
+        &mut alice,
+        &mut [&mut bob, &mut carol, &mut frank],
+    );
 
     // Bob is the deterministic tiebreak winner against Alice.
     assert!(committer_wins(&bob.self_id(), &alice.self_id()));
@@ -3408,37 +3410,39 @@ fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
     let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 2_000)
-        .expect("late alice commit buffered");
+    frank
+        .buffer_openmls_convergence_message_at(&group_id, bob_commit.clone(), 2_000)
+        .unwrap();
+    for (observer, storage, epoch) in [
+        (&mut carol, &carol_storage, EpochId(2)),
+        (&mut frank, &frank_storage, EpochId(1)),
+    ] {
+        observer
+            .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 2_000)
+            .unwrap();
+        assert_eq!(observer.epoch(&group_id).unwrap(), epoch);
 
-    let result = carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .expect("late losing commit resolves");
-    assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
+        let result = observer
+            .converge_stored_openmls_messages_at(&group_id, 3_000_000)
+            .expect("losing commit resolves");
+        assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
 
-    // The rewind route defers the within-horizon loser exactly like the
-    // no-rewind route (`convergence_rollback_emits_commit_rolled_back_for_
-    // losing_branch` above): reconsiderable, not terminal.
-    assert!(
-        result.deferred_messages.iter().any(|deferred| {
-            deferred.kind == MessageKind::Commit
-                && deferred.reason == DeferredMessageReason::NonSelectedEligibleBranch
-                && deferred.message_id == content_hex(&alice_commit)
-        }),
-        "expected the late losing commit deferred as NonSelectedEligibleBranch, got {:?}",
-        result.deferred_messages
-    );
-    assert_message_state(
-        &carol_storage,
-        &alice_commit,
-        MessageState::ConvergenceDeferred,
-    );
-    assert_message_state(&carol_storage, &bob_commit, MessageState::Processed);
-    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
-    let members = carol.members(&group_id).unwrap();
-    assert!(members.iter().any(|member| member.id == eve.self_id()));
-    assert!(!members.iter().any(|member| member.id == david.self_id()));
+        assert!(
+            result.deferred_messages.iter().any(|deferred| {
+                deferred.kind == MessageKind::Commit
+                    && deferred.reason == DeferredMessageReason::NonSelectedEligibleBranch
+                    && deferred.message_id == content_hex(&alice_commit)
+            }),
+            "at {epoch:?} expected the losing commit deferred as NonSelectedEligibleBranch, got {:?}",
+            result.deferred_messages
+        );
+        assert_message_state(storage, &alice_commit, MessageState::ConvergenceDeferred);
+        assert_message_state(storage, &bob_commit, MessageState::Processed);
+        assert_eq!(observer.epoch(&group_id).unwrap(), EpochId(2));
+        let members = observer.members(&group_id).unwrap();
+        assert!(members.iter().any(|member| member.id == eve.self_id()));
+        assert!(!members.iter().any(|member| member.id == david.self_id()));
+    }
 }
 
 #[test]
@@ -5118,23 +5122,34 @@ fn a_commit_awaiting_adjudication_is_adjudicated_before_the_application_drain() 
         .update_message_state(&content_id(&commits[revived]), MessageState::Created)
         .expect("rival commit awaits adjudication");
 
-    carol
-        .advance_convergence_inputs_until_settled(&group_id, 1_500_000)
-        .expect("background convergence settles");
+    for now in [1_500_000, 2_500_000] {
+        let settled = carol
+            .advance_convergence_inputs_until_settled(&group_id, now)
+            .unwrap();
 
-    assert_message_state(
-        &carol_storage,
-        &apps[revived],
-        MessageState::ConvergenceDeferred,
-    );
-    assert!(
-        !carol.drain_events().iter().any(|event| matches!(
-            event,
-            GroupEvent::AppMessageInvalidated { message_id, .. }
-                if *message_id == content_id(&apps[revived])
-        )),
-        "an application must not be withdrawn while a commit still owes a verdict"
-    );
+        assert_message_state(
+            &carol_storage,
+            &apps[revived],
+            MessageState::ConvergenceDeferred,
+        );
+        assert!(
+            !carol.drain_events().iter().any(|event| matches!(
+                event,
+                GroupEvent::AppMessageInvalidated { message_id, .. }
+                    if *message_id == content_id(&apps[revived])
+            )),
+            "an application must not be withdrawn while a commit still owes a verdict"
+        );
+        if settled {
+            assert_message_state(
+                &carol_storage,
+                &commits[revived],
+                MessageState::ConvergenceDeferred,
+            );
+            return;
+        }
+    }
+    panic!("the rival commit still owes a verdict after the next cutoff");
 }
 
 /// Blast-radius guard for the drain gate: an ordinary application parked ahead
@@ -7616,42 +7631,51 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
 
     let group_id = solo_group(&mut alice, "conv");
 
-    alice
-        .converge_stored_openmls_messages_at(&group_id, 2_000)
-        .expect("converge");
+    for _ in 0..2 {
+        alice
+            .converge_stored_openmls_messages_at(&group_id, 2_000)
+            .expect("converge");
+    }
     drop(alice);
 
     let events = crate::support::read_operational_audit_rows(&path);
 
-    let started = events
-        .iter()
-        .find(|e| {
-            matches!(
-                &e.kind,
-                AuditEventKind::ConvergenceRunState {
-                    phase: marmot_forensics::ConvergencePhase::Started,
-                    ..
-                }
-            )
-        })
-        .expect("convergence_run_state(started) recorded");
-    let decision = events
-        .iter()
-        .find(|e| matches!(e.kind, AuditEventKind::ConvergenceDecision { .. }))
-        .expect("convergence_decision recorded");
-
-    // Both rows carry the convergence run id, and it is the same run.
-    let run_id_of = |event: &crate::support::OperationalAuditRow| {
-        event
+    let mut runs = events.iter().filter_map(|event| {
+        let started = match event.kind {
+            AuditEventKind::ConvergenceRunState {
+                phase: marmot_forensics::ConvergencePhase::Started,
+                ..
+            } => true,
+            AuditEventKind::ConvergenceDecision { .. } => false,
+            _ => return None,
+        };
+        let run = event
             .context
             .as_ref()
             .and_then(|ctx| ctx.convergence.as_ref())
-            .map(|c| c.run_id.clone())
-    };
-    let started_run = run_id_of(started).expect("started carries a run_id");
-    let decision_run = run_id_of(decision).expect("decision carries a run_id");
-    assert_eq!(started_run, decision_run, "rows share one run_id");
-    assert_eq!(started_run.len(), 64, "v5 run_ref is a 32-byte hex digest");
+            .expect("missing run context");
+        Some((started, run.run_id.as_str()))
+    });
+    let mut previous = None;
+    for _ in 0..2 {
+        let (true, id) = runs.next().expect("missing run start") else {
+            panic!("decision before start")
+        };
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(
+            Some(id),
+            previous,
+            "same-tip runs need distinct audit references"
+        );
+        assert_eq!(
+            runs.next(),
+            Some((false, id)),
+            "decision belongs to this run"
+        );
+        previous = Some(id);
+    }
+    assert_eq!(runs.next(), None);
 }
 
 // --- Audit privacy: decrypted application content is never recorded -----------
