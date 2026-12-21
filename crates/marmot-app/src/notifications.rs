@@ -228,6 +228,20 @@ pub struct NotificationSettings {
     pub native_push_enabled: bool,
 }
 
+/// Which messages in a chat may notify (mdk#4318). MDK enforces it when it
+/// builds notifications for an unmuted chat. A mute silences every update
+/// from the chat, including direct mentions. Changing the mode preserves
+/// the mute, and clearing or expiring the mute preserves the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChatNotificationMode {
+    /// Every message may notify. A chat with no stored mode has this one.
+    #[default]
+    All,
+    /// Only messages that mention this account directly may notify; plain
+    /// messages, reactions, agent alerts and group-state notices do not.
+    DirectMentionsOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatNotificationSettings {
     pub account_ref: String,
@@ -235,7 +249,10 @@ pub struct ChatNotificationSettings {
     pub group_id_hex: String,
     pub muted: bool,
     pub muted_until_ms: Option<i64>,
+    /// When the mute last changed; mode changes do not move it.
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub mode: ChatNotificationMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,8 +377,6 @@ pub struct NotificationUpdate {
     /// pubkey-reference (`p`) tag or an inline nostr pubkey entity (a bare
     /// `@npub1…` handle or an explicit `nostr:` URI) on the inbound app event.
     /// This is computed from event semantics, not the rendered preview text.
-    /// A durable chat mute still emits direct mentions with this flag set;
-    /// blocked senders remain suppressed before an update is emitted.
     pub is_mention: bool,
     pub message_id_hex: Option<String>,
     pub sender: NotificationUser,
@@ -1764,7 +1779,9 @@ struct CachedNotificationSettings {
 #[derive(Default)]
 pub(crate) struct NotificationResolver {
     settings: HashMap<String, CachedNotificationSettings>,
-    chat_muted: HashMap<(String, String), Option<i64>>,
+    /// Each chat's `muted_until_ms` and whether its mode is
+    /// `DirectMentionsOnly`.
+    chat_filters: HashMap<(String, String), (Option<i64>, bool)>,
     groups: HashMap<(String, String), Option<AppGroupRecord>>,
     users: HashMap<String, NotificationUser>,
 }
@@ -1773,7 +1790,7 @@ impl NotificationResolver {
     pub(crate) fn invalidate_group(&mut self, group_id: &GroupId) {
         let group_id_hex = hex::encode(group_id.as_slice());
         self.groups.retain(|(_, group), _| group != &group_id_hex);
-        self.chat_muted
+        self.chat_filters
             .retain(|(_, group), _| group != &group_id_hex);
     }
 
@@ -1795,7 +1812,7 @@ impl NotificationResolver {
                 return Ok(settings.enabled);
             }
             self.groups.retain(|(label, _), _| label != account_label);
-            self.chat_muted
+            self.chat_filters
                 .retain(|(label, _), _| label != account_label);
         }
         let account = app.account_home().account(account_label)?;
@@ -1829,23 +1846,28 @@ impl NotificationResolver {
         Ok(group)
     }
 
-    fn chat_muted(
+    /// The chat's effective mute and whether its mode is `DirectMentionsOnly`.
+    fn chat_filter(
         &mut self,
         storage: &SqliteAppStorage,
         account_label: &str,
         group_id_hex: &str,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(bool, bool), AppError> {
         let key = (account_label.to_owned(), group_id_hex.to_owned());
-        if let Some(until) = self.chat_muted.get(&key) {
-            return Ok(until.is_none_or(|until| until > unix_now_ms()));
+        if let Some((until, mentions_only)) = self.chat_filters.get(&key) {
+            let muted = until.is_none_or(|until| until > unix_now_ms());
+            return Ok((muted, *mentions_only));
         }
         // The caller already resolved the group. Avoid a second group lookup.
         if self.groups.get(&key).is_some_and(Option::is_none) {
             return Err(AppError::UnknownGroup(group_id_hex.to_owned()));
         }
         let settings = storage.chat_notification_settings(group_id_hex)?;
-        self.chat_muted.insert(key, settings.muted_until_ms);
-        Ok(settings.muted)
+        let mentions_only =
+            settings.mode == storage_sqlite::AccountChatNotificationMode::DirectMentionsOnly;
+        self.chat_filters
+            .insert(key, (settings.muted_until_ms, mentions_only));
+        Ok((settings.muted, mentions_only))
     }
 
     fn user(
@@ -2221,12 +2243,15 @@ fn notification_update_from_classified_group_state(
         Err(AppError::UnknownGroup(_)) => None,
         Err(err) => return Err(err),
     };
-    let muted = match resolver.chat_muted(&storage, account_label, notice.group_id_hex) {
-        Ok(muted) => muted,
-        Err(AppError::UnknownGroup(_)) => false,
-        Err(err) => return Err(err),
-    };
-    if muted {
+    // A group-state notice is never a direct mention, so a muted chat or a
+    // `DirectMentionsOnly` one drops it.
+    let (muted, mentions_only) =
+        match resolver.chat_filter(&storage, account_label, notice.group_id_hex) {
+            Ok(filter) => filter,
+            Err(AppError::UnknownGroup(_)) => (false, false),
+            Err(err) => return Err(err),
+        };
+    if muted || mentions_only {
         return Ok(None);
     }
     let receiver = resolver.user(app, account_id_hex)?;
@@ -2324,9 +2349,8 @@ pub(crate) fn notification_event_notifies(event: &MarmotAppEvent) -> bool {
 
 /// Resolve one delivered message into a typed notification candidate.
 ///
-/// Durable whole-chat mute filters ordinary traffic after blocked-sender and
-/// kind checks, while a direct mention of the receiving account remains
-/// eligible for the host's permission, channel, and foreground policy.
+/// An active mute silences every message, including direct mentions.
+/// Otherwise the chat's device-local mode determines which messages qualify.
 fn notification_update_from_message(
     app: &MarmotApp,
     resolver: &mut NotificationResolver,
@@ -2366,15 +2390,18 @@ fn notification_update_from_message(
         Err(AppError::UnknownGroup(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let muted = match resolver.chat_muted(&storage, &event.account_label, &group_id_hex) {
-        Ok(muted) => muted,
-        Err(AppError::UnknownGroup(_)) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    // Durable mute silences everything except a direct mention of this account.
+    let (muted, mentions_only) =
+        match resolver.chat_filter(&storage, &event.account_label, &group_id_hex) {
+            Ok(filter) => filter,
+            Err(AppError::UnknownGroup(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+    if muted {
+        return Ok(None);
+    }
     let is_from_self = event.message.sender == event.account_id_hex;
     let is_mention = notification_is_mention(&event.message, &event.account_id_hex, is_from_self);
-    if muted && !is_mention {
+    if mentions_only && !is_mention {
         return Ok(None);
     }
     let agent_item = match agent_item_alert(app, event, &group_id_hex)? {

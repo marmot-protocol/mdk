@@ -2,8 +2,8 @@
 
 use marmot_app::{
     AppDisbandRequest, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
-    ChatListMessageDeliveryState, ChatListMessagePreview, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, RuntimeChatListUpdate,
+    ChatListMessageDeliveryState, ChatListMessagePreview, ChatListRow, ChatNotificationMode,
+    ChatNotificationSettings, ChatPinState, ExistingDirectConversation, RuntimeChatListUpdate,
 };
 
 use super::common::{SelfMembershipFfi, markdown_content_tokens};
@@ -325,6 +325,34 @@ impl From<ChatPinState> for ChatPinStateFfi {
     }
 }
 
+/// Which messages in a chat should notify (mdk#4318). Independent of the
+/// mute. MDK applies it when it builds notification updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ChatNotificationModeFfi {
+    /// Every message may notify. The default.
+    All,
+    /// Only messages that mention this account directly should notify.
+    DirectMentionsOnly,
+}
+
+impl From<ChatNotificationMode> for ChatNotificationModeFfi {
+    fn from(value: ChatNotificationMode) -> Self {
+        match value {
+            ChatNotificationMode::All => Self::All,
+            ChatNotificationMode::DirectMentionsOnly => Self::DirectMentionsOnly,
+        }
+    }
+}
+
+impl From<ChatNotificationModeFfi> for ChatNotificationMode {
+    fn from(value: ChatNotificationModeFfi) -> Self {
+        match value {
+            ChatNotificationModeFfi::All => Self::All,
+            ChatNotificationModeFfi::DirectMentionsOnly => Self::DirectMentionsOnly,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ChatNotificationSettingsFfi {
     pub account_ref: String,
@@ -332,7 +360,9 @@ pub struct ChatNotificationSettingsFfi {
     pub group_id_hex: String,
     pub muted: bool,
     pub muted_until_ms: Option<i64>,
+    /// When the mute last changed. Changing `mode` does not move it.
     pub updated_at_ms: i64,
+    pub mode: ChatNotificationModeFfi,
 }
 
 impl From<ChatNotificationSettings> for ChatNotificationSettingsFfi {
@@ -346,6 +376,7 @@ impl From<ChatNotificationSettings> for ChatNotificationSettingsFfi {
             // disambiguates unmuted from indefinite at the FFI boundary.
             muted_until_ms: value.muted.then_some(value.muted_until_ms).flatten(),
             updated_at_ms: value.updated_at_ms,
+            mode: value.mode.into(),
         }
     }
 }
@@ -639,9 +670,11 @@ mod tests {
             muted: false,
             muted_until_ms: Some(0),
             updated_at_ms: 0,
+            mode: ChatNotificationMode::All,
         });
         assert!(!ffi.muted);
         assert_eq!(ffi.muted_until_ms, None);
+        assert_eq!(ffi.mode, ChatNotificationModeFfi::All);
 
         let indefinite = ChatNotificationSettingsFfi::from(ChatNotificationSettings {
             muted: true,
@@ -650,8 +683,10 @@ mod tests {
             account_id_hex: "aa".to_owned(),
             group_id_hex: "11".to_owned(),
             updated_at_ms: 1,
+            mode: ChatNotificationMode::DirectMentionsOnly,
         });
         assert!(indefinite.muted);
+        assert_eq!(indefinite.mode, ChatNotificationModeFfi::DirectMentionsOnly);
         assert_eq!(indefinite.muted_until_ms, None);
 
         let finite = ChatNotificationSettingsFfi::from(ChatNotificationSettings {
@@ -661,6 +696,7 @@ mod tests {
             account_id_hex: "aa".to_owned(),
             group_id_hex: "11".to_owned(),
             updated_at_ms: 2,
+            mode: ChatNotificationMode::All,
         });
         assert!(finite.muted);
         assert_eq!(finite.muted_until_ms, Some(1_700_000_000_123));

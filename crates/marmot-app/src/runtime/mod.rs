@@ -41,9 +41,9 @@ use crate::{
     AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord, AppGroupRoster, AppMessageQuery,
     AppMessageRecord, AppProjectionUpdate, AppQuarantinedGroup, AuditLogDeleteOutcome,
     AuditLogFile, AuditLogRetention, AuditLogSettings, AuditLogSource, AuditLogTrackerUpdateResult,
-    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult, GroupPushDebugInfo,
-    MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
+    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationMode,
+    ChatNotificationSettings, ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult,
+    GroupPushDebugInfo, MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
@@ -4199,9 +4199,30 @@ impl MarmotAppRuntime {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<ChatNotificationSettings, AppError> {
+        let (account, _permit) = self.open_chat_notification_account(account_ref)?;
         self.accounts
             .app
-            .chat_notification_settings(account_ref, group_id_hex)
+            .chat_notification_settings(&account.label, group_id_hex)
+    }
+
+    // Even a settings read can reopen storage. Register before checking teardown
+    // so removal either drains this operation or we reject it before opening.
+    fn open_chat_notification_account(
+        &self,
+        account_ref: &str,
+    ) -> Result<(AccountSummary, RuntimeAccountOpenPermit), AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        let permit = self
+            .shared
+            .lifecycle()
+            .begin_account_open(&account.account_id_hex)?;
+        if self
+            .accounts
+            .account_is_tearing_down(&account.account_id_hex)
+        {
+            return Err(AccountHomeError::UnknownAccount(account.label).into());
+        }
+        Ok((self.accounts.resolve_original(&account)?, permit))
     }
 
     pub fn message_draft_attachment_if_revision(
@@ -4761,23 +4782,12 @@ impl MarmotAppRuntime {
             crate::ProductUnit::Action,
         );
         let work = || -> Result<ChatNotificationSettings, AppError> {
-            let account = self.accounts.resolve(account_ref)?;
+            let (account, _permit) = self.open_chat_notification_account(account_ref)?;
             let settings =
                 self.accounts
                     .app
                     .set_chat_muted(&account.label, group_id_hex, muted_until_ms)?;
-            let row = self
-                .accounts
-                .app
-                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
-            self.publish_chat_list_projection_update(
-                account.account_id_hex,
-                account.label,
-                settings.group_id_hex.clone(),
-                row,
-                ChatListUpdateTrigger::MuteChanged,
-            );
-            Ok(settings)
+            self.publish_chat_mute_change(account, settings)
         };
         observed.run(work, marmot_observability::success_or_failure)
     }
@@ -4793,23 +4803,55 @@ impl MarmotAppRuntime {
             crate::ProductUnit::Action,
         );
         let work = || -> Result<ChatNotificationSettings, AppError> {
-            let account = self.accounts.resolve(account_ref)?;
+            let (account, _permit) = self.open_chat_notification_account(account_ref)?;
             let settings = self
                 .accounts
                 .app
                 .clear_chat_muted(&account.label, group_id_hex)?;
-            let row = self
-                .accounts
+            self.publish_chat_mute_change(account, settings)
+        };
+        observed.run(work, marmot_observability::success_or_failure)
+    }
+
+    fn publish_chat_mute_change(
+        &self,
+        account: AccountSummary,
+        settings: ChatNotificationSettings,
+    ) -> Result<ChatNotificationSettings, AppError> {
+        let row = self
+            .accounts
+            .app
+            .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
+        self.publish_chat_list_projection_update(
+            account.account_id_hex,
+            account.label,
+            settings.group_id_hex.clone(),
+            row,
+            ChatListUpdateTrigger::MuteChanged,
+        );
+        Ok(settings)
+    }
+
+    /// Set a chat's notification mode (mdk#4318). `All` is stored too, so a
+    /// later `ReInit` stitch cannot replace it; the mute is left as it is.
+    /// Chat-list rows do not carry the mode, so no chat-list update is
+    /// published.
+    pub fn set_chat_notification_mode(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        mode: ChatNotificationMode,
+    ) -> Result<ChatNotificationSettings, AppError> {
+        let observed = self.shared.observer.product().observed(
+            crate::ProductFamily::Notification,
+            "set_mode",
+            crate::ProductUnit::Action,
+        );
+        let work = || -> Result<ChatNotificationSettings, AppError> {
+            let (account, _permit) = self.open_chat_notification_account(account_ref)?;
+            self.accounts
                 .app
-                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
-            self.publish_chat_list_projection_update(
-                account.account_id_hex,
-                account.label,
-                settings.group_id_hex.clone(),
-                row,
-                ChatListUpdateTrigger::MuteChanged,
-            );
-            Ok(settings)
+                .set_chat_notification_mode(&account.label, group_id_hex, mode)
         };
         observed.run(work, marmot_observability::success_or_failure)
     }

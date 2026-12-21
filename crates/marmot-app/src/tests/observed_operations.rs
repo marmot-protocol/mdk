@@ -89,6 +89,13 @@ async fn an_operation_records_success_or_failure() {
     runtime
         .clear_chat_muted("nobody", &hex::encode(group.as_slice()))
         .unwrap_err();
+    runtime
+        .set_chat_notification_mode(
+            "alice",
+            &hex::encode(group.as_slice()),
+            crate::ChatNotificationMode::DirectMentionsOnly,
+        )
+        .unwrap();
 
     assert_eq!(
         recorded(&app, "mdk_group_summary"),
@@ -103,7 +110,8 @@ async fn an_operation_records_success_or_failure() {
         recorded(&app, "mdk_notification_summary"),
         rows(&[
             ("mute", "action", "success"),
-            ("unmute", "action", "failure")
+            ("unmute", "action", "failure"),
+            ("set_mode", "action", "success")
         ])
     );
     runtime.shutdown().await;

@@ -120,13 +120,18 @@ async fn a_pass_records_this_devices_changes_and_applies_its_siblings() {
     let phone_app = devices.phone_app.clone();
     let storage = || phone_app.account_storage("alice").unwrap().app_storage();
     phone_app.set_chat_pinned("alice", &chat_hex, true).unwrap();
+    let phone_mode = ChatNotificationMode::DirectMentionsOnly;
+    phone_app
+        .set_chat_notification_mode("alice", &chat_hex, phone_mode)
+        .unwrap();
 
     // Before the phone trusts a device group, a pass does nothing.
     devices.phone.sync_small_state(&[]).unwrap();
     assert!(!storage().small_state_started().unwrap());
 
     // Its first pass after that starts small state: the pin is owed to the
-    // laptop at version 1, and so is a broadcast request.
+    // laptop at version 1, and so is a broadcast request. The phone's
+    // notification mode stays on the phone.
     link(&mut devices).await;
     let phone = &mut devices.phone;
     phone.take_pending_projection_updates();
@@ -144,15 +149,14 @@ async fn a_pass_records_this_devices_changes_and_applies_its_siblings() {
     assert_eq!(owed[0].version.unwrap().version, 1);
     assert!(triggers(phone).is_empty());
 
-    // A sibling's mute is applied, and hosts hear of it.
+    // A sibling's mute leaves the phone's choice of messages intact.
     let mute = sibling_value(&chat_hex, SmallStateValue::Mute(MuteSetting::Muted));
     phone.sync_small_state(&[mute]).unwrap();
-    assert!(
-        phone_app
-            .chat_notification_settings("alice", &chat_hex)
-            .unwrap()
-            .muted
-    );
+    let settings = phone_app
+        .chat_notification_settings("alice", &chat_hex)
+        .unwrap();
+    assert!(settings.muted);
+    assert_eq!(settings.mode, phone_mode);
     assert_eq!(
         triggers(phone),
         vec![(chat_hex.clone(), ChatListUpdateTrigger::MuteChanged)]

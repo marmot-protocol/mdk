@@ -1,9 +1,10 @@
+use crate::CEnum;
 use crate::memory::CFree;
 use crate::memory::boxed;
 use crate::types::chat_list::*;
 use marmot_uniffi::conversions::{
-    ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatNotificationSettingsFfi,
-    ChatPinStateFfi,
+    ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatNotificationModeFfi,
+    ChatNotificationSettingsFfi, ChatPinStateFfi,
 };
 
 #[test]
@@ -138,9 +139,14 @@ fn notification_settings_carry_the_timed_mute_flag() {
         muted: true,
         muted_until_ms: None,
         updated_at_ms: 7,
+        mode: ChatNotificationModeFfi::DirectMentionsOnly,
     }
     .into();
     assert!(indefinite.muted && !indefinite.has_muted_until_ms);
+    assert_eq!(
+        indefinite.mode,
+        MarmotChatNotificationMode::DirectMentionsOnly
+    );
     assert_eq!(indefinite.muted_until_ms, 0);
     unsafe { marmot_chat_notification_settings_free(boxed(indefinite)) };
 
@@ -151,9 +157,35 @@ fn notification_settings_carry_the_timed_mute_flag() {
         muted: true,
         muted_until_ms: Some(1_700_000_000_000),
         updated_at_ms: 7,
+        mode: ChatNotificationModeFfi::All,
     }
     .into();
     assert!(timed.has_muted_until_ms);
+    assert_eq!(timed.mode, MarmotChatNotificationMode::All);
     assert_eq!(timed.muted_until_ms, 1_700_000_000_000);
     unsafe { marmot_chat_notification_settings_free(boxed(timed)) };
+}
+
+#[test]
+fn notification_mode_round_trips_and_rejects_out_of_range() {
+    for (tag, mode, ffi_mode) in [
+        (
+            0,
+            MarmotChatNotificationMode::All,
+            ChatNotificationModeFfi::All,
+        ),
+        (
+            1,
+            MarmotChatNotificationMode::DirectMentionsOnly,
+            ChatNotificationModeFfi::DirectMentionsOnly,
+        ),
+    ] {
+        assert_eq!(MarmotChatNotificationMode::from_c(tag), Ok(mode));
+        assert_eq!(ChatNotificationModeFfi::from(mode), ffi_mode);
+        assert_eq!(MarmotChatNotificationMode::from(ffi_mode), mode);
+    }
+    assert_eq!(
+        MarmotChatNotificationMode::from_c(2),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
 }

@@ -105,6 +105,22 @@ pub(crate) fn notification_counter(conn: &Connection) -> StorageResult<Arc<Atomi
            OR OLD.muted_until_ms IS NOT NEW.muted_until_ms
          BEGIN SELECT marmot_notification_changed(); END;
          CREATE TEMP TRIGGER notification_mute_delete AFTER DELETE ON main.chat_notification_settings
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_mode_insert AFTER INSERT ON main.chat_notification_modes
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_mode_update AFTER UPDATE ON main.chat_notification_modes
+         WHEN OLD.group_id_hex IS NOT NEW.group_id_hex
+           OR OLD.mode IS NOT NEW.mode
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_mode_delete AFTER DELETE ON main.chat_notification_modes
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_lineage_insert AFTER INSERT ON main.app_group_reinit_continuity
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_lineage_update AFTER UPDATE ON main.app_group_reinit_continuity
+         WHEN OLD.predecessor_group_id_hex IS NOT NEW.predecessor_group_id_hex
+           OR OLD.successor_group_id_hex IS NOT NEW.successor_group_id_hex
+         BEGIN SELECT marmot_notification_changed(); END;
+         CREATE TEMP TRIGGER notification_lineage_delete AFTER DELETE ON main.app_group_reinit_continuity
          BEGIN SELECT marmot_notification_changed(); END;",
     ).storage()?;
     Ok(revision)

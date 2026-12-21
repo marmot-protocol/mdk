@@ -460,17 +460,18 @@ pub use notifications::push_v2::{
     push_v2_server_key_id,
 };
 pub use notifications::{
-    BackgroundNotificationCollection, ChatNotificationSettings, GroupPushDebugInfo,
-    GroupPushTokenDebugEntry, GroupPushTokenRecord, KIND_MARMOT_NOTIFICATION_RUMOR,
-    KIND_MARMOT_NOTIFICATION_SERVER_RELAYS, LocalPushRegistrationDebug,
-    MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-    MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE, NotificationCollectionStatus, NotificationSettings,
-    NotificationSubscriptionEvent, NotificationTrafficClass, NotificationTrigger,
-    NotificationUpdate, NotificationUser, NotificationWakeSource, PUSH_ENCRYPTED_TOKEN_LEN,
-    PUSH_VERSION, PushPlatform, PushRegistration, PushRegistrationShareOutcome,
-    PushRegistrationShareStatus, PushRegistrationSyncResult, PushServerKemConfig,
-    build_notification_gift_wrap, build_notification_rumor_content, encrypted_push_token,
-    local_push_token_fingerprint, parse_provider_token, push_token_fingerprint,
+    BackgroundNotificationCollection, ChatNotificationMode, ChatNotificationSettings,
+    GroupPushDebugInfo, GroupPushTokenDebugEntry, GroupPushTokenRecord,
+    KIND_MARMOT_NOTIFICATION_RUMOR, KIND_MARMOT_NOTIFICATION_SERVER_RELAYS,
+    LocalPushRegistrationDebug, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+    NotificationCollectionStatus, NotificationSettings, NotificationSubscriptionEvent,
+    NotificationTrafficClass, NotificationTrigger, NotificationUpdate, NotificationUser,
+    NotificationWakeSource, PUSH_ENCRYPTED_TOKEN_LEN, PUSH_VERSION, PushPlatform, PushRegistration,
+    PushRegistrationShareOutcome, PushRegistrationShareStatus, PushRegistrationSyncResult,
+    PushServerKemConfig, build_notification_gift_wrap, build_notification_rumor_content,
+    encrypted_push_token, local_push_token_fingerprint, parse_provider_token,
+    push_token_fingerprint,
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
@@ -565,7 +566,7 @@ use conversions::{
     account_group_push_token_from_app, account_group_push_token_v2_from_app,
     account_push_registration_from_app, account_push_server_kem_config_from_app,
     account_push_token_tombstone_v2_from_app, account_state_from_stored,
-    app_group_from_stored_group, app_message_record_from_stored,
+    app_group_from_stored_group, app_message_record_from_stored, chat_notification_mode_to_account,
     chat_notification_settings_from_account, group_push_token_from_account,
     normalize_relay_telemetry_settings, notification_settings_from_account,
     pending_push_registration_removal_from_account, push_server_kem_config_from_account,
@@ -5172,6 +5173,26 @@ impl MarmotApp {
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
+        Ok(chat_notification_settings_from_account(
+            account.label,
+            account.account_id_hex,
+            settings,
+        ))
+    }
+
+    /// Set a chat's notification mode. `All` is stored too, so a later `ReInit`
+    /// stitch cannot replace it with a predecessor's mode. The mute is left as
+    /// it is. The mode is this device's own: it is not part of the
+    /// small state shared with the account's other devices.
+    pub fn set_chat_notification_mode(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        mode: ChatNotificationMode,
+    ) -> Result<ChatNotificationSettings, AppError> {
+        let (account, storage, group) = self.chat_notification_target(account_ref, group_id_hex)?;
+        let settings =
+            storage.set_chat_notification_mode(&group, chat_notification_mode_to_account(mode))?;
         Ok(chat_notification_settings_from_account(
             account.label,
             account.account_id_hex,
