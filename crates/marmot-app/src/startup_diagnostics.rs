@@ -303,18 +303,44 @@ mod tests {
     #[test]
     fn disabled_and_revoked_scopes_cannot_leak_into_a_new_capture() {
         let recorder = NativeStartupDiagnostics::default();
+        let assert_empty = |enabled| {
+            let snapshot = recorder.snapshot();
+            assert_eq!(snapshot.enabled, enabled);
+            assert!(snapshot.active.is_empty());
+            assert!(snapshot.events.is_empty());
+        };
         let disabled = recorder.observe(NativeStartupStage::SigningKeys);
+        assert_empty(false);
         recorder.set_enabled(true);
         disabled.phase(NativeStartupStage::AttachmentLocalRead);
+        disabled.finish(false);
+        assert_empty(true);
         let old = recorder.observe(NativeStartupStage::SigningKeys);
-        let old_pending = recorder.observe_pending_open(NativeStartupStage::SigningKeys);
+        let old_pending = recorder.observe_pending_open(NativeStartupStage::AccountStorageCache);
+        let before = recorder.snapshot();
+        assert_eq!(before.active.len(), 2);
+        assert_eq!(before.events.len(), 1);
+        assert_eq!(before.events[0].stage, NativeStartupStage::SigningKeys);
         recorder.set_enabled(false);
+        assert_empty(false);
         recorder.set_enabled(true);
+        assert_empty(true);
         old.phase(NativeStartupStage::RecoveryProbe);
         old.finish(true);
         old_pending.record_history();
         old_pending.finish(false);
-        assert!(recorder.snapshot().events.is_empty());
+        assert_empty(true);
+
+        let fresh = recorder.observe(NativeStartupStage::StorageAdmission);
+        fresh.finish(true);
+        let after = recorder.snapshot();
+        assert!(after.active.is_empty());
+        assert_eq!(after.events.len(), 2);
+        assert_eq!(after.events[0].outcome, NativeStartupOutcome::Active);
+        assert_eq!(after.events[1].outcome, NativeStartupOutcome::Success);
+        for event in after.events {
+            assert_eq!(event.stage, NativeStartupStage::StorageAdmission);
+        }
     }
     #[test]
     fn held_work_can_be_snapshotted_without_releasing_its_resource() {

@@ -149,13 +149,20 @@ fn content_of_the_wrong_shape_is_refused() {
         format!("{{\"v\":1,\"items\":[{PIN},{}]}}", PIN.replace("true", "false")),
         "{\"v\":1,\"items\":[{\"chat\":\"0a\",\"item\":\"invite\"},{\"chat\":\"0a\",\"item\":\"invite\"}]}"
             .to_owned(),
-        format!(
-            "{{\"v\":1,\"items\":[{PIN}],\"pad\":\"{}\"}}",
-            "x".repeat(MAX_SMALL_STATE_CONTENT_BYTES)
-        ),
     ] {
-        assert!(decode_small_state_update(&content).is_err(), "{content}");
+        assert!(matches!(decode_small_state_update(&content), Err(AppError::DeviceGroupRefused("malformed_small_state"))), "{content}");
     }
+    let mut padded = format!("{{\"v\":1,\"items\":[{PIN}]}}");
+    padded.extend(std::iter::repeat_n(' ', 32_768 - padded.len()));
+    assert_eq!(
+        decode_small_state_update(&padded).unwrap(),
+        [versioned("0a", SmallStateValue::Pin(true), 1, 1)]
+    );
+    padded.push(' ');
+    assert!(matches!(
+        decode_small_state_update(&padded),
+        Err(AppError::DeviceGroupRefused("malformed_small_state"))
+    ));
     assert_eq!(
         decode_small_state_update(&format!("{{\"v\":1,\"items\":[{PIN}]}}"))
             .unwrap()
