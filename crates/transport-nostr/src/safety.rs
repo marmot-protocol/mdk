@@ -809,23 +809,29 @@ mod tests {
     #[test]
     fn rejects_non_public_relay_hosts_by_default() {
         let policy = RelaySafetyPolicy::default();
-        for url in [
-            "ws://127.0.0.1:8080",
-            "ws://10.0.0.1",
-            "ws://169.254.169.254",
-            "ws://[::1]:8080",
-            "ws://[fc00::1]",
-            "ws://localhost:7777",
-            // Rooted localhost names still resolve to loopback and must be
-            // rejected too (they parse as `Host::Domain("localhost.")`).
-            "ws://localhost.:7777",
-            "ws://dev.localhost.:7777",
+        for (host, reason) in [
+            ("127.0.0.1:8080", "is not a public address"),
+            ("10.0.0.1", "is not a public address"),
+            ("169.254.169.254", "is not a public address"),
+            ("[::1]:8080", "is not a public address"),
+            ("[fc00::1]", "is not a public address"),
+            ("localhost:7777", "must not be localhost"),
+            ("localhost.:7777", "must not be localhost"),
+            ("dev.localhost.:7777", "must not be localhost"),
         ] {
+            assert_eq!(
+                policy
+                    .sanitize_endpoints(endpoints(&[&format!("wss://{host}")]), "test")
+                    .unwrap_err(),
+                format!("test: relay endpoint host {reason}"),
+                "{host}"
+            );
             assert!(
                 policy
-                    .sanitize_endpoints(endpoints(&[url]), "test")
-                    .is_err(),
-                "{url} must be rejected"
+                    .sanitize_endpoints(endpoints(&[&format!("ws://{host}")]), "test")
+                    .unwrap_err()
+                    .contains("plaintext relay"),
+                "{host}"
             );
         }
     }
@@ -863,20 +869,37 @@ mod tests {
     #[test]
     fn dev_opt_in_admits_loopback_but_not_private_ranges() {
         let policy = RelaySafetyPolicy::with_allow_loopback(true);
-        for url in ["ws://127.0.0.1:8080", "ws://[::1]:8080", "ws://localhost"] {
-            assert!(
-                policy.sanitize_endpoints(endpoints(&[url]), "test").is_ok(),
-                "{url} must be accepted under the dev opt-in"
+        for url in [
+            "ws://127.0.0.1:8080",
+            "ws://[::1]:8080",
+            "ws://localhost",
+            "wss://127.0.0.1:8080",
+            "wss://[::1]:8080",
+            "wss://localhost",
+        ] {
+            assert_eq!(
+                policy
+                    .sanitize_endpoints(endpoints(&[url]), "test")
+                    .unwrap(),
+                endpoints(&[url])
             );
         }
         // The opt-in opens loopback only; private/link-local literals stay
         // rejected even in dev mode.
-        for url in ["ws://10.0.0.1", "ws://169.254.169.254"] {
+        for host in ["10.0.0.1", "169.254.169.254", "[fc00::1]"] {
+            assert_eq!(
+                policy
+                    .sanitize_endpoints(endpoints(&[&format!("wss://{host}")]), "test")
+                    .unwrap_err(),
+                "test: relay endpoint host is not a public address",
+                "{host}"
+            );
             assert!(
                 policy
-                    .sanitize_endpoints(endpoints(&[url]), "test")
-                    .is_err(),
-                "{url} must stay rejected even with the dev opt-in"
+                    .sanitize_endpoints(endpoints(&[&format!("ws://{host}")]), "test")
+                    .unwrap_err()
+                    .contains("plaintext relay"),
+                "{host}"
             );
         }
     }
@@ -1067,9 +1090,20 @@ mod tests {
     #[test]
     fn count_cap_still_enforced() {
         let policy = RelaySafetyPolicy::default();
-        let many: Vec<String> = (0..20).map(|i| format!("wss://relay{i}.example")).collect();
-        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert!(policy.sanitize_endpoints(endpoints(&refs), "test").is_err());
+        let full: Vec<_> = (0..16)
+            .map(|i| TransportEndpoint(format!("wss://relay{i}.example")))
+            .collect();
+        let mut repeated = full.clone();
+        repeated.push(TransportEndpoint(" wss://RELAY0.example ".into()));
+        assert_eq!(policy.sanitize_endpoints(repeated, "test").unwrap(), full);
+        for count in [17, 20] {
+            let mut over = full.clone();
+            over.extend((16..count).map(|i| TransportEndpoint(format!("wss://relay{i}.example"))));
+            assert_eq!(
+                policy.sanitize_endpoints(over, "test").unwrap_err(),
+                format!("test: relay endpoint count {count} exceeds limit 16")
+            );
+        }
     }
 
     /// A publish to the fixture's group on `endpoints`.

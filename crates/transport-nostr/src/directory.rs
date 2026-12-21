@@ -3873,16 +3873,22 @@ mod tests {
             &mut self,
             fetched: Vec<DirectoryRelayEventRecord>,
             expected_ids: Vec<String>,
+            replacement_requests: usize,
         ) {
             let mut got_ids: Vec<_> = fetched.into_iter().map(|r| r.event.id).collect();
             got_ids.sort();
             assert_eq!(got_ids, expected_ids, "every sibling query must recover");
             let conns: Vec<_> = std::iter::from_fn(|| self.req_rx.try_recv().ok()).collect();
-            assert!(conns.contains(&0));
-            assert!(conns.contains(&1));
+            assert_eq!(conns.first(), Some(&0));
+            let replacement = &conns[conns.partition_point(|&connection| connection == 0)..];
+            assert_eq!(
+                replacement.len(),
+                replacement_requests,
+                "only unanswered siblings need a replacement REQ"
+            );
             assert!(
-                !conns.contains(&2),
-                "siblings must share one redial onto connection 1"
+                replacement.iter().all(|&connection| connection == 1),
+                "siblings share one replacement"
             );
         }
     }
@@ -3957,6 +3963,24 @@ mod tests {
                             .await
                             .unwrap();
                         if matches!(action, PlainPoolRelayAction::SendEventThenDrop) {
+                            // Dropping TCP with unread sibling REQs can reset the socket before
+                            // the client reads the EVENT. Its pong proves the frame arrived.
+                            socket
+                                .send(Message::Ping(b"after-event".as_slice().into()))
+                                .await
+                                .unwrap();
+                            loop {
+                                match socket.next().await.unwrap().unwrap() {
+                                    Message::Pong(data) if data.as_ref() == b"after-event" => break,
+                                    Message::Text(text) => {
+                                        let frame: Value = serde_json::from_str(&text).unwrap();
+                                        if frame[0] == "REQ" {
+                                            let _ = req_tx.send(connection);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             break;
                         }
                         send_frames(&mut socket, [json!(["EOSE", id])])
@@ -4124,7 +4148,7 @@ mod tests {
             assert_eq!(relay.req_rx.recv().await, Some(0));
 
             let fetched = plane.fetch_events(multi).await.unwrap();
-            relay.assert_shared_redial(fetched, expected_ids);
+            relay.assert_shared_redial(fetched, expected_ids, 2);
             plane.shutdown(Duration::from_secs(2)).await;
         })
         .await;
@@ -4203,7 +4227,7 @@ mod tests {
             assert_eq!(relay.req_rx.recv().await, Some(0));
 
             let fetched = plane.fetch_events(five_queries).await.unwrap();
-            relay.assert_shared_redial(fetched, expected_ids);
+            relay.assert_shared_redial(fetched, expected_ids, 4);
 
             // Replacement connection 1 must have restored health and returned to the pool.
             let after = plane.fetch_events(warmup).await.unwrap();
@@ -4384,12 +4408,14 @@ mod tests {
         shutdown_connections(remaining).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn plain_directory_fetch_warm_relay_reads_while_cold_relay_handshake_stalls() {
         let keys = Keys::generate();
         let pubkey_hex = keys.public_key().to_hex();
         let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"warm"}"#);
         let expected_id = profile.id.to_hex();
+        let cold = signed_event(&keys, Kind::Metadata, r#"{"name":"cold"}"#);
+        let cold_id = cold.id.to_hex();
 
         let mut warm_relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
             PlainPoolRelayAction::Answer
@@ -4403,6 +4429,8 @@ mod tests {
         let (cold_listener, cold_endpoint) = loopback_listener().await;
         let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (requested_tx, requested_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
         let cold_server = tokio::spawn(async move {
             let (stream, _) = cold_listener.accept().await.unwrap();
             let _ = accepted_tx.send(());
@@ -4410,10 +4438,15 @@ mod tests {
             let Ok(mut socket) = accept_async(stream).await else {
                 return;
             };
-            while let Some(frame) = next_request(&mut socket).await {
-                let id = frame[1].as_str().unwrap();
-                let _ = send_frames(&mut socket, [json!(["EOSE", id])]).await;
-            }
+            let frame = next_request(&mut socket).await.unwrap();
+            requested_tx.send(()).unwrap();
+            reply_rx.await.unwrap();
+            send_frames(
+                &mut socket,
+                [json!(["EVENT", frame[1], cold]), json!(["EOSE", frame[1]])],
+            )
+            .await
+            .unwrap();
         });
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
@@ -4425,7 +4458,7 @@ mod tests {
             4,
         );
 
-        let result = timeout(Duration::from_secs(8), async {
+        let result = timeout(Duration::from_secs(10), async {
             assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
             assert_eq!(warm_relay.req_rx.recv().await, Some(0));
 
@@ -4443,11 +4476,24 @@ mod tests {
                 .expect("warm relay must receive its REQ while cold relay handshake is stalled");
             assert_eq!(warm_conn, Some(0));
 
-            // Release the cold handshake and confirm the combined fetch succeeds.
-            let _ = release_tx.send(());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(4)).await;
+            tokio::time::resume();
+            release_tx.send(()).unwrap();
+            requested_rx.await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+            reply_tx.send(()).unwrap();
             let fetched = fetch_task.await.unwrap().unwrap();
-            assert_eq!(fetched.len(), 1);
-            assert_eq!(fetched[0].event.id, expected_id);
+            assert_eq!(fetched.len(), 2);
+            assert_eq!(
+                fetched
+                    .into_iter()
+                    .map(|r| r.event.id)
+                    .collect::<HashSet<_>>(),
+                HashSet::from([expected_id, cold_id])
+            );
             plane.shutdown(Duration::from_secs(2)).await;
         })
         .await;
@@ -4753,7 +4799,13 @@ mod tests {
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let fetcher = NostrSdkDirectoryRelayFetcher::standalone();
         let author = Keys::generate().public_key().to_hex();
-        for (author, succeeds) in [(author, true), ("invalid-author".into(), false)] {
+        for (author, expected) in [
+            (author, Ok(Vec::new())),
+            (
+                "invalid-author".into(),
+                Err(DirectoryInspectionError::InvalidRequest),
+            ),
+        ] {
             let result = fetcher
                 .inspect_directory_events(
                     DirectoryFetchRequest::new(
@@ -4764,7 +4816,7 @@ mod tests {
                     None,
                 )
                 .await;
-            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(result, expected);
         }
     }
 
@@ -5460,17 +5512,12 @@ mod tests {
     /// absence (mdk#2269).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_counts_events_shared_across_reqs_per_req() {
-        let author = Keys::generate();
+        let mut authors = [Keys::generate(), Keys::generate()];
+        authors.sort_by_key(Keys::public_key);
+        let [author, other] = authors;
         let author_hex = author.public_key().to_hex();
-        // Authors are sorted inside a query, so `other` must sort after
-        // `author` for `[author, other]` to sort after `[author]` and land in
-        // the second REQ.
-        let other = loop {
-            let candidate = Keys::generate().public_key().to_hex();
-            if candidate > author_hex {
-                break candidate;
-            }
-        };
+        let other = other.public_key().to_hex();
+        assert!(author_hex < other);
         let event = signed_event(&author, Kind::TextNote, "shared");
         let (endpoint, filter_counts, server) =
             spawn_filter_limited_relay(3, vec![serde_json::to_value(&event).unwrap()]).await;
@@ -5489,6 +5536,7 @@ mod tests {
         server.abort();
         assert_eq!(*filter_counts.lock().unwrap(), vec![3, 1]);
         assert_eq!(outcome.records.len(), 1, "records stay deduplicated");
+        assert_eq!(outcome.records[0].event.id, event.id.to_hex());
         assert!(
             !outcome.complete,
             "the second REQ's query reached its limit"
@@ -5721,11 +5769,12 @@ mod tests {
 
         let query = DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4);
         let outcome = strict_read_with_discarded_frame(
-            vec![serde_json::to_value(valid).unwrap(), forged],
+            vec![serde_json::to_value(&valid).unwrap(), forged],
             query,
         )
         .await;
         assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].event.id, valid.id.to_hex());
         assert!(
             !outcome.complete,
             "an invalid-signature EVENT frame must prevent establishing absence"

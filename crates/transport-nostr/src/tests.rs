@@ -225,7 +225,7 @@ fn subscription_rebuild_since_uses_trusted_past_cursor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
-    let plane = MarmotRelayPlane::with_subscription_rebuild_lookback(Duration::from_secs(30));
+    let plane = loopback_plane();
     let sdk = plane
         .inner
         .transport
@@ -233,6 +233,7 @@ async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
         .as_ref()
         .expect("sdk-backed plane has a relay client");
     let keys = nostr::prelude::Keys::generate();
+    let expected = keys.public_key();
     let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
     assert!(
         sdk.notification_loss_for_account(&account_id)
@@ -250,7 +251,47 @@ async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
         .directory_client
         .as_ref()
         .expect("sdk-backed plane has an anonymous directory client");
+    let (listener, endpoint) = loopback_listener().await;
+    let relay = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let req = next_request(&mut socket).await.unwrap();
+        send_frames(
+            &mut socket,
+            [json!(["AUTH", "account-read"]), json!(["EOSE", req[1]])],
+        )
+        .await
+        .unwrap();
+        loop {
+            let frame = next_text_frame(&mut socket).await.unwrap();
+            if frame[0] == "AUTH" {
+                let auth: NostrEvent = serde_json::from_value(frame[1].clone()).unwrap();
+                auth.verify().unwrap();
+                assert_eq!(auth.pubkey, expected);
+                assert_eq!(frame[1]["kind"], 22242);
+                assert!(
+                    frame[1]["tags"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(["challenge", "account-read"]))
+                );
+                send_frames(&mut socket, [json!(["OK", auth.id, true, ""])])
+                    .await
+                    .unwrap();
+                break socket;
+            }
+        }
+    };
+    let adapter = sdk_account_adapter(&plane, &account_id);
+    let activation = adapter.activate_account(inbox_activation(account_id, vec![endpoint], None));
+    let (activated, _socket) = timeout(Duration::from_secs(5), async {
+        tokio::join!(activation, relay)
+    })
+    .await
+    .expect("account read must answer AUTH");
+    activated.unwrap();
     assert!(directory_client.relays().await.is_empty());
+    directory_live_auth_challenge(&plane, false).await;
 }
 
 #[test]
@@ -470,25 +511,28 @@ fn notification_restart_backoff_caps_and_resets_after_healthy_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notification_consumer_reports_lag_without_silently_ending() {
     let (relay_plane, _) = recording_plane();
-    let (notifications, receiver) = broadcast::channel(1);
-    let _ = notifications.send(RelayPoolNotification::Shutdown);
-    let _ = notifications.send(RelayPoolNotification::Shutdown);
-
-    let outcome = run_relay_notification_consumer(
-        test_notification_stream(receiver),
+    let source = Arc::new(TestNotificationSource::steady());
+    let receiver = source.notifications();
+    source.send(RelayPoolNotification::Shutdown);
+    source.send(RelayPoolNotification::Shutdown);
+    let outcome = run_relay_notification_consumer_scoped(
+        receiver,
         relay_plane.inner.transport.adapter.clone(),
+        None,
+        source.clone(),
     )
     .await;
-
     assert_eq!(
         outcome.exit,
         RelayNotificationConsumerExit::Lagged(1),
         "a broadcast overrun must be an explicit recovery trigger"
     );
 
-    let resumed = run_relay_notification_consumer(
+    let resumed = run_relay_notification_consumer_scoped(
         outcome.receiver,
         relay_plane.inner.transport.adapter.clone(),
+        None,
+        source,
     )
     .await;
     assert_eq!(
@@ -529,8 +573,6 @@ async fn abandoned_notification_lane_counts_queued_loss_for_only_its_account() {
         client: alice_client,
     };
     let pending = AtomicU64::new(3);
-    let failed_worker = tokio::spawn(async { panic!("forced event worker failure") });
-    assert!(failed_worker.await.unwrap_err().is_panic());
     let outcome =
         abandoned_notification_lane(Box::pin(futures::stream::empty()), &pending, &source);
     assert_eq!(outcome.exit, RelayNotificationConsumerExit::Lagged(3));
@@ -2069,13 +2111,13 @@ async fn relay_plane_deduplicates_canonical_relay_endpoints() {
 
     alice_adapter
         .activate_account(TransportAccountActivation {
-            account_id: alice,
+            account_id: alice.clone(),
             inbox_endpoints: vec![
                 TransportEndpoint(" wss://relay.example ".into()),
                 TransportEndpoint("wss://relay.example".into()),
             ],
             group_subscriptions: vec![TransportGroupSubscription {
-                group_id,
+                group_id: group_id.clone(),
                 transport_group_id: vec![0xD4; 32],
                 endpoints: vec![
                     TransportEndpoint("wss://relay.example/".into()),
@@ -2089,10 +2131,19 @@ async fn relay_plane_deduplicates_canonical_relay_endpoints() {
         .unwrap();
 
     let subscriptions = relay.subscriptions.lock().unwrap().clone();
-    assert!(
-        subscriptions
-            .iter()
-            .all(|subscription| subscription.endpoints().len() == 1)
+    assert_eq!(subscriptions.len(), 2);
+    let inbox = subscriptions.iter().find(|sub| matches!(sub, NostrSubscription::AccountInbox { account_id, .. } if account_id == &alice)).expect("the account inbox");
+    let batch = subscriptions
+        .iter()
+        .find(|sub| sub.carries_group(&group_id))
+        .expect("the requested group");
+    assert_eq!(
+        inbox.endpoints(),
+        &[TransportEndpoint("wss://relay.example".into())]
+    );
+    assert_eq!(
+        batch.endpoints(),
+        &[TransportEndpoint("wss://relay.example/".into())]
     );
 }
 
@@ -2238,18 +2289,18 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
     let sync = RelaySyncSnapshot {
         tracked_subscriptions: 2,
         synced_subscriptions: 1,
-        first_event: hist(2),
-        eose: hist(2),
+        first_event: hist(4),
+        eose: hist(6),
         per_relay: vec![
             RelayLatencyStats {
                 relay_index: 0,
                 first_event: hist(1),
-                eose: hist(1),
+                eose: hist(2),
             },
             RelayLatencyStats {
                 relay_index: 2,
-                first_event: hist(1),
-                eose: hist(1),
+                first_event: hist(3),
+                eose: hist(4),
             },
         ],
         refusals: Vec::new(),
@@ -2293,19 +2344,22 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
     assert_eq!(relay0.delivery_count(), 4);
     assert_eq!(relay0.redundant_count(), 1);
     assert_eq!(relay0.first_deliverer_rate(), Some(0.75));
-    assert_eq!(relay0.first_event_latency.sample_count(), 1);
+    assert_eq!(relay0.first_event_latency, hist(1));
+    assert_eq!(relay0.eose_latency, hist(2));
 
     // Index 1: delivery only -> empty latency histograms.
     let relay1 = &rollup.relays[1];
     assert_eq!(relay1.delivery_count(), 2);
     assert_eq!(relay1.first_deliverer_rate(), Some(0.0));
+    assert_eq!(relay1.first_event_latency.sample_count(), 0);
     assert_eq!(relay1.eose_latency.sample_count(), 0);
 
     // Index 2: latency only -> zero delivery counts.
     let relay2 = &rollup.relays[2];
     assert_eq!(relay2.delivery_count(), 0);
     assert_eq!(relay2.first_deliverer_rate(), None);
-    assert_eq!(relay2.eose_latency.sample_count(), 1);
+    assert_eq!(relay2.first_event_latency, hist(3));
+    assert_eq!(relay2.eose_latency, hist(4));
 
     // Population-level and device-wide fields carry through.
     assert_eq!(rollup.cross_relay_spread.sample_count(), 3);
@@ -2313,7 +2367,9 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
     assert_eq!(rollup.messages_single_source, 1);
     assert_eq!(rollup.connection_attempts, 6);
     assert_eq!(rollup.connection_successes, 5);
+    assert_eq!(rollup.publish_attempts, 4);
     assert_eq!(rollup.publish_successes, 3);
+    assert_eq!(rollup.publish_failures, 1);
     assert_eq!(rollup.reconciliation_attempts, 7);
     assert_eq!(rollup.reconciliation_order_unproven_passes, 2);
     assert_eq!(rollup.activations_full, 8);
@@ -3794,7 +3850,7 @@ async fn owner_authorizes_empty_boundary_without_phantom_loss_after_deadline() {
     let (plane, relay) = recording_plane();
     let account = MemberId::new(vec![0xA1; 32]);
     let adapter = plane.account_adapter(account.clone(), relay.clone());
-    let available = TransportEndpoint("wss://available.example".into());
+    let available = TransportEndpoint("wss://available.example/".into());
     let silent = TransportEndpoint("wss://silent.example".into());
     adapter.open_transport_cursor(Some(OPENED_CURSOR));
     adapter
@@ -3809,15 +3865,31 @@ async fn owner_authorizes_empty_boundary_without_phantom_loss_after_deadline() {
     let candidate = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(candidate, |_| false), None);
     tokio::time::advance(Duration::from_secs(30)).await;
-    relay
-        .send_eose(&available, issued_id(&relay, |_| true))
-        .await;
+    let inbox_id = issued_id(&relay, |s| {
+        matches!(s, NostrSubscription::AccountInbox { .. })
+    });
+    relay.send_eose(&available, &inbox_id).await;
     let owner_completed = {
         let status = adapter.replay_admission().await;
         assert!(!status.pending);
         assert!(!status.spill_pending);
         assert_eq!(status.generation(), generation);
-        status.sources().all(|request| request.admitted())
+        let mut sources = status.sources();
+        let inbox = sources.next().expect("issued inbox remains visible");
+        assert!(sources.next().is_none());
+        assert_eq!(inbox.id(), inbox_id);
+        assert!(inbox.group_routes().next().is_none());
+        let mut admitted = inbox.endpoints().filter(|peer| peer.admitted());
+        let peer = admitted
+            .next()
+            .expect("EOSE admitted the available endpoint");
+        assert_eq!(peer.endpoint(), &available);
+        assert_eq!(peer.live_count().unwrap().events, 0);
+        assert!(
+            admitted.next().is_none(),
+            "no EOSE from the silent endpoint"
+        );
+        inbox.admitted()
     };
     assert!(
         owner_completed,
@@ -3848,15 +3920,16 @@ async fn owner_authorizes_empty_boundary_without_phantom_loss_after_deadline() {
 
 /// A valid waiting peer fences both payload and cursor until its finite empty
 /// lease expires. Expiry admits the available replay without inventing loss;
-/// an actual refusal still requires durable loss recovery.
+/// discarding a refused peer's buffered event requires loss recovery.
 #[tokio::test(start_paused = true)]
 async fn silent_peer_lease_fences() {
     #[derive(Clone, Copy, PartialEq)]
     enum Peer {
         Silent,
-        Refused,
+        RefusedEmpty,
+        RefusedWithEvent,
     }
-    for peer in [Peer::Silent, Peer::Refused] {
+    for peer in [Peer::Silent, Peer::RefusedEmpty, Peer::RefusedWithEvent] {
         let (plane, relay) = recording_plane();
         let account = MemberId::new(vec![0xA1; 32]);
         let adapter = plane.account_adapter(account.clone(), relay.clone());
@@ -3878,6 +3951,20 @@ async fn silent_peer_lease_fences() {
         let mut event = group_event("available-replay", &transport_group_id);
         event.created_at = OPENED_CURSOR + 500;
         sign_group_event(&mut event);
+        if peer == Peer::RefusedWithEvent {
+            let mut discarded = group_event("unavailable-replay", &transport_group_id);
+            discarded.created_at = OPENED_CURSOR + 400;
+            sign_group_event(&mut discarded);
+            observe_and_handle(
+                &plane,
+                NostrRelayEvent {
+                    endpoint: unavailable.clone(),
+                    subscription_id: Some(group_id.clone()),
+                    event: discarded,
+                },
+            )
+            .await;
+        }
         let copy = NostrRelayEvent {
             endpoint: available.clone(),
             subscription_id: Some(group_id),
@@ -3891,7 +3978,7 @@ async fn silent_peer_lease_fences() {
         let issued = relay.subscriptions.lock().unwrap().clone();
         for subscription in issued {
             let id = subscription.subscription_id();
-            if peer == Peer::Refused {
+            if peer != Peer::Silent {
                 // An unclassified refusal: the relay drops the REQ for good.
                 relay
                     .send_closed(&unavailable, &id, "request refused")
@@ -3912,21 +3999,40 @@ async fn silent_peer_lease_fences() {
             assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
             tokio::time::advance(Duration::from_secs(1)).await;
         }
-        let mut refused_loss = None;
+        let refused_loss = if peer == Peer::RefusedWithEvent {
+            assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
+            let loss = adapter
+                .pending_delivery_overflow()
+                .expect("discarding a stored event requires recovery");
+            assert_eq!(loss.notification_losses, 1);
+            assert_eq!(loss.notification_floor, Some(OPENED_CURSOR - 1_000));
+            Some(loss)
+        } else {
+            None
+        };
         let delivery = timeout(Duration::from_secs(1), async {
+            let mut delivered = None;
+            let mut saw_loss = false;
             loop {
                 match adapter.receive_account_delivery().await.unwrap().unwrap() {
                     AccountDeliveryReceive::Overflow(loss) => {
-                        assert!(
-                            peer == Peer::Refused,
-                            "a silent peer alone is not an observed failure"
+                        assert!(!saw_loss);
+                        assert_same_loss(
+                            loss,
+                            refused_loss.expect("an empty peer cannot discard a frame"),
                         );
-                        assert_eq!(loss.notification_floor, Some(OPENED_CURSOR - 1_000));
                         assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
                         adapter.notification_loss_persisted(loss);
-                        refused_loss = Some(loss);
+                        saw_loss = true;
                     }
-                    AccountDeliveryReceive::Delivery(delivery) => break delivery,
+                    AccountDeliveryReceive::Delivery(delivery) => {
+                        assert!(delivered.replace(delivery).is_none())
+                    }
+                }
+                if saw_loss == refused_loss.is_some()
+                    && let Some(delivery) = delivered.take()
+                {
+                    break delivery;
                 }
             }
         })
@@ -3948,7 +4054,7 @@ async fn silent_peer_lease_fences() {
         .expect("the drained cursor is admitted after peer expiry or loss recovery");
         assert!(adapter.pending_delivery_overflow().is_none());
         tokio::time::advance(Duration::from_secs(31)).await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
         assert_eq!(
             adapter.seal_transport_cursor(candidate, |_| true),
             candidate,
@@ -5761,7 +5867,7 @@ fn verified_directory_relay_event_record_rejects_forged_events() {
     );
 }
 
-async fn directory_live_auth_challenge(deny_read: bool) {
+async fn directory_live_auth_challenge(relay_plane: &MarmotRelayPlane, deny_read: bool) {
     let keys = Keys::generate();
     let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"jack"}"#)
         .finalize(&keys)
@@ -5809,7 +5915,6 @@ async fn directory_live_auth_challenge(deny_read: bool) {
         })
     };
 
-    let relay_plane = MarmotRelayPlane::full_history_with_loopback(true);
     let mut events = relay_plane.subscribe_directory_events();
     relay_plane
         .sync_directory_user_subscriptions(
@@ -5857,20 +5962,24 @@ async fn directory_live_auth_challenge(deny_read: bool) {
         assert_eq!(stats.auth_required_routes, 0);
         assert_eq!(stats.active_subscriptions, 1);
     }
-    assert_eq!(auth_responses.load(Ordering::SeqCst), 0);
     relay_plane.shutdown().await;
-    server.abort();
-    let _ = server.await;
+    timeout(Duration::from_secs(2), server)
+        .await
+        .expect("directory socket closed")
+        .unwrap();
+    assert_eq!(auth_responses.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anonymous_live_directory_auth_required_is_visible_without_retry_loop() {
-    directory_live_auth_challenge(true).await;
+    let plane = MarmotRelayPlane::full_history_with_loopback(true);
+    directory_live_auth_challenge(&plane, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anonymous_live_directory_accepts_event_after_optional_auth() {
-    directory_live_auth_challenge(false).await;
+    let plane = MarmotRelayPlane::full_history_with_loopback(true);
+    directory_live_auth_challenge(&plane, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5933,76 +6042,85 @@ async fn directory_auth_required_blocks_only_the_rejecting_endpoint() {
     assert_eq!(stats.active_subscriptions, 0);
 }
 
-async fn profile_subscription() -> (DirectoryRelayPlane, String) {
-    let author = "11".repeat(32);
-    let directory = directory_with_profile("directory_users_0_abc", author.clone()).await;
-    (directory, author)
-}
+const PROFILE_ID: &str = "directory_users_0_abc";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn directory_live_event_matching_active_subscription_is_accepted() {
-    let (directory, author) = profile_subscription().await;
-
+async fn profile_subscription() -> (DirectoryRelayPlane, RelayUrl, Keys, NostrEvent) {
+    let keys = Keys::generate();
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .finalize(&keys)
+        .unwrap();
+    let directory = directory_with_profile(PROFILE_ID, keys.public_key().to_hex()).await;
+    let endpoint = RelayUrl::parse("wss://profile.example").unwrap();
+    directory
+        .set_subscription_endpoints(std::slice::from_ref(&endpoint))
+        .await;
     assert!(
         directory
-            .accepts_live_event("directory_users_0_abc", &author, 0)
-            .await,
-        "an event matching the active subscription id, author, and kind must be accepted"
+            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &profile)
+            .await
+    );
+    (directory, endpoint, keys, profile)
+}
+
+#[tokio::test]
+async fn directory_live_event_matching_active_subscription_is_accepted() {
+    let (directory, _, _, profile) = profile_subscription().await;
+    assert!(
+        !directory
+            .accepts_live_nostr_event_from(PROFILE_ID, "wss://other.example", &profile)
+            .await
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn directory_live_event_with_unknown_subscription_id_is_rejected() {
-    let (directory, author) = profile_subscription().await;
-
+    let (directory, endpoint, _, profile) = profile_subscription().await;
     assert!(
         !directory
-            .accepts_live_event("directory_users_0_stale", &author, 0)
-            .await,
-        "an unknown/stale subscription id must be rejected even with a matching author and kind"
+            .accepts_live_nostr_event_from("directory_users_0_stale", endpoint.as_str(), &profile)
+            .await
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn directory_live_event_with_wrong_author_is_rejected() {
-    let (directory, _) = profile_subscription().await;
-    let other_author = "22".repeat(32);
-
+    let (directory, endpoint, _, _) = profile_subscription().await;
+    let other = EventBuilder::new(Kind::Metadata, "{}")
+        .finalize(&Keys::generate())
+        .unwrap();
     assert!(
         !directory
-            .accepts_live_event("directory_users_0_abc", &other_author, 0)
+            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &other)
             .await,
-        "an author the subscription never requested must be rejected (mdk#709)"
+        "mdk#709"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn directory_live_event_with_wrong_kind_is_rejected() {
-    let (directory, author) = profile_subscription().await;
-
-    // Kind 3 (contact list) is the unsolicited write the issue calls out: a
-    // subscription requesting only kind 0 must never admit a kind-3 event.
+    let (directory, endpoint, keys, _) = profile_subscription().await;
+    let contacts = EventBuilder::new(Kind::from(3_u16), "")
+        .finalize(&keys)
+        .unwrap();
     assert!(
         !directory
-            .accepts_live_event("directory_users_0_abc", &author, 3)
+            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &contacts)
             .await,
-        "a kind outside the subscription filter must be rejected (mdk#709)"
+        "mdk#709: unsolicited contact list"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn directory_live_event_rejected_after_subscription_removed() {
-    let (directory, author) = profile_subscription().await;
+    let (directory, endpoint, _, profile) = profile_subscription().await;
     directory
         .replace_subscriptions(HashMap::new())
         .await
         .expect("subscriptions can be cleared");
-
     assert!(
         !directory
-            .accepts_live_event("directory_users_0_abc", &author, 0)
-            .await,
-        "once a subscription is no longer active, its events must not be admitted to the cache"
+            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &profile)
+            .await
     );
 }
 
@@ -6322,9 +6440,30 @@ async fn loss_authority_normal_close_does_not_invent_notification_loss() {
         None,
         None,
     );
+    let source = Arc::new(TestNotificationSource::steady());
+    let supervisor =
+        spawn_relay_notification_supervisor(source.clone(), plane.inner.transport.clone());
+    wait_for_subscription(&source.subscriptions).await;
+    source.send(RelayPoolNotification::Shutdown);
+    timeout(Duration::from_secs(2), supervisor)
+        .await
+        .unwrap()
+        .unwrap();
+    let health = &plane.inner.transport.notification_forwarder_health;
+    assert_eq!(health.snapshot().restarts, 0);
+    assert!(adapter.pending_delivery_overflow().is_none());
+
     recover_relay_notification_forwarder(
         &plane.inner.transport,
         RelayNotificationConsumerExit::Closed,
+    );
+    assert_eq!(health.snapshot().unexpected_exits, 1);
+    assert!(
+        timeout(Duration::from_secs(2), adapter.receive())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
     );
     assert!(adapter.pending_delivery_overflow().is_none());
     plane.shutdown().await;
@@ -6429,7 +6568,18 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
 }
 
 #[derive(Debug, Clone)]
-struct PublicAckGate(Arc<tokio::sync::Semaphore>);
+struct PublicAckGate {
+    entered: Arc<Notify>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+impl PublicAckGate {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+}
 
 use nostr_sdk::local_relay::WritePolicyResult;
 impl nostr_sdk::local_relay::WritePolicy for PublicAckGate {
@@ -6439,11 +6589,8 @@ impl nostr_sdk::local_relay::WritePolicy for PublicAckGate {
         _: &'a std::net::SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
-            timeout(Duration::from_secs(5), self.0.acquire())
-                .await
-                .expect("test must release public acknowledgement")
-                .unwrap()
-                .forget();
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
             WritePolicyResult::Accept
         })
     }
@@ -6561,7 +6708,7 @@ async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
 async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
     use nostr_sdk::local_relay::LocalRelay;
 
-    let gate = PublicAckGate(Arc::new(tokio::sync::Semaphore::new(0)));
+    let gate = PublicAckGate::new();
     let held = LocalRelay::builder().write_policy(gate.clone()).build();
     let open = LocalRelay::builder().build();
     held.run().await.unwrap();
@@ -6585,7 +6732,7 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
     .await
     .expect("met quorum must not wait for the held relay")
     .unwrap();
-    gate.0.add_permits(1);
+    gate.release.add_permits(1);
 
     assert_eq!(outcome.accepted.len(), 1);
     assert_eq!(outcome.accepted[0].endpoint, endpoints[1]);
@@ -6606,9 +6753,8 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
 async fn publish_allows_independent_account_registration() {
     use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::prelude::{EventBuilder, Keys};
-    use tokio::sync::Semaphore;
 
-    let gate = PublicAckGate(Arc::new(Semaphore::new(0)));
+    let gate = PublicAckGate::new();
     let relay = LocalRelay::builder().write_policy(gate.clone()).build();
     relay.run().await.unwrap();
     let endpoints = vec![TransportEndpoint(relay.url().await.to_string())];
@@ -6644,7 +6790,10 @@ async fn publish_allows_independent_account_registration() {
     let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
     let publication = adapter.publish_signed_event(&endpoints, &event, 1);
     tokio::pin!(publication);
-    assert!(futures::poll!(&mut publication).is_pending());
+    tokio::select! {
+     _ = &mut publication => panic!("write finished before relay acknowledgement"),
+     entered = timeout(Duration::from_secs(5), gate.entered.notified()) => entered.expect("write must reach relay"),
+    }
 
     let second = Arc::new(Keys::generate());
     let second_id = MemberId::new(second.public_key().to_bytes().to_vec());
@@ -6656,8 +6805,8 @@ async fn publish_allows_independent_account_registration() {
     .await
     .expect("an in-flight public write must not block another account's signer")
     .unwrap();
-
-    gate.0.add_permits(1);
+    assert!(futures::poll!(&mut publication).is_pending());
+    gate.release.add_permits(1);
     let outcome = timeout(Duration::from_secs(5), publication)
         .await
         .unwrap()
@@ -6692,7 +6841,7 @@ async fn publish_allows_independent_account_registration() {
     // Returning to one account must retain its anonymous publisher after
     // another account registered its independent receive context.
     second_adapter.deactivate_account(&second_id).await.unwrap();
-    gate.0.add_permits(1);
+    gate.release.add_permits(1);
     let outcome = timeout(
         Duration::from_secs(5),
         adapter.publish_signed_event(&endpoints, &event, 1),
@@ -7438,11 +7587,14 @@ async fn the_size_preflight_counts_every_relay_a_publish_can_reach() {
 
     let mixed = vec![unsafe_relay.clone(), over[0].clone()];
     let long_inbox = [vec![unsafe_relay], over.clone()].concat();
+    let mut unknown_last = over[..16].to_vec();
+    unknown_last.push(unknown.clone());
     let with_unknown = vec![over[0].clone(), unknown];
     for (target, expected) in [
         (group(mixed.clone()), too_large),
         (inbox(mixed), too_large),
         (inbox(long_inbox), too_large),
+        (inbox(unknown_last), None),
         (group(with_unknown.clone()), None),
         (inbox(with_unknown), None),
     ] {
@@ -8590,7 +8742,7 @@ async fn blocked_inbox_publish_does_not_stall_group_publish() {
                 if event.kind == nostr::prelude::Kind::GiftWrap {
                     self.inbox_addrs.lock().await.push(*addr);
                     self.inbox_entered.notify_one();
-                    let _ = timeout(Duration::from_secs(5), self.release_inbox.acquire()).await;
+                    self.release_inbox.acquire().await.unwrap().forget();
                 } else if event.kind == nostr::prelude::Kind::MlsGroupMessage {
                     self.group_addrs.lock().await.push(*addr);
                 }
@@ -8636,6 +8788,7 @@ async fn blocked_inbox_publish_does_not_stall_group_publish() {
     .expect("group publish must not stall behind a blocked inbox write")
     .expect("group publish must succeed");
     assert!(group_report.met_required_acks());
+    assert!(!inbox_task.is_finished(), "the inbox still awaits its ACK");
 
     policy.release_inbox.add_permits(1);
     let inbox_report = timeout(Duration::from_secs(5), inbox_task)
