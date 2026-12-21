@@ -912,10 +912,27 @@ async fn an_interrupted_creation_settles_on_restart() {
     assert_eq!(trust(&phone_app, &never), None);
     assert!(!phone.take_linked_devices_changed());
 
+    assert!(storage.insert_device_group(&creating(&group)).unwrap());
+    drop(phone);
+    let phone = boxed(|| phone_app.client("alice")).await.unwrap();
+    assert_eq!(trust(&phone_app, &group), Some(DeviceGroupTrust::Created));
+    assert_hidden(&phone_app, &phone, &group);
+
+    assert!(
+        storage
+            .delete_device_group(&group_hex, DeviceGroupTrust::Created)
+            .unwrap()
+    );
+    assert!(storage.insert_device_group(&creating(&never)).unwrap());
+    drop(phone);
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+    assert_eq!(trust(&phone_app, &never), None);
+
     // The engine holds a chat under the id: the chat stays a chat.
     let chat = create_chat(&mut phone, "chat", &[]).await;
     assert!(storage.insert_device_group(&creating(&chat)).unwrap());
-    phone.reconcile_hydrated_account_state().unwrap();
+    drop(phone);
+    let phone = boxed(|| phone_app.client("alice")).await.unwrap();
     assert_eq!(trust(&phone_app, &chat), None);
     assert!(phone.state_group_record(&chat).is_some());
 
@@ -933,7 +950,8 @@ async fn an_interrupted_creation_settles_on_restart() {
             .insert_device_group(&creating(&group))
             .unwrap()
     );
-    laptop.reconcile_hydrated_account_state().unwrap();
+    drop(laptop);
+    let laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
     assert_eq!(
         trust(&laptop_app, &group),
         Some(DeviceGroupTrust::Untrusted)
