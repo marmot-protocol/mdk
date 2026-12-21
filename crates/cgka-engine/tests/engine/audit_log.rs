@@ -426,6 +426,8 @@ fn audit_log_records_transport_received_before_ingest_entry() {
         "transport_received must precede ingest_entry"
     );
 
+    let expected_id = support::v5_msg_ref(&msg.id);
+    let digest = "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a";
     match &events[received_idx].kind {
         AuditEventKind::TransportReceived {
             msg_id,
@@ -433,7 +435,7 @@ fn audit_log_records_transport_received_before_ingest_entry() {
             payload_len,
             payload_digest,
         } => {
-            assert!(msg_id.is_some());
+            assert_eq!(msg_id.as_ref(), Some(&expected_id));
             assert_eq!(transport.wire_kind.as_deref(), Some("1059"));
             assert_eq!(transport.nostr_kind, Some(1059));
             assert!(transport.nostr_event_id.is_some());
@@ -443,10 +445,15 @@ fn audit_log_records_transport_received_before_ingest_entry() {
                 Some("a".repeat(64).as_str())
             );
             assert_eq!(*payload_len, 4);
-            assert_eq!(payload_digest.len(), 64, "payload_digest is a SHA-256 hex");
+            assert_eq!(payload_digest, digest);
         }
         _ => unreachable!(),
     }
+    assert!(matches!(
+        &events[entry_idx].kind,
+        AuditEventKind::IngestEntry { msg_id, payload_digest, payload_len: 4, .. }
+            if msg_id == &expected_id && payload_digest == digest
+    ));
 }
 
 #[test]

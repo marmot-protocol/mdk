@@ -3303,10 +3303,10 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
     alice_mls
         .clear_pending_proposals(alice_provider.storage())
         .unwrap();
-    assert!(!matches!(
+    assert!(matches!(
         bob.ingest(wrap_raw_mls(&gid, update.tls_serialize_detached().unwrap()))
             .unwrap(),
-        IngestOutcome::Rejected { .. }
+        IngestOutcome::Processed
     ));
 
     // D2: reopening the state re-validates every leaf without quarantine.
@@ -3635,12 +3635,14 @@ fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
         &clock,
     );
     bob.hydrate_all_stored_groups().unwrap();
-    assert_ne!(
+    bob.check_group_live(&new_gid).unwrap();
+    assert_eq!(
         bob_storage
             .validated_tree_marker(&new_gid)
             .unwrap()
-            .as_deref(),
-        Some(&[0xde, 0xad][..]),
+            .expect("hydration records the validated tree")
+            .len(),
+        32,
         "reopen must re-validate and accept the v3-only creator leaf"
     );
 }

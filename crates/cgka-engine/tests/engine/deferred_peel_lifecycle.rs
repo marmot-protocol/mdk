@@ -62,6 +62,7 @@ fn content_id(msg: &TransportMessage) -> MessageId {
 #[derive(Clone, Default)]
 struct CountingEpochGatePeeler {
     peel_attempts: Arc<Mutex<HashMap<MessageId, u64>>>,
+    withheld: Arc<Mutex<Option<MessageId>>>,
 }
 
 impl CountingEpochGatePeeler {
@@ -87,6 +88,9 @@ impl TransportPeeler for CountingEpochGatePeeler {
             .unwrap()
             .entry(msg.message.id.clone())
             .or_insert(0) += 1;
+        if self.withheld.lock().unwrap().as_ref() == Some(&msg.message.id) {
+            return Err(PeelerError::DecryptFailed);
+        }
         EpochGatePeeler.peel_group_message(msg, ctx)
     }
 
@@ -1672,21 +1676,28 @@ fn deferred_peel_redeferral_records_no_self_transition() {
 
     drop(carol);
     let stuck_hex = crate::support::v5_msg_ref(&stuck_app.id);
-    let self_transitions = crate::support::read_operational_audit_rows(&audit_path)
-        .into_iter()
-        .filter(|event| {
-            matches!(
-                &event.kind,
-                marmot_forensics::AuditEventKind::MessageStateChanged {
-                    msg_id,
-                    previous_state: Some(previous),
-                    new_state,
-                    ..
-                } if *msg_id == stuck_hex && previous == new_state
-            )
-        })
-        .count();
-    assert_eq!(self_transitions, 0);
+    let mut persisted_deferrals = 0;
+    for event in crate::support::read_operational_audit_rows(&audit_path) {
+        if let marmot_forensics::AuditEventKind::MessageStateChanged {
+            msg_id,
+            previous_state,
+            new_state,
+            reason,
+            ..
+        } = event.kind
+            && msg_id == stuck_hex
+        {
+            assert_ne!(previous_state.as_ref(), Some(&new_state));
+            if new_state == "peel_deferred" && reason == "persist" {
+                assert_eq!(previous_state, None);
+                persisted_deferrals += 1;
+            }
+        }
+    }
+    assert_eq!(
+        persisted_deferrals, 1,
+        "only the first deferral should record a storage transition"
+    );
 }
 
 /// A row that exhausts its retry budget is resource-refused and released
@@ -2156,7 +2167,7 @@ fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
 /// caller's blanket retirement must not cost a resolved wrapper its retirement.
 #[test]
 fn replay_still_retires_a_deferred_row_it_resolves() {
-    let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
+    let (mut alice, mut carol, carol_storage, peeler, group_id, commit2, commit3) =
         carol_behind_two_epochs();
 
     // Room for exactly one parked row, so the slot release is observable.
@@ -2169,9 +2180,15 @@ fn replay_still_retires_a_deferred_row_it_resolves() {
         MessageState::PeelDeferred
     );
 
-    // Epoch 2 arrives, so the replay below can finally peel the parked row.
+    *peeler.withheld.lock().unwrap() = Some(commit3.id.clone());
     carol.ingest(commit2).unwrap();
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     let pending = stage_publish_halting_ingest(&mut carol, &group_id);
+    assert_eq!(
+        carol_storage.get_message(&commit3.id).unwrap().state,
+        MessageState::PeelDeferred
+    );
+    *peeler.withheld.lock().unwrap() = None;
     carol.publish_failed(pending).unwrap();
 
     assert_eq!(
@@ -2478,8 +2495,9 @@ fn carol_parked_behind_withheld_epochs(
     SqliteAccountStorage,
     GroupId,
     Vec<TransportMessage>,
+    CountingEpochGatePeeler,
 ) {
-    let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
+    let (mut alice, mut carol, carol_storage, peeler, group_id, commit2, commit3) =
         carol_behind_two_epochs();
     carol.ingest(commit2).unwrap();
     carol.ingest(commit3).unwrap();
@@ -2504,7 +2522,30 @@ fn carol_parked_behind_withheld_epochs(
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
         .unwrap();
-    (carol, carol_storage, group_id, parked)
+    (carol, carol_storage, group_id, parked, peeler)
+}
+
+fn replay_parked(
+    carol: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    parked: &[TransportMessage],
+    peeler: &CountingEpochGatePeeler,
+) -> cgka_engine::EngineMetricsSnapshot {
+    let pending = stage_publish_halting_ingest(carol, group_id);
+    let attempts: Vec<_> = parked
+        .iter()
+        .map(|message| peeler.attempts_for(&message.id))
+        .collect();
+    let before = carol.engine_metrics();
+    carol.publish_failed(pending).unwrap();
+    for (message, prior) in parked.iter().zip(attempts) {
+        assert!(
+            peeler.attempts_for(&message.id) >= prior + 2,
+            "replay must try live and historical contexts for {:?}",
+            message.id
+        );
+    }
+    before
 }
 
 /// A publish-cycle replay only keeps an unreadable row's retry lifecycle; it
@@ -2513,11 +2554,11 @@ fn carol_parked_behind_withheld_epochs(
 /// reads, on every publish.
 #[test]
 fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
-    let (mut carol, carol_storage, group_id, parked) = carol_parked_behind_withheld_epochs(8, 1);
+    let (mut carol, carol_storage, group_id, parked, peeler) =
+        carol_parked_behind_withheld_epochs(8, 1);
 
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
-    let before = carol.engine_metrics();
-    carol.publish_failed(pending).unwrap();
+    assert_eq!(parked.len(), 8);
+    let before = replay_parked(&mut carol, &group_id, &parked, &peeler);
     let after = carol.engine_metrics();
 
     assert_eq!(
@@ -2537,11 +2578,10 @@ fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
 /// publish-cycle replay then derives over a backlog of `backlog` unreadable
 /// rows.
 fn replay_context_derivations(backlog: usize) -> (u64, u64) {
-    let (mut carol, _carol_storage, group_id, _parked) =
+    let (mut carol, _carol_storage, group_id, parked, peeler) =
         carol_parked_behind_withheld_epochs(backlog, 1);
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
-    let before = carol.engine_metrics();
-    carol.publish_failed(pending).unwrap();
+    assert_eq!(parked.len(), backlog);
+    let before = replay_parked(&mut carol, &group_id, &parked, &peeler);
     (
         before.past_peel_context_derivations,
         carol.engine_metrics().past_peel_context_derivations - before.past_peel_context_derivations,
@@ -2573,7 +2613,7 @@ fn publish_cycle_replay_reuses_unchanged_anchor_contexts() {
 /// own: the other anchors' bytes, and so their contexts, still hold.
 #[test]
 fn live_peel_cache_invalidation() {
-    let (mut carol, storage, group_id, parked) = carol_parked_behind_withheld_epochs(1, 1);
+    let (mut carol, storage, group_id, parked, _) = carol_parked_behind_withheld_epochs(1, 1);
     let epoch = carol.epoch(&group_id).unwrap();
     let anchors: Vec<_> = storage
         .list_group_snapshots(&group_id)
@@ -2645,7 +2685,7 @@ fn live_peel_cache_invalidation() {
 #[test]
 fn canonical_advance_derives_only_the_new_anchor_context() {
     // Sealed three epochs ahead, so carol's own next epoch cannot read it.
-    let (mut carol, storage, group_id, parked) = carol_parked_behind_withheld_epochs(3, 3);
+    let (mut carol, storage, group_id, parked, _) = carol_parked_behind_withheld_epochs(3, 3);
     let anchors_before = storage.list_group_snapshots(&group_id).unwrap();
 
     // The confirmation replay and the following sweep both retry the backlog.
@@ -2693,13 +2733,29 @@ fn later_deferring_group_first_sweep_keeps_exact_account_byte_total() {
     // B after that boundary is what exercises the original double-count path.
     let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol);
     let deferred_b = send_app(&mut alice, &group_b, "group B deferred bytes");
-    let bytes_b = defer_and_measure(&mut carol, &storage, deferred_b);
+    let bytes_b = defer_and_measure(&mut carol, &storage, deferred_b.clone());
 
     carol.retry_deferred_peels(&group_b).unwrap();
     assert_eq!(
         carol.engine_metrics().deferred_peel_peak_bytes_per_account,
         (bytes_a + bytes_b) as u64
     );
+    let overflow = rewrap(deferred_b, "overflow");
+    let exact_limit = bytes_a + 2 * bytes_b;
+    carol.set_deferred_peel_limits_for_tests(512, usize::MAX, exact_limit - 1);
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert!(matches!(
+        storage.get_message(&overflow.id),
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(
+        carol
+            .engine_metrics()
+            .deferred_peel_account_byte_capacity_refusals,
+        1
+    );
+    carol.set_deferred_peel_limits_for_tests(512, usize::MAX, exact_limit);
+    assert_group_b_cost(&mut carol, &storage, overflow, bytes_b);
 }
 
 /// Carol ends up removed from group A while still live in group B, holding one
@@ -4112,7 +4168,6 @@ fn disband_settle_retires_deferred_peel_rows_without_refusal() {
         ),
         "disband did not settle within the bounded convergence passes"
     );
-    alice.drain_events();
 
     assert!(
         deferred_rows(&storage, &group_id).is_empty(),
