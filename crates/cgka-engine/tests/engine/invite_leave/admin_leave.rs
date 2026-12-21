@@ -117,10 +117,13 @@ fn an_admins_leave_is_recorded_before_anything_is_published() {
             .iter()
             .any(|admin| admin.as_slice() == alice_id.as_slice())
     );
-    assert!(
-        bob.ingest(proposals[0].clone()).is_ok(),
-        "the SelfRemove is valid once the step-down is applied"
+    assert_eq!(
+        bob.ingest(proposals[0].clone()).unwrap(),
+        IngestOutcome::Processed
     );
+    bob.scheduled_self_remove_auto_commit_delay_ms(&gid)
+        .unwrap()
+        .expect("Bob can commit the demoted admin's SelfRemove");
 }
 
 /// A step-down whose publication is refused is rolled back, and the leave
