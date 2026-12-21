@@ -6,8 +6,9 @@
 )]
 
 use crate::support::{
-    EpochGatePeeler, MockPeeler, app_content, app_payload_for, evolution, hash_id, pad32, route,
-    selfremove_registry, send_invite, welcome_for,
+    EpochGatePeeler, MockPeeler, app_content, app_payload_for, buffer_at, converge_at,
+    create_with_welcomes, evolution, hash_id, invite_with_welcome, pad32, route,
+    selfremove_registry, send_invite, stage_group, welcome_for,
 };
 use cgka_engine::canonicalization::{
     CanonicalizationError, CanonicalizationPolicy, ConvergenceStatus, DeferredMessageReason,
@@ -25,7 +26,7 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::engine::{
     AppMessageInvalidationReason, CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage,
-    OutboundWelcome, SendIntent, SendResult, SupersededIntentKind, SupersededIntentOutcome,
+    SendIntent, SendResult, SupersededIntentKind, SupersededIntentOutcome,
 };
 use cgka_traits::engine_state::PendingStateRef;
 
@@ -222,44 +223,10 @@ fn build_client_with_max_past_epochs(
         .unwrap()
 }
 
-fn stage_group(
-    creator: &mut Engine<SqliteAccountStorage>,
-    name: &str,
-    members: Vec<KeyPackage>,
-    initial_admins: Vec<MemberId>,
-) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
-    let (group_id, result) = creator
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins,
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = result else {
-        panic!("expected GroupCreated, got {result:?}");
-    };
-    (group_id, pending, welcomes)
-}
-
 fn solo_group(creator: &mut Engine<SqliteAccountStorage>, name: &str) -> GroupId {
     let (group_id, pending, _) = stage_group(creator, name, vec![], vec![]);
     creator.confirm_published(pending).unwrap();
     group_id
-}
-
-fn publish_group(
-    creator: &mut Engine<SqliteAccountStorage>,
-    name: &str,
-    members: Vec<KeyPackage>,
-    initial_admins: Vec<MemberId>,
-) -> (GroupId, Vec<TransportMessage>) {
-    let (group_id, pending, welcomes) = stage_group(creator, name, members, initial_admins);
-    let welcomes = seal_and_bind(creator, &welcomes);
-    creator.confirm_published(pending).unwrap();
-    (group_id, welcomes)
 }
 
 fn joined_group(
@@ -272,7 +239,7 @@ fn joined_group(
         .iter_mut()
         .map(|member| member.fresh_key_package().unwrap())
         .collect();
-    let (group_id, mut welcomes) = publish_group(creator, name, packages, initial_admins);
+    let (group_id, mut welcomes) = create_with_welcomes(creator, name, packages, initial_admins);
     for member in members {
         let index = welcome_index(&welcomes, &member.self_id());
         join_raw(member, welcomes.swap_remove(index)).unwrap();
@@ -308,7 +275,7 @@ fn group_with_bob_offline(
         bob.fresh_key_package().unwrap(),
         carol.fresh_key_package().unwrap(),
     ];
-    let (group_id, welcomes) = publish_group(alice, name, members, vec![bob.self_id()]);
+    let (group_id, welcomes) = create_with_welcomes(alice, name, members, vec![bob.self_id()]);
     join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
     group_id
 }
@@ -332,25 +299,6 @@ fn confirmed_invite(
     commit
 }
 
-fn invite_and_bind(
-    sender: &mut Engine<SqliteAccountStorage>,
-    group_id: &GroupId,
-    package: KeyPackage,
-) -> (TransportMessage, Vec<TransportMessage>) {
-    let result = send_invite(sender, group_id, package);
-    let SendResult::GroupEvolution {
-        msg,
-        pending,
-        welcomes,
-    } = result
-    else {
-        panic!("expected GroupEvolution, got {result:?}");
-    };
-    let welcomes = seal_and_bind(sender, &welcomes);
-    sender.confirm_published(pending).unwrap();
-    (msg, welcomes)
-}
-
 fn stage_self_update(
     sender: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
@@ -368,6 +316,79 @@ fn self_update(sender: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) ->
     let (commit, pending) = stage_self_update(sender, group_id);
     sender.confirm_published(pending).unwrap();
     route(commit, group_id)
+}
+
+#[track_caller]
+fn raw_message(group_id: &GroupId, payload: Vec<u8>, source: &str) -> TransportMessage {
+    TransportMessage {
+        id: hash_id(&payload),
+        payload,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource(source.into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    }
+}
+
+#[track_caller]
+fn queued_intents(storage: &SqliteAccountStorage, group_id: &GroupId) -> Vec<QueuedOutboundIntent> {
+    storage.list_queued_outbound_intents(group_id).unwrap()
+}
+
+#[track_caller]
+fn assert_repaired_delivery(
+    alice: &mut Engine<SqliteAccountStorage>,
+    repaired: &mut Engine<SqliteAccountStorage>,
+    carol_storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    intent_id: &MessageId,
+    repaired_epoch: EpochId,
+) {
+    let mut drained = repaired
+        .converge_and_drain_queued_outbound_intents(group_id, 2_000_000)
+        .expect("a repaired group drains its retained work");
+    assert_eq!(
+        drained.len(),
+        1,
+        "expected exactly the retained message, got {drained:?}"
+    );
+    let SendResult::ApplicationMessage {
+        msg, source_epoch, ..
+    } = drained.remove(0)
+    else {
+        panic!("a retained app-message intent drains as an application message")
+    };
+    assert_eq!(
+        source_epoch, repaired_epoch,
+        "the retained intent must be encrypted under the post-repair epoch"
+    );
+
+    // And that is delivery, not bookkeeping: Alice, on the repaired branch,
+    // decrypts the message Carol wrote before the halt.
+    assert!(matches!(
+        alice.ingest(route(msg, group_id)).unwrap(),
+        IngestOutcome::Processed
+    ));
+    let received = alice
+        .drain_events()
+        .into_iter()
+        .find_map(|event| match event {
+            GroupEvent::MessageReceived {
+                sender, payload, ..
+            } => Some((sender, payload)),
+            _ => None,
+        })
+        .expect("alice observes the retained message");
+    assert_eq!(received.0, repaired.self_id());
+    assert_eq!(app_content(&received.1), b"typed before the halt");
+
+    // The durable intent is retired only once the app confirms publication.
+    repaired
+        .confirm_queued_outbound_intent(intent_id)
+        .expect("the drained intent is the one that was queued before the halt");
+    assert!(queued_intents(carol_storage, group_id).is_empty());
 }
 
 fn raw_remove_members_commit(
@@ -389,16 +410,7 @@ fn raw_remove_members_commit(
     let payload = commit
         .tls_serialize_detached()
         .expect("serialize raw remove commit");
-    TransportMessage {
-        id: hash_id(&payload),
-        payload,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("raw-openmls-remove".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(group_id, payload, "raw-openmls-remove")
 }
 
 /// Raw OpenMLS application message from `sender`'s current group state whose
@@ -421,16 +433,7 @@ fn raw_app_message_with_payload(
     let payload = msg
         .tls_serialize_detached()
         .expect("serialize raw app message");
-    TransportMessage {
-        id: hash_id(&payload),
-        payload,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("raw-openmls-app".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(group_id, payload, "raw-openmls-app")
 }
 
 /// Assert that OpenMLS rejects a commit that removes `targets` and ALSO replaces the
@@ -519,16 +522,7 @@ fn raw_remove_members_commit_with_admin_policy(
     let payload = commit
         .tls_serialize_detached()
         .expect("serialize raw remove+admin-policy commit");
-    TransportMessage {
-        id: hash_id(&payload),
-        payload,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("raw-openmls-remove-admin-policy".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(group_id, payload, "raw-openmls-remove-admin-policy")
 }
 
 /// How a GroupContextExtensions commit attempts to tamper with the group's
@@ -632,9 +626,7 @@ fn engine_converges_stored_openmls_messages_to_selected_branch() {
     };
 
     for message in commit_messages.iter().chain([&app_msg]) {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message.clone(), 1_000);
     }
 
     let result = carol
@@ -899,9 +891,7 @@ fn contested_fork_delivers_late_pre_fork_application() {
         bob_invitee.fresh_key_package().unwrap(),
     );
     for message in [alice_commit, bob_commit, late_app.clone()] {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 1_000);
     }
 
     let result = carol
@@ -1529,9 +1519,7 @@ fn convergence_rollback_emits_commit_rolled_back_for_losing_branch() {
     };
 
     for message in commit_messages.iter().chain([&app_msg]) {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message.clone(), 1_000);
     }
 
     let result = carol
@@ -1966,13 +1954,9 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
     let bob_commits =
         ["bob branch", "bob longer branch"].map(|name| confirmed_rename(&mut bob, &group_id, name));
     for commit in &bob_commits {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 2_000_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, commit.clone(), 2_000_000);
     }
-    let selected = carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .unwrap();
+    let selected = converge_at(&mut carol, &group_id, 3_000_000);
     assert_eq!(selected.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(
         selected.accepted_commits,
@@ -2243,33 +2227,21 @@ fn application_replay_is_invariant_to_opposite_arrival_order() {
 
     for apps in [&base_apps, &edge_apps, &tip_apps] {
         for app in apps {
-            forward
-                .buffer_openmls_convergence_message_at(&group_id, app.clone(), 1_000)
-                .unwrap();
+            buffer_at(&mut forward, &group_id, app.clone(), 1_000);
         }
     }
     for commit in [&commit_david, &commit_eve] {
-        forward
-            .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-            .unwrap();
-        reverse
-            .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut forward, &group_id, commit.clone(), 1_000);
+        buffer_at(&mut reverse, &group_id, commit.clone(), 1_000);
     }
     for apps in [&tip_apps, &edge_apps, &base_apps] {
         for app in apps.iter().rev() {
-            reverse
-                .buffer_openmls_convergence_message_at(&group_id, app.clone(), 1_000)
-                .unwrap();
+            buffer_at(&mut reverse, &group_id, app.clone(), 1_000);
         }
     }
 
-    let forward_result = forward
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    let reverse_result = reverse
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let forward_result = converge_at(&mut forward, &group_id, 1_000_000);
+    let reverse_result = converge_at(&mut reverse, &group_id, 1_000_000);
 
     let expected_app_messages = [&base_apps, &edge_apps, &tip_apps]
         .into_iter()
@@ -2344,9 +2316,7 @@ fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
     }
 
     for message in commits.iter().chain([&app]) {
-        one_pass
-            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut one_pass, &group_id, message.clone(), 1_000);
     }
     // Inbound contested-pass handoff can retain a past-epoch wire message in
     // a row stamped with the receiver's newer current epoch. Final apply must
@@ -2354,18 +2324,12 @@ fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
     let mut one_pass_app_record = one_pass_storage.get_message(&content_id(&app)).unwrap();
     one_pass_app_record.epoch = expected_tip;
     one_pass_storage.put_message(&one_pass_app_record).unwrap();
-    let one_pass_result = one_pass
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let one_pass_result = converge_at(&mut one_pass, &group_id, 1_000_000);
 
     for message in commits[..retention_limit].iter().chain([&app]) {
-        split_pass
-            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut split_pass, &group_id, message.clone(), 1_000);
     }
-    let split_first_result = split_pass
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let split_first_result = converge_at(&mut split_pass, &group_id, 1_000_000);
     split_pass
         .buffer_openmls_convergence_message_at(
             &group_id,
@@ -2373,9 +2337,7 @@ fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
             2_000_000,
         )
         .unwrap();
-    split_pass
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .unwrap();
+    converge_at(&mut split_pass, &group_id, 3_000_000);
 
     assert_eq!(one_pass.epoch(&group_id).unwrap(), expected_tip);
     assert_eq!(split_pass.epoch(&group_id).unwrap(), expected_tip);
@@ -2562,9 +2524,7 @@ fn engine_defers_child_commit_until_parent_arrives() {
         .confirm_published(fairness_pending)
         .expect("published fairness evolution leaves the durable queue");
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
+        queued_intents(&carol_storage, &group_id)
             .iter()
             .all(|record| record.id != queued_intent_id)
     );
@@ -2710,13 +2670,8 @@ fn apply_commit_at(
     arrival_ms: u64,
     advance_ms: u64,
 ) -> ConvergenceStatus {
-    observer
-        .buffer_openmls_convergence_message_at(group_id, commit, arrival_ms)
-        .unwrap();
-    observer
-        .converge_stored_openmls_messages_at(group_id, advance_ms)
-        .unwrap()
-        .convergence_status
+    buffer_at(observer, group_id, commit, arrival_ms);
+    converge_at(observer, group_id, advance_ms).convergence_status
 }
 
 fn prepare_reservation(
@@ -2777,9 +2732,7 @@ fn pass_opens_while_app_message_intents_are_queued() {
         1_000_001,
     );
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit_two, 1_000_100);
     let pass = carol_storage
         .convergence_pass(&group_id)
         .unwrap()
@@ -2788,9 +2741,7 @@ fn pass_opens_while_app_message_intents_are_queued() {
     assert_eq!(pass.phase, cgka_traits::ConvergencePassPhase::Collecting);
     assert!(!pass.fairness_slot_available);
 
-    let second = carol
-        .converge_stored_openmls_messages_at(&group_id, 2_000_000)
-        .unwrap();
+    let second = converge_at(&mut carol, &group_id, 2_000_000);
     assert_eq!(second.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 }
@@ -2890,9 +2841,7 @@ fn admin_group_state_intent_gets_one_attempt_before_next_inbound_generation() {
 
     // Retained inbound arrives while the admin intent holds the boundary:
     // admission stays parked on the completed generation.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit_two, 1_000_100);
     let parked = carol_storage
         .convergence_pass(&group_id)
         .unwrap()
@@ -2919,13 +2868,9 @@ fn admin_group_state_intent_gets_one_attempt_before_next_inbound_generation() {
     // The attempt failed to publish: roll it back. The reservation stays
     // consumed and retained inbound proceeds into generation 1.
     carol.publish_failed(pending).unwrap();
-    let syncing = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_100_000)
-        .unwrap();
+    let syncing = converge_at(&mut carol, &group_id, 1_100_000);
     assert_eq!(syncing.convergence_status, ConvergenceStatus::Syncing);
-    let second = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_200_000)
-        .unwrap();
+    let second = converge_at(&mut carol, &group_id, 1_200_000);
     assert_eq!(second.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 }
@@ -2953,9 +2898,7 @@ fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
         },
         1_000_001,
     );
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit_two, 1_000_100);
 
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_200)
@@ -2969,10 +2912,7 @@ fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
     // The settled state refuses the invite, so its attempt also retires it
     // (mdk#2694): no later drain fails on it.
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(&carol_storage, &group_id).is_empty(),
         "the refused intent is retired by its failed attempt"
     );
     assert!(carol.drain_events().iter().any(|event| matches!(
@@ -2981,13 +2921,9 @@ fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
             if intent_kind == "invite" && reason == "serialize"
     )));
 
-    let syncing = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_100_000)
-        .unwrap();
+    let syncing = converge_at(&mut carol, &group_id, 1_100_000);
     assert_eq!(syncing.convergence_status, ConvergenceStatus::Syncing);
-    let second = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_200_000)
-        .unwrap();
+    let second = converge_at(&mut carol, &group_id, 1_200_000);
     assert_eq!(second.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 }
@@ -3038,9 +2974,11 @@ fn continuous_inbound_cannot_starve_admin_attempt() {
         opened_at + 1,
     );
 
-    let result = carol
-        .converge_stored_openmls_messages_at(&group_id, opened_at + V1_MAX_CONVERGENCE_PASS_MS + 50)
-        .unwrap();
+    let result = converge_at(
+        &mut carol,
+        &group_id,
+        opened_at + V1_MAX_CONVERGENCE_PASS_MS + 50,
+    );
     assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(7));
     let completed = carol_storage
@@ -3100,9 +3038,7 @@ fn restart_preserves_admin_reservation() {
         },
         1_000_001,
     );
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit_two, 1_000_100);
     drop(carol);
 
     let mut restarted = build_client_with_storage(b"carol", carol_storage.clone());
@@ -3150,9 +3086,7 @@ fn restart_with_only_app_messages_opens_pass_without_delay() {
         .hydrate_all_stored_groups()
         .expect("session-open hydration succeeds");
 
-    restarted
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 2_000_000)
-        .unwrap();
+    buffer_at(&mut restarted, &group_id, commit_two, 2_000_000);
     let pass = carol_storage
         .convergence_pass(&group_id)
         .unwrap()
@@ -3160,9 +3094,7 @@ fn restart_with_only_app_messages_opens_pass_without_delay() {
     assert_eq!(pass.generation, 1);
     assert_eq!(pass.phase, cgka_traits::ConvergencePassPhase::Collecting);
 
-    let second = restarted
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .unwrap();
+    let second = converge_at(&mut restarted, &group_id, 3_000_000);
     assert_eq!(second.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(restarted.epoch(&group_id).unwrap(), EpochId(3));
 }
@@ -3187,9 +3119,7 @@ fn reservation_consumption_schedules_next_generation_immediately() {
         },
         1_000_001,
     );
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit_two, 1_000_100);
     // Clear scheduling noise from setup so the assertion isolates the
     // consumption edge.
     let _ = carol.drain_pending_convergence_groups();
@@ -3773,8 +3703,7 @@ fn repair_welcome(
             .unwrap(),
     );
     alice.confirm_published(pending).unwrap();
-    let (_, mut welcomes) = invite_and_bind(alice, group_id, package);
-    welcomes.remove(0)
+    invite_with_welcome(alice, group_id, package).1
 }
 
 /// A group that accepted an app message and then halted `Unrecoverable`, with
@@ -3826,9 +3755,7 @@ fn retain_intent_then_halt_awaiting_repair() -> HaltedAwaitingRepair {
         .expect("the durable halt pauses the drain");
     assert!(blocked.is_empty(), "nothing may publish while halted");
     assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
+        queued_intents(&carol_storage, &group_id)
             .iter()
             .map(|queued| queued.id.clone())
             .collect::<Vec<_>>(),
@@ -3910,53 +3837,13 @@ fn intent_retained_before_a_halt_is_delivered_after_a_verified_repair() {
          {queue_time_epoch:?} -> {repaired_epoch:?}"
     );
 
-    let mut drained = repaired
-        .converge_and_drain_queued_outbound_intents(&group_id, 2_000_000)
-        .expect("a repaired group drains its retained work");
-    assert_eq!(
-        drained.len(),
-        1,
-        "expected exactly the retained message, got {drained:?}"
-    );
-    let SendResult::ApplicationMessage {
-        msg, source_epoch, ..
-    } = drained.remove(0)
-    else {
-        panic!("a retained app-message intent drains as an application message")
-    };
-    assert_eq!(
-        source_epoch, repaired_epoch,
-        "the retained intent must be encrypted under the post-repair epoch"
-    );
-
-    // And that is delivery, not bookkeeping: Alice, on the repaired branch,
-    // decrypts the message Carol wrote before the halt.
-    assert!(matches!(
-        alice.ingest(route(msg, &group_id)).unwrap(),
-        IngestOutcome::Processed
-    ));
-    let received = alice
-        .drain_events()
-        .into_iter()
-        .find_map(|event| match event {
-            GroupEvent::MessageReceived {
-                sender, payload, ..
-            } => Some((sender, payload)),
-            _ => None,
-        })
-        .expect("alice observes the retained message");
-    assert_eq!(received.0, repaired.self_id());
-    assert_eq!(app_content(&received.1), b"typed before the halt");
-
-    // The durable intent is retired only once the app confirms publication.
-    repaired
-        .confirm_queued_outbound_intent(&intent_id)
-        .expect("the drained intent is the one that was queued before the halt");
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
+    assert_repaired_delivery(
+        &mut alice,
+        &mut repaired,
+        &carol_storage,
+        &group_id,
+        &intent_id,
+        repaired_epoch,
     );
 }
 
@@ -4006,51 +3893,13 @@ fn a_verified_repair_schedules_the_drain_for_retained_intents_without_a_restart(
          {queue_time_epoch:?} -> {repaired_epoch:?}"
     );
 
-    let mut drained = carol
-        .converge_and_drain_queued_outbound_intents(&group_id, 2_000_000)
-        .expect("a repaired group drains its retained work");
-    assert_eq!(
-        drained.len(),
-        1,
-        "expected exactly the retained message, got {drained:?}"
-    );
-    let SendResult::ApplicationMessage {
-        msg, source_epoch, ..
-    } = drained.remove(0)
-    else {
-        panic!("a retained app-message intent drains as an application message")
-    };
-    assert_eq!(
-        source_epoch, repaired_epoch,
-        "the retained intent must be encrypted under the post-repair epoch"
-    );
-
-    // Delivery, not bookkeeping: Alice decrypts what Carol typed before the halt.
-    assert!(matches!(
-        alice.ingest(route(msg, &group_id)).unwrap(),
-        IngestOutcome::Processed
-    ));
-    let received = alice
-        .drain_events()
-        .into_iter()
-        .find_map(|event| match event {
-            GroupEvent::MessageReceived {
-                sender, payload, ..
-            } => Some((sender, payload)),
-            _ => None,
-        })
-        .expect("alice observes the retained message");
-    assert_eq!(received.0, carol.self_id());
-    assert_eq!(app_content(&received.1), b"typed before the halt");
-
-    carol
-        .confirm_queued_outbound_intent(&intent_id)
-        .expect("the drained intent is the one that was queued before the halt");
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
+    assert_repaired_delivery(
+        &mut alice,
+        &mut carol,
+        &carol_storage,
+        &group_id,
+        &intent_id,
+        repaired_epoch,
     );
 }
 
@@ -4189,12 +4038,7 @@ fn a_settled_convergence_pass_leaves_no_unscheduled_retained_intent() {
     carol
         .confirm_queued_outbound_intent(&intent_id)
         .expect("the drained intent is the one the pass window retained");
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 /// mdk#1472: a drain that runs before the pass settles consumes the
@@ -4351,12 +4195,7 @@ fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window() {
     carol
         .confirm_queued_outbound_intent(&intent_id)
         .expect("the drained intent is the one the pass window retained");
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 #[cfg(feature = "test-policy-overrides")]
@@ -5259,15 +5098,9 @@ fn late_reorg_invalidates_an_already_delivered_losing_branch_message() {
 
     // Settle and deliver the branch that will lose once the deterministic
     // winner arrives late.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commits[losing_index].clone(), 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, apps[losing_index].clone(), 1_000)
-        .unwrap();
-    let first = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commits[losing_index].clone(), 1_000);
+    buffer_at(&mut carol, &group_id, apps[losing_index].clone(), 1_000);
+    let first = converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(
         first.accepted_app_messages,
         vec![content_hex(&apps[losing_index])]
@@ -5285,15 +5118,9 @@ fn late_reorg_invalidates_an_already_delivered_losing_branch_message() {
         )
     }));
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commits[winning_index].clone(), 2_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, apps[winning_index].clone(), 2_000)
-        .unwrap();
-    let second = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commits[winning_index].clone(), 2_000);
+    buffer_at(&mut carol, &group_id, apps[winning_index].clone(), 2_000);
+    let second = converge_at(&mut carol, &group_id, u64::MAX);
 
     assert!(second.invalidated_app_messages.iter().any(|invalidated| {
         invalidated.message_id == content_hex(&apps[losing_index])
@@ -5731,15 +5558,9 @@ fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
     // it. Carol observes both through stored convergence.
     let first_commit = confirmed_invite(&mut alice, &group_id, &mut david);
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, stale_proposal.clone(), 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, first_commit.clone(), 1_000)
-        .unwrap();
-    let first = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, stale_proposal.clone(), 1_000);
+    buffer_at(&mut carol, &group_id, first_commit.clone(), 1_000);
+    let first = converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(first.accepted_commits, vec![content_hex(&first_commit)]);
     assert!(first.dropped_messages.iter().any(|dropped| {
         dropped.message_id == content_hex(&stale_proposal)
@@ -5756,12 +5577,8 @@ fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
     // A later epoch-2 commit must materialize normally. Before the fix the
     // stale epoch-1 proposal was prepended and every replay failed WrongEpoch.
     let second_commit = confirmed_invite(&mut alice, &group_id, &mut eve);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, second_commit.clone(), 2_000)
-        .unwrap();
-    let second = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, second_commit.clone(), 2_000);
+    let second = converge_at(&mut carol, &group_id, 1_000_000);
 
     assert_eq!(second.accepted_commits, vec![content_hex(&second_commit)]);
     assert_message_state(&carol_storage, &second_commit, MessageState::Processed);
@@ -5832,21 +5649,14 @@ fn application_input_does_not_reset_convergence_quiescence() {
     );
 
     let commit = confirmed_rename(&mut alice, &group_id, "selection-relevant commit");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit, 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit, 1_000);
     let app = send_app(&mut alice, &group_id, b"ordinary application");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app, 1_900)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, app, 1_900);
 
     let pass = carol_storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(pass.quiescence_deadline_monotonic_ms, 2_000);
     assert_eq!(
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 2_000)
-            .unwrap()
-            .convergence_status,
+        converge_at(&mut carol, &group_id, 2_000).convergence_status,
         ConvergenceStatus::Settled
     );
 }
@@ -5872,15 +5682,9 @@ fn app_witness_beside_competing_commits_resets_convergence_quiescence() {
     alice.confirm_published(alice_pending).unwrap();
     let app = send_app(&mut alice, &group_id, b"branch witness");
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, bob_commit, 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app, 1_900)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, alice_commit, 1_000);
+    buffer_at(&mut carol, &group_id, bob_commit, 1_000);
+    buffer_at(&mut carol, &group_id, app, 1_900);
 
     let pass = carol_storage
         .convergence_pass(&group_id)
@@ -5929,12 +5733,8 @@ fn far_future_app_is_not_admitted_to_an_active_pass() {
     alice.confirm_published(pending).unwrap();
     let far_future_app = send_app(&mut alice, &group_id, b"outside active horizon");
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, first_commit, 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, far_future_app.clone(), 1_900)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, first_commit, 1_000);
+    buffer_at(&mut carol, &group_id, far_future_app.clone(), 1_900);
 
     let pass = carol_storage
         .convergence_pass(&group_id)
@@ -5991,18 +5791,12 @@ fn convergence_pass_freezes_at_absolute_cap_under_continuous_selection_input() {
     // Explicit clock time, through the same convergence path: the host
     // entry point's wall-clock slice can expire on a loaded runner first.
     assert_eq!(
-        carol
-            .converge_stored_openmls_messages_at(&group_id, clock.now().monotonic_ms)
-            .unwrap()
-            .convergence_status,
+        converge_at(&mut carol, &group_id, clock.now().monotonic_ms).convergence_status,
         ConvergenceStatus::Syncing
     );
     clock.advance_ms(1);
     assert_eq!(
-        carol
-            .converge_stored_openmls_messages_at(&group_id, clock.now().monotonic_ms)
-            .unwrap()
-            .convergence_status,
+        converge_at(&mut carol, &group_id, clock.now().monotonic_ms).convergence_status,
         ConvergenceStatus::Settled
     );
     let frozen = carol_storage.convergence_pass(&group_id).unwrap().unwrap();
@@ -6026,12 +5820,8 @@ fn input_at_effective_cutoff_is_retained_for_the_next_generation() {
 
     let first = confirmed_rename(&mut alice, &group_id, "before cutoff");
     let at_cutoff = confirmed_rename(&mut alice, &group_id, "at cutoff");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, first.clone(), 1_000)
-        .unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, at_cutoff.clone(), 2_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, first.clone(), 1_000);
+    buffer_at(&mut carol, &group_id, at_cutoff.clone(), 2_000);
 
     let collecting = carol_storage
         .convergence_pass(&group_id)
@@ -6189,9 +5979,7 @@ fn buffered_convergence_pass_fixture(
     let mut david = client(b"david");
     let group_id = joined_group(group_name, vec![], &mut alice, &mut [&mut carol]);
     let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commit.clone(), 1_000);
 
     let tip = carol.epoch(&group_id).unwrap();
     let fixture = BufferedPassFixture {
@@ -6410,25 +6198,13 @@ fn engine_queues_app_send_until_convergence_is_settled() {
     };
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert_message_state(&carol_storage, &commit, MessageState::Created);
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 
     let early = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 500)
         .unwrap();
     assert!(early.is_empty());
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
@@ -6448,20 +6224,12 @@ fn engine_queues_app_send_until_convergence_is_settled() {
         Some(2)
     );
     assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&carol_storage, &group_id).len(),
         1,
         "regeneration keeps the intent until transport acceptance"
     );
     carol.confirm_queued_outbound_intent(&intent_id).unwrap();
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 /// mdk#736: a convergence input whose source epoch is beyond the FUTURE horizon
@@ -6546,12 +6314,7 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
         "beyond-ceiling convergence input must not gate the send, got {sent:?}"
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
     // The forged row is NOT dropped — it stays retained so it would gate again
     // (correctly) once the tip advances into `[anchor, ceiling]`.
     assert_message_state(&carol_storage, &far_future_msg, MessageState::Created);
@@ -6663,12 +6426,7 @@ fn undecodable_convergence_row_does_not_gate_sends() {
         matches!(sent, SendResult::ApplicationMessage { .. }),
         "an undecodable convergence row must not gate the send, got {sent:?}"
     );
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
     assert!(!carol.has_pending_convergence_inputs(&group_id).unwrap());
     let mut restarted = build_client_with_storage(b"carol", carol_storage.clone());
     restarted.hydrate_all_stored_groups().unwrap();
@@ -6744,12 +6502,7 @@ fn non_wire_and_unprojectable_convergence_rows_do_not_gate_sends() {
         matches!(sent, SendResult::ApplicationMessage { .. }),
         "neither a non-wire nor an unprojectable convergence row may gate the send, got {sent:?}"
     );
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 #[cfg(feature = "test-policy-overrides")]
@@ -6815,12 +6568,7 @@ fn send_preflight_retries_deferred_peels_after_convergence_apply() {
             .source_epoch,
         Some(3)
     );
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 /// Regression for mdk#707 review finding 2: a raw `PeelDeferred` row
@@ -6972,7 +6720,7 @@ fn engine_queues_group_evolution_until_convergence_is_settled() {
         bob.fresh_key_package().unwrap(),
         carol.fresh_key_package().unwrap(),
     ];
-    let (group_id, welcomes) = publish_group(
+    let (group_id, welcomes) = create_with_welcomes(
         &mut alice,
         "engine-queued-commit",
         members,
@@ -6990,13 +6738,7 @@ fn engine_queues_group_evolution_until_convergence_is_settled() {
 
     assert!(matches!(queued, SendResult::Queued { .. }));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
@@ -7022,19 +6764,13 @@ fn engine_queues_group_evolution_until_convergence_is_settled() {
         Some(2)
     );
     assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&carol_storage, &group_id).len(),
         1,
         "regeneration alone must not delete the durable intent"
     );
     carol.confirm_published(queued_pending).unwrap();
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(&carol_storage, &group_id).is_empty(),
         "confirming the externally visible evolution retires its intent"
     );
 }
@@ -7096,22 +6832,14 @@ fn trait_advance_convergence_drains_queued_outbound_intent() {
         Some(2)
     );
     assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&carol_storage, &group_id).len(),
         1,
         "standalone publish work remains queued until transport acceptance"
     );
     engine
         .confirm_queued_outbound_intent(&intent_id)
         .expect("simulated transport acceptance retires the intent");
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 /// An intent the settled state refuses is retired and announced instead of
@@ -7142,12 +6870,7 @@ fn advance_convergence_retires_a_queued_intent_the_settled_state_refuses() {
         .advance_convergence(&group_id)
         .expect("a refused queued intent does not fail the drain");
     assert!(drained.is_empty());
-    assert!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&alice_storage, &group_id).is_empty());
     assert_eq!(
         alice
             .drain_events()
@@ -7246,26 +6969,14 @@ fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
         SendResult::GroupEvolution { pending, .. } => *pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    assert_eq!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(queued_intents(&alice_storage, &group_id).len(), 2);
 
     let paused = alice.advance_convergence(&group_id).unwrap();
     assert!(
         paused.is_empty(),
         "pending publish should pause queued lifecycle, got {paused:?}"
     );
-    assert_eq!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(queued_intents(&alice_storage, &group_id).len(), 2);
 
     alice.publish_failed(pending_invite).unwrap();
     let drained_after_failure = alice.advance_convergence(&group_id).unwrap();
@@ -7275,19 +6986,13 @@ fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
         ref other => panic!("failed evolution must retry before later work, got {other:?}"),
     };
     assert_eq!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&alice_storage, &group_id).len(),
         2,
         "publish failure must retain the evolution intent"
     );
     alice.confirm_published(retry_pending).unwrap();
     assert_eq!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&alice_storage, &group_id).len(),
         1,
         "evolution confirmation retires only that intent"
     );
@@ -7300,12 +7005,7 @@ fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
     alice
         .confirm_queued_outbound_intent(&app_intent_id)
         .unwrap();
-    assert!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&alice_storage, &group_id).is_empty());
 }
 
 #[test]
@@ -7337,13 +7037,7 @@ fn queued_outbound_intent_survives_engine_rebuild() {
         SendResult::Queued { intent_id, .. } => intent_id,
         other => panic!("expected Queued, got {other:?}"),
     };
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 
     clock.set_wall_ms(12_000);
     let mut restarted = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
@@ -7365,22 +7059,14 @@ fn queued_outbound_intent_survives_engine_rebuild() {
         Some(2)
     );
     assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&carol_storage, &group_id).len(),
         1,
         "restart regeneration keeps the intent until transport acceptance"
     );
     restarted
         .confirm_queued_outbound_intent(&intent_id)
         .unwrap();
-    assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&carol_storage, &group_id).is_empty());
 }
 
 fn proposal(result: SendResult) -> TransportMessage {
@@ -7839,10 +7525,10 @@ fn join_epoch_is_anchored_so_a_rival_forking_there_adjudicates() {
     let group_id = coadmin_pair(&mut alice, &mut bob, "late-joiner-rival");
 
     // Carol joins late, at epoch 2.
-    let (carol_invite, carol_welcomes) =
-        invite_and_bind(&mut alice, &group_id, carol.fresh_key_package().unwrap());
+    let (carol_invite, carol_welcome) =
+        invite_with_welcome(&mut alice, &group_id, carol.fresh_key_package().unwrap());
     let carol_invite = route(carol_invite, &group_id);
-    join_raw(&mut carol, welcome_for(&carol_welcomes, b"carol")).unwrap();
+    join_raw(&mut carol, carol_welcome).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert!(
         carol_storage
@@ -7872,9 +7558,7 @@ fn join_epoch_is_anchored_so_a_rival_forking_there_adjudicates() {
 
     // So the rival forking from the join epoch is adjudicated, not halted.
     let bob_rival_id = bob_rival.clone();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, bob_rival, 3_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, bob_rival, 3_000);
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 3_000_000)
         .expect("the join-epoch rival is adjudicated");
@@ -7966,13 +7650,9 @@ fn assert_by_reference_rival_adjudicates(first_label: &[u8], second_label: &[u8]
     // too, so ingesting the `Leave` would stage a third rival for the same
     // `ProposalRef` and change the shape under test.
     for message in [leave.clone(), first_commit.clone()] {
-        observer
-            .buffer_openmls_convergence_message_at(&group_id, message, 500)
-            .unwrap();
+        buffer_at(&mut observer, &group_id, message, 500);
     }
-    observer
-        .converge_stored_openmls_messages_at(&group_id, 500_000)
-        .unwrap();
+    converge_at(&mut observer, &group_id, 500_000);
     assert_eq!(observer.epoch(&group_id).unwrap(), EpochId(2));
     assert_message_state(&observer_storage, &leave, MessageState::Processed);
     assert_message_state(&observer_storage, &first_commit, MessageState::Processed);
@@ -8061,9 +7741,7 @@ fn by_reference_rival_that_loses_the_tiebreak_leaves_the_adopted_branch() {
 fn live_deferral_reclassifies_graph_after_a_retry_sweep_and_new_rival() {
     let (mut carol, group_id, commits, witness) =
         forked_epoch_with_an_unreadable_witness("deferral-lineage-after-retry");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commits[0].clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commits[0].clone(), 1_000);
     assert_eq!(
         carol.ingest(witness.clone()).unwrap(),
         IngestOutcome::TransportDeferred {
@@ -8072,9 +7750,7 @@ fn live_deferral_reclassifies_graph_after_a_retry_sweep_and_new_rival() {
         }
     );
     carol.retry_deferred_peels(&group_id).unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commits[1].clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, commits[1].clone(), 1_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     let redelivered = TransportMessage {
         id: MessageId::new(b"new-wrapper-after-rival".to_vec()),
@@ -8156,12 +7832,8 @@ fn race_profile_edits(
 
     // Each side receives the rival from the same source epoch and adjudicates.
     for (engine, rival) in [(&mut alice, &bob_commit), (&mut bob, &alice_commit)] {
-        engine
-            .buffer_openmls_convergence_message_at(&group_id, route(rival.clone(), &group_id), 500)
-            .unwrap();
-        let result = engine
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
+        buffer_at(engine, &group_id, route(rival.clone(), &group_id), 500);
+        let result = converge_at(engine, &group_id, 1_000_000);
         assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
     }
     (
@@ -8214,12 +7886,7 @@ fn superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        winner_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(winner_storage, &group_id).is_empty());
 
     // The loser's commit was parked; the winner touched the other field, so
     // the edit is still valid and gets queued again with one attempt spent.
@@ -8238,9 +7905,7 @@ fn superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone() {
             .is_none(),
         "a decided record is consumed"
     );
-    let queued = loser_storage
-        .list_queued_outbound_intents(&group_id)
-        .unwrap();
+    let queued = queued_intents(loser_storage, &group_id);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].reissue_attempts, 1);
     assert!(
@@ -8277,9 +7942,7 @@ fn superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone() {
             3_000_000,
         )
         .unwrap();
-    let applied = winner
-        .converge_stored_openmls_messages_at(&group_id, 4_000_000)
-        .unwrap();
+    let applied = converge_at(winner, &group_id, 4_000_000);
     assert_eq!(applied.convergence_status, ConvergenceStatus::Settled);
     for storage in [&alice_storage, &bob_storage] {
         let group = storage.get_group(&group_id).unwrap();
@@ -8337,10 +8000,7 @@ fn superseded_profile_edit_on_the_same_field_is_reported_as_a_conflict() {
     assert_eq!(reports[0].commit_id, *loser_commit_id);
     assert_eq!(reports[0].outcome, SupersededIntentOutcome::Conflict);
     assert!(
-        loser_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(loser_storage, &group_id).is_empty(),
         "a conflicting edit is dropped, never re-queued"
     );
     for storage in [&alice_storage, &bob_storage] {
@@ -8373,7 +8033,7 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
         founding_admins.push(author.self_id());
     }
     let (group_id, welcomes) =
-        publish_group(&mut alice, "before", founding_members, founding_admins);
+        create_with_welcomes(&mut alice, "before", founding_members, founding_admins);
     join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
     for (label, author) in &mut offer_authors {
         join_raw(author, welcome_for(&welcomes, label.as_bytes())).unwrap();
@@ -8524,8 +8184,7 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
             ConvergenceStatus::Settled
         );
         assert_eq!(author.epoch(&group_id).unwrap(), EpochId(2));
-        let (_, welcomes) = invite_and_bind(author, &group_id, carol.fresh_key_package().unwrap());
-        let offer = welcome_for(&welcomes, b"carol");
+        let (_, offer) = invite_with_welcome(author, &group_id, carol.fresh_key_package().unwrap());
         assert!(matches!(
             ingest_raw(&mut carol, offer.clone()).unwrap(),
             IngestOutcome::LocalState {
@@ -8804,7 +8463,7 @@ fn lose_invite(
     let mut alice = client(b"alice");
     let mut bob = client(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, welcomes) = publish_group(
+    let (group_id, welcomes) = create_with_welcomes(
         &mut alice,
         "before",
         vec![bob_kp, carol_phone.fresh_key_package().unwrap()],
@@ -9182,23 +8841,17 @@ fn buffered_app_at_catchup_horizon_drains_without_another_commit() {
         }
         let app = send_app(&mut alice, &group, b"horizon application");
         for commit in commits {
-            carol
-                .buffer_openmls_convergence_message_at(&group, commit, 1_000)
-                .unwrap();
+            buffer_at(&mut carol, &group, commit, 1_000);
         }
         if early {
-            carol
-                .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
-                .unwrap();
+            buffer_at(&mut carol, &group, app.clone(), 1_000);
         }
         let before = storage.convergence_pass(&group).unwrap().unwrap();
         let admitted = before
             .members
             .iter()
             .any(|m| m.message_id == content_id(&app));
-        let result = carol
-            .converge_stored_openmls_messages_at(&group, 1_000_000)
-            .unwrap();
+        let result = converge_at(&mut carol, &group, 1_000_000);
         assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
         assert_eq!(carol.epoch(&group).unwrap(), EpochId(1 + commit_count));
         if !early {
@@ -9250,9 +8903,7 @@ fn canonical_application_backlog_resumes_after_restart_in_bounded_turns_without_
     let group = coadmin_pair(&mut alice, &mut carol, "application backlog");
     for index in 0..67 {
         let app = send_app(&mut alice, &group, format!("backlog-{index}"));
-        carol
-            .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group, app.clone(), 1_000);
         if index % 3 != 0 {
             storage
                 .update_message_state(
@@ -9352,9 +9003,7 @@ fn canonical_application_drain_waits_for_future_epoch_and_rejects_unreadable_bra
     let group = coadmin_pair(&mut alice, &mut carol, "canonical only");
     let _ = confirmed_rename(&mut alice, &group, "alice branch");
     let app = send_app(&mut alice, &group, b"other branch");
-    carol
-        .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group, app.clone(), 1_000);
     assert!(!carol.has_pending_convergence_inputs(&group).unwrap());
     assert_eq!(
         carol.prepare_convergence_cutoff_delay_ms(&group).unwrap(),
@@ -9419,9 +9068,7 @@ fn canonical_application_drain_preserves_sender_validation_and_retained_horizon(
     .unwrap();
     let forged =
         raw_app_message_with_payload(&alice_storage, &alice.self_id(), &group, &forged_payload);
-    carol
-        .buffer_openmls_convergence_message_at(&group, forged.clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group, forged.clone(), 1_000);
     carol.drain_events();
     carol
         .advance_convergence_inputs_until_settled(&group, 2_000_000)
@@ -9439,17 +9086,11 @@ fn canonical_application_drain_preserves_sender_validation_and_retained_horizon(
     let old_app = send_app(&mut alice, &group, b"too old at delivery");
     for index in 0..6 {
         let commit = confirmed_rename(&mut alice, &group, format!("step-{index}"));
-        carol
-            .buffer_openmls_convergence_message_at(&group, commit, 3_000_000)
-            .unwrap();
+        buffer_at(&mut carol, &group, commit, 3_000_000);
     }
-    carol
-        .converge_stored_openmls_messages_at(&group, 4_000_000)
-        .unwrap();
+    converge_at(&mut carol, &group, 4_000_000);
     assert_eq!(carol.epoch(&group).unwrap(), EpochId(7));
-    carol
-        .buffer_openmls_convergence_message_at(&group, old_app.clone(), 5_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group, old_app.clone(), 5_000_000);
     carol.drain_events();
     carol
         .advance_convergence_inputs_until_settled(&group, 6_000_000)
@@ -9489,9 +9130,7 @@ fn canonical_application_work_excludes_terminal_and_unknown_groups() {
     let (mut carol, storage) = client_and_storage(b"carol");
     let group = coadmin_pair(&mut alice, &mut carol, "terminal application work");
     let app = send_app(&mut alice, &group, b"retained");
-    carol
-        .buffer_openmls_convergence_message_at(&group, app, 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group, app, 1_000);
     assert!(!carol.has_pending_convergence_inputs(&group).unwrap());
     assert_eq!(
         carol.prepare_convergence_cutoff_delay_ms(&group).unwrap(),
@@ -9526,9 +9165,7 @@ fn canonical_application_backlog_survives_an_epoch_advancing_send() {
     let (mut carol, storage) = client_and_storage(b"carol");
     let group = coadmin_pair(&mut alice, &mut carol, "backlog and self update");
     let app = send_app(&mut alice, &group, b"before self update");
-    carol
-        .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group, app.clone(), 1_000);
     carol.drain_events();
     assert!(!carol.has_pending_convergence_inputs(&group).unwrap());
     assert_eq!(
@@ -9641,9 +9278,7 @@ fn superseded_removal_reissues_only_members_left_by_the_winner() {
                 .is_empty(),
             "a lost intent is decided once"
         );
-        let queued = loser_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap();
+        let queued = queued_intents(loser_storage, &group_id);
         assert_eq!(queued.len(), usize::from(!all_satisfied));
         if all_satisfied {
             assert!(
@@ -9677,10 +9312,7 @@ fn superseded_removal_reissues_only_members_left_by_the_winner() {
                 )
                 .unwrap();
             assert_eq!(
-                winner
-                    .converge_stored_openmls_messages_at(&group_id, 4_000_000)
-                    .unwrap()
-                    .convergence_status,
+                converge_at(winner, &group_id, 4_000_000).convergence_status,
                 ConvergenceStatus::Settled
             );
         }
@@ -9711,9 +9343,7 @@ fn frozen_pass_metadata_mismatch_fails_closed_without_applying() {
         let group_id = joined_group("authentic metadata", vec![], &mut alice, &mut [&mut carol]);
         carol.drain_events();
         let commit = confirmed_invite(&mut alice, &group_id, &mut dave);
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, commit.clone(), 1_000);
         let before_group = storage.get_group(&group_id).unwrap();
         let before_message = storage.get_message(&content_id(&commit)).unwrap();
         let mut pass = storage

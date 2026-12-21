@@ -39,9 +39,7 @@ fn rival_update_where(
 }
 
 fn settle(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
-    let result = engine
-        .converge_stored_openmls_messages_at(group_id, u64::MAX)
-        .unwrap();
+    let result = converge_at(engine, group_id, u64::MAX);
     assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
 }
 
@@ -77,7 +75,7 @@ fn phantom_tie(passive_members: usize) -> PhantomTie {
         members.push(passive.fresh_key_package().unwrap());
     }
     let (group_id, welcomes) =
-        publish_group(&mut x, "phantom own commit", members, vec![rival.self_id()]);
+        create_with_welcomes(&mut x, "phantom own commit", members, vec![rival.self_id()]);
     join_raw(&mut rival, welcome_for(&welcomes, rival_name)).unwrap();
 
     // A and B fork from epoch 1. B wins, and A is parked with its stamp.
