@@ -3158,6 +3158,49 @@ fn reconcile_pending_credential_cleanup_removes_orphaned_secrets_after_public_re
     }
 }
 
+/// A setup reset moves the whole account directory away and the same key is
+/// imported again right after it. A key the user already revealed must still
+/// read 0x00 then, instead of the unknown default.
+#[test]
+fn account_home_reset_incomplete_setup_keeps_a_revealed_key_weak_for_the_reimport() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    assert_eq!(
+        home.key_security_byte(&created.account_id_hex).unwrap(),
+        0x00
+    );
+
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    assert!(home.account(&created.label).is_err());
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// Only the reset keeps the marker. An explicit removal wipes the account, and
+/// a later import of the same key starts from the unknown default again.
+#[test]
+fn account_home_remove_account_still_forgets_a_revealed_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    home.remove_account(&created.label).unwrap();
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x02
+    );
+}
+
 #[test]
 fn pq_identity_seed_is_independent_of_nsec_and_persists_across_reopen() {
     let dir_a = tempfile::tempdir().unwrap();
@@ -3467,4 +3510,187 @@ fn restore_account_onboarding_requires_signed_out_and_restores_or_clears() {
     home.restore_account_onboarding(&account.label, None)
         .unwrap();
     assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
+}
+
+/// A corrupt `key-security.json` must not block the recovery reset. The key may
+/// have been revealed, so it is treated as revealed and the marker is rewritten.
+#[test]
+fn account_home_reset_incomplete_setup_survives_a_corrupt_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    std::fs::write(
+        home.account_dir(&created.label).join("key-security.json"),
+        b"{not json",
+    )
+    .unwrap();
+
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// An error after the removal committed (here the credential cleanup) must not
+/// skip restoring the marker; the error is still reported.
+#[test]
+fn account_home_reset_incomplete_setup_restores_the_marker_when_cleanup_fails_after_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    store.fail_remove_after_delete.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.reset_incomplete_setup_preserving_credential(&created.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store
+        .fail_remove_after_delete
+        .store(false, Ordering::SeqCst);
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// A recovery import that fails and cleans up must keep the restored marker,
+/// so the retry still reads 0x00. The runtime recovers through the idempotent
+/// import.
+#[test]
+fn account_home_failed_import_cleanup_keeps_the_restored_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(home.import_nostr_account_idempotent(&nsec).is_err());
+    store.fail_write.store(false, Ordering::SeqCst);
+    // The injected failure leaves the vault entry behind; only the marker matters here.
+    store.keys.lock().unwrap().clear();
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
+
+/// When the signing credential cannot be deleted during the reset, the cleanup
+/// stays pending. The marker-only directory the reset restores must not make
+/// the reconciliation drop that cleanup, or the surviving credential blocks the
+/// recovery import with `AccountExists`.
+#[test]
+fn account_home_reset_retries_a_failed_credential_cleanup_despite_the_restored_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    store.fail_remove.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.reset_incomplete_setup_preserving_credential(&created.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store.fail_remove.store(false, Ordering::SeqCst);
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
+
+/// The recovery import can fail after it created the account (a relay that is
+/// down) and the app rolls it back. The rollback must not take the restored
+/// marker with it, or the retry reads the unknown default.
+#[test]
+fn account_home_setup_rollback_keeps_the_restored_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    let imported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    home.rollback_nostr_account_import(&imported).unwrap();
+    let retried = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&retried.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
+
+/// A failed import of a key that was never revealed leaves no directory behind.
+#[test]
+fn account_home_failed_import_cleanup_leaves_no_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let account_id = keys.public_key().to_hex();
+
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(
+        home.import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+            .is_err()
+    );
+
+    assert!(!home.account_dir(&account_id).exists());
+}
+
+/// The reimport always uses the public-key hex as its label, so the marker of an
+/// account with a custom label must be restored under that name.
+#[test]
+fn account_home_reset_restores_the_marker_under_the_reimport_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_account("alice", &keys.secret_key().to_secret_hex())
+        .unwrap();
+    let nsec = home.reveal_nsec(&account.label).unwrap();
+
+    home.reset_incomplete_setup_preserving_credential(&account.label)
+        .unwrap();
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
+
+/// Cancelling a generated setup throws the key away, so nothing is left behind
+/// for it, even if the user revealed the nsec before cancelling.
+#[test]
+fn account_home_rollback_of_a_generated_setup_leaves_no_marker_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_nostr_account_for_setup().unwrap();
+    let _ = home.reveal_nsec(&account.label).unwrap();
+
+    home.rollback_account_setup::<AccountHomeError>(&account, || Ok(()))
+        .unwrap();
+
+    assert!(!home.account_dir(&account.account_id_hex).exists());
 }
