@@ -82,6 +82,27 @@ pub(crate) enum AppRuntimeRefresh {
     CatchUpAll,
 }
 
+impl DaemonDefaults {
+    pub(super) fn account_home(&self) -> Result<marmot_account::AccountHome, crate::WnError> {
+        let secret_store = crate::resolve_secret_store(self.secret_store)?;
+        let keychain_service = crate::resolve_keychain_service(self.keychain_service.clone());
+        crate::open_account_home(&self.home, secret_store, &keychain_service)
+    }
+
+    fn command_app(
+        &self,
+    ) -> Result<(marmot_account::AccountHome, marmot_app::MarmotApp), crate::WnError> {
+        let account_home = self.account_home()?;
+        let app = crate::app_for(
+            self.home.clone(),
+            self.relay.clone(),
+            self.discovery_relays.clone(),
+            account_home.clone(),
+        )?;
+        Ok((account_home, app))
+    }
+}
+
 pub(crate) fn app_runtime_enabled(defaults: &DaemonDefaults) -> bool {
     defaults.relay.is_some()
 }
@@ -248,15 +269,7 @@ async fn dispatch_hosted_nip46_pairing<'a>(
     import_bunker: Option<ImportBunkerUri>,
     on_pairing_offer: crate::commands::nip46::PairingOfferCallback<'a>,
 ) -> Result<crate::CommandOutput, crate::WnError> {
-    let secret_store = crate::resolve_secret_store(defaults.secret_store)?;
-    let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)?;
-    let app = crate::app_for(
-        defaults.home.clone(),
-        defaults.relay.clone(),
-        defaults.discovery_relays.clone(),
-        account_home.clone(),
-    )?;
+    let (account_home, app) = defaults.command_app()?;
     match cli.command.clone() {
         crate::Command::Login {
             nip46,
@@ -414,23 +427,8 @@ async fn dispatch_hosted_runtime_command(
     runtime: &marmot_app::MarmotAppRuntime,
     relay_list_edits: &RelayListEdits,
 ) -> Option<CliOutput> {
-    let secret_store = match crate::resolve_secret_store(defaults.secret_store) {
-        Ok(secret_store) => secret_store,
-        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
-    };
-    let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home =
-        match crate::open_account_home(&defaults.home, secret_store, &keychain_service) {
-            Ok(account_home) => account_home,
-            Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
-        };
-    let app = match crate::app_for(
-        defaults.home.clone(),
-        defaults.relay.clone(),
-        defaults.discovery_relays.clone(),
-        account_home.clone(),
-    ) {
-        Ok(app) => app,
+    let (account_home, app) = match defaults.command_app() {
+        Ok(context) => context,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
 
@@ -795,11 +793,7 @@ pub(crate) async fn resolve_app_runtime_account_id(
     defaults: &DaemonDefaults,
     selector: Option<String>,
 ) -> Option<String> {
-    let secret_store = crate::resolve_secret_store(defaults.secret_store).ok()?;
-    let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home =
-        crate::open_account_home(&defaults.home, secret_store, &keychain_service).ok()?;
-    crate::resolve_account(&account_home, selector)
+    crate::resolve_account(&defaults.account_home().ok()?, selector)
         .ok()
         .map(|account| account.account_id_hex)
 }
@@ -865,9 +859,7 @@ pub(crate) async fn reconcile_app_runtime(
 pub(crate) fn open_app_runtime(
     defaults: &DaemonDefaults,
 ) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
-    let secret_store = crate::resolve_secret_store(defaults.secret_store)?;
-    let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)?;
+    let account_home = defaults.account_home()?;
     let app = crate::app_for_role(
         defaults.home.clone(),
         defaults.relay.clone(),
@@ -1030,14 +1022,7 @@ pub(crate) fn empty_runtime_activity_report(started_at: u64) -> DaemonRuntimeAct
     DaemonRuntimeActivityReport {
         started_at,
         finished_at: started_at,
-        accounts: 0,
-        events: 0,
-        joined_groups: 0,
-        messages: 0,
-        directory_accounts: 0,
-        directory_follows: 0,
-        directory_profiles: 0,
-        errors: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1093,37 +1078,26 @@ pub(crate) fn apply_defaults(cli: &mut Cli, defaults: &DaemonDefaults) {
 }
 
 pub(crate) fn apply_default_account_relays(cli: &mut Cli, defaults: &DaemonDefaults) {
-    let default_relays = defaults.default_account_relays.clone();
-    let bootstrap_relays = if defaults.discovery_relays.is_empty() {
-        default_relays.clone()
-    } else {
-        defaults.discovery_relays.clone()
+    let command = match &mut cli.command {
+        crate::Command::Account { command } | crate::Command::Accounts { command } => command,
+        _ => return,
     };
-    match &mut cli.command {
-        crate::Command::Account {
-            command:
-                crate::AccountCommand::Create {
-                    default_relays: command_default_relays,
-                    bootstrap_relays: command_bootstrap_relays,
-                    ..
-                },
+    if let crate::AccountCommand::Create {
+        default_relays,
+        bootstrap_relays,
+        ..
+    } = command
+    {
+        if default_relays.is_empty() {
+            default_relays.clone_from(&defaults.default_account_relays);
         }
-        | crate::Command::Accounts {
-            command:
-                crate::AccountCommand::Create {
-                    default_relays: command_default_relays,
-                    bootstrap_relays: command_bootstrap_relays,
-                    ..
-                },
-        } => {
-            if command_default_relays.is_empty() {
-                *command_default_relays = default_relays;
-            }
-            if command_bootstrap_relays.is_empty() {
-                *command_bootstrap_relays = bootstrap_relays;
-            }
+        if bootstrap_relays.is_empty() {
+            bootstrap_relays.clone_from(if defaults.discovery_relays.is_empty() {
+                &defaults.default_account_relays
+            } else {
+                &defaults.discovery_relays
+            });
         }
-        _ => {}
     }
 }
 

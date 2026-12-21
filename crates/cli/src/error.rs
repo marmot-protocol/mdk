@@ -205,6 +205,19 @@ impl From<DirectoryError> for WnError {
     }
 }
 
+fn coded_error(code: &str, err: &dyn std::fmt::Display) -> Value {
+    json!({ "code": code, "message": err.to_string() })
+}
+
+fn error_with_field(
+    code: &str,
+    err: &dyn std::fmt::Display,
+    key: &str,
+    field: impl serde::Serialize,
+) -> Value {
+    json!({ "code": code, "message": err.to_string(), (key): field })
+}
+
 pub(crate) fn wn_error_json(err: &WnError) -> Value {
     match err {
         WnError::MissingRelayLists(missing, status) => json!({
@@ -243,14 +256,10 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "supply_both": format!("pass {timestamp_flag} and {message_id_flag} together"),
             },
         }),
-        WnError::MessagePaginationConflictingCursors => json!({
-            "code": "message_pagination_conflicting_cursors",
-            "message": err.to_string(),
-        }),
-        WnError::EmptyProfileUpdate => json!({
-            "code": "empty_profile_update",
-            "message": err.to_string(),
-        }),
+        WnError::MessagePaginationConflictingCursors => {
+            coded_error("message_pagination_conflicting_cursors", err)
+        }
+        WnError::EmptyProfileUpdate => coded_error("empty_profile_update", err),
         WnError::ProfileUpdateInconclusive {
             account_id,
             source_relays,
@@ -263,10 +272,7 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "retry_with_relay": "--relay <relay-that-has-the-current-profile>",
             },
         }),
-        WnError::UserSearch(_) => json!({
-            "code": "user_search_failed",
-            "message": err.to_string(),
-        }),
+        WnError::UserSearch(_) => coded_error("user_search_failed", err),
         WnError::AccountHome(err) => account_home_error_json(err),
         WnError::App(err) => app_error_json(err),
         WnError::Sync(sync) => {
@@ -279,51 +285,22 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
             }
             value
         }
-        WnError::Hex(err) => json!({
-            "code": "invalid_hex",
-            "message": err.to_string(),
-        }),
-        WnError::Io(err) => json!({
-            "code": "io_error",
-            "message": err.to_string(),
-        }),
-        WnError::Json(err) => json!({
-            "code": "json_error",
-            "message": err.to_string(),
-        }),
-        WnError::EmptyMessage => json!({
-            "code": "empty_message",
-            "message": err.to_string(),
-        }),
-        WnError::ReservedAppEventKind(kind) => json!({
-            "code": "reserved_app_event_kind",
-            "message": err.to_string(),
-            "kind": kind,
-        }),
-        WnError::InvalidEventTag(_) => json!({
-            "code": "invalid_event_tag",
-            "message": err.to_string(),
-        }),
+        WnError::Hex(err) => coded_error("invalid_hex", err),
+        WnError::Io(err) => coded_error("io_error", err),
+        WnError::Json(err) => coded_error("json_error", err),
+        WnError::EmptyMessage => coded_error("empty_message", err),
+        WnError::ReservedAppEventKind(kind) => {
+            error_with_field("reserved_app_event_kind", err, "kind", kind)
+        }
+        WnError::InvalidEventTag(_) => coded_error("invalid_event_tag", err),
         WnError::DevicesRequireDaemon => json!({
             "code": "daemon_required",
             "message": err.to_string(),
             "repair": {"start": "wn daemon start --discovery-relays <urls> --default-account-relays <urls>", "env": "unset WN_DEVICE_GROUPS, or set it to a value other than 0, false, off or no"},
         }),
-        WnError::MessagesSubscribeRequiresDaemon => json!({
-            "code": "daemon_required",
-            "message": err.to_string(),
-            "repair": {
-                "start": "wn daemon start",
-            },
-        }),
-        WnError::ChatsSubscribeRequiresDaemon => json!({
-            "code": "daemon_required",
-            "message": err.to_string(),
-            "repair": {
-                "start": "wn daemon start",
-            },
-        }),
-        WnError::NotificationsSubscribeRequiresDaemon => json!({
+        WnError::MessagesSubscribeRequiresDaemon
+        | WnError::ChatsSubscribeRequiresDaemon
+        | WnError::NotificationsSubscribeRequiresDaemon => json!({
             "code": "daemon_required",
             "message": err.to_string(),
             "repair": {
@@ -358,36 +335,24 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "nostrconnect": "wn login --nostrconnect --signer-relays <relay-url>",
             },
         }),
-        WnError::ConflictingSecretInput { command } => json!({
-            "code": "conflicting_secret_input",
-            "message": err.to_string(),
-            "command": command,
-        }),
-        WnError::ConflictingLoginInput { command } => json!({
-            "code": "conflicting_login_input",
-            "message": err.to_string(),
-            "command": command,
-        }),
-        WnError::MissingStdinSecret { command } => json!({
-            "code": "missing_stdin_secret",
-            "message": err.to_string(),
-            "command": command,
-        }),
-        WnError::InvalidStdinSecret { command } => json!({
-            "code": "invalid_stdin_secret",
-            "message": err.to_string(),
-            "command": command,
-        }),
-        WnError::MissingBunkerStdin { command } => json!({
-            "code": "missing_stdin_bunker_uri",
-            "message": err.to_string(),
-            "command": command,
-        }),
-        WnError::InvalidBunkerStdin { command } => json!({
-            "code": "invalid_stdin_bunker_uri",
-            "message": err.to_string(),
-            "command": command,
-        }),
+        WnError::ConflictingSecretInput { command } => {
+            error_with_field("conflicting_secret_input", err, "command", command)
+        }
+        WnError::ConflictingLoginInput { command } => {
+            error_with_field("conflicting_login_input", err, "command", command)
+        }
+        WnError::MissingStdinSecret { command } => {
+            error_with_field("missing_stdin_secret", err, "command", command)
+        }
+        WnError::InvalidStdinSecret { command } => {
+            error_with_field("invalid_stdin_secret", err, "command", command)
+        }
+        WnError::MissingBunkerStdin { command } => {
+            error_with_field("missing_stdin_bunker_uri", err, "command", command)
+        }
+        WnError::InvalidBunkerStdin { command } => {
+            error_with_field("invalid_stdin_bunker_uri", err, "command", command)
+        }
         WnError::MissingNip46Mode { command } => json!({
             "code": "missing_nip46_mode",
             "message": err.to_string(),
@@ -413,21 +378,21 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "flag": "--approve-permissions",
             },
         }),
-        WnError::Nip46RequiresExternalAccount(account_id) => json!({
-            "code": "nip46_requires_external_account",
-            "message": err.to_string(),
-            "account_id": account_id,
-        }),
-        WnError::MediaAttachmentNotFound(file_hash) => json!({
-            "code": "media_attachment_not_found",
-            "message": err.to_string(),
-            "plaintext_sha256": file_hash,
-        }),
-        WnError::InvalidMediaAttachment(reason) => json!({
-            "code": "invalid_media_attachment",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
+        WnError::Nip46RequiresExternalAccount(account_id) => error_with_field(
+            "nip46_requires_external_account",
+            err,
+            "account_id",
+            account_id,
+        ),
+        WnError::MediaAttachmentNotFound(file_hash) => error_with_field(
+            "media_attachment_not_found",
+            err,
+            "plaintext_sha256",
+            file_hash,
+        ),
+        WnError::InvalidMediaAttachment(reason) => {
+            error_with_field("invalid_media_attachment", err, "reason", reason)
+        }
         WnError::InvalidRetentionDuration(duration) => json!({
             "code": "invalid_retention_duration",
             "message": err.to_string(),
@@ -444,11 +409,9 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "action": "sync the group and pass a message id from `messages list`",
             },
         }),
-        WnError::NotMessageAuthor { message_id } => json!({
-            "code": "not_message_author",
-            "message": err.to_string(),
-            "target_message_id": message_id,
-        }),
+        WnError::NotMessageAuthor { message_id } => {
+            error_with_field("not_message_author", err, "target_message_id", message_id)
+        }
         WnError::EmptyGroupImage => json!({
             "code": "empty_group_image",
             "message": err.to_string(),
@@ -456,11 +419,9 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "clear": "wn groups clear-image <group-hex>",
             },
         }),
-        WnError::GroupImageAbsent(group_id) => json!({
-            "code": "group_image_absent",
-            "message": err.to_string(),
-            "group_id": group_id,
-        }),
+        WnError::GroupImageAbsent(group_id) => {
+            error_with_field("group_image_absent", err, "group_id", group_id)
+        }
         WnError::InvalidRejoinToken => json!({
             "code": "invalid_rejoin_token",
             "message": err.to_string(),
@@ -468,15 +429,10 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "source": "wn groups recovery-status <group-hex>",
             },
         }),
-        WnError::InvalidWelcomeId => json!({
-            "code": "invalid_welcome_id",
-            "message": err.to_string(),
-        }),
-        WnError::InitialAdminNotInvited(member) => json!({
-            "code": "initial_admin_not_invited",
-            "message": err.to_string(),
-            "member": member,
-        }),
+        WnError::InvalidWelcomeId => coded_error("invalid_welcome_id", err),
+        WnError::InitialAdminNotInvited(member) => {
+            error_with_field("initial_admin_not_invited", err, "member", member)
+        }
         WnError::InvalidMuteDuration(duration) => json!({
             "code": "invalid_mute_duration",
             "message": err.to_string(),
@@ -509,10 +465,7 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
             "relay_type": relay_type,
             "allowed": ["nip65", "inbox"],
         }),
-        WnError::MissingGroupId => json!({
-            "code": "missing_group_id",
-            "message": err.to_string(),
-        }),
+        WnError::MissingGroupId => coded_error("missing_group_id", err),
         WnError::ReplyToAfterMessageText => json!({
             "code": "reply_to_after_message_text",
             "message": err.to_string(),
@@ -534,10 +487,7 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "reorder": "put --text-stdin first: wn messages send --text-stdin --group <group> < text",
             },
         }),
-        WnError::TextStdinWithMessageText => json!({
-            "code": "text_stdin_with_message_text",
-            "message": err.to_string(),
-        }),
+        WnError::TextStdinWithMessageText => coded_error("text_stdin_with_message_text", err),
         WnError::SendRejected => json!({
             "code": "send_rejected",
             "message": err.to_string(),
@@ -552,10 +502,7 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "restart": "wn daemon stop && wn daemon start",
             },
         }),
-        WnError::EmptyRelayUrl => json!({
-            "code": "empty_relay_url",
-            "message": err.to_string(),
-        }),
+        WnError::EmptyRelayUrl => coded_error("empty_relay_url", err),
         WnError::InvalidRelayUrl(_) => json!({
             "code": "invalid_relay_url",
             "message": err.to_string(),
@@ -590,19 +537,11 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "env": "WN_ACCOUNT",
             },
         }),
-        WnError::UnknownLocalAccount(account) => json!({
-            "code": "unknown_account",
-            "message": err.to_string(),
-            "account_ref": account,
-        }),
-        WnError::InvalidPublicKey => json!({
-            "code": "invalid_public_key",
-            "message": err.to_string(),
-        }),
-        WnError::PublicAccountCannotSign => json!({
-            "code": "public_account_cannot_sign",
-            "message": err.to_string(),
-        }),
+        WnError::UnknownLocalAccount(account) => {
+            error_with_field("unknown_account", err, "account_ref", account)
+        }
+        WnError::InvalidPublicKey => coded_error("invalid_public_key", err),
+        WnError::PublicAccountCannotSign => coded_error("public_account_cannot_sign", err),
         WnError::InvalidSecretStore(store) => json!({
             "code": "invalid_secret_store",
             "message": err.to_string(),
@@ -620,52 +559,28 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
 
 fn account_home_error_json(err: &AccountHomeError) -> Value {
     match err {
-        AccountHomeError::AccountExists(account) => json!({
-            "code": "account_exists",
-            "message": err.to_string(),
-            "account_ref": account,
-        }),
-        AccountHomeError::AccountIdInUse(account_id) => json!({
-            "code": "account_id_in_use",
-            "message": err.to_string(),
-            "account_id_hex": account_id,
-        }),
-        AccountHomeError::UnknownAccount(account) => json!({
-            "code": "unknown_account",
-            "message": err.to_string(),
-            "account_ref": account,
-        }),
-        AccountHomeError::AccountUnlinked(account) => json!({
-            "code": "account_unlinked",
-            "message": err.to_string(),
-            "account_ref": account,
-        }),
-        AccountHomeError::InvalidSecretKey => json!({
-            "code": "invalid_secret_key",
-            "message": err.to_string(),
-        }),
-        AccountHomeError::InvalidPublicKey => json!({
-            "code": "invalid_public_key",
-            "message": err.to_string(),
-        }),
-        AccountHomeError::InvalidAccountLabel(account) => json!({
-            "code": "invalid_account_label",
-            "message": err.to_string(),
-            "label": account,
-        }),
-        AccountHomeError::SecretNotFound(account_id) => json!({
-            "code": "secret_not_found",
-            "message": err.to_string(),
-            "account_id": account_id,
-        }),
-        AccountHomeError::EmptySecretStoreService => json!({
-            "code": "empty_secret_store_service",
-            "message": err.to_string(),
-        }),
-        other => json!({
-            "code": "account_home_error",
-            "message": other.to_string(),
-        }),
+        AccountHomeError::AccountExists(account) => {
+            error_with_field("account_exists", err, "account_ref", account)
+        }
+        AccountHomeError::AccountIdInUse(account_id) => {
+            error_with_field("account_id_in_use", err, "account_id_hex", account_id)
+        }
+        AccountHomeError::UnknownAccount(account) => {
+            error_with_field("unknown_account", err, "account_ref", account)
+        }
+        AccountHomeError::AccountUnlinked(account) => {
+            error_with_field("account_unlinked", err, "account_ref", account)
+        }
+        AccountHomeError::InvalidSecretKey => coded_error("invalid_secret_key", err),
+        AccountHomeError::InvalidPublicKey => coded_error("invalid_public_key", err),
+        AccountHomeError::InvalidAccountLabel(account) => {
+            error_with_field("invalid_account_label", err, "label", account)
+        }
+        AccountHomeError::SecretNotFound(account_id) => {
+            error_with_field("secret_not_found", err, "account_id", account_id)
+        }
+        AccountHomeError::EmptySecretStoreService => coded_error("empty_secret_store_service", err),
+        other => coded_error("account_home_error", other),
     }
 }
 
@@ -685,10 +600,9 @@ fn app_error_json(err: &AppError) -> Value {
         AppError::AccountHome(err) => account_home_error_json(err),
         // Keep the existing JSON code while the Rust caller-contract error
         // stops masquerading as an engine serialization failure.
-        AppError::Account(AccountError::InvalidDeviceRosterEdit) => json!({
-            "code": "engine_error",
-            "message": err.to_string(),
-        }),
+        AppError::Account(AccountError::InvalidDeviceRosterEdit) => {
+            coded_error("engine_error", err)
+        }
         AppError::MissingKeyPackage { account, reason } => json!({
             "code": "missing_key_package",
             "message": err.to_string(),
@@ -723,19 +637,15 @@ fn app_error_json(err: &AppError) -> Value {
                 "action": "retry; nothing is known to be missing",
             },
         }),
-        AppError::UnknownGroup(group_id) => json!({
-            "code": "unknown_group",
-            "message": err.to_string(),
-            "group_id": group_id,
-        }),
+        AppError::UnknownGroup(group_id) => {
+            error_with_field("unknown_group", err, "group_id", group_id)
+        }
         // Terminal for outbound work and not an engine bug: without this arm
         // a removed sender's refusal renders as the catch-all `command_failed`,
         // which scripts cannot distinguish from a transient fault.
-        AppError::GroupRemoved(group_id) => json!({
-            "code": "group_removed",
-            "message": err.to_string(),
-            "group_id": group_id,
-        }),
+        AppError::GroupRemoved(group_id) => {
+            error_with_field("group_removed", err, "group_id", group_id)
+        }
         // A durable disband request or an authenticated inbound disband
         // candidate gates ordinary outbound work. Scripts must be able to
         // tell "this group is ending" from a transient fault.
@@ -750,11 +660,9 @@ fn app_error_json(err: &AppError) -> Value {
         // Retryable, unlike the terminal arms above: the group moved past
         // this device and recovery has not caught it up, so a commit now
         // would fork it (mdk#2258).
-        AppError::GroupCatchingUp(group_id) => json!({
-            "code": "group_catching_up",
-            "message": err.to_string(),
-            "group_id": group_id,
-        }),
+        AppError::GroupCatchingUp(group_id) => {
+            error_with_field("group_catching_up", err, "group_id", group_id)
+        }
         // Retryable: the group's last change has not reached every relay yet
         // and is still being retried (mdk#2255).
         AppError::GroupCommitUndelivered(group_id) => json!({
@@ -775,19 +683,11 @@ fn app_error_json(err: &AppError) -> Value {
                 "status": "wn groups pending-commit <group-hex>",
             },
         }),
-        AppError::GroupInviteNotPending => json!({
-            "code": "group_invite_not_pending",
-            "message": err.to_string(),
-        }),
-        AppError::PeerPqKeyUnconfirmed => json!({
-            "code": "peer_pq_key_unconfirmed",
-            "message": err.to_string(),
-        }),
-        AppError::InvalidEncryptedMedia(reason) => json!({
-            "code": "invalid_encrypted_media",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
+        AppError::GroupInviteNotPending => coded_error("group_invite_not_pending", err),
+        AppError::PeerPqKeyUnconfirmed => coded_error("peer_pq_key_unconfirmed", err),
+        AppError::InvalidEncryptedMedia(reason) => {
+            error_with_field("invalid_encrypted_media", err, "reason", reason)
+        }
         // Raised by the CLI pre-check and, if a commit lands in between, by the
         // account worker itself; both surface the same typed code and fields.
         AppError::MediaReferenceStaleEpoch {
@@ -813,20 +713,11 @@ fn app_error_json(err: &AppError) -> Value {
                 "action": "wn sync, then retry `wn media send`; if the group epoch advanced, `wn media upload <group-hex> <file-path> [--send]`",
             },
         }),
-        AppError::InvalidAppMessagePayload(reason) => json!({
-            "code": "invalid_app_message_payload",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
-        AppError::Transport(err) => json!({
-            "code": "relay_transport",
-            "message": err.to_string(),
-        }),
-        AppError::Publish(reason) => json!({
-            "code": "publish_failed",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
+        AppError::InvalidAppMessagePayload(reason) => {
+            error_with_field("invalid_app_message_payload", err, "reason", reason)
+        }
+        AppError::Transport(err) => coded_error("relay_transport", err),
+        AppError::Publish(reason) => error_with_field("publish_failed", err, "reason", reason),
         AppError::EventTooLarge {
             artifact,
             size_class,
@@ -839,14 +730,10 @@ fn app_error_json(err: &AppError) -> Value {
         // Every group relay is one MDK refuses to send to, such as a
         // private-network address; nothing was sent, and a retry fails the same
         // way while the group's relays stay the same (mdk#3305).
-        AppError::NoUsableRelay => json!({
-            "code": "no_usable_relay",
-            "message": err.to_string(),
-        }),
-        AppError::RatchetTreeBlobUploadFailed => json!({
-            "code": "ratchet_tree_blob_upload_failed",
-            "message": err.to_string(),
-        }),
+        AppError::NoUsableRelay => coded_error("no_usable_relay", err),
+        AppError::RatchetTreeBlobUploadFailed => {
+            coded_error("ratchet_tree_blob_upload_failed", err)
+        }
         AppError::MissingDefaultRelays => json!({
             "code": "missing_default_relays",
             "message": err.to_string(),
@@ -861,32 +748,16 @@ fn app_error_json(err: &AppError) -> Value {
         }),
         // Terminal for this list: it holds more follows than MDK reads from
         // one kind-3 event, so an edit could drop some. Nothing was published.
-        AppError::FollowListTooLarge => json!({
-            "code": "follow_list_too_large",
-            "message": err.to_string(),
-        }),
-        AppError::RelayDirectory(reason) => json!({
-            "code": "relay_directory_failed",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
-        AppError::InvalidPublicKey => json!({
-            "code": "invalid_public_key",
-            "message": err.to_string(),
-        }),
-        AppError::UnexpectedPrivateKey => json!({
-            "code": "unexpected_private_key",
-            "message": err.to_string(),
-        }),
-        AppError::IdentityKeyMismatch => json!({
-            "code": "identity_key_mismatch",
-            "message": err.to_string(),
-        }),
-        AppError::InvalidKeyPackageEvent(reason) => json!({
-            "code": "invalid_key_package_event",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
+        AppError::FollowListTooLarge => coded_error("follow_list_too_large", err),
+        AppError::RelayDirectory(reason) => {
+            error_with_field("relay_directory_failed", err, "reason", reason)
+        }
+        AppError::InvalidPublicKey => coded_error("invalid_public_key", err),
+        AppError::UnexpectedPrivateKey => coded_error("unexpected_private_key", err),
+        AppError::IdentityKeyMismatch => coded_error("identity_key_mismatch", err),
+        AppError::InvalidKeyPackageEvent(reason) => {
+            error_with_field("invalid_key_package_event", err, "reason", reason)
+        }
         AppError::MissingDirectoryEntry(account_id) => json!({
             "code": "missing_directory_entry",
             "message": err.to_string(),
@@ -895,24 +766,14 @@ fn app_error_json(err: &AppError) -> Value {
                 "command": format!("wn keys fetch {account_id} --bootstrap-relays <relay-url>")
             },
         }),
-        AppError::InvalidGroupProfile(reason) => json!({
-            "code": "invalid_group_profile",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
-        AppError::InvalidGroupAvatarUrl(reason) => json!({
-            "code": "invalid_group_avatar_url",
-            "message": err.to_string(),
-            "reason": reason,
-        }),
-        AppError::Hex(err) => json!({
-            "code": "invalid_hex",
-            "message": err.to_string(),
-        }),
-        AppError::AccountCatchUp(_) => json!({
-            "code": "account_catch_up",
-            "message": err.to_string(),
-        }),
+        AppError::InvalidGroupProfile(reason) => {
+            error_with_field("invalid_group_profile", err, "reason", reason)
+        }
+        AppError::InvalidGroupAvatarUrl(reason) => {
+            error_with_field("invalid_group_avatar_url", err, "reason", reason)
+        }
+        AppError::Hex(err) => coded_error("invalid_hex", err),
+        AppError::AccountCatchUp(_) => coded_error("account_catch_up", err),
         AppError::AccountWorkerBusy => json!({
             "code": "account_worker_busy",
             "message": err.to_string(),
@@ -958,10 +819,9 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "repair": { "action": "retry the original account setup operation" },
         }),
-        AppError::AccountSetupResetNotApplicable => json!({
-            "code": "account_setup_reset_not_applicable",
-            "message": err.to_string(),
-        }),
+        AppError::AccountSetupResetNotApplicable => {
+            coded_error("account_setup_reset_not_applicable", err)
+        }
         AppError::AccountSetupKeyPackageRecoveryAvailable => json!({
             "code": "account_setup_key_package_recovery_available",
             "message": err.to_string(),
@@ -990,15 +850,9 @@ fn app_error_json(err: &AppError) -> Value {
                 "register": "wn accounts nip46 register --bunker-stdin --approve-permissions",
             },
         }),
-        AppError::ExternalSignerMismatch => json!({
-            "code": "external_signer_mismatch",
-            "message": err.to_string(),
-        }),
+        AppError::ExternalSignerMismatch => coded_error("external_signer_mismatch", err),
         AppError::Nip46(nip46_err) => nip46_error_json(nip46_err),
-        other => json!({
-            "code": "command_failed",
-            "message": other.to_string(),
-        }),
+        other => coded_error("command_failed", other),
     }
 }
 
@@ -1029,16 +883,18 @@ fn nip46_error_json(err: &marmot_app::Nip46Error) -> Value {
 
 fn engine_error_json(err: &EngineError) -> Value {
     match err {
-        EngineError::UnknownGroup(group_id) => json!({
-            "code": "unknown_group",
-            "message": err.to_string(),
-            "group_id": hex::encode(group_id.as_slice()),
-        }),
-        EngineError::NotGroupAdmin { group_id } => json!({
-            "code": "not_group_admin",
-            "message": err.to_string(),
-            "group_id": hex::encode(group_id.as_slice()),
-        }),
+        EngineError::UnknownGroup(group_id) => error_with_field(
+            "unknown_group",
+            err,
+            "group_id",
+            hex::encode(group_id.as_slice()),
+        ),
+        EngineError::NotGroupAdmin { group_id } => error_with_field(
+            "not_group_admin",
+            err,
+            "group_id",
+            hex::encode(group_id.as_slice()),
+        ),
         EngineError::UnknownMember { group_id, member } => json!({
             "code": "unknown_member",
             "message": err.to_string(),
@@ -1046,31 +902,31 @@ fn engine_error_json(err: &EngineError) -> Value {
             "member": hex::encode(member.as_slice()),
         }),
         EngineError::AdminCannotSelfRemove { group_id }
-        | EngineError::AdminDepletion { group_id } => json!({
-            "code": "admin_policy",
-            "message": err.to_string(),
-            "group_id": hex::encode(group_id.as_slice()),
-        }),
+        | EngineError::AdminDepletion { group_id } => error_with_field(
+            "admin_policy",
+            err,
+            "group_id",
+            hex::encode(group_id.as_slice()),
+        ),
         EngineError::MissingRequiredCapabilities { required, had } => json!({
             "code": "missing_required_capabilities",
             "message": err.to_string(),
             "required": format!("{required:?}"),
             "had": format!("{had:?}"),
         }),
-        EngineError::InvalidTransition(transition) => json!({
-            "code": "invalid_transition",
-            "message": transition.to_string(),
-        }),
-        EngineError::LeaveAlreadyRequested { group_id } => json!({
-            "code": "leave_already_requested",
-            "message": err.to_string(),
-            "group_id": hex::encode(group_id.as_slice()),
-        }),
-        EngineError::LeaveNotBlocked { group_id } => json!({
-            "code": "leave_not_blocked",
-            "message": err.to_string(),
-            "group_id": hex::encode(group_id.as_slice()),
-        }),
+        EngineError::InvalidTransition(transition) => coded_error("invalid_transition", transition),
+        EngineError::LeaveAlreadyRequested { group_id } => error_with_field(
+            "leave_already_requested",
+            err,
+            "group_id",
+            hex::encode(group_id.as_slice()),
+        ),
+        EngineError::LeaveNotBlocked { group_id } => error_with_field(
+            "leave_not_blocked",
+            err,
+            "group_id",
+            hex::encode(group_id.as_slice()),
+        ),
         EngineError::DisbandingNotEnabled { group_id } => json!({
             "code": "disbanding_not_enabled",
             "message": err.to_string(),
@@ -1088,10 +944,7 @@ fn engine_error_json(err: &EngineError) -> Value {
                 .map(|member| hex::encode(member.as_slice()))
                 .collect::<Vec<_>>(),
         }),
-        other => json!({
-            "code": "engine_error",
-            "message": other.to_string(),
-        }),
+        other => coded_error("engine_error", other),
     }
 }
 

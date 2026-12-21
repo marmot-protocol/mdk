@@ -179,7 +179,7 @@ mod tests {
     use super::*;
     use crate::wn_error_json;
 
-    fn populated_sync_summary() -> SyncSummary {
+    fn sample_summary() -> SyncSummary {
         SyncSummary {
             joined_groups: vec![GroupId::new(vec![3; 16])],
             events: vec![
@@ -233,7 +233,7 @@ mod tests {
                     recorded_at: 1,
                     received_at: 2,
                 }],
-                ..populated_sync_summary()
+                ..sample_summary()
             },
             AppError::BlockingTask("injected sync failure".to_owned()),
         );
@@ -361,7 +361,7 @@ mod tests {
         let home = AccountHome::open(dir.path());
         let account = home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let summary = populated_sync_summary();
+        let summary = sample_summary();
 
         assert_eq!(
             sync_plain(&summary),

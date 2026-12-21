@@ -239,111 +239,51 @@ async fn run_cli_with_secrets(
     }
 
     let home = resolve_home(cli.home.clone());
-    if is_messages_subscribe(&cli) {
+    let json = cli.json;
+    if let Some(request) = subscription_request(&cli.command) {
         let socket = daemon_socket_path_for_client(&cli, &home);
-        return match daemon::send_messages_subscribe(&socket, cli.clone()).await {
-            Ok(output) => output,
-            Err(err) => daemon_client_error(cli.json, err),
-        };
+        return daemon::stream_request(&socket, &request(Box::new(cli)), json)
+            .await
+            .unwrap_or_else(|err| daemon_client_error(json, err));
     }
 
-    if is_chats_subscribe(&cli) {
-        let socket = daemon_socket_path_for_client(&cli, &home);
-        return match daemon::send_chats_subscribe(&socket, cli.clone()).await {
-            Ok(output) => output,
-            Err(err) => daemon_client_error(cli.json, err),
-        };
-    }
-
-    if is_group_state_subscribe(&cli) {
-        let socket = daemon_socket_path_for_client(&cli, &home);
-        return match daemon::send_group_state_subscribe(&socket, cli.clone()).await {
-            Ok(output) => output,
-            Err(err) => daemon_client_error(cli.json, err),
-        };
-    }
-
-    if is_notifications_subscribe(&cli) {
-        let socket = daemon_socket_path_for_client(&cli, &home);
-        return match daemon::send_notifications_subscribe(&socket, cli.clone()).await {
-            Ok(output) => output,
-            Err(err) => daemon_client_error(cli.json, err),
-        };
-    }
-
-    if commands::nip46::is_nip46_nostrconnect_command(&cli.command)
-        && let Some(socket) = daemon_socket_for_client(&cli, &home)
-    {
-        let explicit_daemon_socket =
-            cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
-        let json_output = cli.json;
-        match daemon::send_nip46_pair(&socket, cli).await {
-            Ok(output) => return output,
-            Err(recover) => {
-                if matches!(
-                    recover.err,
-                    daemon::DaemonClientError::RequestTooLarge { .. }
-                ) {
-                    return daemon_client_error(json_output, recover.err);
-                }
-                if should_fallback_to_local_after_daemon_execute_error(
-                    explicit_daemon_socket,
-                    &recover.err,
-                ) {
-                    cli = *recover.cli;
-                } else {
-                    return daemon_execute_error(json_output, recover.err);
-                }
-            }
-        }
-    } else if let Some(socket) = daemon_socket_for_client(&cli, &home) {
-        let explicit_daemon_socket =
-            cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
-        let json_output = cli.json;
-        let mut forward_to_daemon = true;
+    if let Some(socket) = daemon_socket_for_client(&cli, &home) {
+        let explicit = cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
         if is_client_token_send(&cli) {
             match daemon::DaemonClient::new(socket.clone()).status().await {
                 Ok(status) if status.client_token_send => {}
                 Ok(_) => {
-                    return command_output_result(
-                        json_output,
-                        Err(WnError::DaemonUnsupportedClientToken),
-                    );
+                    return command_output_result(json, Err(WnError::DaemonUnsupportedClientToken));
                 }
-                Err(err) => {
-                    if should_fallback_to_local_after_daemon_execute_error(
-                        explicit_daemon_socket,
-                        &err,
-                    ) {
-                        forward_to_daemon = false;
-                    } else {
-                        return daemon_execute_error(json_output, err);
-                    }
+                Err(err) if should_fallback_to_local_after_daemon_execute_error(explicit, &err) => {
+                    return run_cli_local(cli, import_nsec, import_bunker).await;
                 }
+                Err(err) => return daemon_execute_error(json, err),
             }
         }
-        if forward_to_daemon {
-            match daemon::send_execute(&socket, cli, import_nsec, import_bunker).await {
-                Ok(output) => return output,
-                Err(recover) => {
-                    if matches!(
-                        recover.err,
-                        daemon::DaemonClientError::RequestTooLarge { .. }
-                    ) {
-                        return daemon_client_error(json_output, recover.err);
-                    }
-                    if should_fallback_to_local_after_daemon_execute_error(
-                        explicit_daemon_socket,
-                        &recover.err,
-                    ) {
-                        cli = *recover.cli;
-                        import_nsec = recover.import_nsec;
-                        import_bunker = recover.import_bunker;
-                    } else {
-                        return daemon_execute_error(json_output, recover.err);
-                    }
-                }
-            }
+        let pairing = commands::nip46::is_nip46_nostrconnect_command(&cli.command);
+        let result = if pairing {
+            daemon::send_nip46_pair(&socket, cli).await
+        } else {
+            daemon::send_execute(&socket, cli, import_nsec.take(), import_bunker.take()).await
+        };
+        let recover = match result {
+            Ok(output) => return output,
+            Err(recover) => recover,
+        };
+        if matches!(
+            recover.err,
+            daemon::DaemonClientError::RequestTooLarge { .. }
+        ) {
+            return daemon_client_error(json, recover.err);
+        }
+        if !should_fallback_to_local_after_daemon_execute_error(explicit, &recover.err) {
+            return daemon_execute_error(json, recover.err);
+        }
+        cli = *recover.cli;
+        if !pairing {
+            import_nsec = recover.import_nsec;
+            import_bunker = recover.import_bunker;
         }
     }
 
@@ -638,51 +578,29 @@ pub(crate) fn resolve_relative_paths(cli: &mut Cli, base: &Path) {
     }
 }
 
-fn is_messages_subscribe(cli: &Cli) -> bool {
-    matches!(
-        &cli.command,
-        Command::Message {
-            command: MessageCommand::Subscribe { .. },
-        } | Command::Messages {
-            command: MessageCommand::Subscribe { .. },
-        } | Command::Message {
-            command: MessageCommand::Timeline {
-                command: MessageTimelineCommand::Subscribe { .. },
-            },
-        } | Command::Messages {
-            command: MessageCommand::Timeline {
-                command: MessageTimelineCommand::Subscribe { .. },
-            },
-        }
-    )
-}
+fn subscription_request(command: &Command) -> Option<fn(Box<Cli>) -> daemon::DaemonRequest> {
+    use daemon::DaemonRequest;
 
-fn is_chats_subscribe(cli: &Cli) -> bool {
-    matches!(
-        &cli.command,
+    match command {
+        Command::Message { command } | Command::Messages { command } => match command {
+            MessageCommand::Subscribe { .. }
+            | MessageCommand::Timeline {
+                command: MessageTimelineCommand::Subscribe { .. },
+            } => Some(|cli| DaemonRequest::MessagesSubscribe { cli }),
+            _ => None,
+        },
         Command::Chats {
             command: ChatsCommand::Subscribe | ChatsCommand::SubscribeArchived,
-        }
-    )
-}
-
-fn is_group_state_subscribe(cli: &Cli) -> bool {
-    matches!(
-        &cli.command,
+        } => Some(|cli| DaemonRequest::ChatsSubscribe { cli }),
         Command::Groups {
             command: GroupsCommand::SubscribeState { .. },
             ..
-        }
-    )
-}
-
-fn is_notifications_subscribe(cli: &Cli) -> bool {
-    matches!(
-        &cli.command,
+        } => Some(|cli| DaemonRequest::GroupStateSubscribe { cli }),
         Command::Notifications {
             command: NotificationsCommand::Subscribe,
-        }
-    )
+        } => Some(|cli| DaemonRequest::NotificationsSubscribe { cli }),
+        _ => None,
+    }
 }
 
 pub(crate) async fn run_cli_local(
@@ -701,18 +619,7 @@ pub(crate) fn command_output_result(
     result: Result<CommandOutput, WnError>,
 ) -> CliOutput {
     match result {
-        Ok(output) if json_output => CliOutput {
-            code: 0,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string(&json!({
-                    "ok": true,
-                    "result": output.json,
-                }))
-                .expect("JSON response serialization cannot fail")
-            ),
-            stderr: String::new(),
-        },
+        Ok(output) if json_output => json_response(0, json!({"ok": true, "result": output.json})),
         Ok(output) => CliOutput {
             code: 0,
             stdout: ensure_trailing_newline(output.plain),
@@ -757,8 +664,8 @@ async fn execute_inner(
     mut import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
     let home = resolve_home(cli.home.clone());
-    let account_flag = cli.account.clone();
-    let command = cli.command.clone();
+    let account_flag = cli.account;
+    let command = cli.command;
     let secret_store = resolve_secret_store(cli.secret_store)?;
     let keychain_service = resolve_keychain_service(cli.keychain_service);
     let runtime_info = CliRuntimeInfo {
@@ -855,22 +762,7 @@ async fn execute_inner(
         }
         Command::Logout { pubkey } => commands::account::logout_command(&account_home, pubkey),
         Command::ExportNsec { pubkey } => commands::account::export_nsec_command(pubkey),
-        Command::Account { command } => {
-            commands::account::account_command(
-                &account_home,
-                &app,
-                command,
-                runtime_info,
-                account_flag,
-                relay,
-                cli.daemon_default_account_relays,
-                cli.daemon_discovery_relays,
-                import_nsec.take(),
-                import_bunker.take(),
-            )
-            .await
-        }
-        Command::Accounts { command } => {
+        Command::Account { command } | Command::Accounts { command } => {
             commands::account::account_command(
                 &account_home,
                 &app,
@@ -929,10 +821,7 @@ async fn execute_inner(
             )
             .await
         }
-        Command::Message { command } => {
-            commands::messages::message_command(&account_home, &app, command, account_flag).await
-        }
-        Command::Messages { command } => {
+        Command::Message { command } | Command::Messages { command } => {
             commands::messages::message_command(&account_home, &app, command, account_flag).await
         }
         Command::Follows { command } => {
@@ -982,10 +871,9 @@ fn daemon_socket_for_client(cli: &Cli, home: &Path) -> Option<PathBuf> {
 }
 
 fn daemon_socket_path_for_client(cli: &Cli, home: &Path) -> PathBuf {
-    let env_socket = std::env::var_os("WN_SOCKET").map(PathBuf::from);
     cli.socket
         .clone()
-        .or(env_socket.clone())
+        .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
         .unwrap_or_else(|| daemon::default_socket_path(home))
 }
 
@@ -1014,21 +902,7 @@ fn daemon_execute_state_unknown_error(
         "daemon response was lost after the request was sent; command state is unknown: {err}"
     );
     if json_output {
-        return CliOutput {
-            code: 1,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string(&json!({
-                    "ok": false,
-                    "error": {
-                        "code": "daemon_state_unknown",
-                        "message": message,
-                    }
-                }))
-                .expect("JSON response serialization cannot fail")
-            ),
-            stderr: String::new(),
-        };
+        return json_error(1, "daemon_state_unknown", message);
     }
     CliOutput {
         code: 1,
@@ -1046,28 +920,7 @@ fn daemon_client_error_with_code(
     code: &str,
     err: daemon::DaemonClientError,
 ) -> CliOutput {
-    if json_output {
-        return CliOutput {
-            code: 1,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string(&json!({
-                    "ok": false,
-                    "error": {
-                        "code": code,
-                        "message": err.to_string(),
-                    }
-                }))
-                .expect("JSON response serialization cannot fail")
-            ),
-            stderr: String::new(),
-        };
-    }
-    CliOutput {
-        code: 1,
-        stdout: String::new(),
-        stderr: format!("error: {}\n", terminal_safe_text(&err.to_string())),
-    }
+    daemon::daemon_error(json_output, code, err.to_string())
 }
 
 pub(crate) fn group_show_output(
@@ -1656,50 +1509,24 @@ fn ensure_trailing_newline(mut value: String) -> String {
 /// payload, so they must be reported as `ok: true` rather than wrapped as an
 /// error object. `field` is `"help"` or `"version"`.
 fn clap_display_json(code: i32, field: &str, text: String) -> CliOutput {
-    CliOutput {
-        code,
-        stdout: format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "ok": true,
-                "result": { field: text },
-            }))
-            .expect("JSON response serialization cannot fail")
-        ),
-        stderr: String::new(),
-    }
+    json_response(code, json!({"ok": true, "result": {field: text}}))
 }
 
 fn json_error(code: i32, error_code: &str, message: String) -> CliOutput {
-    CliOutput {
+    json_response(
         code,
-        stdout: format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "ok": false,
-                "error": {
-                    "code": error_code,
-                    "message": message,
-                }
-            }))
-            .expect("JSON response serialization cannot fail")
-        ),
-        stderr: String::new(),
-    }
+        json!({"ok": false, "error": {"code": error_code, "message": message}}),
+    )
 }
 
 fn json_wn_error(err: WnError) -> CliOutput {
-    let error = wn_error_json(&err);
+    json_response(1, json!({"ok": false, "error": wn_error_json(&err)}))
+}
+
+fn json_response(code: i32, value: Value) -> CliOutput {
     CliOutput {
-        code: 1,
-        stdout: format!(
-            "{}\n",
-            serde_json::to_string(&json!({
-                "ok": false,
-                "error": error,
-            }))
-            .expect("JSON response serialization cannot fail")
-        ),
+        code,
+        stdout: format!("{value}\n"),
         stderr: String::new(),
     }
 }
@@ -3349,59 +3176,55 @@ mod tests {
     // Regression for #192: clap renders `--help`/`--version` as `Err` with exit
     // code 0; that text is the help/version payload and must go to stdout (not
     // stderr), so piping and scripting work.
-    #[tokio::test]
-    async fn top_level_help_goes_to_stdout_not_stderr() {
-        let output = run_from([OsString::from("wn"), OsString::from("--help")]).await;
-        assert_eq!(output.code, 0, "help exit code must be 0");
-        assert!(
-            !output.stdout.is_empty(),
-            "help text must be on stdout, got empty stdout"
-        );
+    async fn assert_plain_success(args: &[&str]) -> String {
+        let output = run_from(args.iter().copied()).await;
+        assert_eq!(output.code, 0, "{args:?}");
+        assert!(!output.stdout.is_empty(), "{args:?} must write to stdout");
         assert!(
             output.stderr.is_empty(),
-            "help must not write to stderr, got: {}",
+            "{args:?} stderr: {}",
             output.stderr
         );
+        output.stdout
+    }
+
+    async fn assert_usage_error(command: &str) {
+        let output = run_from(["wn", command]).await;
+        assert_ne!(output.code, 0, "{command}");
         assert!(
-            output.stdout.contains("Usage"),
-            "expected usage text on stdout, got: {}",
+            output.stdout.is_empty(),
+            "{command} stdout: {}",
             output.stdout
+        );
+        assert!(!output.stderr.is_empty(), "{command} must write to stderr");
+    }
+
+    async fn assert_json_usage_error(command: &str) {
+        let output = run_from(["wn", "--json", command]).await;
+        assert_ne!(output.code, 0, "{command}");
+        let value: serde_json::Value =
+            serde_json::from_str(output.stdout.trim()).expect("valid JSON");
+        assert_eq!(value["ok"], false, "{value}");
+        assert_eq!(value["error"]["code"], "usage");
+    }
+
+    #[tokio::test]
+    async fn top_level_help_goes_to_stdout_not_stderr() {
+        let text = assert_plain_success(&["wn", "--help"]).await;
+        assert!(
+            text.contains("Usage"),
+            "expected usage text on stdout, got: {text}"
         );
     }
 
     #[tokio::test]
     async fn subcommand_help_goes_to_stdout_not_stderr() {
-        let output = run_from([
-            OsString::from("wn"),
-            OsString::from("messages"),
-            OsString::from("--help"),
-        ])
-        .await;
-        assert_eq!(output.code, 0, "subcommand help exit code must be 0");
-        assert!(
-            !output.stdout.is_empty(),
-            "subcommand help text must be on stdout"
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "subcommand help must not write to stderr, got: {}",
-            output.stderr
-        );
+        assert_plain_success(&["wn", "messages", "--help"]).await;
     }
 
     #[tokio::test]
     async fn version_goes_to_stdout_not_stderr() {
-        let output = run_from([OsString::from("wn"), OsString::from("--version")]).await;
-        assert_eq!(output.code, 0, "version exit code must be 0");
-        assert!(
-            !output.stdout.is_empty(),
-            "version text must be on stdout, got empty stdout"
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "version must not write to stderr, got: {}",
-            output.stderr
-        );
+        assert_plain_success(&["wn", "--version"]).await;
     }
 
     #[tokio::test]
@@ -3450,32 +3273,12 @@ mod tests {
     async fn real_usage_error_still_goes_to_stderr() {
         // An unknown subcommand is a genuine usage error (nonzero exit) and must
         // keep going to stderr.
-        let output = run_from([OsString::from("wn"), OsString::from("definitely-not-a-cmd")]).await;
-        assert_ne!(output.code, 0, "usage error must have nonzero exit");
-        assert!(
-            output.stdout.is_empty(),
-            "usage error must not write to stdout, got: {}",
-            output.stdout
-        );
-        assert!(
-            !output.stderr.is_empty(),
-            "usage error must write to stderr"
-        );
+        assert_usage_error("definitely-not-a-cmd").await;
     }
 
     #[tokio::test]
     async fn real_usage_error_in_json_mode_is_reported_as_error() {
-        let output = run_from([
-            OsString::from("wn"),
-            OsString::from("--json"),
-            OsString::from("definitely-not-a-cmd"),
-        ])
-        .await;
-        assert_ne!(output.code, 0, "json usage error must have nonzero exit");
-        let value: serde_json::Value =
-            serde_json::from_str(output.stdout.trim()).expect("json error must be valid JSON");
-        assert_eq!(value["ok"], false, "usage error must be ok:false");
-        assert_eq!(value["error"]["code"], "usage");
+        assert_json_usage_error("definitely-not-a-cmd").await;
     }
 
     #[tokio::test]
@@ -3484,17 +3287,7 @@ mod tests {
         // (clap's DisplayHelpOnMissingArgumentOrSubcommand). It is a genuine
         // usage error and must go to stderr, never stdout, despite resembling
         // help output. Regression for mdk#192 adversarial review.
-        let output = run_from([OsString::from("wn"), OsString::from("messages")]).await;
-        assert_ne!(output.code, 0, "missing subcommand must have nonzero exit");
-        assert!(
-            output.stdout.is_empty(),
-            "missing subcommand must not write to stdout, got: {}",
-            output.stdout
-        );
-        assert!(
-            !output.stderr.is_empty(),
-            "missing subcommand must write help/usage text to stderr"
-        );
+        assert_usage_error("messages").await;
     }
 
     #[tokio::test]
@@ -3502,23 +3295,7 @@ mod tests {
         // `wn --json messages` with no subcommand must be ok:false with a
         // nonzero exit, not wrapped as a success help object. Regression for
         // mdk#192 adversarial review.
-        let output = run_from([
-            OsString::from("wn"),
-            OsString::from("--json"),
-            OsString::from("messages"),
-        ])
-        .await;
-        assert_ne!(
-            output.code, 0,
-            "missing subcommand in json mode must have nonzero exit"
-        );
-        let value: serde_json::Value =
-            serde_json::from_str(output.stdout.trim()).expect("json error must be valid JSON");
-        assert_eq!(
-            value["ok"], false,
-            "missing subcommand must be ok:false, got: {value}"
-        );
-        assert_eq!(value["error"]["code"], "usage");
+        assert_json_usage_error("messages").await;
     }
 
     fn sample_group(name: &str) -> marmot_app::AppGroupRecord {
