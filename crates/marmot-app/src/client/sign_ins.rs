@@ -2302,15 +2302,36 @@ mod tests {
         assert!(!nudges.take("bb"));
     }
 
-    /// A scheduled check and a host's check now schedule the next one alike.
-    #[test]
-    fn a_check_that_missed_its_own_slot_runs_again_within_the_hour() {
-        let mut report = SignInCheckReport {
-            own_slot_complete: true,
-            ..Default::default()
-        };
-        assert_eq!(next_check_after(&report), SIGN_IN_CHECK_INTERVAL);
-        report.own_slot_complete = false;
-        assert_eq!(next_check_after(&report), OWN_SLOT_READ_RETRY);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missed_own_slot_retries_after_one_hour_plus_up_to_ten_minutes_jitter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _, _) = crate::client::fixture::app(&dir, "wss://sign-ins.example");
+        let mut client = app.client("alice").await.unwrap();
+        let started = Instant::now();
+        for (complete, base, jitter) in [(true, 21_600, 1_800), (false, 3_600, 600)] {
+            let report = SignInCheckReport {
+                own_slot_complete: complete,
+                ..Default::default()
+            };
+            assert_eq!(next_check_after(&report), Duration::from_secs(base));
+            let mut saw_jitter = false;
+            for _ in 0..32 {
+                client.scheduled_sign_in_check_ended(started, Ok(&report));
+                let due = client
+                    .sign_in_schedule
+                    .next_due_unix(false, started, 100)
+                    .unwrap();
+                assert!(
+                    (100 + base..=100 + base + jitter).contains(&due),
+                    "complete={complete}, due={due}"
+                );
+                saw_jitter |= due > 100 + base;
+            }
+            assert!(
+                saw_jitter,
+                "no jitter in 32 scheduled checks, complete={complete}"
+            );
+        }
+        assert_eq!(OWN_SLOT_READ_RETRY_JITTER_MAX, Duration::from_secs(600));
     }
 }
