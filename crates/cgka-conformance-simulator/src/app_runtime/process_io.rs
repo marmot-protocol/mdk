@@ -464,7 +464,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let executable = fake_helper(
             root.path(),
-            &format!("{}\nwhile read -r request; do :; done", fake_hello()),
+            &format!(
+                "{}\nread -r request && printf '%s\\n' \"$request\" >&2\nread -r next",
+                fake_hello()
+            ),
         );
         let client =
             ProcessClient::spawn_executable("participant", root.path(), executable).unwrap();
@@ -473,7 +476,21 @@ mod tests {
             tokio::spawn(
                 async move { task_client.call_async::<Value>("stuck", Value::Null).await },
             );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        let log = root.path().join("process-stderr.log");
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = std::fs::read(&log).unwrap();
+                if bytes.ends_with(b"\n") {
+                    break serde_json::from_slice::<Request>(&bytes).unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("helper did not receive the second request");
+        assert_eq!(request.id, 1);
+        assert_eq!(request.method, "stuck");
+        assert!(client.0.child.lock().unwrap().try_wait().unwrap().is_none());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(client.0.child.lock().unwrap().try_wait().unwrap().is_some());

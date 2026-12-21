@@ -657,53 +657,97 @@ mod tests {
     /// Every engine metric participates in the aggregate merge.
     #[test]
     fn merge_engine_metrics_covers_every_snapshot_field() {
-        let source = EngineMetricsSnapshot {
-            settles: 1,
-            post_settle_reorgs: 2,
-            reorg_rewind_depth: histogram(3, 4, 5),
-            reorg_lateness_ms: histogram(6, 7, 8),
-            pass_apply_latency_ms: histogram(9, 10, 11),
-            generation_gap_ms: histogram(12, 13, 14),
-            freeze_overdue_ms: histogram(15, 16, 17),
-            admin_reservation_hold_observations: 18,
-            admin_reservation_prepared: 19,
-            admin_reservation_failed: 20,
-            outbound_required_convergence_ms: histogram(21, 22, 23),
-            outbound_deferred_peel_ms: histogram(24, 25, 26),
-            outbound_queue_accept_ms: histogram(27, 28, 29),
-            outbound_wire_prepare_ms: histogram(30, 31, 32),
-            foreground_deferred_rows_attempted: histogram(33, 34, 35),
-            foreground_deferred_backlog: histogram(36, 37, 38),
-            foreground_deferred_completed: 39,
-            foreground_deferred_budget_exhausted: 40,
-            foreground_deferred_normalization_pending: 41,
-            foreground_deferred_unchanged: 42,
-            foreground_deferred_errors: 43,
-            foreground_deferred_budget_overrun_ms: histogram(44, 45, 46),
-            deferred_peel_sweeps: 47,
-            deferred_lineage_classifications: 69,
-            deferred_peel_candidate_enumerations: 48,
-            deferred_peel_candidate_contexts: 49,
-            deferred_peel_candidate_context_depth: histogram(50, 51, 52),
-            deferred_peel_candidate_replay_probes: 53,
-            deferred_peel_candidate_cache_hits: 54,
-            deferred_peel_candidate_cache_misses: 55,
-            deferred_peel_candidate_cache_invalidations: 56,
-            past_peel_context_derivations: 70,
-            deferred_peel_candidate_enumeration_ms: histogram(57, 58, 59),
-            deferred_peel_row_capacity_refusals: 60,
-            deferred_peel_group_byte_capacity_refusals: 61,
-            deferred_peel_account_byte_capacity_refusals: 62,
+        let snapshot = |scale: u64| EngineMetricsSnapshot {
+            settles: scale,
+            post_settle_reorgs: 2 * scale,
+            reorg_rewind_depth: histogram(3, 4 * scale, 5 * scale),
+            reorg_lateness_ms: histogram(6, 7 * scale, 8 * scale),
+            pass_apply_latency_ms: histogram(9, 10 * scale, 11 * scale),
+            generation_gap_ms: histogram(12, 13 * scale, 14 * scale),
+            freeze_overdue_ms: histogram(15, 16 * scale, 17 * scale),
+            admin_reservation_hold_observations: 18 * scale,
+            admin_reservation_prepared: 19 * scale,
+            admin_reservation_failed: 20 * scale,
+            outbound_required_convergence_ms: histogram(21, 22 * scale, 23 * scale),
+            outbound_deferred_peel_ms: histogram(24, 25 * scale, 26 * scale),
+            outbound_queue_accept_ms: histogram(27, 28 * scale, 29 * scale),
+            outbound_wire_prepare_ms: histogram(30, 31 * scale, 32 * scale),
+            foreground_deferred_rows_attempted: histogram(33, 34 * scale, 35 * scale),
+            foreground_deferred_backlog: histogram(36, 37 * scale, 38 * scale),
+            foreground_deferred_completed: 39 * scale,
+            foreground_deferred_budget_exhausted: 40 * scale,
+            foreground_deferred_normalization_pending: 41 * scale,
+            foreground_deferred_unchanged: 42 * scale,
+            foreground_deferred_errors: 43 * scale,
+            foreground_deferred_budget_overrun_ms: histogram(44, 45 * scale, 46 * scale),
+            deferred_peel_sweeps: 47 * scale,
+            deferred_lineage_classifications: 69 * scale,
+            deferred_peel_candidate_enumerations: 48 * scale,
+            deferred_peel_candidate_contexts: 49 * scale,
+            deferred_peel_candidate_context_depth: histogram(50, 51 * scale, 52 * scale),
+            deferred_peel_candidate_replay_probes: 53 * scale,
+            deferred_peel_candidate_cache_hits: 54 * scale,
+            deferred_peel_candidate_cache_misses: 55 * scale,
+            deferred_peel_candidate_cache_invalidations: 56 * scale,
+            past_peel_context_derivations: 70 * scale,
+            deferred_peel_candidate_enumeration_ms: histogram(57, 58 * scale, 59 * scale),
+            deferred_peel_row_capacity_refusals: 60 * scale,
+            deferred_peel_group_byte_capacity_refusals: 61 * scale,
+            deferred_peel_account_byte_capacity_refusals: 62 * scale,
             deferred_peel_peak_rows_per_group: 63,
             deferred_peel_peak_bytes_per_group: 64,
             deferred_peel_peak_bytes_per_account: 65,
-            queued_outbound_wait_ms: histogram(66, 67, 68),
+            queued_outbound_wait_ms: histogram(66, 67 * scale, 68 * scale),
         };
+        let source = snapshot(1);
         let mut target = EngineMetricsSnapshot::default();
 
         merge_engine_metrics(&mut target, &source);
 
         assert_eq!(target, source);
+
+        target.deferred_peel_peak_rows_per_group = 10;
+        target.deferred_peel_peak_bytes_per_group = 20;
+        target.deferred_peel_peak_bytes_per_account = 30;
+        merge_engine_metrics(&mut target, &source);
+        assert_eq!(target, snapshot(2));
+
+        let mut previous = EngineMetricsSnapshot {
+            settles: 10,
+            post_settle_reorgs: u64::MAX - 1,
+            reorg_rewind_depth: histogram(3, 10, 20),
+            reorg_lateness_ms: histogram(12, 1, 2),
+            deferred_peel_peak_rows_per_group: 90,
+            deferred_peel_peak_bytes_per_group: 91,
+            deferred_peel_peak_bytes_per_account: 100,
+            ..target
+        };
+        merge_engine_metrics(&mut previous, &source);
+        assert_eq!(
+            previous,
+            EngineMetricsSnapshot {
+                settles: 11,
+                post_settle_reorgs: u64::MAX,
+                reorg_rewind_depth: histogram(3, 14, 25),
+                reorg_lateness_ms: HistogramSnapshot {
+                    buckets: vec![
+                        HistogramBucket {
+                            upper_bound: 6,
+                            count: 7
+                        },
+                        HistogramBucket {
+                            upper_bound: 12,
+                            count: 1
+                        },
+                    ],
+                    overflow_count: 10,
+                },
+                deferred_peel_peak_rows_per_group: 90,
+                deferred_peel_peak_bytes_per_group: 91,
+                deferred_peel_peak_bytes_per_account: 100,
+                ..snapshot(3)
+            }
+        );
     }
 
     /// Clock-only observation changes do not hide an unchanged durable spin.
@@ -746,7 +790,8 @@ mod tests {
     #[test]
     fn changed_convergence_drain_state_can_continue_after_eight_attempts() {
         let previous = structural_progress(7);
-        let current = structural_progress(8);
+        let mut current = previous.clone();
+        current.pass_generation = Some(8);
 
         ensure_convergence_drain_progress(
             HARNESS_CONVERGENCE_DRAIN_PASSES,

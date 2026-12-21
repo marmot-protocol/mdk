@@ -1643,32 +1643,34 @@ mod tests {
                 .await
                 .unwrap();
 
-        let member_identities = |report: &crate::ScenarioReport| {
-            report
-                .observed_trace
-                .as_ref()
-                .unwrap()
-                .observations
-                .iter()
-                .map(|observation| {
-                    match observation.canonical_state.as_ref().unwrap() {
-                    cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Live(
-                        snapshot,
-                    ) => snapshot.sorted_member_identities_hex.clone(),
-                    cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Disbanded(
-                        _,
-                    )
-                    | cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Reinitialized(
-                        _,
-                    ) => panic!("identity compatibility scenario remains live"),
-                }
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            member_identities(&engine_report),
-            member_identities(&retained_report)
-        );
+        let expected = [
+            "793dc81a03aead8b1f82608c9b9ea4a3de318fb0f4409d2e8e45ee09e570f9d3",
+            "f5281447640d6e1de23eb59753086b94b29648c7d883e0479418c1aba4b3a008",
+        ];
+        for report in [&engine_report, &retained_report] {
+            assert_eq!(report.step_log.len(), scenario.steps.len());
+            for step in &report.step_log {
+                assert!(step.status.is_completed(), "{step:?}");
+            }
+            let observations = &report.observed_trace.as_ref().unwrap().observations;
+            assert_eq!(observations.len(), 2);
+            let mut clients = BTreeSet::new();
+            for observation in observations {
+                clients.insert(observation.client.as_str());
+                let cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Live(
+                    snapshot,
+                ) = observation.canonical_state.as_ref().unwrap()
+                else {
+                    panic!("identity compatibility scenario remains live");
+                };
+                assert_eq!(
+                    snapshot.sorted_member_identities_hex, expected,
+                    "{}",
+                    observation.client
+                );
+            }
+            assert_eq!(clients, BTreeSet::from(["alice", "bob"]));
+        }
     }
 
     #[tokio::test]

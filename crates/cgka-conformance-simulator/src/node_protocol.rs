@@ -1734,6 +1734,16 @@ mod tests {
                 barrier: "ready".into(),
             },
         );
+        let wire = serde_json::json!({
+            "protocol": "marmot-convergence-node-v1",
+            "request_id": "request-1",
+            "command": {"type": "barrier", "action_id": "step-1:barrier", "barrier": "ready"}
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<NodeRequestV1>(wire).unwrap(),
+            request
+        );
         assert_eq!(
             serde_json::from_slice::<NodeRequestV1>(&serde_json::to_vec(&request).unwrap())
                 .unwrap(),
@@ -1754,6 +1764,11 @@ mod tests {
         assert!(!progress.observably_quiescent());
         progress.stable_checkpoint_observations = 2;
         assert!(progress.observably_quiescent());
+        progress.relay_directory_inflight_fetches = 1;
+        assert!(!progress.observably_quiescent());
+        progress.relay_directory_inflight_fetches = 0;
+        progress.retry_timer_armed = true;
+        assert!(!progress.observably_quiescent());
 
         let marker = "participant-a";
         let capsule = NodeFailureCapsuleV1::from_error(
