@@ -324,8 +324,13 @@ async fn accepting_shares_the_current_registration(config: MarmotAppConfig) {
         .await
         .leave_the_invitation_unanswered()
         .await;
+    let _ = fx.bob.client.take_queued_push_registration_share();
     fx.bob.client.accept_group_invite(&fx.invited).unwrap();
     assert!(fx.bob.client.has_pending_push_registration_work());
+    assert!(
+        fx.bob.client.take_queued_push_registration_share(),
+        "accepting arms the worker's retry, so an offline accept still shares"
+    );
     assert!(fx.bob_turn().await > 0);
 
     let held = tokens_held(&fx.alice, &fx.invited, &fx.bob);

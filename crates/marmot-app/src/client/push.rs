@@ -808,11 +808,10 @@ impl AppClient {
             let policy = self.push_group_policy(&ctx);
             let own_binding = PushV2LeafBinding::own(&account.account_id_hex, &ctx);
 
-            let own_v2_token_fingerprint = own_binding.as_ref().and_then(|own| {
+            let own_v2_token = own_binding.as_ref().map_or(Ok(None), |own| {
                 self.app
                     .active_group_push_tokens_v2(&account.label, &group_id_hex)
-                    .ok()
-                    .and_then(|tokens| {
+                    .map(|tokens| {
                         tokens.into_iter().find_map(|stored| {
                             (own.holds_token(&stored)
                                 && stored.record.platform == retired_registration.platform
@@ -822,12 +821,10 @@ impl AppClient {
                         })
                     })
             });
-            let has_own_v2_token = own_v2_token_fingerprint.is_some();
-            let own_v1_token_fingerprint = if policy == PushGroupPolicy::Coexistence {
+            let own_v1_token = if policy == PushGroupPolicy::Coexistence {
                 self.app
                     .group_push_tokens(&account.label, &group_id_hex)
-                    .ok()
-                    .and_then(|tokens| {
+                    .map(|tokens| {
                         tokens.into_iter().find_map(|t| {
                             (t.member_id_hex == account.account_id_hex
                                 && t.leaf_index == ctx.own_leaf_index
@@ -837,13 +834,15 @@ impl AppClient {
                         })
                     })
             } else {
-                None
+                Ok(None)
             };
-            let has_own_v1_token = own_v1_token_fingerprint.is_some();
             // This registration never went to a group whose invitation is
             // unanswered, so its removal would be the first the group hears of
-            // it. A record an earlier version shared there is still withdrawn.
-            if !has_own_v2_token && !has_own_v1_token && self.invitation_unanswered(&group_id_hex) {
+            // it. A record an earlier version shared there is still withdrawn,
+            // as is one that cannot be ruled out because the read failed.
+            if matches!((&own_v2_token, &own_v1_token), (Ok(None), Ok(None)))
+                && self.invitation_unanswered(&group_id_hex)
+            {
                 let _ = self.app.complete_push_registration_removal(
                     &account.label,
                     &group_id_hex,
@@ -851,6 +850,10 @@ impl AppClient {
                 )?;
                 continue;
             }
+            let own_v2_token_fingerprint = own_v2_token.ok().flatten();
+            let has_own_v2_token = own_v2_token_fingerprint.is_some();
+            let own_v1_token_fingerprint = own_v1_token.ok().flatten();
+            let has_own_v1_token = own_v1_token_fingerprint.is_some();
             let has_server_kem = self
                 .app
                 .push_server_kem_config(&account.label, &retired_registration.server_pubkey_hex)

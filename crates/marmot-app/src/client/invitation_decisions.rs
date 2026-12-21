@@ -790,8 +790,6 @@ impl AppClient {
         } else if work.apply_owed {
             if let Some(projection) = self.accepted_invitation_projection(&group_id)? {
                 self.set_group_invite_confirmation(&group_id, false, projection.archived)?;
-                // The share held for this invitation is owed now.
-                self.push_registration_share_queued = true;
                 self.invitations_settled.push(group_id.clone());
                 storage.mark_invitation_decision_applied(decision)?;
             } else if group.as_ref().is_none_or(|group| {

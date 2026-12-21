@@ -9077,6 +9077,10 @@ impl AppClient {
             }
             return Err(err);
         }
+        // The push share the unanswered invitation held is owed now. The
+        // worker keeps retrying it if the first attempt cannot publish.
+        self.push_registration_share_queued |=
+            previous_pending_confirmation && !pending_confirmation;
         Ok(updated)
     }
 
