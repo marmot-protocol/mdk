@@ -2207,3 +2207,238 @@ async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ing
     shared.close().unwrap();
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn clock_correction_hides_future_cached_relay_lists_and_allows_eligible_replacement() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_author = "11".repeat(32);
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x3d; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let fast_now = 2_000_000_000u64;
+    let corrected_now = fast_now - 10_000;
+    let test_clock = Arc::new(AtomicU64::new(fast_now));
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: local_author,
+                label: "local".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            discovery_indexers: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: Some(test_clock.clone()),
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let keys = Keys::generate();
+    let author = keys.public_key().to_hex();
+    let endpoint = cgka_traits::TransportEndpoint("wss://relay.example".into());
+    let sign_list = |kind: u16, tag: Vec<String>, created_at: u64| {
+        let event = EventBuilder::new(Kind::from(kind), "")
+            .tags(vec![Tag::parse(tag).unwrap()])
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .finalize(&keys)
+            .unwrap();
+        RelayEventRecord {
+            endpoints: vec![endpoint.clone()],
+            event: NostrTransportEvent::from_nostr_event(&event).unwrap(),
+        }
+    };
+
+    // 1. Ingest while the local clock is ahead of real time.
+    directory
+        .ingest_directory_relay_event(sign_list(
+            10002,
+            vec!["r".into(), "wss://future-nip65.example".into()],
+            fast_now,
+        ))
+        .unwrap();
+    directory
+        .ingest_directory_relay_event(sign_list(
+            10050,
+            vec!["relay".into(), "wss://future-inbox.example".into()],
+            fast_now,
+        ))
+        .unwrap();
+    let initial = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(initial.nip65.relays, vec!["wss://future-nip65.example"]);
+    assert_eq!(initial.inbox.relays, vec!["wss://future-inbox.example"]);
+
+    // 2. Step the local clock back so the stored records are now future-dated.
+    test_clock.store(corrected_now, Ordering::SeqCst);
+    let after_correction = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(
+        after_correction.nip65.created_at, 0,
+        "future-dated cached NIP-65 must not be returned after clock correction"
+    );
+    assert!(after_correction.nip65.relays.is_empty());
+    assert_eq!(
+        after_correction.inbox.created_at, 0,
+        "future-dated cached inbox must not be returned after clock correction"
+    );
+    assert!(after_correction.inbox.relays.is_empty());
+    assert!(
+        directory
+            .has_stored_inbox_relay_list_for_account_id(&author)
+            .unwrap(),
+        "stored inbox observation evidence must remain visible to auto-inbox guards"
+    );
+
+    // 2b. An unrelated directory update (e.g. profile metadata) must not erase
+    // the stored future-dated relay lists from either tier.
+    let profile_event = EventBuilder::new(Kind::Metadata, r#"{"name":"Alice"}"#)
+        .custom_created_at(Timestamp::from_secs(corrected_now - 10))
+        .finalize(&keys)
+        .unwrap();
+    directory
+        .ingest_directory_relay_event(RelayEventRecord {
+            endpoints: vec![endpoint.clone()],
+            event: NostrTransportEvent::from_nostr_event(&profile_event).unwrap(),
+        })
+        .unwrap();
+    assert!(
+        directory
+            .has_stored_inbox_relay_list_for_account_id(&author)
+            .unwrap(),
+        "unrelated profile update must preserve stored future-dated inbox evidence"
+    );
+    assert_eq!(
+        directory
+            .cached_relay_list_status(&author)
+            .unwrap()
+            .inbox
+            .created_at,
+        0,
+        "reads must continue hiding the future-dated inbox list after profile update"
+    );
+
+    // 3. Ingest eligible records with a strictly lower timestamp; they must
+    // replace the now-ineligible future records in both shared and cache tiers.
+    let eligible_ts = corrected_now - 30;
+    directory
+        .ingest_directory_relay_event(sign_list(
+            10002,
+            vec!["r".into(), "wss://eligible-nip65.example".into()],
+            eligible_ts,
+        ))
+        .unwrap();
+    directory
+        .ingest_directory_relay_event(sign_list(
+            10050,
+            vec!["relay".into(), "wss://eligible-inbox.example".into()],
+            eligible_ts,
+        ))
+        .unwrap();
+
+    let replaced = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(replaced.nip65.created_at, eligible_ts);
+    assert_eq!(replaced.nip65.relays, vec!["wss://eligible-nip65.example"]);
+    assert_eq!(replaced.inbox.created_at, eligible_ts);
+    assert_eq!(replaced.inbox.relays, vec!["wss://eligible-inbox.example"]);
+
+    let raw_cached = cache.entry(&author).unwrap().unwrap();
+    assert_eq!(raw_cached.relay_lists.nip65.created_at, eligible_ts);
+    assert_eq!(raw_cached.relay_lists.inbox.created_at, eligible_ts);
+    let raw_shared =
+        user_directory_record_from_public(shared.public_directory_user(&author).unwrap().unwrap())
+            .unwrap();
+    assert_eq!(raw_shared.relay_lists.nip65.created_at, eligible_ts);
+    assert_eq!(raw_shared.relay_lists.inbox.created_at, eligible_ts);
+
+    // 4. Cross-tier fallback: if account cache holds a future-dated inbox list
+    // while shared storage holds an eligible one, reading prefers the eligible
+    // one, an unrelated profile update preserves (and heals) the eligible one
+    // instead of propagating the future-dated cache row, and an older eligible
+    // inbox event cannot displace the newer eligible shared list.
+    let mut poisoned_cache = raw_cached.clone();
+    poisoned_cache.relay_lists.inbox.created_at = fast_now;
+    poisoned_cache.relay_lists.inbox.relays = vec!["wss://poisoned-cache.example".into()];
+    poisoned_cache.relay_lists.refresh();
+    cache.put(&poisoned_cache).unwrap();
+
+    let cross_tier = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(cross_tier.inbox.created_at, eligible_ts);
+    assert_eq!(
+        cross_tier.inbox.relays,
+        vec!["wss://eligible-inbox.example"]
+    );
+
+    let newer_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Alice 2"}"#)
+        .custom_created_at(Timestamp::from_secs(corrected_now - 5))
+        .finalize(&keys)
+        .unwrap();
+    directory
+        .ingest_directory_relay_event(RelayEventRecord {
+            endpoints: vec![endpoint.clone()],
+            event: NostrTransportEvent::from_nostr_event(&newer_profile).unwrap(),
+        })
+        .unwrap();
+    let after_profile = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(after_profile.inbox.created_at, eligible_ts);
+    assert_eq!(
+        after_profile.inbox.relays,
+        vec!["wss://eligible-inbox.example"]
+    );
+    assert_eq!(
+        cache
+            .entry(&author)
+            .unwrap()
+            .unwrap()
+            .relay_lists
+            .inbox
+            .created_at,
+        eligible_ts
+    );
+
+    // Re-poison the account cache and ingest an older eligible inbox event:
+    // the newer eligible shared list must survive both tiers.
+    cache.put(&poisoned_cache).unwrap();
+    directory
+        .ingest_directory_relay_event(sign_list(
+            10050,
+            vec!["relay".into(), "wss://older-eligible-inbox.example".into()],
+            eligible_ts - 10,
+        ))
+        .unwrap();
+    let after_older = directory.cached_relay_list_status(&author).unwrap();
+    assert_eq!(after_older.inbox.created_at, eligible_ts);
+    assert_eq!(
+        after_older.inbox.relays,
+        vec!["wss://eligible-inbox.example"]
+    );
+    let shared_after_older =
+        user_directory_record_from_public(shared.public_directory_user(&author).unwrap().unwrap())
+            .unwrap();
+    assert_eq!(shared_after_older.relay_lists.inbox.created_at, eligible_ts);
+    assert_eq!(
+        shared_after_older.relay_lists.inbox.relays,
+        vec!["wss://eligible-inbox.example"]
+    );
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}

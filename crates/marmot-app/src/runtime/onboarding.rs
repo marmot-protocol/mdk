@@ -693,6 +693,11 @@ struct OnboardingCheckpoint {
     // (old checkpoints, or mid-attempt) and `Some(true)` stay conservative.
     #[serde(default)]
     repair_may_have_published: Option<bool>,
+    /// Relay endpoints that already acknowledged `signed_repair`. Persisted
+    /// before local directory ingestion so a post-ACK ingestion error or crash
+    /// resumes local completion without re-publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair_accepted_endpoints: Option<Vec<String>>,
     /// In-flight automatic creation of a missing kind-10050 inbox list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_inbox: Option<auto_inbox::PendingAutoInbox>,
@@ -881,6 +886,7 @@ impl OnboardingCheckpoint {
             approved: false,
             signed_repair: None,
             repair_may_have_published: None,
+            repair_accepted_endpoints: None,
             auto_inbox: None,
             seen_signed_inbox_list: false,
             auto_inbox_declined: false,
@@ -926,8 +932,10 @@ impl OnboardingCheckpoint {
     /// A relay step whose check could not conclude in a way the user can fix
     /// by editing the list: no declared route answered, or the lookup found no
     /// record while a source that vouches for the account's records answered
-    /// and another failed (`DiscoveryIncomplete`). An interruption is not
-    /// evidence either way.
+    /// and another failed (`DiscoveryIncomplete`). Once a declaration's routes
+    /// were probed (including a cached declaration whose routes were checked),
+    /// the declared-route outcome alone decides editability. An interruption
+    /// is not evidence either way.
     fn relay_check_failed_editably(
         &self,
         step: OnboardingStep,
@@ -944,7 +952,10 @@ impl OnboardingCheckpoint {
                     && finding.issue == OnboardingIssue::NoUsableRoute)
                     || (finding.context == OnboardingFindingContext::RecordDiscovery
                         && finding.issue == OnboardingIssue::DiscoveryIncomplete
-                        && self.records[step.index()].is_none())
+                        && self.records[step.index()].is_none()
+                        && !findings
+                            .iter()
+                            .any(|f| f.context == OnboardingFindingContext::DeclaredRoute))
                     || (finding.context == OnboardingFindingContext::RepairPublication
                         && finding.issue == OnboardingIssue::PublicationFailed)
             })
@@ -3033,8 +3044,73 @@ struct CompletedInspectionSource {
 
 struct OnboardingInspection {
     records: Vec<NostrTransportEvent>,
+    record_endpoints: HashMap<String, Vec<String>>,
     failures: Vec<OnboardingFinding>,
     completed: HashMap<String, CompletedInspectionSource>,
+}
+
+fn is_transport_failure(issue: OnboardingIssue) -> bool {
+    matches!(
+        issue,
+        OnboardingIssue::Unreachable | OnboardingIssue::TimedOut
+    )
+}
+
+fn partition_future_records(
+    records: Vec<NostrTransportEvent>,
+    record_endpoints: &HashMap<String, Vec<String>>,
+    now: u64,
+) -> (Vec<NostrTransportEvent>, Vec<OnboardingFinding>) {
+    let max_created_at = now.saturating_add(FUTURE_CLOCK_SKEW);
+    let mut eligible = Vec::with_capacity(records.len());
+    let mut saw_future = false;
+    let mut future_endpoints = BTreeSet::new();
+    for event in records {
+        if event.created_at > max_created_at {
+            saw_future = true;
+            if let Some(endpoints) = record_endpoints.get(&event.id) {
+                for endpoint in endpoints {
+                    future_endpoints.insert(endpoint.clone());
+                }
+            }
+        } else {
+            eligible.push(event);
+        }
+    }
+    if !saw_future {
+        return (eligible, Vec::new());
+    }
+    let future_findings = if future_endpoints.is_empty() {
+        vec![finding(OnboardingIssue::FutureDated).in_context(
+            OnboardingFindingContext::PublishedDeclaration,
+            OnboardingCheckPurpose::DeclarationValidation,
+        )]
+    } else {
+        future_endpoints
+            .into_iter()
+            .map(|endpoint| OnboardingFinding {
+                endpoint: Some(endpoint),
+                ..finding(OnboardingIssue::FutureDated).in_context(
+                    OnboardingFindingContext::PublishedDeclaration,
+                    OnboardingCheckPurpose::DeclarationValidation,
+                )
+            })
+            .collect()
+    };
+    (eligible, future_findings)
+}
+
+fn connectivity_recheck_source(
+    discovery_completed: Option<&HashMap<String, CompletedInspectionSource>>,
+    declared_keys: &HashSet<String>,
+) -> Option<String> {
+    let completed = discovery_completed?;
+    completed
+        .iter()
+        .filter(|(key, _)| !declared_keys.contains(*key))
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .or_else(|| completed.iter().min_by(|(a, _), (b, _)| a.cmp(b)))
+        .map(|(_, source)| source.endpoint.clone())
 }
 
 fn publish_endpoint_failure_issue(
@@ -3204,18 +3280,21 @@ enum StepCheckOutcome {
 impl StepCheckOutcome {
     fn incomplete_lookup(
         failures: Vec<OnboardingFinding>,
+        future_findings: Vec<OnboardingFinding>,
         event: Option<NostrTransportEvent>,
     ) -> Self {
+        let mut findings = if failures.is_empty() {
+            vec![finding(OnboardingIssue::Unreachable).in_context(
+                OnboardingFindingContext::RecordDiscovery,
+                OnboardingCheckPurpose::RecordLookup,
+            )]
+        } else {
+            failures
+        };
+        findings.extend(future_findings);
         Self::Checked {
             status: OnboardingStatus::RetryableFailure,
-            findings: if failures.is_empty() {
-                vec![finding(OnboardingIssue::Unreachable).in_context(
-                    OnboardingFindingContext::RecordDiscovery,
-                    OnboardingCheckPurpose::RecordLookup,
-                )]
-            } else {
-                failures
-            },
+            findings,
             event,
         }
     }
@@ -3493,6 +3572,7 @@ impl AccountSetup<'_> {
             });
         }
         let mut records = Vec::new();
+        let mut record_endpoints: HashMap<String, Vec<String>> = HashMap::new();
         let admit = |record: DirectoryRelayEventRecord, failures: &mut Vec<OnboardingFinding>| {
             let event = record.event;
             let valid = event.kind == kind
@@ -3503,6 +3583,14 @@ impl AccountSetup<'_> {
             }
             valid.then_some(event)
         };
+        let record_source = |record_endpoints: &mut HashMap<String, Vec<String>>,
+                             event_id: &str,
+                             endpoint: &str| {
+            let entry = record_endpoints.entry(event_id.to_owned()).or_default();
+            if !entry.iter().any(|existing| existing == endpoint) {
+                entry.push(endpoint.to_owned());
+            }
+        };
         while let Some(result) = tasks.join_next().await {
             match result {
                 Ok((endpoint, prior_partial, Ok(events))) => {
@@ -3511,6 +3599,7 @@ impl AccountSetup<'_> {
                     // corroboration from the retry's EOSE reply.
                     for record in prior_partial {
                         if let Some(event) = admit(record, &mut failures) {
+                            record_source(&mut record_endpoints, &event.id, &endpoint);
                             records.push(event);
                         }
                     }
@@ -3528,6 +3617,7 @@ impl AccountSetup<'_> {
                     for record in events {
                         if let Some(event) = admit(record, &mut failures) {
                             event_ids.push(event.id.clone());
+                            record_source(&mut record_endpoints, &event.id, &endpoint);
                             records.push(event);
                         }
                     }
@@ -3544,6 +3634,7 @@ impl AccountSetup<'_> {
                     let (partial, cause) = error.into_parts();
                     for record in prior_partial.into_iter().chain(partial) {
                         if let Some(event) = admit(record, &mut failures) {
+                            record_source(&mut record_endpoints, &event.id, &endpoint);
                             records.push(event);
                         }
                     }
@@ -3601,6 +3692,7 @@ impl AccountSetup<'_> {
             .collect();
         OnboardingInspection {
             records,
+            record_endpoints,
             failures,
             completed,
         }
@@ -3686,7 +3778,7 @@ impl AccountSetup<'_> {
                 .await
                 .records
                 .into_iter()
-                .next()
+                .find(|e| e.created_at <= unix_now_seconds().saturating_add(FUTURE_CLOCK_SKEW))
         } else {
             None
         };
@@ -3751,23 +3843,49 @@ impl AccountSetup<'_> {
         };
         let OnboardingInspection {
             records,
+            record_endpoints,
             mut failures,
             completed: discovery_completed,
-            ..
         } = self
             .inspect_onboarding_relays(&c.snapshot.account_id_hex, step.kind(), sources.clone())
             .await;
+        let now = unix_now_seconds();
+        let max_created_at = now.saturating_add(FUTURE_CLOCK_SKEW);
+        let (eligible_records, future_findings) =
+            partition_future_records(records, &record_endpoints, now);
+        if step == OnboardingStep::InboxRelays && !future_findings.is_empty() {
+            // A verified signed kind-10050 was observed even though it is
+            // future-dated. Preserve that evidence so automatic inbox creation
+            // never publishes over an existing signed declaration (mdk#3775).
+            c.seen_signed_inbox_list = true;
+            if c.options.create_missing_inbox_list {
+                c.discard_unsent_auto_inbox();
+                if c.snapshot
+                    .created_inbox_list
+                    .as_ref()
+                    .is_some_and(|created| {
+                        eligible_records
+                            .first()
+                            .is_none_or(|event| event.id != created.event_id)
+                    })
+                {
+                    c.snapshot.created_inbox_list = None;
+                }
+                self.save_onboarding(c)?;
+            }
+        }
         let lookup_incomplete = discovery_completed.is_empty() || !failures.is_empty();
         // Never let an incomplete lookup overwrite a newer checkpointed relay
         // list with an older copy or `None`.
-        let prior_relay_record = c.records[step.index()]
-            .as_ref()
-            .filter(|_| step.relay() && lookup_incomplete);
-        let found = records.into_iter().next();
+        let prior_relay_record = c.records[step.index()].as_ref().filter(|event| {
+            step.relay() && lookup_incomplete && event.created_at <= max_created_at
+        });
+        let found = eligible_records.into_iter().next();
         let event = match (found, prior_relay_record) {
             (None, Some(prior)) if discovery_completed.is_empty() => {
                 return Ok(StepCheckOutcome::incomplete_lookup(
                     failures,
+                    future_findings,
                     Some(prior.clone()),
                 ));
             }
@@ -3789,7 +3907,11 @@ impl AccountSetup<'_> {
                         ),
                     );
                 }
-                return Ok(StepCheckOutcome::incomplete_lookup(failures, None));
+                return Ok(StepCheckOutcome::incomplete_lookup(
+                    failures,
+                    future_findings,
+                    None,
+                ));
             }
             if let Some(recommended) = recommended_inbox
                 && !c.seen_signed_inbox_list
@@ -3815,9 +3937,11 @@ impl AccountSetup<'_> {
                     ));
                 }
             }
+            let mut findings = vec![missing_record_finding()];
+            findings.extend(future_findings);
             return Ok(StepCheckOutcome::Checked {
                 status: OnboardingStatus::NeedsInput,
-                findings: vec![missing_record_finding()],
+                findings,
                 event: None,
             });
         };
@@ -3832,7 +3956,13 @@ impl AccountSetup<'_> {
                 self.save_onboarding(c)?;
             }
             let (status, findings) = self
-                .evaluate_cached_inbox_routes(c, effective_inbox, failures)
+                .evaluate_cached_inbox_routes(
+                    c,
+                    effective_inbox,
+                    failures,
+                    future_findings,
+                    Some(&discovery_completed),
+                )
                 .await;
             return Ok(StepCheckOutcome::Checked {
                 status,
@@ -3857,7 +3987,14 @@ impl AccountSetup<'_> {
             self.save_onboarding(c)?;
         }
         let (status, findings, event) = self
-            .evaluate_onboarding_record(c, step, event, failures, Some(&discovery_completed))
+            .evaluate_onboarding_record(
+                c,
+                step,
+                event,
+                failures,
+                future_findings,
+                Some(&discovery_completed),
+            )
             .await;
         Ok(StepCheckOutcome::Checked {
             status,
@@ -3870,6 +4007,8 @@ impl AccountSetup<'_> {
         c: &mut OnboardingCheckpoint,
         cached_inbox: crate::AccountRelayListState,
         failures: Vec<OnboardingFinding>,
+        future_findings: Vec<OnboardingFinding>,
+        discovery_completed: Option<&HashMap<String, CompletedInspectionSource>>,
     ) -> (OnboardingStatus, Vec<OnboardingFinding>) {
         let mut findings = Vec::new();
         let capabilities: HashMap<String, OnboardingRelayCapability> = cached_inbox
@@ -3885,7 +4024,7 @@ impl AccountSetup<'_> {
                 raw,
                 &capabilities,
                 Some(cached_inbox),
-                None,
+                discovery_completed,
                 &mut findings,
             )
             .await;
@@ -3897,6 +4036,7 @@ impl AccountSetup<'_> {
             ));
             findings.extend(failures);
         }
+        findings.extend(future_findings);
         (status, findings)
     }
     #[expect(
@@ -3991,6 +4131,10 @@ impl AccountSetup<'_> {
                     .collect::<HashSet<_>>();
                 // Keep the dial cap from hiding appended defaults behind an old long list.
                 endpoints.sort_by_cached_key(|relay| !defaults.contains(&relay_key(relay)));
+                let declared_keys: HashSet<String> = endpoints
+                    .iter()
+                    .map(|endpoint| relay_key(endpoint))
+                    .collect();
                 // EOSE proves an actual query completed, not merely a TCP
                 // connection. The declaration supplies read/write roles;
                 // one completed check on an allowed declared route proves
@@ -4022,6 +4166,10 @@ impl AccountSetup<'_> {
                 let waiting_for_signer = route_failures
                     .iter()
                     .any(|failure| failure.issue == OnboardingIssue::SignerUnavailable);
+                let transport_only = !route_failures.is_empty()
+                    && route_failures
+                        .iter()
+                        .all(|failure| is_transport_failure(failure.issue));
                 findings.extend(route_failures.into_iter().map(|failure| {
                     let mut failure = failure.in_context(
                         OnboardingFindingContext::DeclaredRoute,
@@ -4039,12 +4187,38 @@ impl AccountSetup<'_> {
                 if route_completed.is_empty() && waiting_for_signer {
                     Some(OnboardingStatus::WaitingForSigner)
                 } else if route_completed.is_empty() {
-                    let mut failure = finding(OnboardingIssue::NoUsableRoute).in_context(
-                        OnboardingFindingContext::DeclaredRoute,
-                        OnboardingCheckPurpose::DirectoryQuery,
-                    );
-                    failure.outcome = OnboardingCheckOutcome::Unknown;
-                    findings.push(failure);
+                    // When every declared route fails with transport errors
+                    // alone, verify whether a source that just answered
+                    // discovery is still reachable before offering to rewrite
+                    // the user's relay list (mdk#3728).
+                    let connectivity_lost = if transport_only
+                        && let Some(probe_endpoint) =
+                            connectivity_recheck_source(discovery_completed, &declared_keys)
+                    {
+                        let recheck = self
+                            .inspect_onboarding_relays(
+                                &c.snapshot.account_id_hex,
+                                step.kind(),
+                                vec![probe_endpoint],
+                            )
+                            .await;
+                        recheck.completed.is_empty()
+                            && (recheck.failures.is_empty()
+                                || recheck.failures.iter().all(|failure| {
+                                    is_transport_failure(failure.issue)
+                                        || failure.issue == OnboardingIssue::Interrupted
+                                }))
+                    } else {
+                        false
+                    };
+                    if !connectivity_lost {
+                        let mut failure = finding(OnboardingIssue::NoUsableRoute).in_context(
+                            OnboardingFindingContext::DeclaredRoute,
+                            OnboardingCheckPurpose::DirectoryQuery,
+                        );
+                        failure.outcome = OnboardingCheckOutcome::Unknown;
+                        findings.push(failure);
+                    }
                     Some(OnboardingStatus::RetryableFailure)
                 } else {
                     // The declared role is not the checked capability: EOSE
@@ -4083,21 +4257,20 @@ impl AccountSetup<'_> {
         step: OnboardingStep,
         event: NostrTransportEvent,
         failures: Vec<OnboardingFinding>,
+        future_findings: Vec<OnboardingFinding>,
         discovery_completed: Option<&HashMap<String, CompletedInspectionSource>>,
     ) -> (
         OnboardingStatus,
         Vec<OnboardingFinding>,
         Option<NostrTransportEvent>,
     ) {
-        if event.created_at > unix_now_seconds() + FUTURE_CLOCK_SKEW {
-            return (
-                OnboardingStatus::RetryableFailure,
-                vec![finding(OnboardingIssue::FutureDated).in_context(
-                    OnboardingFindingContext::PublishedDeclaration,
-                    OnboardingCheckPurpose::DeclarationValidation,
-                )],
-                Some(event),
-            );
+        if event.created_at > unix_now_seconds().saturating_add(FUTURE_CLOCK_SKEW) {
+            let mut findings = vec![finding(OnboardingIssue::FutureDated).in_context(
+                OnboardingFindingContext::PublishedDeclaration,
+                OnboardingCheckPurpose::DeclarationValidation,
+            )];
+            findings.extend(future_findings);
+            return (OnboardingStatus::RetryableFailure, findings, Some(event));
         }
         let mut findings: Vec<_> = validate_onboarding_record(&event)
             .into_iter()
@@ -4143,6 +4316,7 @@ impl AccountSetup<'_> {
             ));
             findings.extend(failures);
         }
+        findings.extend(future_findings);
         (status, findings, Some(event))
     }
     /// Prepare a relay replacement without signing or publishing it. Passing
@@ -4497,6 +4671,7 @@ impl AccountSetup<'_> {
         self.require_live_onboarding_attempt(&c)?;
         let OnboardingInspection {
             records,
+            record_endpoints,
             failures,
             completed,
         } = self
@@ -4511,6 +4686,11 @@ impl AccountSetup<'_> {
             )
             .await?;
         self.require_live_onboarding_attempt(&c)?;
+        let (records, future_findings) =
+            partition_future_records(records, &record_endpoints, unix_now_seconds());
+        if proposal.step == OnboardingStep::InboxRelays && !future_findings.is_empty() {
+            c.seen_signed_inbox_list = true;
+        }
         // Every source, including declared relays and public indexers, must
         // finish: a timeout may hide a newer record even if another source answers.
         let complete = !completed.is_empty()
@@ -4616,6 +4796,7 @@ impl AccountSetup<'_> {
         } else {
             c.approved = true;
             c.repair_may_have_published = None;
+            c.repair_accepted_endpoints = None;
             // The sources this approval went past stay visible.
             c.set(
                 proposal.step,
@@ -4780,6 +4961,52 @@ impl AccountSetup<'_> {
         Ok(Some(outcome))
     }
 
+    fn finish_accepted_onboarding_repair(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        proposal: &OnboardingRepairProposal,
+        event: NostrTransportEvent,
+        accepted_endpoints: Vec<String>,
+    ) -> Result<bool, AppError> {
+        let endpoints = accepted_endpoints
+            .into_iter()
+            .map(TransportEndpoint)
+            .collect();
+        self.app()
+            .directory()
+            .ingest_directory_relay_event(DirectoryRelayEventRecord {
+                endpoints,
+                event: event.clone(),
+            })?;
+        c.records[proposal.step.index()] = Some(event);
+        if proposal.step == OnboardingStep::InboxRelays {
+            c.seen_signed_inbox_list = true;
+            c.snapshot.created_inbox_list = None;
+        }
+        c.approved = false;
+        c.signed_repair = None;
+        c.repair_may_have_published = None;
+        c.repair_accepted_endpoints = None;
+        c.snapshot.proposal = None;
+        c.reset_step(proposal.step);
+        c.reset_step(OnboardingStep::SingleDevice);
+        c.reset_step(OnboardingStep::KeyPackage);
+        if proposal.step == OnboardingStep::Relays {
+            c.set(
+                OnboardingStep::InboxRelays,
+                OnboardingStatus::Pending,
+                Vec::new(),
+            );
+            for step in [OnboardingStep::Profile, OnboardingStep::Follows] {
+                if c.snapshot.steps[step.index()].status != OnboardingStatus::Skipped {
+                    c.reset_step(step);
+                }
+            }
+        }
+        self.save_onboarding(c)?;
+        Ok(true)
+    }
+
     async fn publish_onboarding_repair(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -4794,6 +5021,10 @@ impl AccountSetup<'_> {
                 .is_some_and(|repair| repair.mode == OnboardingRelayRepairMode::ManualReview)
         {
             return Err(onboarding_error());
+        }
+        if let Some(accepted_endpoints) = c.repair_accepted_endpoints.clone() {
+            let event = c.signed_repair.clone().ok_or_else(onboarding_error)?;
+            return self.finish_accepted_onboarding_repair(c, &proposal, event, accepted_endpoints);
         }
         let account = self.records().resolve(&c.snapshot.account_id_hex)?;
         let signer = match self.app().account_signer_for_summary(&account) {
@@ -4910,38 +5141,18 @@ impl AccountSetup<'_> {
         };
         match outcome {
             Ok(outcome) if !outcome.accepted.is_empty() => {
-                self.app()
-                    .directory()
-                    .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                        endpoints,
-                        event: event.clone(),
-                    })?;
-                c.records[proposal.step.index()] = Some(event);
-                if proposal.step == OnboardingStep::InboxRelays {
-                    c.seen_signed_inbox_list = true;
-                    c.snapshot.created_inbox_list = None;
-                }
-                c.approved = false;
-                c.signed_repair = None;
-                c.repair_may_have_published = None;
-                c.snapshot.proposal = None;
-                c.reset_step(proposal.step);
-                c.reset_step(OnboardingStep::SingleDevice);
-                c.reset_step(OnboardingStep::KeyPackage);
-                if proposal.step == OnboardingStep::Relays {
-                    c.set(
-                        OnboardingStep::InboxRelays,
-                        OnboardingStatus::Pending,
-                        Vec::new(),
-                    );
-                    for step in [OnboardingStep::Profile, OnboardingStep::Follows] {
-                        if c.snapshot.steps[step.index()].status != OnboardingStatus::Skipped {
-                            c.reset_step(step);
-                        }
-                    }
-                }
+                let accepted_endpoints: Vec<String> = outcome
+                    .accepted
+                    .into_iter()
+                    .map(|receipt| receipt.endpoint.0)
+                    .collect();
+                // Persist relay acknowledgment BEFORE fallible local directory
+                // ingestion so a crash or ingestion error recovers locally
+                // without re-publishing or requiring another relay ACK.
+                c.repair_accepted_endpoints = Some(accepted_endpoints.clone());
+                c.repair_may_have_published = Some(true);
                 self.save_onboarding(c)?;
-                Ok(true)
+                self.finish_accepted_onboarding_repair(c, &proposal, event, accepted_endpoints)
             }
             outcome => {
                 let endpoint_failures = match outcome {
