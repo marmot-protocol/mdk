@@ -59,11 +59,8 @@ fn audit_log_files_lists_local_jsonl_logs() {
     let home = AccountHome::open(tmp.path());
     let account = home.create_account("alice").unwrap();
     let audit_path = home.account_dir(&account.label).join("audit-abc123.jsonl");
-    std::fs::write(
-        &audit_path,
-        b"{\"schema_version\":\"marmot-forensics-audit/v1\"}\n",
-    )
-    .unwrap();
+    let record = b"{\"schema_version\":\"marmot-forensics-audit/v1\"}\n";
+    std::fs::write(&audit_path, record).unwrap();
 
     let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
     let files = app.audit_log_files().unwrap();
@@ -72,7 +69,7 @@ fn audit_log_files_lists_local_jsonl_logs() {
     assert_eq!(files[0].account_ref, "alice");
     assert_eq!(files[0].file_name, "audit-abc123.jsonl");
     assert_eq!(files[0].path, audit_path.to_string_lossy());
-    assert!(files[0].size_bytes > 0);
+    assert_eq!(files[0].size_bytes, record.len() as u64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

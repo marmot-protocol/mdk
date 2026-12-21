@@ -67,9 +67,9 @@ async fn run_case(case: &str, existing_chats: usize) {
 
     // Bench store: one account with `existing_chats` one-peer chats.
     let dir_bench = tempfile::tempdir().unwrap();
-    AccountHome::open(dir_bench.path())
-        .create_account(BENCH_ACCOUNT)
-        .unwrap();
+    let home = AccountHome::open(dir_bench.path());
+    home.create_account(BENCH_ACCOUNT).unwrap();
+    let creator = home.account(BENCH_ACCOUNT).unwrap().account_id_hex;
     let fixture_started = Instant::now();
     {
         let app = open_store(&dir_bench, &url);
@@ -88,13 +88,18 @@ async fn run_case(case: &str, existing_chats: usize) {
     // Cold start, then prove command readiness with a worker round trip:
     // group reads answer from the published read state, so the round trip
     // is the named fence.
-    let runtime = MarmotAppRuntime::new(open_store(&dir_bench, &url));
+    let app = open_store(&dir_bench, &url);
+    let runtime = MarmotAppRuntime::new(app.clone());
     let ready_started = Instant::now();
     runtime.start().await.unwrap();
     marmot_app::worker_fences::worker_round_trip(&runtime, BENCH_ACCOUNT)
         .await
         .unwrap();
     let ready = ready_started.elapsed();
+    assert_eq!(
+        app.chat_list(BENCH_ACCOUNT, false).unwrap().len(),
+        existing_chats
+    );
 
     // A user starts a DM well after launch: let startup recovery settle so
     // the timed creates measure the steady state, not the startup job.
@@ -116,11 +121,18 @@ async fn run_case(case: &str, existing_chats: usize) {
             .operation
             .expect("eligible fixture members");
         timings.push(started.elapsed());
-        runtime
+        let members = runtime
             .group_members(BENCH_ACCOUNT, &created.group_id)
             .await
             .unwrap();
         opens.push(started.elapsed());
+        assert_eq!(members.len(), 2);
+        assert!(
+            members
+                .iter()
+                .any(|m| m.local && m.member_id_hex == creator)
+        );
+        assert!(members.iter().any(|m| !m.local && &m.member_id_hex == peer));
     }
 
     let snapshot = runtime
