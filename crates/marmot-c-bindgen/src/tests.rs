@@ -184,9 +184,18 @@ fn flattened_target_follows_published_columns_before_new_fields() {
             "u64 index; string label;",
         );
     let output = render(&items, &owners).unwrap();
-    let pos = |field: &str| output.find(&format!("pub {field}:")).unwrap();
-    assert!(pos("label") < pos("cursor"));
-    assert!(pos("cursor") < pos("count") && pos("cursor") < pos("index"));
+    let (_, summary) = output
+        .split_once("pub struct MarmotRetainedAttachmentSummary {")
+        .unwrap();
+    let (fields, _) = summary.split_once('}').unwrap();
+    let columns: Vec<_> = fields
+        .lines()
+        .filter_map(|line| {
+            let field = line.trim().strip_prefix("pub ")?;
+            Some(field.split_once(':').unwrap().0)
+        })
+        .collect();
+    assert_eq!(columns, ["label", "cursor", "count", "index"]);
 }
 
 #[test]
@@ -224,6 +233,9 @@ fn borrowed_fields_follow_the_metadata_in_both_directions() {
     );
     let output = render(&input, &owners).unwrap();
     assert!(output.contains("pub selected: u8"));
+    assert!(output.contains("label: crate::memory::owned_c_string(value.label),"));
+    assert!(output.contains("selected: u8::from(value.selected),"));
+    assert!(output.contains("nickname: crate::memory::owned_opt_c_string(value.nickname),"));
     assert!(output.contains("selected: crate::memory::c_bool(self.selected)"));
     assert!(output.contains("label: unsafe { crate::Abi::required_str(self.label) }?"));
     assert!(output.contains("nickname: unsafe { crate::Abi::optional_str(self.nickname) }?"));
@@ -304,8 +316,12 @@ fn infallible_inputs_and_list_results_follow_the_signature() {
     assert!(output.contains("fn marmot_row_list_free(list: *mut MarmotRowList)"));
     assert!(output.contains("pinned: crate::memory::c_bool(self.pinned)"));
     assert!(output.contains("fn marmot_page(client: *const MarmotClient, filter: *const MarmotRow, tags: *const *const c_char, tags_len: usize, has_limit: u8, limit: u64, out: *mut *mut MarmotRowList)"));
-    assert!(output.contains("Ok(client.marmot.page("));
-    assert!(output.contains("crate::Abi::str_array(tags, tags_len)"));
+    assert!(output.contains(
+        "Ok(client.marmot.page(\
+         try_arg!(unsafe { crate::Abi::borrowed(filter).and_then(|v| v.to_ffi()) }), \
+         try_arg!(unsafe { crate::Abi::str_array(tags, tags_len) }), \
+         crate::memory::c_bool(has_limit).then_some(limit)))"
+    ));
     assert!(!output.contains("marmot_row_free"));
 }
 
