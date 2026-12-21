@@ -73,6 +73,147 @@ const REACTIONS_PROPOSAL: u16 = 0xF210;
 const PROP_FEATURE: Feature = Feature("prop-generated-feature");
 const PROP_FEATURE_PROPOSAL: u16 = 0xF211;
 
+#[test]
+fn property_test_coverage_matrix_names_each_property_family() {
+    use cgka_conformance_simulator::{
+        OracleBehavior as Behavior, ScenarioStimulus as Stimulus, property_test_coverage_entries,
+    };
+
+    let output = std::process::Command::new(std::env::current_exe().expect("property test binary"))
+        .args(["--list", "--format", "terse"])
+        .output()
+        .expect("list compiled tests");
+    assert!(
+        output.status.success(),
+        "test listing failed: {}",
+        output.status
+    );
+    let listing = String::from_utf8(output.stdout).expect("UTF-8 test names");
+    let compiled = listing
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .filter(|name| {
+            name.rsplit("::")
+                .next()
+                .is_some_and(|leaf| leaf.starts_with("prop_"))
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(!compiled.is_empty(), "no property tests discovered");
+
+    let matrix = property_test_coverage_entries();
+    let mut entries = BTreeMap::new();
+    for row in &matrix {
+        let name = row.scenario_name.as_str();
+        assert_eq!(row.source, "property_test", "{name}");
+        assert!(
+            entries.insert(name, row).is_none(),
+            "duplicate coverage for {name}"
+        );
+    }
+    assert_eq!(
+        entries.keys().copied().collect::<BTreeSet<_>>(),
+        compiled,
+        "coverage must match compiled properties"
+    );
+
+    for (name, stimulus, behavior) in [
+        (
+            "prop_candidate_graph_selection_is_order_invariant",
+            Stimulus::CandidateGraph,
+            Behavior::SelectorDeterminism,
+        ),
+        (
+            "prop_canonicalization_dispositions_are_order_invariant",
+            Stimulus::CanonicalizationBatch,
+            Behavior::CanonicalDisposition,
+        ),
+        (
+            "prop_canonicalization_replay_is_already_seen",
+            Stimulus::Replay,
+            Behavior::IdempotentReplay,
+        ),
+        (
+            "prop_quiescence_gate_controls_settlement",
+            Stimulus::QuiescenceGate,
+            Behavior::QuiescenceState,
+        ),
+        (
+            "prop_capability_negotiation_matches_matrix",
+            Stimulus::CapabilityMatrix,
+            Behavior::CapabilityNegotiation,
+        ),
+        (
+            "prop_convergence_under_intent_sequence",
+            Stimulus::AppMessage,
+            Behavior::ClientConvergence,
+        ),
+        (
+            "prop_convergence_under_varied_delivery",
+            Stimulus::DeliveryProfile,
+            Behavior::ClientConvergence,
+        ),
+        (
+            "prop_stored_convergence_restart_equivalence",
+            Stimulus::StorageRestart,
+            Behavior::RestartEquivalence,
+        ),
+        (
+            "prop_pq_convergence_under_varied_delivery",
+            Stimulus::DeliveryProfile,
+            Behavior::ClientConvergence,
+        ),
+        (
+            "prop_pq_multi_device_account_devices_convergence",
+            Stimulus::RemoveMembers,
+            Behavior::ExpectedError,
+        ),
+        (
+            "prop_pq_stored_convergence_restart_equivalence",
+            Stimulus::StorageRestart,
+            Behavior::RestartEquivalence,
+        ),
+        (
+            "prop_group_data_update_publish_lifecycle",
+            Stimulus::GroupDataUpdate,
+            Behavior::PublishLifecycleChecked,
+        ),
+        (
+            "prop_true_same_id_replay",
+            Stimulus::Replay,
+            Behavior::ReplayDeduplication,
+        ),
+        (
+            "prop_upgrade_confirm_or_fail_round_trip",
+            Stimulus::PublishLifecycle,
+            Behavior::PublishLifecycleChecked,
+        ),
+    ] {
+        let row = entries
+            .remove(name)
+            .unwrap_or_else(|| panic!("missing or repeated property contract for {name}"));
+        assert!(
+            row.stimuli.contains(&stimulus),
+            "{name} missing {stimulus:?}"
+        );
+        assert!(
+            row.oracle_behaviors.contains(&behavior),
+            "{name} missing {behavior:?}"
+        );
+        if name.starts_with("prop_pq_") {
+            assert!(
+                row.oracle_behaviors
+                    .contains(&Behavior::GroupCiphersuiteObserved),
+                "{name} must check the group ciphersuite"
+            );
+        }
+    }
+    assert!(
+        entries.is_empty(),
+        "missing behavior contracts for {:?}",
+        entries.keys()
+    );
+}
+
 fn digest_from_u64(value: u64) -> [u8; 32] {
     let mut digest = [0u8; 32];
     digest[24..].copy_from_slice(&value.to_be_bytes());

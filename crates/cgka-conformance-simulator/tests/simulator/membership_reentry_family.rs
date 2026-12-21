@@ -226,6 +226,9 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
 async fn ordinary_catalog_passes_strict_runtime_oracles() {
     for case_index in 0..COMPLETE_CATALOG_CASES as u64 {
         let case = generate_membership_reentry_case(2026, case_index);
-        super::canonical_scenarios::assert_strict_generated_case(&case).await;
+        let report = cgka_conformance_simulator::run_generated_case_report(&case, None)
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+        super::pq_pressure_and_chaos::assert_strict_report_passed(&report);
     }
 }

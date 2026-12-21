@@ -328,6 +328,57 @@ pub fn property_test_coverage_entries() -> Vec<CoverageMatrixEntry> {
             vec![OracleBehavior::RestartEquivalence],
         ),
         property_entry(
+            "prop_pq_convergence_under_varied_delivery",
+            vec![
+                ScenarioStimulus::AppMessage,
+                ScenarioStimulus::SelfUpdate,
+                ScenarioStimulus::GroupDataUpdate,
+                ScenarioStimulus::AdminPolicyUpdate,
+                ScenarioStimulus::InviteMembers,
+                ScenarioStimulus::RemoveMembers,
+                ScenarioStimulus::Leave,
+                ScenarioStimulus::DeliveryProfile,
+                ScenarioStimulus::BidirectionalDecryptabilityProbe,
+            ],
+            vec![
+                OracleBehavior::ClientConvergence,
+                OracleBehavior::AdminPolicyObserved,
+                OracleBehavior::GroupCiphersuiteObserved,
+                OracleBehavior::BidirectionalDecryptabilityObserved,
+            ],
+        ),
+        property_entry(
+            "prop_pq_multi_device_account_devices_convergence",
+            vec![
+                ScenarioStimulus::AppMessage,
+                ScenarioStimulus::SelfUpdate,
+                ScenarioStimulus::GroupDataUpdate,
+                ScenarioStimulus::AdminPolicyUpdate,
+                ScenarioStimulus::RemoveMembers,
+                ScenarioStimulus::Leave,
+                ScenarioStimulus::DeliveryProfile,
+                ScenarioStimulus::BidirectionalDecryptabilityProbe,
+            ],
+            vec![
+                OracleBehavior::ClientConvergence,
+                OracleBehavior::AdminPolicyObserved,
+                OracleBehavior::ExpectedError,
+                OracleBehavior::GroupCiphersuiteObserved,
+                OracleBehavior::BidirectionalDecryptabilityObserved,
+            ],
+        ),
+        property_entry(
+            "prop_pq_stored_convergence_restart_equivalence",
+            vec![
+                ScenarioStimulus::CanonicalizationBatch,
+                ScenarioStimulus::StorageRestart,
+            ],
+            vec![
+                OracleBehavior::RestartEquivalence,
+                OracleBehavior::GroupCiphersuiteObserved,
+            ],
+        ),
+        property_entry(
             "prop_group_data_update_publish_lifecycle",
             vec![
                 ScenarioStimulus::GroupDataUpdate,

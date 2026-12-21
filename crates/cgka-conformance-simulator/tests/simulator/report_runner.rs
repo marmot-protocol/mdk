@@ -11,8 +11,7 @@ use cgka_conformance_simulator::{
     GeneratedScenarioMinimizationBudget, GeneratedScenarioMinimizationStatus, GeneratedSubjectKind,
     HarnessStorageMode, OracleBehavior, ReportArgs, ReportCommand, ReportInput, ScenarioReport,
     ScenarioSpec, ScenarioStep, ScenarioStimulus, TraceExpectation, parse_report_command,
-    promote_failure_capsule_to_vector, property_test_coverage_entries, read_failure_capsule,
-    replay_engine_bytes, run_report,
+    promote_failure_capsule_to_vector, read_failure_capsule, replay_engine_bytes, run_report,
 };
 
 fn expected_strict_command() -> ReportCommand {
@@ -40,7 +39,7 @@ fn parse_defaults_to_send_leave_family() {
 fn parse_custom_report_args() {
     let command = parse_report_command([
         "--family".into(),
-        "send-leave/v1".into(),
+        "convergence-e2e-delivery/v1".into(),
         "--seed".into(),
         "42".into(),
         "--cases".into(),
@@ -54,7 +53,7 @@ fn parse_custom_report_args() {
         command,
         ReportCommand::Run(ReportArgs {
             input: ReportInput::GeneratedFamily {
-                family: "send-leave/v1".into(),
+                family: "convergence-e2e-delivery/v1".into(),
                 seed: 42,
                 cases: 3,
             },
@@ -334,6 +333,7 @@ fn parse_strict_oracle_report_args() {
     let command = parse_report_command([
         "--family".into(),
         "send-leave/v1".into(),
+        "--allow-weak-oracle".into(),
         "--strict-oracle".into(),
     ])
     .expect("strict oracle args parse");
@@ -397,41 +397,6 @@ fn parse_rejects_unknown_argument() {
 fn parse_rejects_missing_value() {
     let err = parse_report_command(["--seed".into()]).expect_err("missing value errors");
     assert!(err.to_string().contains("missing value for --seed"));
-}
-
-#[test]
-fn property_test_coverage_matrix_names_each_property_family() {
-    let matrix = property_test_coverage_entries();
-    let names = matrix
-        .iter()
-        .map(|entry| entry.scenario_name.as_str())
-        .collect::<Vec<_>>();
-
-    for expected in [
-        "prop_candidate_graph_selection_is_order_invariant",
-        "prop_canonicalization_dispositions_are_order_invariant",
-        "prop_canonicalization_replay_is_already_seen",
-        "prop_quiescence_gate_controls_settlement",
-        "prop_capability_negotiation_matches_matrix",
-        "prop_convergence_under_intent_sequence",
-        "prop_convergence_under_varied_delivery",
-        "prop_stored_convergence_restart_equivalence",
-        "prop_group_data_update_publish_lifecycle",
-        "prop_true_same_id_replay",
-        "prop_upgrade_confirm_or_fail_round_trip",
-    ] {
-        assert!(
-            names.contains(&expected),
-            "coverage matrix should include {expected}"
-        );
-    }
-
-    assert!(matrix.iter().any(|entry| {
-        entry.stimuli.contains(&ScenarioStimulus::StorageRestart)
-            && entry
-                .oracle_behaviors
-                .contains(&OracleBehavior::RestartEquivalence)
-    }));
 }
 
 #[tokio::test]
