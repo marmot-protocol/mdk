@@ -428,10 +428,8 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
     }
 }
 
-async fn activate_bob(
-    fixture: &AccountPublishFixture,
-    bob_id: MemberId,
-) -> MarmotRelayPlaneAccountAdapter {
+async fn activate_bob(fixture: &AccountPublishFixture) -> MarmotRelayPlaneAccountAdapter {
+    let bob_id = MemberId::new(vec![0xB2; 32]);
     let bob = fixture
         .plane
         .account_adapter(bob_id.clone(), fixture.client.clone());
@@ -450,8 +448,7 @@ async fn activate_bob(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
     let fixture = AccountPublishFixture::activate().await;
-    let bob_id = MemberId::new(vec![0xB2; 32]);
-    let bob = activate_bob(&fixture, bob_id).await;
+    let bob = activate_bob(&fixture).await;
 
     let rejected = fixture
         .publish(
@@ -513,14 +510,13 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_and_direct_clones_share_one_counter() {
     let fixture = AccountPublishFixture::activate().await;
-    let bob_id = MemberId::new(vec![0xB2; 32]);
-    let bob = activate_bob(&fixture, bob_id.clone()).await;
+    let bob = activate_bob(&fixture).await;
     fixture.client.set_script(PublishScript::Accept);
     let direct_a = fixture.plane.inner.transport.adapter.clone();
     let direct_b = direct_a.clone();
     let alice_request = fixture.request(1);
     let mut bob_request = fixture.request(1);
-    bob_request.account_id = bob_id;
+    bob_request.account_id = bob.account_id().clone();
     let direct_request = fixture.request(1);
     let direct_request_b = fixture.request(1);
     let alice = fixture.adapter.clone();

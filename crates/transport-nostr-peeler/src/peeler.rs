@@ -359,15 +359,18 @@ mod tests {
             ciphertext: b"inner mls bytes".to_vec(),
             aad: vec![],
         };
-        let ctx = GroupContextSnapshot::new(
+        (payload, group_context())
+    }
+
+    fn group_context() -> GroupContextSnapshot {
+        GroupContextSnapshot::new(
             EpochId(9),
             HashMap::from([(
                 DEFAULT_EXPORTER_LABEL.into(),
                 vec![0x7a; NOSTR_GROUP_KEY_LEN],
             )]),
             Some(vec![0x99; 32]),
-        );
-        (payload, ctx)
+        )
     }
 
     #[test]
@@ -436,23 +439,11 @@ mod tests {
 
     #[test]
     fn group_wrap_and_peel_round_trips_mls_bytes() {
-        let secret = vec![0x7a; NOSTR_GROUP_KEY_LEN];
         let group_id = vec![0x99; 32];
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), secret)]),
-            Some(group_id.clone()),
-        );
+        let (payload, ctx) = group_wrap_inputs();
         let peeler = NostrMlsPeeler::default();
-
         let wrapped = peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &ctx,
-            )
+            .wrap_group_message(&payload, &ctx)
             .expect("wrap succeeds");
 
         assert!(matches!(
@@ -501,22 +492,10 @@ mod tests {
 
     #[test]
     fn group_peel_rejects_payload_hash_mismatch() {
-        let secret = vec![0x7a; NOSTR_GROUP_KEY_LEN];
-        let group_id = vec![0x99; 32];
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), secret)]),
-            Some(group_id),
-        );
+        let (payload, ctx) = group_wrap_inputs();
         let peeler = NostrMlsPeeler::default();
         let wrapped = peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &ctx,
-            )
+            .wrap_group_message(&payload, &ctx)
             .expect("wrap succeeds");
         let mut event = NostrTransportEvent::from_transport_message(&wrapped).unwrap();
         event.content.push('A');
@@ -531,24 +510,10 @@ mod tests {
 
     #[test]
     fn group_peel_rejects_payload_identity_mismatch_before_decryption() {
-        let group_id = vec![0x99; 32];
-        let wrap_ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(
-                DEFAULT_EXPORTER_LABEL.to_string(),
-                vec![0x7a; NOSTR_GROUP_KEY_LEN],
-            )]),
-            Some(group_id.clone()),
-        );
+        let (payload, wrap_ctx) = group_wrap_inputs();
         let peeler = NostrMlsPeeler::default();
         let wrapped = peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &wrap_ctx,
-            )
+            .wrap_group_message(&payload, &wrap_ctx)
             .expect("wrap succeeds");
         let unrelated = peeler
             .wrap_group_message(
@@ -602,44 +567,29 @@ mod tests {
 
     #[test]
     fn group_wrap_rejects_non_empty_aad() {
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
-        );
+        let (mut payload, ctx) = group_wrap_inputs();
+        payload.aad = b"not empty".to_vec();
         let err = NostrMlsPeeler::default()
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: b"not empty".to_vec(),
-                },
-                &ctx,
-            )
+            .wrap_group_message(&payload, &ctx)
             .expect_err("non-empty AAD is off-spec for kind-445");
         assert!(matches!(err, PeelerError::WrapFailed(_)));
     }
 
+    fn wrapped_event(metadata: GroupMessageMetadata, expectation: &str) -> NostrTransportEvent {
+        let (payload, ctx) = group_wrap_inputs();
+        let wrapped = NostrMlsPeeler::default()
+            .wrap_group_message_with_metadata(&payload, &ctx, &metadata)
+            .expect(expectation);
+        NostrTransportEvent::from_transport_message(&wrapped).expect("payload parses")
+    }
+
     #[test]
     fn group_wrap_metadata_adds_expiration_for_app_messages() {
-        let group_id = vec![0x99; 32];
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(group_id.clone()),
+        let event = wrapped_event(
+            GroupMessageMetadata::application(1_700_000_000, Some(60)),
+            "wrap succeeds",
         );
-        let wrapped = NostrMlsPeeler::default()
-            .wrap_group_message_with_metadata(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &ctx,
-                &GroupMessageMetadata::application(1_700_000_000, Some(60)),
-            )
-            .expect("wrap succeeds");
-
-        let event = NostrTransportEvent::from_transport_message(&wrapped).expect("payload parses");
-        let expected_group_id = hex::encode(group_id);
+        let expected_group_id = hex::encode([0x99; 32]);
         assert_eq!(event.tag_value("h"), Some(expected_group_id.as_str()));
         assert_eq!(event.tag_value(EXPIRATION_TAG), Some("1700000060"));
         assert_eq!(event.tag_values(EXPIRATION_TAG).len(), 1);
@@ -669,11 +619,7 @@ mod tests {
             );
         }
 
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
-        );
+        let ctx = group_context();
         for (mls_len, metadata) in [
             (0, GroupMessageMetadata::commit_or_proposal()),
             (
@@ -709,12 +655,7 @@ mod tests {
 
     #[test]
     fn group_peel_accepts_valid_events_before_and_after_expiration() {
-        let group_id = vec![0x99; 32];
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(group_id),
-        );
+        let (payload, ctx) = group_wrap_inputs();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -725,10 +666,7 @@ mod tests {
         {
             let wrapped = NostrMlsPeeler::default()
                 .wrap_group_message_with_metadata(
-                    &EncryptedPayload {
-                        ciphertext: b"inner mls bytes".to_vec(),
-                        aad: vec![],
-                    },
+                    &payload,
                     &ctx,
                     &GroupMessageMetadata::application(created_at, Some(retention_seconds)),
                 )
@@ -750,76 +688,32 @@ mod tests {
         // Package E (#630 cross-client): the outer kind-445 `created_at` is bound
         // to the inner app event's sender-authenticated `created_at`, so the
         // sender and every receiver record the same `recorded_at` for a message.
-        let group_id = vec![0x99; 32];
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(group_id),
-        );
         let inner_created_at = 1_700_000_123;
-        let wrapped = NostrMlsPeeler::default()
-            .wrap_group_message_with_metadata(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &ctx,
-                &GroupMessageMetadata::application(inner_created_at, None),
-            )
-            .expect("wrap succeeds");
-
-        let event = NostrTransportEvent::from_transport_message(&wrapped).expect("payload parses");
+        let event = wrapped_event(
+            GroupMessageMetadata::application(inner_created_at, None),
+            "wrap succeeds",
+        );
         assert_eq!(event.created_at, inner_created_at);
     }
 
     #[test]
     fn group_wrap_metadata_omits_expiration_for_control_or_disabled_retention() {
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
-        );
         for metadata in [
             GroupMessageMetadata::commit_or_proposal(),
             GroupMessageMetadata::application(1_700_000_000, None),
             GroupMessageMetadata::application(1_700_000_000, Some(0)),
         ] {
-            let wrapped = NostrMlsPeeler::default()
-                .wrap_group_message_with_metadata(
-                    &EncryptedPayload {
-                        ciphertext: b"inner mls bytes".to_vec(),
-                        aad: vec![],
-                    },
-                    &ctx,
-                    &metadata,
-                )
-                .expect("wrap succeeds");
-            let event =
-                NostrTransportEvent::from_transport_message(&wrapped).expect("payload parses");
+            let event = wrapped_event(metadata, "wrap succeeds");
             assert_eq!(event.tag_value(EXPIRATION_TAG), None);
         }
     }
 
     #[test]
     fn group_wrap_omits_unrepresentable_expiration_metadata() {
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
+        let event = wrapped_event(
+            GroupMessageMetadata::application(u64::MAX, Some(1)),
+            "an optional expiration overflow does not reject the message",
         );
-
-        let wrapped = NostrMlsPeeler::default()
-            .wrap_group_message_with_metadata(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &ctx,
-                &GroupMessageMetadata::application(u64::MAX, Some(1)),
-            )
-            .expect("an optional expiration overflow does not reject the message");
-
-        let event = NostrTransportEvent::from_transport_message(&wrapped).expect("payload parses");
         assert_eq!(event.created_at, u64::MAX);
         assert_eq!(event.tag_value(EXPIRATION_TAG), None);
     }
@@ -828,16 +722,8 @@ mod tests {
     fn kind_445_pubkey_is_ephemeral_and_unique_across_sends() {
         // spec/transports/nostr.md:32-34 — the kind-445 pubkey MUST be a fresh
         // ephemeral key and MUST NOT repeat. The peeler holds no account key.
-        let ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
-        );
+        let (payload, ctx) = group_wrap_inputs();
         let peeler = NostrMlsPeeler::default();
-        let payload = EncryptedPayload {
-            ciphertext: b"inner mls bytes".to_vec(),
-            aad: vec![],
-        };
 
         let first = peeler.wrap_group_message(&payload, &ctx).expect("wrap one");
         let second = peeler.wrap_group_message(&payload, &ctx).expect("wrap two");
@@ -874,12 +760,7 @@ mod tests {
 
     #[test]
     fn group_peel_with_wrong_secret_fails_cleanly() {
-        let group_id = vec![0x99; 32];
-        let wrap_ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(group_id),
-        );
+        let (payload, wrap_ctx) = group_wrap_inputs();
         let peel_ctx = GroupContextSnapshot::new(
             EpochId(9),
             HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7b; 32])]),
@@ -887,13 +768,7 @@ mod tests {
         );
         let peeler = NostrMlsPeeler::default();
         let wrapped = peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &wrap_ctx,
-            )
+            .wrap_group_message(&payload, &wrap_ctx)
             .expect("wrap succeeds");
 
         let err = peeler
@@ -905,20 +780,10 @@ mod tests {
 
     #[test]
     fn group_peel_rejects_mismatched_h_tag_and_envelope() {
-        let wrap_ctx = GroupContextSnapshot::new(
-            EpochId(9),
-            HashMap::from([(DEFAULT_EXPORTER_LABEL.to_string(), vec![0x7a; 32])]),
-            Some(vec![0x99; 32]),
-        );
+        let (payload, wrap_ctx) = group_wrap_inputs();
         let peeler = NostrMlsPeeler::default();
         let mut wrapped = peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: b"inner mls bytes".to_vec(),
-                    aad: vec![],
-                },
-                &wrap_ctx,
-            )
+            .wrap_group_message(&payload, &wrap_ctx)
             .expect("wrap succeeds");
         wrapped.envelope = TransportEnvelope::GroupMessage {
             transport_group_id: vec![0x55; 32],

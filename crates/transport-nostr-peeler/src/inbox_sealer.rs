@@ -1287,22 +1287,24 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn welcome_wrap_and_peel_round_trips_mls_welcome_bytes() {
-        let sender = sender_keys();
-        let receiver = receiver_keys();
+    async fn sealed_welcome(sender: &Keys, receiver: &Keys) -> TransportMessage {
         let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
-        let sender_peeler = sealer(&sender);
-        let receiver_peeler = sealer(&receiver);
-
-        let wrapped = sender_peeler
+        sealer(sender)
             .seal_welcome(&outbound(
                 &recipient,
                 b"mls welcome bytes".to_vec(),
                 sample_welcome_metadata(),
             ))
             .await
-            .expect("wrap succeeds");
+            .expect("wrap succeeds")
+    }
+
+    #[tokio::test]
+    async fn welcome_wrap_and_peel_round_trips_mls_welcome_bytes() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let receiver_peeler = sealer(&receiver);
+        let wrapped = sealed_welcome(&sender, &receiver).await;
 
         assert!(matches!(
             wrapped.envelope,
@@ -1437,13 +1439,7 @@ mod tests {
         ] {
             let mut rumor = base.clone();
             rumor.id = claimed;
-            let wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-                .finalize(&sender)
-                .unwrap();
-            let message = NostrTransportEvent::from_nostr_event(&wrap)
-                .unwrap()
-                .to_transport_message()
-                .unwrap();
+            let message = wrap_rumor(&sender, &receiver, rumor);
             let (peeled, provenance) = peeler.unseal_with_provenance(&message).await.unwrap();
             assert!(matches!(peeled.content, PeeledContent::Welcome { .. }));
             let provenance = provenance.expect("Welcome has authenticated provenance");
@@ -1455,20 +1451,8 @@ mod tests {
 
     #[tokio::test]
     async fn welcome_peel_with_wrong_private_key_fails_closed() {
-        let sender = sender_keys();
-        let receiver = receiver_keys();
-        let wrong_receiver = wrong_receiver_keys();
-        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
-        let sender_peeler = sealer(&sender);
-        let wrong_peeler = sealer(&wrong_receiver);
-        let wrapped = sender_peeler
-            .seal_welcome(&outbound(
-                &recipient,
-                b"mls welcome bytes".to_vec(),
-                sample_welcome_metadata(),
-            ))
-            .await
-            .expect("wrap succeeds");
+        let wrong_peeler = sealer(&wrong_receiver_keys());
+        let wrapped = sealed_welcome(&sender_keys(), &receiver_keys()).await;
 
         let err = wrong_peeler
             .unseal(&wrapped)
@@ -1480,18 +1464,8 @@ mod tests {
 
     #[tokio::test]
     async fn welcome_peel_rejects_mismatched_p_tag_and_envelope() {
-        let sender = sender_keys();
         let receiver = receiver_keys();
-        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
-        let peeler = sealer(&sender);
-        let mut wrapped = peeler
-            .seal_welcome(&outbound(
-                &recipient,
-                b"mls welcome bytes".to_vec(),
-                sample_welcome_metadata(),
-            ))
-            .await
-            .expect("wrap succeeds");
+        let mut wrapped = sealed_welcome(&sender_keys(), &receiver).await;
         wrapped.envelope = TransportEnvelope::Welcome {
             recipient: MemberId::new(vec![0x55; 32]),
         };
@@ -1509,17 +1483,8 @@ mod tests {
         // #336 — `ensure_welcome_routing_matches` runs before gift-wrap
         // signature verification, so a multi-`p` payload is rejected at the
         // routing boundary even when the envelope names a valid recipient.
-        let sender = sender_keys();
         let receiver = receiver_keys();
-        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
-        let mut wrapped = sealer(&sender)
-            .seal_welcome(&outbound(
-                &recipient,
-                b"mls welcome bytes".to_vec(),
-                sample_welcome_metadata(),
-            ))
-            .await
-            .expect("wrap succeeds");
+        let mut wrapped = sealed_welcome(&sender_keys(), &receiver).await;
         let mut event = NostrTransportEvent::from_transport_message(&wrapped).unwrap();
         event.tags.push(vec!["p".into(), "66".repeat(32)]);
         event.id = event.computed_id();
@@ -1564,13 +1529,7 @@ mod tests {
         let receiver = receiver_keys();
         let rumor = EventBuilder::new(Kind::TextNote, "not a Marmot welcome")
             .finalize_unsigned(sender.public_key());
-        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-            .finalize(&sender)
-            .unwrap();
-        let wrapped = NostrTransportEvent::from_nostr_event(&gift_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let wrapped = wrap_rumor(&sender, &receiver, rumor);
 
         let peeler = sealer(&receiver);
         let err = peeler
@@ -1595,18 +1554,9 @@ mod tests {
 
     #[tokio::test]
     async fn welcome_wrap_emits_required_key_package_and_relays_tags() {
-        let sender = sender_keys();
         let receiver = receiver_keys();
-        let recipient = MemberId::new(receiver.public_key().to_bytes().to_vec());
         let metadata = sample_welcome_metadata();
-        let wrapped = sealer(&sender)
-            .seal_welcome(&outbound(
-                &recipient,
-                b"mls welcome bytes".to_vec(),
-                metadata.clone(),
-            ))
-            .await
-            .expect("wrap succeeds");
+        let wrapped = sealed_welcome(&sender_keys(), &receiver).await;
         let gift_wrap = NostrTransportEvent::from_transport_message(&wrapped)
             .unwrap()
             .to_verified_nostr_event()
@@ -1630,52 +1580,27 @@ mod tests {
         );
     }
 
+    async fn assert_malformed_tags(key_package_tags: usize, relays: &[&[&str]]) {
+        let receiver = receiver_keys();
+        let message = welcome_rumor_gift_wrap(&sender_keys(), &receiver, key_package_tags, relays);
+        assert!(matches!(
+            sealer(&receiver).unseal(&message).await,
+            Err(PeelerError::Malformed(_))
+        ));
+    }
+
     #[tokio::test]
     async fn welcome_peel_rejects_missing_key_package_or_relays_tags() {
-        let sender = sender_keys();
-        let receiver = receiver_keys();
-        let receiver_peeler = sealer(&receiver);
-
-        let missing_key_package =
-            welcome_rumor_gift_wrap(&sender, &receiver, 0, &[&["wss://group-a.example"]]).await;
-        assert!(matches!(
-            receiver_peeler.unseal(&missing_key_package).await,
-            Err(PeelerError::Malformed(_))
-        ));
-
-        let missing_relays = welcome_rumor_gift_wrap(&sender, &receiver, 1, &[]).await;
-        assert!(matches!(
-            receiver_peeler.unseal(&missing_relays).await,
-            Err(PeelerError::Malformed(_))
-        ));
+        assert_malformed_tags(0, &[&["wss://group-a.example"]]).await;
+        assert_malformed_tags(1, &[]).await;
     }
 
     #[tokio::test]
     async fn welcome_peel_rejects_duplicate_key_package_or_relays_tags() {
         // #350 — the rumor `e` and `relays` tags are strict single-tag, matching
         // the kind-445 `h` path; duplicates are rejected, not first-matched.
-        let sender = sender_keys();
-        let receiver = receiver_keys();
-        let receiver_peeler = sealer(&receiver);
-
-        let duplicate_key_package =
-            welcome_rumor_gift_wrap(&sender, &receiver, 2, &[&["wss://group-a.example"]]).await;
-        assert!(matches!(
-            receiver_peeler.unseal(&duplicate_key_package).await,
-            Err(PeelerError::Malformed(_))
-        ));
-
-        let duplicate_relays = welcome_rumor_gift_wrap(
-            &sender,
-            &receiver,
-            1,
-            &[&["wss://group-a.example"], &["wss://group-b.example"]],
-        )
-        .await;
-        assert!(matches!(
-            receiver_peeler.unseal(&duplicate_relays).await,
-            Err(PeelerError::Malformed(_))
-        ));
+        assert_malformed_tags(2, &[&["wss://group-a.example"]]).await;
+        assert_malformed_tags(1, &[&["wss://group-a.example"], &["wss://group-b.example"]]).await;
     }
 
     #[tokio::test]
@@ -1699,8 +1624,7 @@ mod tests {
         ];
 
         for relays in cases {
-            let relay_tag: Vec<&[&str]> = vec![&relays[..]];
-            let msg = welcome_rumor_gift_wrap(&sender, &receiver, 1, &relay_tag).await;
+            let msg = welcome_rumor_gift_wrap(&sender, &receiver, 1, &[&relays]);
             assert!(
                 matches!(
                     receiver_peeler.unseal(&msg).await,
@@ -1743,19 +1667,39 @@ mod tests {
         }
     }
 
+    fn transport_message(event: &Event) -> TransportMessage {
+        NostrTransportEvent::from_nostr_event(event)
+            .unwrap()
+            .to_transport_message()
+            .unwrap()
+    }
+
+    fn wrap_rumor(sender: &Keys, receiver: &Keys, rumor: UnsignedEvent) -> TransportMessage {
+        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
+            .finalize(sender)
+            .unwrap();
+        transport_message(&gift_wrap)
+    }
+
+    fn wrap_tags(sender: &Keys, receiver: &Keys, tags: Vec<Tag>) -> TransportMessage {
+        let rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+            BASE64_STANDARD.encode(b"mls welcome bytes"),
+        )
+        .tags(tags)
+        .finalize_unsigned(sender.public_key());
+        wrap_rumor(sender, receiver, rumor)
+    }
+
     /// Build a kind-444 welcome rumor gift wrap with `key_package_tags` copies
     /// of the `e` tag and one `relays` tag per entry of `relays_tags`, used to
     /// exercise receiver-side metadata validation.
-    async fn welcome_rumor_gift_wrap(
+    fn welcome_rumor_gift_wrap(
         sender: &Keys,
         receiver: &Keys,
         key_package_tags: usize,
         relays_tags: &[&[&str]],
     ) -> TransportMessage {
-        let mut builder = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-            BASE64_STANDARD.encode(b"mls welcome bytes"),
-        );
         let mut tags = Vec::new();
         for _ in 0..key_package_tags {
             tags.push(Tag::custom(
@@ -1768,17 +1712,7 @@ mod tests {
         for relays in relays_tags {
             tags.push(Tag::custom(WELCOME_RELAYS_TAG, relays.iter().copied()));
         }
-        if !tags.is_empty() {
-            builder = builder.tags(tags);
-        }
-        let rumor = builder.finalize_unsigned(sender.public_key());
-        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-            .finalize(sender)
-            .unwrap();
-        NostrTransportEvent::from_nostr_event(&gift_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap()
+        wrap_tags(sender, receiver, tags)
     }
 
     fn sample_welcome_metadata() -> WelcomeMetadata {
@@ -1810,32 +1744,24 @@ mod tests {
         let receiver_peeler = sealer(&receiver);
 
         let valid_msg =
-            welcome_rumor_gift_wrap(&sender, &receiver, 1, &[&["wss://group-a.example"]]).await;
+            welcome_rumor_gift_wrap(&sender, &receiver, 1, &[&["wss://group-a.example"]]);
         assert!(receiver_peeler.unseal(&valid_msg).await.is_ok());
 
-        let rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-            BASE64_STANDARD.encode(b"mls welcome bytes"),
-        )
-        .tags([
-            Tag::custom(KEY_PACKAGE_EVENT_TAG, ["44".repeat(48)]),
-            Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]),
-        ])
-        .finalize_unsigned(sender.public_key());
-        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-            .finalize(&sender)
-            .unwrap();
-        let bad_msg = NostrTransportEvent::from_nostr_event(&gift_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let bad_msg = wrap_tags(
+            &sender,
+            &receiver,
+            vec![
+                Tag::custom(KEY_PACKAGE_EVENT_TAG, ["44".repeat(48)]),
+                Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]),
+            ],
+        );
         assert!(matches!(
             receiver_peeler.unseal(&bad_msg).await,
             Err(PeelerError::Malformed(_))
         ));
     }
 
-    async fn welcome_rumor_with_ratchet_tree_tags(
+    fn welcome_rumor_with_ratchet_tree_tags(
         sender: &Keys,
         receiver: &Keys,
         ratchet_tree_tags: &[&[&str]],
@@ -1852,19 +1778,7 @@ mod tests {
         for fields in ratchet_tree_tags {
             tags.push(Tag::custom(RATCHET_TREE_TAG, fields.iter().copied()));
         }
-        let rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-            BASE64_STANDARD.encode(b"mls welcome bytes"),
-        )
-        .tags(tags)
-        .finalize_unsigned(sender.public_key());
-        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-            .finalize(sender)
-            .unwrap();
-        NostrTransportEvent::from_nostr_event(&gift_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap()
+        wrap_tags(sender, receiver, tags)
     }
 
     #[tokio::test]
@@ -1892,8 +1806,7 @@ mod tests {
                 &unknown_kind,
                 &max_len_locator,
             ]],
-        )
-        .await;
+        );
         let peeled = receiver_peeler
             .unseal(&msg)
             .await
@@ -1923,8 +1836,7 @@ mod tests {
                 "18446744073709551615",
                 &min_size_max_ttl,
             ]],
-        )
-        .await;
+        );
         assert!(receiver_peeler.unseal(&msg).await.is_ok());
     }
 
@@ -1948,8 +1860,7 @@ mod tests {
                 &["1", &hash_hex, "64", "1800000000", &valid_loc],
                 &["1", &hash_hex, "64", "1800000000", &valid_loc2],
             ],
-        )
-        .await;
+        );
         assert!(matches!(
             receiver_peeler.unseal(&dup_tags).await,
             Err(PeelerError::Malformed(_))
@@ -2013,7 +1924,7 @@ mod tests {
             vec!["1", &hash_hex, "64", "1800000000", &bad_over_value],
         ];
         for fields in bad_cases {
-            let msg = welcome_rumor_with_ratchet_tree_tags(&sender, &receiver, &[&fields]).await;
+            let msg = welcome_rumor_with_ratchet_tree_tags(&sender, &receiver, &[&fields]);
             assert!(
                 matches!(
                     receiver_peeler.unseal(&msg).await,
@@ -2073,22 +1984,6 @@ mod tests {
         let sender_peeler = sealer(&sender);
         let receiver_peeler = sealer(&receiver);
 
-        let wrap_tags = |tags: Vec<Tag>| {
-            let rumor = EventBuilder::new(
-                Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-                BASE64_STANDARD.encode(b"mls welcome bytes"),
-            )
-            .tags(tags)
-            .finalize_unsigned(sender.public_key());
-            let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
-                .finalize(&sender)
-                .unwrap();
-            NostrTransportEvent::from_nostr_event(&gift_wrap)
-                .unwrap()
-                .to_transport_message()
-                .unwrap()
-        };
-
         let relay_tag = Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]);
         let valid_e = Tag::custom(KEY_PACKAGE_EVENT_TAG, ["44".repeat(32)]);
         let valid_i = Tag::custom(KEY_PACKAGE_REF_TAG, ["33".repeat(32)]);
@@ -2117,7 +2012,7 @@ mod tests {
         ];
 
         for tags in bad_cases {
-            let msg = wrap_tags(tags);
+            let msg = wrap_tags(&sender, &receiver, tags);
             assert!(
                 matches!(
                     receiver_peeler.unseal(&msg).await,
@@ -2271,16 +2166,7 @@ mod tests {
                 plaintext: &'a str,
             ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
                 self.encrypt_calls.fetch_add(1, Ordering::SeqCst);
-                let plaintext = plaintext.to_owned();
-                Box::pin(async move {
-                    nostr::nips::nip44::encrypt(
-                        self.inner.secret_key(),
-                        recipient,
-                        plaintext,
-                        nostr::nips::nip44::Version::default(),
-                    )
-                    .map_err(|e| crate::MarmotSignerError::new(e.to_string()))
-                })
+                self.inner.nip44_encrypt(recipient, plaintext)
             }
 
             fn nip44_decrypt<'a>(
@@ -2288,11 +2174,7 @@ mod tests {
                 sender: &'a PublicKey,
                 ciphertext: &'a str,
             ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                let ciphertext = ciphertext.to_owned();
-                Box::pin(async move {
-                    nostr::nips::nip44::decrypt(self.inner.secret_key(), sender, ciphertext)
-                        .map_err(|e| crate::MarmotSignerError::new(e.to_string()))
-                })
+                self.inner.nip44_decrypt(sender, ciphertext)
             }
         }
 
@@ -2437,37 +2319,7 @@ mod tests {
         cgka_traits::peeler::PqWelcomeWrapTarget,
         cgka_traits::peeler::LocalWelcomeWrapKey,
     ) {
-        use hpke_rs::{Hpke, Mode};
-        use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
-        use hpke_rs_rust_crypto::HpkeRustCrypto;
-        use zeroize::Zeroizing;
-
-        let hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .unwrap();
-        let (sk, pk) = hpke.derive_key_pair(&seed).unwrap().into_keys();
-        let wrap_pk = pk.as_slice().to_vec();
-        (
-            cgka_traits::peeler::PqWelcomeWrapTarget {
-                kem_id: cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
-                wrap_pk: wrap_pk.clone(),
-                key_package_ref: key_package_ref.clone(),
-                delivery_kind,
-            },
-            cgka_traits::peeler::LocalWelcomeWrapKey {
-                key_package_ref,
-                kem_id: cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
-                wrap_pk,
-                wrap_sk: Zeroizing::new(sk.as_slice().to_vec()),
-                created_at: FIXED_CREATED_AT,
-                not_after: None,
-                delivery_kind,
-            },
-        )
+        crate::pq_welcome::test_wrap_keypair(seed, key_package_ref, delivery_kind, FIXED_CREATED_AT)
     }
 
     #[derive(Debug)]
@@ -2520,6 +2372,35 @@ mod tests {
         }
     }
 
+    fn pq_sender() -> NostrInboxSealer {
+        NostrInboxSealer::new(
+            Arc::new(UnreachableSenderSigner),
+            Arc::new(FixedClock(FIXED_CREATED_AT)),
+        )
+    }
+
+    fn pq_receiver(
+        receiver: &Keys,
+        keys: Vec<cgka_traits::peeler::LocalWelcomeWrapKey>,
+    ) -> NostrInboxSealer {
+        sealer(receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(keys)))
+    }
+
+    async fn pq_rumor_message(
+        receiver: &Keys,
+        content: String,
+        tag: Option<Tag>,
+    ) -> TransportMessage {
+        let keys = Keys::generate();
+        let rumor = EventBuilder::new(Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR), content)
+            .tags(tag)
+            .finalize_unsigned(keys.public_key());
+        let wrap = crate::gift_wrap_rumor(Arc::new(keys), receiver.public_key(), rumor)
+            .await
+            .unwrap();
+        transport_message(&wrap)
+    }
+
     #[tokio::test]
     async fn pq_welcome_442_round_trip_zero_signer_calls_ephemeral_seal_and_exact_sealed_len() {
         let receiver = Keys::generate();
@@ -2535,15 +2416,8 @@ mod tests {
             cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
         );
 
-        let sender_sealer = NostrInboxSealer::new(
-            Arc::new(UnreachableSenderSigner),
-            Arc::new(FixedClock(FIXED_CREATED_AT)),
-        );
-        let receiver_sealer =
-            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
-                unrelated_local,
-                local_a.clone(),
-            ])));
+        let sender_sealer = pq_sender();
+        let receiver_sealer = pq_receiver(&receiver, vec![unrelated_local, local_a.clone()]);
 
         let sha = [0x42; 32];
         let reference = RatchetTreeReference {
@@ -2712,40 +2586,15 @@ mod tests {
         .unwrap();
         let valid_b64 = BASE64_STANDARD.encode(&valid_pq_bytes);
 
-        let control_e2 = Keys::generate();
-        let control_rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
-            valid_b64.clone(),
-        )
-        .finalize_unsigned(control_e2.public_key());
-        let control_wrap =
-            crate::gift_wrap_rumor(Arc::new(control_e2), receiver.public_key(), control_rumor)
-                .await
-                .unwrap();
-        let control_msg = NostrTransportEvent::from_nostr_event(&control_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let control_msg = pq_rumor_message(&receiver, valid_b64.clone(), None).await;
         assert!(
             receiver_sealer.unseal(&control_msg).await.is_ok(),
             "control PQ welcome must open cleanly before testing shape rejections"
         );
 
         // Tagged kind 442 rumor must be rejected as Malformed by rumor-tags guard.
-        let e2 = Keys::generate();
-        let tagged_rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
-            valid_b64.clone(),
-        )
-        .tag(Tag::custom(KEY_PACKAGE_REF_TAG, [hex::encode([0xaa; 48])]))
-        .finalize_unsigned(e2.public_key());
-        let wrapped_bad = crate::gift_wrap_rumor(Arc::new(e2), receiver.public_key(), tagged_rumor)
-            .await
-            .unwrap();
-        let bad_msg = NostrTransportEvent::from_nostr_event(&wrapped_bad)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let tag = Tag::custom(KEY_PACKAGE_REF_TAG, [hex::encode([0xaa; 48])]);
+        let bad_msg = pq_rumor_message(&receiver, valid_b64.clone(), Some(tag)).await;
         assert!(matches!(
             receiver_sealer.unseal(&bad_msg).await,
             Err(PeelerError::Malformed(ref msg)) if msg.contains("empty tags")
@@ -2773,10 +2622,7 @@ mod tests {
             crate::nip59::wrap_seal_with_pow(tagged_seal, receiver.public_key(), 0)
                 .await
                 .unwrap();
-        let tagged_seal_msg = NostrTransportEvent::from_nostr_event(&wrapped_tagged_seal)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let tagged_seal_msg = transport_message(&wrapped_tagged_seal);
         assert!(matches!(
             receiver_sealer.unseal(&tagged_seal_msg).await,
             Err(PeelerError::Malformed(ref msg)) if msg.contains("kind 13 seal")
@@ -2805,10 +2651,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let signed_rumor_msg = NostrTransportEvent::from_nostr_event(&wrapped_signed_rumor)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let signed_rumor_msg = transport_message(&wrapped_signed_rumor);
         assert!(matches!(
             receiver_sealer.unseal(&signed_rumor_msg).await,
             Err(PeelerError::Malformed(ref msg)) if msg.contains("sig")
@@ -2831,20 +2674,8 @@ mod tests {
         let busy_sealer = sealer(&receiver).with_welcome_wrap_key_source(Arc::new(
             BusyCountingWrapKeySource(Arc::clone(&wrap_source_calls)),
         ));
-        let trunc_e2 = Keys::generate();
-        let trunc_rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
-            BASE64_STANDARD.encode([0x01_u8, 0x64]),
-        )
-        .finalize_unsigned(trunc_e2.public_key());
-        let trunc_wrap =
-            crate::gift_wrap_rumor(Arc::new(trunc_e2), receiver.public_key(), trunc_rumor)
-                .await
-                .unwrap();
-        let trunc_msg = NostrTransportEvent::from_nostr_event(&trunc_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let trunc_msg =
+            pq_rumor_message(&receiver, BASE64_STANDARD.encode([0x01_u8, 0x64]), None).await;
         assert!(matches!(
             busy_sealer.unseal(&trunc_msg).await,
             Err(PeelerError::Malformed(_))
@@ -2876,8 +2707,7 @@ mod tests {
             cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
         );
         let sender_sealer = sealer(&sender);
-        let strict_receiver = sealer(&receiver)
-            .with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![local])))
+        let strict_receiver = pq_receiver(&receiver, vec![local])
             .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly);
 
         // Legacy kind 444 is rejected with LegacyWelcomeRejected.
@@ -2937,10 +2767,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let pairing_msg = NostrTransportEvent::from_nostr_event(&pairing_wrap)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let pairing_msg = transport_message(&pairing_wrap);
         assert!(matches!(
             strict_receiver.open_account_gift_wrap(&pairing_msg).await,
             Ok(AccountGiftWrap::Other(_))
@@ -2964,24 +2791,12 @@ mod tests {
             cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
         );
 
-        let pq_sender_sealer = NostrInboxSealer::new(
-            Arc::new(UnreachableSenderSigner),
-            Arc::new(FixedClock(FIXED_CREATED_AT)),
-        );
+        let pq_sender_sealer = pq_sender();
         let legacy_sender_sealer = sealer(&sender);
-        let reinit_receiver =
-            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
-                local_reinit.clone(),
-            ])));
-        let strict_reinit_receiver = sealer(&receiver)
-            .with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
-                local_reinit.clone(),
-            ])))
+        let reinit_receiver = pq_receiver(&receiver, vec![local_reinit.clone()]);
+        let strict_reinit_receiver = pq_receiver(&receiver, vec![local_reinit])
             .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly);
-        let wrong_kind_1_receiver =
-            sealer(&receiver).with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![
-                local_published_same_key,
-            ])));
+        let wrong_kind_1_receiver = pq_receiver(&receiver, vec![local_published_same_key]);
 
         let sha = [0x99; 32];
         let reference = RatchetTreeReference {
