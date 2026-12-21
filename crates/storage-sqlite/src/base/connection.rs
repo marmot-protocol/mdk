@@ -2052,6 +2052,7 @@ fn finish_account_open_parts(
 }
 
 fn register_connection_functions(connection: &rusqlite::Connection) -> StorageResult<()> {
+    rusqlite::vtab::array::load_module(connection).storage()?;
     crate::base::text_search::register_search_functions(connection).storage()?;
     crate::base::agent_threads::register_agent_thread_functions(connection).storage()?;
     crate::base::polls::register_poll_functions(connection).storage()
