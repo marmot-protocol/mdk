@@ -1049,14 +1049,19 @@ mod tests {
             AppPerformanceOperation::AccountCatchUp,
             AppPerformanceOperation::GroupAcceptInvite,
         ] {
-            let panic = std::panic::catch_unwind(|| {
-                AppPerformanceTelemetry::default().record(
-                    operation,
-                    Duration::from_millis(1),
-                    false,
-                );
-            })
-            .expect_err("generic recording must reject a classified operation");
+            let result = std::panic::catch_unwind(|| {
+                let telemetry = AppPerformanceTelemetry::default();
+                let before = telemetry.snapshot();
+                telemetry.record(operation, Duration::from_millis(1), false);
+                (before, telemetry.snapshot())
+            });
+            if !cfg!(debug_assertions) {
+                let (before, after) =
+                    result.expect("release builds must ignore unclassified samples");
+                assert_eq!(after, before, "unexpected sample for {operation:?}");
+                continue;
+            }
+            let panic = result.expect_err("generic recording must reject a classified operation");
             let message = panic
                 .downcast_ref::<&str>()
                 .copied()
