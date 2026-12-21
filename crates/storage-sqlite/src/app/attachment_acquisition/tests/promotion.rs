@@ -284,6 +284,18 @@ fn active_budget_ceiling_promotion_preserves_partials_and_progress() {
     assert!(app.promote_attachment_demand(&asset, 20).unwrap());
     assert_eq!(budget(&store, &asset), before);
     assert_eq!(partial_usage(&store), 3);
+    let status = transfer(&app, "last", false);
+    assert_eq!(status.received, 3);
+    assert_eq!(status.total, Some(10));
+    assert_eq!(status.state, AttachmentTransferState::Downloading);
+    assert_eq!(
+        scalar::<i64>(
+            &store,
+            "SELECT progress_phase FROM attachment_acquisition WHERE token=?1",
+            [&asset.token]
+        ),
+        1
+    );
     assert!(app.attachment_transfer_is_active(&job, 20).unwrap());
     assert!(!app.begin_attachment_network_attempt(&job, 20).unwrap());
 }

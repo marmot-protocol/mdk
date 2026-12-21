@@ -107,8 +107,9 @@ fn source_changes_invalidate_pages_but_unrelated_rows_and_reactions_do_not() {
         "UPDATE message_timeline SET invalidation_status='branch_selection_withdrawn' WHERE message_id_hex='000002'",
         "UPDATE message_timeline SET media_json='{}' WHERE message_id_hex='000001'",
     ] {
+        let fresh = page(&app).next_cursor.unwrap();
         sql(&store, change);
-        assert_stale(&app, 1, Some(&cursor));
+        assert_stale(&app, 1, Some(&fresh));
     }
     let remaining = first_batch(&app, "aa");
     assert_eq!(remaining.entries.len(), 2);
@@ -683,14 +684,23 @@ fn emoji_tag_changes_invalidate_attachment_history() {
 #[test]
 fn attachment_history_metadata_is_source_scoped_and_not_an_album_copy() {
     let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, 0, 1);
     seed(&store, 1, 2);
+    sql(
+        &store,
+        r#"UPDATE message_timeline SET tags_json='[["emoji","star","https://example.com/b"]]' WHERE message_id_hex='000000'"#,
+    );
     for (tags, expected) in [
         (
             r#"[["imeta","large album metadata"],["emoji","wave","https://example.com/a"],["emoji",null,"bad"],"emoji",{"a":"b"}]"#,
-            1,
+            vec![vec!["emoji", "wave", "https://example.com/a"]],
         ),
-        (r#"{"tag":["emoji","wave","https://example.com/a"]}"#, 0),
-        ("corrupt", 0),
+        (
+            r#"{"tag":["emoji","wave","https://example.com/a"]}"#,
+            vec![],
+        ),
+        ("corrupt", vec![]),
     ] {
         store
             .lock()
@@ -700,10 +710,32 @@ fn attachment_history_metadata_is_source_scoped_and_not_an_album_copy() {
                 [tags],
             )
             .unwrap();
-        let result = page(&store.app_storage());
-        assert_eq!(result.entries[0].emoji_tags.len(), expected);
-        assert_eq!(result.entries[0].attachment_index, 0);
-        assert!(result.next_cursor.is_some());
+        let first = page(&app);
+        let rest = app
+            .attachment_history_page("aa", 2, Some(first.next_cursor.as_ref().unwrap()))
+            .unwrap();
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(rest.entries.len(), 2);
+        for (index, entry) in [&first.entries[0], &rest.entries[0]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(entry.message_id_hex, "000001");
+            assert_eq!(entry.attachment_index, index);
+            assert_eq!(
+                entry.slot,
+                serde_json::json!(["imeta", format!("slot {index}")])
+            );
+            assert_eq!(entry.emoji_tags, expected);
+        }
+        let other = &rest.entries[1];
+        assert_eq!(other.message_id_hex, "000000");
+        assert_eq!(other.attachment_index, 0);
+        assert_eq!(
+            other.emoji_tags,
+            [["emoji", "star", "https://example.com/b"]]
+        );
+        assert!(rest.next_cursor.is_none());
     }
 }
 

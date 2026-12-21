@@ -420,13 +420,42 @@ fn blocked_senders_and_blocked_welcomers_are_excluded_and_fence_existing_pages()
 #[test]
 fn same_group_additions_keep_seek_and_non_attachment_expiry_is_quiet() {
     let s = SqliteAccountStorage::in_memory().unwrap();
+    let app = s.app_storage();
+    let mut plain = attachment_event(3);
+    plain.tags.clear();
+    app.record_app_event_with_source(
+        &plain,
+        Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
+            3, 8,
+        )),
+        None,
+    )
+    .unwrap();
+    let expiry: i64 = s
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT retention_expires_at FROM app_events WHERE message_id_hex=?1",
+            [&plain.message_id_hex],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(expiry, 11);
     seed(&s, "aa", 1, 2, 1);
-    let first = unfiltered_at(&s.app_storage(), 1, None, 10).unwrap();
+    let first = unfiltered_at(&app, 1, None, 10).unwrap();
+    assert_eq!(first.version.next_expiry, None);
     seed(&s, "aa", 2, 1, 2);
-    let next = unfiltered_at(&s.app_storage(), 1, first.next_cursor.as_ref(), 10).unwrap();
+    let next = unfiltered_at(&app, 1, first.next_cursor.as_ref(), 10).unwrap();
     assert_eq!(next.entries[0].attachment.attachment_index, 1);
     assert!(!next.version.requires_restart_since(&first.version));
     assert_ne!(next.version, first.version);
+    let after = unfiltered_at(&app, 1, first.next_cursor.as_ref(), 11).unwrap();
+    assert_eq!(after.version, next.version);
+    assert_eq!(
+        after.entries[0].attachment.message_id_hex,
+        format!("{:064x}", 1)
+    );
+    assert_eq!(after.entries[0].attachment.attachment_index, 1);
     // Deadline scheduling data is not an attachment mutation or an additions count.
     let mut a = next.version.clone();
     let mut b = a.clone();

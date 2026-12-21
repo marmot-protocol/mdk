@@ -117,6 +117,12 @@ fn held_file_import_deadline_control(source_expiry: bool, hold_at: u64, finish_t
     assert_eq!(count(&store, "retained_attachment_chunks") > 0, hold_at > 0);
     // No maintenance or replacement: the exact deadline alone invalidates the
     // chunk/final gate, while a constant valid clock remains a positive control.
+    if hold_at == 0 && finish_time == 13 {
+        sql(
+            &store,
+            "CREATE TEMP TRIGGER reject_expired_chunk BEFORE INSERT ON retained_attachment_chunks BEGIN SELECT RAISE(ABORT,'expired chunk reached storage'); END;",
+        );
+    }
     clock.store(finish_time, Ordering::SeqCst);
     release.send(()).unwrap();
     let outcome = import.join().unwrap();
@@ -586,53 +592,60 @@ fn file_staging_rolls_back_short_growing_mismatched_cancelled_and_over_quota_sou
     sent(&store, "reject");
     let len = BODY.len() as u64;
     let cancelled = std::cell::Cell::new(0);
-    let cases: [(&str, StorageResult<Vec<Vec<u8>>>); 6] = [
-        (
-            "short",
-            stage(&store, BODY, len + 1, digest(), 10000, &|| false),
-        ),
-        (
-            "grown",
-            stage(&store, BODY, len - 1, digest(), 10000, &|| false),
-        ),
-        (
-            "mismatch",
-            stage(&store, BODY, len, [7; 32], 10000, &|| false),
-        ),
-        (
-            "quota",
-            stage(&store, BODY, len, digest(), len - 1, &|| false),
-        ),
-        (
-            "empty",
-            stage(&store, &b""[..], 0, digest(), 10000, &|| false),
-        ),
-        (
-            "cancelled",
-            stage(&store, BODY, len, digest(), 10000, &|| {
-                cancelled.set(cancelled.get() + 1);
-                cancelled.get() > 1
-            }),
-        ),
-    ];
-    for (name, result) in cases {
-        assert!(result.is_err(), "{name} must be refused");
+    let assert_clean = || {
+        for table in [
+            "outgoing_attachment_uploads",
+            "outgoing_attachment_upload_bodies",
+            "outgoing_attachment_upload_files",
+            "attachment_chunk_bodies",
+            "retained_attachment_chunks",
+        ] {
+            assert_eq!(count(&store, table), 0, "leaked {table}");
+        }
+        assert_eq!(usage(&store), 0);
+    };
+    for (size, hash, reason) in [
+        (len + 1, digest(), "outgoing attachment source truncated"),
+        (len - 1, digest(), "outgoing attachment source grew"),
+        (len, [7; 32], "outgoing attachment digest mismatch"),
+    ] {
+        let err = stage(&store, BODY, size, hash, 10000, &|| false).unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidAttachmentBody(actual) if actual == reason),
+            "expected {reason}, got {err:?}"
+        );
+        assert_clean();
     }
-    assert_eq!(count(&store, "outgoing_attachment_uploads"), 0);
-    assert_eq!(count(&store, "outgoing_attachment_upload_bodies"), 0);
-    assert_eq!(usage(&store), 0);
-    let oversized = stage(
+    assert_failed_with(
+        stage(&store, BODY, len, digest(), len - 1, &|| false),
+        "outgoing attachment retention capacity unavailable",
+    );
+    assert_clean();
+    assert_failed_with(
+        stage(&store, BODY, len, digest(), 10000, &|| {
+            cancelled.set(cancelled.get() + 1);
+            cancelled.get() > 1
+        }),
+        "outgoing attachment staging cancelled",
+    );
+    assert_clean();
+    sql(
         &store,
-        std::io::empty(),
-        MAX_RETAINED_FILE_ATTACHMENT_BYTES + 1,
-        digest(),
-        u64::MAX / 4,
-        &|| false,
+        "CREATE TEMP TRIGGER reject_reservation BEFORE INSERT ON attachment_chunk_bodies BEGIN SELECT RAISE(ABORT,'invalid batch reserved storage'); END;",
     );
-    assert!(
-        oversized.is_err(),
-        "the retained-table bound is checked before any write"
-    );
+    for size in [0, MAX_RETAINED_FILE_ATTACHMENT_BYTES + 1] {
+        let largest = std::cell::Cell::new(0);
+        let reader = Chunked {
+            inner: Cursor::new(&[]),
+            largest: &largest,
+        };
+        assert_failed_with(
+            stage(&store, reader, size, digest(), u64::MAX / 4, &|| false),
+            "invalid outgoing attachment batch",
+        );
+        assert_eq!(largest.get(), 0);
+        assert_clean();
+    }
 }
 
 #[test]
@@ -751,6 +764,20 @@ fn corrupt_file_body_is_quarantined_and_released_without_publication() {
         promote_upload(&store.app_storage(), "corrupt-file", 12, 10000),
         0
     );
+    assert!(scalar::<bool>(
+        &store,
+        "SELECT quarantined FROM outgoing_attachment_uploads WHERE token=?1",
+        [&tokens[0]]
+    ));
+    assert_eq!(count(&store, "outgoing_attachment_upload_files"), 0);
+    assert_eq!(count(&store, "retained_attachment_chunks"), 0);
+    assert_eq!(count(&store, "attachment_chunk_bodies"), 0);
+    let app = store.app_storage();
+    assert_eq!(
+        transfer(&app, "corrupt-file", true).state,
+        AttachmentTransferState::CompletedUnretained
+    );
+    assert!(candidates(&app, 100, true).is_empty());
     assert_eq!(count(&store, "outgoing_attachment_upload_bodies"), 0);
     assert_eq!(count(&store, "retained_attachment_bytes"), 0);
     assert_eq!(usage(&store), 0);

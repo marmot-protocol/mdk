@@ -364,9 +364,6 @@ mod tests {
         let app = storage.app_storage();
 
         assert!(app.trusted_fetch_senders().unwrap().is_empty());
-        assert!(app.set_trusted_fetch_sender("not-hex", true, 1).is_err());
-        assert!(!app.is_trusted_fetch_sender("not-hex").unwrap());
-        assert!(!app.is_trusted_fetch_sender("").unwrap());
 
         let alice_upper = "AA".repeat(32);
         let alice = "aa".repeat(32);
@@ -376,6 +373,17 @@ mod tests {
             app.set_trusted_fetch_sender(&alice_upper, true, 10)
                 .unwrap()
         );
+        let nonhex = format!("{}g", &alice[..63]);
+        for malformed in ["", "not-hex", &alice[..63], &nonhex] {
+            assert!(
+                matches!(app.set_trusted_fetch_sender(malformed, true, 11), Err(StorageError::Serialization(reason)) if reason == "invalid trusted fetch sender public key")
+            );
+            assert!(!app.is_trusted_fetch_sender(malformed).unwrap());
+            assert_eq!(
+                app.trusted_fetch_senders().unwrap(),
+                std::slice::from_ref(&alice)
+            );
+        }
         assert!(!app.set_trusted_fetch_sender(&alice, true, 11).unwrap());
         assert!(app.is_trusted_fetch_sender(&alice).unwrap());
         assert!(app.is_trusted_fetch_sender(&alice_upper).unwrap());
