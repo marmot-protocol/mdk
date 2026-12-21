@@ -17,7 +17,7 @@ fn source(group: &str, message: &str) -> StoredAppEvent {
         source_message_id_hex: Some(format!("source-{message}")),
         source_epoch: Some(3),
         direction: "received".into(),
-        sender: "author".into(),
+        sender: format!("author-{message}"),
         plaintext: String::new(),
         kind: 9,
         tags: vec![vec![
@@ -113,10 +113,14 @@ fn attachment_slot_lookups_by_any_hop_reach_the_hop_the_message_was_sent_in() {
                 false,
             )
             .unwrap();
-        assert!(frame.rows.iter().all(|row| {
-            row.as_ref()
-                .is_some_and(|status| status.state == AttachmentTransferState::Ready)
-        }));
+        assert_eq!(frame.rows.len(), 2);
+        assert_eq!(frame.row_senders.len(), 2);
+        for (index, reference, sender) in [(0, &old, "author-old"), (1, &new, "author-new")] {
+            let status = frame.rows[index].as_ref().unwrap();
+            assert_eq!(status.state, AttachmentTransferState::Ready);
+            assert_eq!(status.reference.as_ref(), Some(reference));
+            assert_eq!(frame.row_senders[index].as_deref(), Some(sender));
+        }
     }
     // No request created a second job outside the message's own hop.
     let jobs: i64 = store

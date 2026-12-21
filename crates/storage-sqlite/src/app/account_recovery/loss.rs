@@ -914,30 +914,82 @@ mod tests {
         assert_eq!(left.floor(&group(2)), None);
     }
 
+    mod capture_heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static BYTES: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+        }
+
+        fn record(delta: isize) {
+            let _ = BYTES.try_with(|bytes| {
+                if let Some((live, peak)) = bytes.get() {
+                    let live = live.saturating_add(delta);
+                    bytes.set(Some((live, peak.max(live))));
+                }
+            });
+        }
+
+        struct Counting;
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let pointer = unsafe { System.alloc(layout) };
+                if !pointer.is_null() {
+                    record(layout.size() as isize);
+                }
+                pointer
+            }
+            unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+                record(-(layout.size() as isize));
+                unsafe { System.dealloc(pointer, layout) };
+            }
+        }
+
+        pub(super) fn peak<T>(capture: impl FnOnce() -> T) -> (T, isize) {
+            BYTES.set(Some((0, 0)));
+            let result = capture();
+            (result, BYTES.take().unwrap().1)
+        }
+    }
+
     #[test]
     fn loss_snapshot_preserves_every_generation_with_constant_capture_memory() {
         let store = fixture();
         let app = store.app_storage();
-        store.lock().unwrap().execute_batch("WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<1023)
-            INSERT INTO account_delivery_loss_evidence(account_label,cause,marker_token,pending_since,dropped_count)
-            SELECT 'alice',x%2,x,1,0 FROM n;").unwrap();
         let snapshot = || {
             app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
                 .unwrap()
         };
-        let before = snapshot();
+        let seed = |first, last| {
+            store.lock().unwrap().execute("WITH RECURSIVE n(x) AS (SELECT ?1 UNION ALL SELECT x+1 FROM n WHERE x<?2)
+                INSERT INTO account_delivery_loss_evidence(account_label,cause,marker_token,pending_since,dropped_count)
+                SELECT 'alice',x%2,x,1,0 FROM n", [first,last]).unwrap();
+        };
+        seed(0, 15);
+        assert_eq!(snapshot().rows, 8);
+        let (_, small_peak) = capture_heap::peak(snapshot);
+        seed(16, 1023);
+        let (before, large_peak) = capture_heap::peak(snapshot);
+        assert!(
+            large_peak <= small_peak + 256,
+            "capture grew from {small_peak} to {large_peak} bytes"
+        );
         assert_eq!(before.rows, 512);
         const {
             assert!(!std::mem::needs_drop::<RecoveryLossSnapshot>());
             assert!(std::mem::size_of::<RecoveryLossSnapshot>() == 40);
         }
         assert!(snapshot() == before);
-        assert_eq!(
+        let (watermarks, collected_peak) = capture_heap::peak(|| {
             app.recovery_loss_watermarks("alice", RecoveryLossCause::NotificationConsumer)
                 .unwrap()
-                .len(),
-            512
-        );
+        });
+        assert_eq!(watermarks.len(), 512);
+        assert!(collected_peak >= std::mem::size_of_val(watermarks.as_slice()) as isize);
         app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 0, 1, 2)
             .unwrap();
         assert!(
@@ -951,6 +1003,14 @@ mod tests {
             snapshot() == changed,
             "a duplicate observation creates no other generation"
         );
+        let mut previous = changed;
+        for token in (2..1024).step_by(2) {
+            app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, token, 1, 4)
+                .unwrap();
+            let current = snapshot();
+            assert!(current != previous, "a generation was omitted");
+            previous = current;
+        }
         assert_eq!(
             app.recovery_loss_watermarks("alice", RecoveryLossCause::Queue)
                 .unwrap()
