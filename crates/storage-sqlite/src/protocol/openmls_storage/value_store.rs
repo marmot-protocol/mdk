@@ -367,15 +367,14 @@ impl SqliteOpenMlsStorage {
             Option<&[u8]>,
         ) -> Result<(), SqliteOpenMlsStorageError>,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
+        let storage_key = build_key(label.as_bytes(), &key);
         let apply = |conn: &rusqlite::Connection| -> Result<bool, SqliteOpenMlsStorageError> {
             let has_legacy = self.has_legacy_rows(conn)?;
-            let legacy_key = has_legacy.then_some(legacy_storage_key.as_slice());
+            let legacy_key = has_legacy.then(|| build_key_legacy(label.as_bytes(), &key));
             self.note_write(group_key);
-            mutate(conn, &storage_key, legacy_key)?;
+            mutate(conn, &storage_key, legacy_key.as_deref())?;
             if let Some(key) = legacy_key {
-                delete_value_on_connection(conn, key)?;
+                delete_value_on_connection(conn, &key)?;
             }
             Ok(has_legacy)
         };
@@ -512,11 +511,11 @@ impl SqliteOpenMlsStorage {
         key: Vec<u8>,
         decode_value: impl FnOnce(&[u8]) -> Result<T, SqliteOpenMlsStorageError>,
     ) -> Result<Option<T>, SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
+        let storage_key = build_key(label.as_bytes(), &key);
         let conn = self.lock()?;
         let value = match read_value_on_connection(&conn, &storage_key, label)? {
             None if self.has_legacy_rows(&conn)? => {
-                let legacy = build_key_legacy(label.as_bytes(), key);
+                let legacy = build_key_legacy(label.as_bytes(), &key);
                 read_value_on_connection(&conn, &legacy, label)?
             }
             value => value,
@@ -803,7 +802,7 @@ mod tests {
         assert_eq!(WORK.get(), (1, 0), "current-key SELECTs and legacy DELETEs");
 
         let key = b"imported".to_vec();
-        let legacy = build_key_legacy(label.as_bytes(), key.clone());
+        let legacy = build_key_legacy(label.as_bytes(), &key);
         insert_raw_row(mls, label, &legacy, b"7".to_vec());
         assert_eq!(mls.read_json::<u8>(label, key.clone()).unwrap(), Some(7));
         let rolled_back = store.with_transaction(|_| {
@@ -829,7 +828,7 @@ mod tests {
                 .unwrap(),
             None
         );
-        let external_key = build_key_legacy(label.as_bytes(), b"external".to_vec());
+        let external_key = build_key_legacy(label.as_bytes(), b"external");
         insert_raw_row(&writer.openmls, label, &external_key, b"9".to_vec());
         assert_eq!(
             reader
@@ -1162,6 +1161,17 @@ mod tests {
         assert!(decode::<Blob>(b"[[55],").is_err());
     }
 
+    fn assert_v3_row(store: &SqliteAccountStorage, label: OpenMlsValueLabel, key: &[u8]) {
+        let raw = read_value_on_connection(
+            &store.lock().unwrap(),
+            &build_key(label.as_bytes(), key),
+            label,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(raw.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
+    }
+
     #[test]
     fn stored_json_row_reads_back_and_is_rewritten_in_the_current_encoding() {
         let store = SqliteAccountStorage::in_memory().unwrap();
@@ -1182,14 +1192,7 @@ mod tests {
 
         mls.write_entity(label, b"k".to_vec(), None, &TestEntity(10))
             .unwrap();
-        let raw = read_value_on_connection(
-            &store.lock().unwrap(),
-            &build_key(label.as_bytes(), b"k".to_vec()),
-            label,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(raw.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
+        assert_v3_row(&store, label, b"k");
         assert_eq!(
             mls.read_entity::<TestEntity>(label, b"k".to_vec()).unwrap(),
             Some(TestEntity(10))
@@ -1214,33 +1217,18 @@ mod tests {
         mls.write_entity(label, b"v3".to_vec(), None, &TestEntity(3))
             .unwrap();
 
-        assert_eq!(
-            mls.read_entity::<TestEntity>(label, b"json".to_vec())
-                .unwrap(),
-            Some(TestEntity(1))
-        );
-        assert_eq!(
-            mls.read_entity::<TestEntity>(label, b"v2".to_vec())
-                .unwrap(),
-            Some(TestEntity(2))
-        );
-        assert_eq!(
-            mls.read_entity::<TestEntity>(label, b"v3".to_vec())
-                .unwrap(),
-            Some(TestEntity(3))
-        );
+        for (key, value) in [("json", 1), ("v2", 2), ("v3", 3)] {
+            assert_eq!(
+                mls.read_entity::<TestEntity>(label, key.as_bytes().to_vec())
+                    .unwrap(),
+                Some(TestEntity(value))
+            );
+        }
 
         // Rewriting a v2 row promotes it to v3.
         mls.write_entity(label, b"v2".to_vec(), None, &TestEntity(20))
             .unwrap();
-        let promoted = read_value_on_connection(
-            &store.lock().unwrap(),
-            &build_key(label.as_bytes(), b"v2".to_vec()),
-            label,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(promoted.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
+        assert_v3_row(&store, label, b"v2");
         assert_eq!(
             mls.read_entity::<TestEntity>(label, b"v2".to_vec())
                 .unwrap(),
@@ -1269,46 +1257,30 @@ mod tests {
 
         mls.append_entity(list_label, list_key.clone(), None, &TestEntity(13))
             .unwrap();
-        assert_eq!(
+        let read_list = || {
             mls.read_list::<TestEntity>(list_label, list_key.clone())
-                .unwrap(),
+                .unwrap()
+        };
+        assert_eq!(
+            read_list(),
             vec![TestEntity(11), TestEntity(12), TestEntity(13)]
         );
 
         // Removing the v2-encoded element must match via `encode_legacy_v2`.
         mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(12))
             .unwrap();
-        assert_eq!(
-            mls.read_list::<TestEntity>(list_label, list_key.clone())
-                .unwrap(),
-            vec![TestEntity(11), TestEntity(13)]
-        );
+        assert_eq!(read_list(), vec![TestEntity(11), TestEntity(13)]);
 
         // Removing the legacy JSON-encoded element must match via `encode_legacy_json`.
         mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(11))
             .unwrap();
-        assert_eq!(
-            mls.read_list::<TestEntity>(list_label, list_key.clone())
-                .unwrap(),
-            vec![TestEntity(13)]
-        );
+        assert_eq!(read_list(), vec![TestEntity(13)]);
 
         // Removing the v3-encoded element leaves an empty list stored in v3.
         mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(13))
             .unwrap();
-        assert_eq!(
-            mls.read_list::<TestEntity>(list_label, list_key.clone())
-                .unwrap(),
-            Vec::<TestEntity>::new()
-        );
-        let raw_list = read_value_on_connection(
-            &store.lock().unwrap(),
-            &build_key(list_label.as_bytes(), list_key),
-            list_label,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(raw_list.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
+        assert_eq!(read_list(), Vec::<TestEntity>::new());
+        assert_v3_row(&store, list_label, &list_key);
     }
 
     /// Every row is keyed from its own label: each write keys its row by
@@ -1407,7 +1379,7 @@ mod tests {
         let mls = &store.openmls;
         let label = OpenMlsValueLabel::test_public(b"LegacyValue");
         let key = b"row".to_vec();
-        let legacy_key = build_key_legacy(label.as_bytes(), key.clone());
+        let legacy_key = build_key_legacy(label.as_bytes(), &key);
 
         insert_raw_row(mls, label, &legacy_key, serde_json::to_vec(&7u8).unwrap());
 
@@ -1430,21 +1402,29 @@ mod tests {
         assert_eq!(mls.read_json::<u8>(label, key).unwrap(), None);
     }
 
-    #[test]
-    fn list_storage_migrates_legacy_concatenated_key_on_mutation() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let mls = &store.openmls;
-        let label = OpenMlsValueLabel::test_public(b"LegacyList");
-        let key = b"list".to_vec();
-        let legacy_key = build_key_legacy(label.as_bytes(), key.clone());
+    fn seed_legacy_list(
+        mls: &SqliteOpenMlsStorage,
+        label: OpenMlsValueLabel,
+        key: &[u8],
+    ) -> Vec<u8> {
+        let legacy_key = build_key_legacy(label.as_bytes(), key);
         let legacy_list = vec![serde_json::to_vec(&TestEntity(1)).unwrap()];
-
         insert_raw_row(
             mls,
             label,
             &legacy_key,
             serde_json::to_vec(&legacy_list).unwrap(),
         );
+        legacy_key
+    }
+
+    #[test]
+    fn list_storage_migrates_legacy_concatenated_key_on_mutation() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        let label = OpenMlsValueLabel::test_public(b"LegacyList");
+        let key = b"list".to_vec();
+        let legacy_key = seed_legacy_list(mls, label, &key);
 
         mls.append_entity(label, key.clone(), None, &TestEntity(2))
             .unwrap();
@@ -1475,14 +1455,7 @@ mod tests {
         let mls = &store.openmls;
         let label = OpenMlsValueLabel::test_public(b"LegacyList");
         let key = b"list".to_vec();
-        let legacy_key = build_key_legacy(label.as_bytes(), key.clone());
-        let legacy_list = vec![serde_json::to_vec(&TestEntity(1)).unwrap()];
-        insert_raw_row(
-            mls,
-            label,
-            &legacy_key,
-            serde_json::to_vec(&legacy_list).unwrap(),
-        );
+        let legacy_key = seed_legacy_list(mls, label, &key);
         mls.lock()
             .unwrap()
             .execute_batch(&format!(
@@ -1502,7 +1475,7 @@ mod tests {
         assert_injected_cleanup_failure(remove);
 
         assert_eq!(
-            row_count(mls, &build_key(label.as_bytes(), key.clone())),
+            row_count(mls, &build_key(label.as_bytes(), &key)),
             0,
             "the rewritten list must roll back with its failed cleanup"
         );
@@ -1524,11 +1497,11 @@ mod tests {
         let value_label = OpenMlsValueLabel::test_public(b"LegacyValue");
         let list_label = OpenMlsValueLabel::test_public(b"LegacyList");
         let key = b"row".to_vec();
-        let legacy_list_key = build_key_legacy(list_label.as_bytes(), key.clone());
+        let legacy_list_key = build_key_legacy(list_label.as_bytes(), &key);
         insert_raw_row(
             mls,
             value_label,
-            &build_key_legacy(value_label.as_bytes(), key.clone()),
+            &build_key_legacy(value_label.as_bytes(), &key),
             serde_json::to_vec(&7u8).unwrap(),
         );
         let legacy_list = [TestEntity(1), TestEntity(2)].map(|e| serde_json::to_vec(&e).unwrap());

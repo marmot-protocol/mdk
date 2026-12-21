@@ -486,8 +486,8 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         let key_json = serde_json::to_vec(hash_ref)?;
         let raw_ref = super::extract_raw_hash_ref_from_json(&key_json);
         self.connection.with_transaction(|| {
-            self.delete_value(KEY_PACKAGE_LABEL, key_json.clone())?;
-            if let Some(raw_ref) = raw_ref.clone() {
+            self.delete_value(KEY_PACKAGE_LABEL, key_json)?;
+            if let Some(raw_ref) = raw_ref {
                 self.delete_value(WELCOME_WRAP_KEY_LABEL, raw_ref)?;
             }
             Ok(())
@@ -570,6 +570,9 @@ mod tests {
     use super::super::value_store::{VALUE_ENCODING_V2_PREFIX, VALUE_ENCODING_V3_PREFIX};
     use super::*;
     use crate::SqliteAccountStorage;
+    use cgka_traits::peeler::LocalWelcomeWrapKey;
+    use cgka_traits::transport::Timestamp;
+    use openmls::prelude::KeyPackageRef;
     use openmls_traits::storage::{Entity, Key};
     use serde::{Deserialize, Serialize};
 
@@ -862,30 +865,35 @@ mod tests {
         assert_queue_recovers(mls, &group_id);
     }
 
-    #[test]
-    fn queued_proposals_recovers_from_undeserializable_blob_by_clearing_queue() {
+    fn corrupt_queued_proposal(blob: Vec<u8>) -> (SqliteAccountStorage, Vec<u8>) {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mls = &store.openmls;
         let group_id = TestGroupId(vec![9, 8, 7, 6]);
         let corrupt_ref = queue_test_proposal(mls, &group_id, 0xDD, 0xEE);
 
-        // Corrupt the QueuedProposal entity in place: overwrite its JSON blob with
-        // bytes that cannot deserialize into a TestQueuedProposal. The ref stays
-        // intact, so this is the "row present but undeserializable" case (#350),
-        // distinct from the dangling-ref ("row missing") case (#315).
         let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
         let proposal_key = serde_json::to_vec(&(&group_id, &corrupt_ref)).unwrap();
         mls.write_value(
             QUEUED_PROPOSAL_LABEL,
-            proposal_key,
+            proposal_key.clone(),
             Some(group_key),
-            b"not valid json for this entity".to_vec(),
+            blob,
         )
         .unwrap();
 
         // queued_proposals() must self-heal (clear the queue) instead of
         // propagating the deserialize error, which would otherwise brick group load.
         assert_queue_recovers(mls, &group_id);
+        (store, proposal_key)
+    }
+
+    #[test]
+    fn queued_proposals_recovers_from_undeserializable_blob_by_clearing_queue() {
+        // Corrupt the QueuedProposal entity in place: overwrite its JSON blob with
+        // bytes that cannot deserialize into a TestQueuedProposal. The ref stays
+        // intact, so this is the "row present but undeserializable" case (#350),
+        // distinct from the dangling-ref ("row missing") case (#315).
+        corrupt_queued_proposal(b"not valid json for this entity".to_vec());
     }
 
     #[test]
@@ -919,22 +927,8 @@ mod tests {
             corrupt_current_encoding_value(),
             corrupt_v2_encoding_value(),
         ] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
+            let (store, proposal_key) = corrupt_queued_proposal(corrupt_blob);
             let mls = &store.openmls;
-            let group_id = TestGroupId(vec![9, 8, 7, 6]);
-            let corrupt_ref = queue_test_proposal(mls, &group_id, 0xDD, 0xEE);
-
-            let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
-            let proposal_key = serde_json::to_vec(&(&group_id, &corrupt_ref)).unwrap();
-            mls.write_value(
-                QUEUED_PROPOSAL_LABEL,
-                proposal_key.clone(),
-                Some(group_key),
-                corrupt_blob,
-            )
-            .unwrap();
-
-            assert_queue_recovers(mls, &group_id);
             let entity: Option<TestQueuedProposal> = mls
                 .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
                 .unwrap();
@@ -974,16 +968,11 @@ mod tests {
             );
 
             for label in [QUEUED_PROPOSAL_LABEL, PROPOSAL_QUEUE_REFS_LABEL] {
-                let rows: i64 = mls
-                    .lock()
-                    .unwrap()
-                    .query_row(
-                        "SELECT COUNT(*) FROM openmls_values WHERE label = ?1",
-                        rusqlite::params![label.as_bytes()],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(rows, 1, "an operational read error cleared the queue");
+                assert_eq!(
+                    label_row_count(mls, label),
+                    1,
+                    "an operational read error cleared the queue"
+                );
             }
         }
     }
@@ -1092,11 +1081,10 @@ mod tests {
         let epoch = TestEpochKey(11);
         let leaf_index = 3u32;
         let legacy_key = epoch_key_pairs_id_legacy(&group_id, &epoch, leaf_index).unwrap();
-        let legacy_storage_key =
-            super::super::labels::build_key(EPOCH_KEY_PAIRS_LABEL.as_bytes(), legacy_key);
+        let legacy_storage_key = build_key(EPOCH_KEY_PAIRS_LABEL.as_bytes(), &legacy_key);
         mls.write_value(
             EPOCH_KEY_PAIRS_LABEL,
-            epoch_key_pairs_id_legacy(&group_id, &epoch, leaf_index).unwrap(),
+            legacy_key,
             Some(SqliteOpenMlsStorage::group_key(&group_id).unwrap()),
             serde_json::to_vec(&vec![TestHpkeKeyPair(vec![0x11])]).unwrap(),
         )
@@ -1131,10 +1119,8 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_legacy_epoch_delete;")
             .unwrap();
 
-        let current_storage_key = super::super::labels::build_key(
-            EPOCH_KEY_PAIRS_LABEL.as_bytes(),
-            epoch_key_pairs_id(&group_id, &epoch, leaf_index).unwrap(),
-        );
+        let current_key = epoch_key_pairs_id(&group_id, &epoch, leaf_index).unwrap();
+        let current_storage_key = build_key(EPOCH_KEY_PAIRS_LABEL.as_bytes(), &current_key);
         let current_exists: i64 = store
             .lock()
             .unwrap()
@@ -1150,59 +1136,50 @@ mod tests {
         );
     }
 
+    fn key_package_ref(byte: u8) -> KeyPackageRef {
+        serde_json::from_value(serde_json::json!({ "value": { "vec": vec![byte; 32] } })).unwrap()
+    }
+
+    fn wrap_key(
+        reference: &KeyPackageRef,
+        pk: u8,
+        sk: u8,
+        created_at: u64,
+        delivery_kind: u8,
+    ) -> LocalWelcomeWrapKey {
+        LocalWelcomeWrapKey {
+            key_package_ref: reference.as_slice().to_vec(),
+            kem_id: 0x647a,
+            wrap_pk: vec![pk; 1216],
+            wrap_sk: zeroize::Zeroizing::new(vec![sk; 64]),
+            created_at: Timestamp(created_at),
+            not_after: Some(Timestamp(1_800_000_000)),
+            delivery_kind,
+        }
+    }
+
     #[test]
     fn welcome_wrap_key_persists_across_reopen_and_deletes_atomically_with_key_package() {
-        use cgka_traits::peeler::{LocalWelcomeWrapKey, WelcomeWrapKeySource};
+        use cgka_traits::peeler::WelcomeWrapKeySource;
         use cgka_traits::storage::KeyPackageBundleStorage;
-        use cgka_traits::transport::Timestamp;
         use tempfile::tempdir;
-        use zeroize::Zeroizing;
-
-        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        struct TestKeyPackage(Vec<u8>);
-
-        impl Entity<CURRENT_VERSION> for TestKeyPackage {}
-        impl traits::KeyPackage<CURRENT_VERSION> for TestKeyPackage {}
 
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("wrap-key.db");
         let db_key = crate::SqlCipherKey::raw([0x42; 32]);
-        let kp_ref_a: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xAAu8; 32] } }))
-                .unwrap();
-        let kp_ref_b: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xBBu8; 32] } }))
-                .unwrap();
-
-        let key_a = LocalWelcomeWrapKey {
-            key_package_ref: kp_ref_a.as_slice().to_vec(),
-            kem_id: 0x647a,
-            wrap_pk: vec![0x01; 1216],
-            wrap_sk: Zeroizing::new(vec![0x02; 64]),
-            created_at: Timestamp(1_700_000_001),
-            not_after: Some(Timestamp(1_800_000_000)),
-            delivery_kind: 1,
-        };
-        let key_b = LocalWelcomeWrapKey {
-            key_package_ref: kp_ref_b.as_slice().to_vec(),
-            kem_id: 0x647a,
-            wrap_pk: vec![0x03; 1216],
-            wrap_sk: Zeroizing::new(vec![0x04; 64]),
-            created_at: Timestamp(1_700_000_002),
-            not_after: Some(Timestamp(1_800_000_000)),
-            delivery_kind: 1,
-        };
+        let kp_ref_a = key_package_ref(0xAA);
+        let kp_ref_b = key_package_ref(0xBB);
+        let key_a = wrap_key(&kp_ref_a, 0x01, 0x02, 1_700_000_001, 1);
+        let key_b = wrap_key(&kp_ref_b, 0x03, 0x04, 1_700_000_002, 1);
 
         {
             let store = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
-            store
-                .openmls
-                .write_key_package(&kp_ref_a, &TestKeyPackage(vec![0x10]))
-                .unwrap();
-            store
-                .openmls
-                .write_key_package(&kp_ref_b, &TestKeyPackage(vec![0x20]))
-                .unwrap();
+            for (reference, value) in [(&kp_ref_a, 0x10), (&kp_ref_b, 0x20)] {
+                store
+                    .openmls
+                    .write_key_package(reference, &TestKeyPackage(vec![value]))
+                    .unwrap();
+            }
             store.put_welcome_wrap_key(&key_a).unwrap();
             store.put_welcome_wrap_key(&key_b).unwrap();
 
@@ -1216,35 +1193,25 @@ mod tests {
         // Reopen and verify persistence + companion deletion on both OpenMLS
         // `delete_key_package` and `delete_stored_key_package_bundle`.
         let reopened = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+        let lookup =
+            |reference: &KeyPackageRef| reopened.welcome_wrap_key(reference.as_slice()).unwrap();
         assert_eq!(
-            reopened
-                .welcome_wrap_key(kp_ref_a.as_slice())
-                .unwrap()
-                .expect("wrap key A persisted across reopen"),
+            lookup(&kp_ref_a).expect("wrap key A persisted across reopen"),
             key_a
         );
         assert_eq!(
-            reopened
-                .welcome_wrap_key(kp_ref_b.as_slice())
-                .unwrap()
-                .expect("wrap key B persisted across reopen"),
+            lookup(&kp_ref_b).expect("wrap key B persisted across reopen"),
             key_b
         );
 
         // Path 1: OpenMLS consumes/deletes kp_ref_a -> wrap key A deleted atomically.
         reopened.openmls.delete_key_package(&kp_ref_a).unwrap();
         assert!(
-            reopened
-                .welcome_wrap_key(kp_ref_a.as_slice())
-                .unwrap()
-                .is_none(),
+            lookup(&kp_ref_a).is_none(),
             "OpenMLS delete_key_package must atomically remove companion wrap_sk"
         );
         assert!(
-            reopened
-                .welcome_wrap_key(kp_ref_b.as_slice())
-                .unwrap()
-                .is_some(),
+            lookup(&kp_ref_b).is_some(),
             "unrelated wrap_sk must stay intact"
         );
 
@@ -1256,10 +1223,7 @@ mod tests {
             .unwrap();
         assert!(reopened.stored_key_package_bundles().unwrap().is_empty());
         assert!(
-            reopened
-                .welcome_wrap_key(kp_ref_b.as_slice())
-                .unwrap()
-                .is_none(),
+            lookup(&kp_ref_b).is_none(),
             "delete_stored_key_package_bundle must atomically remove companion wrap_sk"
         );
         assert!(reopened.list_welcome_wrap_keys().unwrap().is_empty());
@@ -1267,48 +1231,26 @@ mod tests {
 
     #[test]
     fn forget_group_local_atomically_deletes_reinit_offers_bundles_and_wrap_keys_for_group_only() {
+        use crate::base::test_support::sample_group;
         use cgka_traits::GroupId;
         use cgka_traits::peeler::{
-            LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-            PQ_WELCOME_DELIVERY_KIND_REINIT,
+            PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
         };
         use cgka_traits::storage::{
             GroupStorage as _, IssuedPrivateKeyPackage, KeyPackageBundleStorage as _,
             PrivateKeyPackageKind, PrivateKeyPackageStorage as _, StorageProvider as _,
         };
-        use cgka_traits::transport::Timestamp;
-        use zeroize::Zeroizing;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         let gid_a = GroupId::new(vec![0xa1; 16]);
         let gid_b = GroupId::new(vec![0xb2; 16]);
-        store
-            .put_group(&crate::base::test_support::sample_group(
-                gid_a.clone(),
-                1,
-                2,
-            ))
-            .unwrap();
-        store
-            .put_group(&crate::base::test_support::sample_group(
-                gid_b.clone(),
-                1,
-                2,
-            ))
-            .unwrap();
+        store.put_group(&sample_group(gid_a.clone(), 1, 2)).unwrap();
+        store.put_group(&sample_group(gid_b.clone(), 1, 2)).unwrap();
 
-        let ref_a: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xAAu8; 32] } }))
-                .unwrap();
-        let ref_b: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xBBu8; 32] } }))
-                .unwrap();
-        let ref_sibling: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xCCu8; 32] } }))
-                .unwrap();
-        let ref_published: openmls::prelude::KeyPackageRef =
-            serde_json::from_value(serde_json::json!({ "value": { "vec": vec![0xDDu8; 32] } }))
-                .unwrap();
+        let ref_a = key_package_ref(0xAA);
+        let ref_b = key_package_ref(0xBB);
+        let ref_sibling = key_package_ref(0xCC);
+        let ref_published = key_package_ref(0xDD);
 
         for (kp_ref, val) in [
             (&ref_a, 0x10_u8),
@@ -1321,69 +1263,49 @@ mod tests {
                 .write_key_package(kp_ref, &TestKeyPackage(vec![val]))
                 .unwrap();
         }
-        store
-            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
-                key_package_ref: ref_a.as_slice().to_vec(),
-                kem_id: 0x647a,
-                wrap_pk: vec![0x01; 1216],
-                wrap_sk: Zeroizing::new(vec![0x11; 64]),
-                created_at: Timestamp(1_700_000_001),
-                not_after: Some(Timestamp(1_800_000_000)),
-                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
-            })
-            .unwrap();
-        store
-            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
-                key_package_ref: ref_b.as_slice().to_vec(),
-                kem_id: 0x647a,
-                wrap_pk: vec![0x02; 1216],
-                wrap_sk: Zeroizing::new(vec![0x22; 64]),
-                created_at: Timestamp(1_700_000_002),
-                not_after: Some(Timestamp(1_800_000_000)),
-                delivery_kind: PQ_WELCOME_DELIVERY_KIND_REINIT,
-            })
-            .unwrap();
-        store
-            .put_welcome_wrap_key(&LocalWelcomeWrapKey {
-                key_package_ref: ref_published.as_slice().to_vec(),
-                kem_id: 0x647a,
-                wrap_pk: vec![0x03; 1216],
-                wrap_sk: Zeroizing::new(vec![0x33; 64]),
-                created_at: Timestamp(1_700_000_003),
-                not_after: Some(Timestamp(1_800_000_000)),
-                delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-            })
-            .unwrap();
-
-        for (kp_ref, kind) in [
+        for (reference, pk, sk, at, kind) in [
             (
-                ref_a.as_slice().to_vec(),
-                PrivateKeyPackageKind::ReInitOffer {
-                    old_group_id: gid_a.clone(),
-                    old_leaf_index: 1,
-                    old_leaf_signature_key: vec![0x51; 32],
-                    target_ciphersuite: 0x0020,
-                    answered_request_ids: vec![],
-                },
+                &ref_a,
+                0x01,
+                0x11,
+                1_700_000_001,
+                PQ_WELCOME_DELIVERY_KIND_REINIT,
             ),
             (
-                ref_b.as_slice().to_vec(),
-                PrivateKeyPackageKind::ReInitOffer {
-                    old_group_id: gid_b.clone(),
-                    old_leaf_index: 1,
-                    old_leaf_signature_key: vec![0x52; 32],
-                    target_ciphersuite: 0x0020,
-                    answered_request_ids: vec![],
-                },
+                &ref_b,
+                0x02,
+                0x22,
+                1_700_000_002,
+                PQ_WELCOME_DELIVERY_KIND_REINIT,
             ),
             (
-                ref_sibling.as_slice().to_vec(),
-                PrivateKeyPackageKind::Sibling,
+                &ref_published,
+                0x03,
+                0x33,
+                1_700_000_003,
+                PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
             ),
         ] {
             store
+                .put_welcome_wrap_key(&wrap_key(reference, pk, sk, at, kind))
+                .unwrap();
+        }
+
+        let offer = |old_group_id, signature_byte| PrivateKeyPackageKind::ReInitOffer {
+            old_group_id,
+            old_leaf_index: 1,
+            old_leaf_signature_key: vec![signature_byte; 32],
+            target_ciphersuite: 0x0020,
+            answered_request_ids: vec![],
+        };
+        for (reference, kind) in [
+            (&ref_a, offer(gid_a.clone(), 0x51)),
+            (&ref_b, offer(gid_b, 0x52)),
+            (&ref_sibling, PrivateKeyPackageKind::Sibling),
+        ] {
+            store
                 .put_issued_private_key_package(&IssuedPrivateKeyPackage {
-                    key_package_ref: kp_ref,
+                    key_package_ref: reference.as_slice().to_vec(),
                     recipient_slot: [7; 32],
                     not_before: 10,
                     not_after: 1_800_000_000,
@@ -1403,43 +1325,27 @@ mod tests {
                 .unwrap()
         );
 
-        assert!(
+        let issued = |reference: &KeyPackageRef| {
             store
-                .issued_private_key_package(ref_a.as_slice())
+                .issued_private_key_package(reference.as_slice())
                 .unwrap()
-                .is_none()
-        );
-        assert!(store.welcome_wrap_key(ref_a.as_slice()).unwrap().is_none());
-        let bundle_deleted: Option<TestKeyPackage> =
-            store.mls_storage().key_package(&ref_a).unwrap();
-        assert!(bundle_deleted.is_none());
+        };
+        let wrap =
+            |reference: &KeyPackageRef| store.welcome_wrap_key(reference.as_slice()).unwrap();
+        let bundle = |reference: &KeyPackageRef| -> Option<TestKeyPackage> {
+            store.mls_storage().key_package(reference).unwrap()
+        };
+        assert!(issued(&ref_a).is_none());
+        assert!(wrap(&ref_a).is_none());
+        assert!(bundle(&ref_a).is_none());
 
-        assert!(
-            store
-                .issued_private_key_package(ref_b.as_slice())
-                .unwrap()
-                .is_some()
-        );
-        assert!(store.welcome_wrap_key(ref_b.as_slice()).unwrap().is_some());
-        let bundle_b: Option<TestKeyPackage> = store.mls_storage().key_package(&ref_b).unwrap();
-        assert!(bundle_b.is_some());
+        assert!(issued(&ref_b).is_some());
+        assert!(wrap(&ref_b).is_some());
+        assert!(bundle(&ref_b).is_some());
 
-        assert!(
-            store
-                .issued_private_key_package(ref_sibling.as_slice())
-                .unwrap()
-                .is_some()
-        );
-        let bundle_sib: Option<TestKeyPackage> =
-            store.mls_storage().key_package(&ref_sibling).unwrap();
-        assert!(bundle_sib.is_some());
-
-        assert!(
-            store
-                .welcome_wrap_key(ref_published.as_slice())
-                .unwrap()
-                .is_some()
-        );
+        assert!(issued(&ref_sibling).is_some());
+        assert!(bundle(&ref_sibling).is_some());
+        assert!(wrap(&ref_published).is_some());
         assert_eq!(store.list_welcome_wrap_keys().unwrap().len(), 2);
         assert_eq!(store.stored_key_package_bundles().unwrap().len(), 3);
     }
