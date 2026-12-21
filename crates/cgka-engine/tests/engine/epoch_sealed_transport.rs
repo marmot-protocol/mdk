@@ -16,11 +16,14 @@
     reason = "tests read stored records directly to assert what the engine persisted"
 )]
 
-use crate::support::{commit_and_confirm, invite_with_welcome, pad32, route_group_message};
+use crate::support::{
+    commit_and_confirm, converge_at, create_with_single_welcome, invite, invite_with_welcome,
+    pad32, route_group_message, self_update,
+};
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
+use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::IngestOutcome;
@@ -36,7 +39,7 @@ use support::epoch_sealed_peeler::{
     EpochSealedPeeler, GROUP_EVENT_EXPORTER_KEY, seal_group_payload, unseal_group_payload,
 };
 use support::proof_signer;
-use support::raw_inbox::{join_raw, seal_and_bind};
+use support::raw_inbox::join_raw;
 
 fn build_client(id: &[u8]) -> Engine<SqliteAccountStorage> {
     build_client_with_storage(id).0
@@ -61,40 +64,14 @@ fn create_pair(
     initial_admins: Vec<MemberId>,
     peer: &mut Engine<SqliteAccountStorage>,
 ) -> GroupId {
-    let (group_id, create) = creator
-        .create_group(CreateGroupRequest {
-            name,
-            description: String::new(),
-            members: vec![peer.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins,
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        panic!("unexpected create result: {create:?}");
-    };
-    let welcome = seal_and_bind(creator, &welcomes).remove(0);
-    creator.confirm_published(pending).unwrap();
+    let (group_id, welcome) = create_with_single_welcome(
+        creator,
+        name,
+        peer.fresh_key_package().unwrap(),
+        initial_admins,
+    );
     join_raw(peer, welcome).unwrap();
     group_id
-}
-
-fn invite(group_id: &GroupId, key_package: KeyPackage) -> SendIntent {
-    SendIntent::Invite {
-        group_id: group_id.clone(),
-        key_packages: vec![key_package],
-        initial_admins: vec![],
-    }
-}
-
-fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    commit_and_confirm(
-        engine,
-        SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        },
-    )
 }
 
 fn test_context(epoch: u64, secret: &[u8; 32]) -> GroupContextSnapshot {
@@ -492,8 +469,7 @@ fn remove_bob(
         },
     );
     bob.ingest(route_group_message(removal, group_id)).unwrap();
-    bob.converge_stored_openmls_messages_at(group_id, u64::MAX)
-        .unwrap();
+    converge_at(bob, group_id, u64::MAX);
     assert!(bob_storage.get_group(group_id).unwrap().removed);
     bob.drain_events();
 }
@@ -556,8 +532,7 @@ fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers() {
     assert_eq!(deferred_rows(&bob_storage, &group_id), 1);
 
     bob.ingest(commit).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     events.extend(bob.drain_events());
 
     bob.retry_deferred_peels(&group_id).unwrap();
@@ -993,8 +968,7 @@ fn candidate_branch_recovery_enforces_copy_history_floor() {
     // Bob catches up to epoch 2, then Alice and Bob fork at epoch 2.
     bob.ingest(route_group_message(invite_commit.clone(), &group_id))
         .unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(2));
 
     let alice_branch_commit = self_update(&mut alice, &group_id);
@@ -1007,9 +981,7 @@ fn candidate_branch_recovery_enforces_copy_history_floor() {
     carol
         .ingest(route_group_message(alice_branch_commit, &group_id))
         .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
     let rival_outcome = carol
@@ -1052,9 +1024,7 @@ fn candidate_branch_recovery_enforces_copy_history_floor() {
             .converge_and_drain_queued_outbound_intents(&group_id, u64::MAX)
             .unwrap();
     }
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let settled = converge_at(&mut carol, &group_id, u64::MAX);
 
     // Confirm candidate-branch recovery actually peeled the deferred wrapper
     // and routed the inner below-floor commit to stale terminal rejection.

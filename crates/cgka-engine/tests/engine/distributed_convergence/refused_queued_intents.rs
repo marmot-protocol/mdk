@@ -255,21 +255,12 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
         "{sent:?}"
     );
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(&carol_storage, &group_id).is_empty(),
         "nothing was queued"
     );
     let valid = send_invite(&mut carol, &group_id, valid_key_package);
     assert!(matches!(valid, SendResult::Queued { .. }), "{valid:?}");
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 }
 
 /// A retired agent stream start (kind 1200) queued before an upgrade is
@@ -321,9 +312,7 @@ fn a_queued_retired_stream_start_is_retired_not_published() {
         )),
         "{events:?}"
     );
-    let queued_ids = carol_storage
-        .list_queued_outbound_intents(&group_id)
-        .unwrap()
+    let queued_ids = queued_intents(&carol_storage, &group_id)
         .into_iter()
         .map(|record| record.id)
         .collect::<Vec<_>>();
@@ -412,9 +401,7 @@ fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
         );
     }
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
+        queued_intents(&carol_storage, &group_id)
             .iter()
             .all(|record| record.id != outbox_intent && record.id != sent_intent),
         "the refused messages are no longer queued"

@@ -22,8 +22,9 @@
 )]
 
 use crate::support::{
-    MockPeeler, commit_and_confirm, create_with_welcomes, evolution, hash_id, invite_with_welcome,
-    pad32, route_group_message, selfremove_registry,
+    MockPeeler, buffer_at, commit_and_confirm, converge_at, create_with_single_welcome,
+    create_with_welcomes, evolution, hash_id, invite, invite_with_welcome, pad32,
+    route_group_message, self_update, selfremove_registry, stage_group,
 };
 use cgka_engine::canonicalization::{
     CanonicalizationError, CanonicalizationPolicy, CanonicalizationState, ConvergenceStatus,
@@ -250,28 +251,11 @@ fn sorted_members(engine: &Engine<SqliteAccountStorage>, group_id: &GroupId) -> 
     ids
 }
 
-fn invite(group_id: &GroupId, key_package: KeyPackage) -> SendIntent {
-    SendIntent::Invite {
-        group_id: group_id.clone(),
-        key_packages: vec![key_package],
-        initial_admins: vec![],
-    }
-}
-
 fn stage(
     engine: &mut Engine<SqliteAccountStorage>,
     intent: SendIntent,
 ) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
     evolution(engine.send(intent).unwrap())
-}
-
-fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    commit_and_confirm(
-        engine,
-        SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        },
-    )
 }
 
 fn remove_member(group_id: &GroupId, member: MemberId) -> SendIntent {
@@ -298,9 +282,9 @@ fn concurrent_invites_recover_to_deterministic_winner() {
     let mut eve = build_client(b"eve");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) =
-        create_with_welcomes(&mut alice, "fork", vec![bob_kp], vec![bob.self_id()]);
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut alice, "fork", bob_kp, vec![bob.self_id()]);
+    join_raw(&mut bob, welcome).unwrap();
 
     assert_eq!(alice.epoch(&group_id).unwrap().0, 1);
     assert_eq!(bob.epoch(&group_id).unwrap().0, 1);
@@ -422,13 +406,13 @@ fn strict_cutover_legacy_add_cannot_displace_valid_fork_incumbent() {
     let mut invitee = build_client(b"strict-fork-invitee");
 
     let candidate_kp = candidate.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut incumbent,
         "strict fork incumbent",
-        vec![candidate_kp],
+        candidate_kp,
         vec![candidate.self_id()],
     );
-    join_raw(&mut candidate, welcomes.remove(0)).unwrap();
+    join_raw(&mut candidate, welcome).unwrap();
 
     // Candidate branches from epoch 1 with a legacy Add while legacy fixture
     // generation is still active on its copy.
@@ -505,13 +489,13 @@ fn convergence_privileged_remove_beats_grinding_ordinary_self_update() {
     let bob_id = bob.self_id();
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut alice,
         "privileged-remove-vs-grinding-update",
-        vec![bob_kp],
+        bob_kp,
         vec![],
     );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(1));
 
@@ -588,9 +572,9 @@ fn buffered_losing_fork_commit_raw_row_is_retired_after_confirm_replay() {
     let bob_id = bob.self_id();
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) =
-        create_with_welcomes(&mut alice, "buffered-losing-fork", vec![bob_kp], vec![]);
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut alice, "buffered-losing-fork", bob_kp, vec![]);
+    join_raw(&mut bob, welcome).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
 
     // Bob's ordinary self-update commit branches from epoch 1. A privileged
@@ -672,13 +656,13 @@ fn buffered_losing_rival_content_row_is_never_swept_canonical_on_replay() {
     // Bob is a co-admin so he can remove Alice; Alice (creator) is implicitly an
     // admin, so removing her still leaves an admin (Bob) — MIP-03 §149.
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut alice,
         "self-evict-replay",
-        vec![bob_kp],
+        bob_kp,
         vec![bob_id.clone()],
     );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
 
     // A second epoch-1 message from Bob, produced before he advances. On
@@ -786,13 +770,9 @@ fn stale_commit_outside_rewind_horizon_is_not_treated_as_recoverable_fork() {
     let mut dave = build_client(b"late-dave");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
-        &mut alice,
-        "retention-horizon",
-        vec![bob_kp],
-        vec![bob.self_id()],
-    );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut alice, "retention-horizon", bob_kp, vec![bob.self_id()]);
+    join_raw(&mut bob, welcome).unwrap();
 
     // Bob produces a same-source-epoch commit from epoch 1, then Alice advances
     // past the pinned v1 rewind horizon without seeing it. Once Alice is beyond
@@ -871,13 +851,13 @@ fn commit_refused_by_the_incoming_wire_format_policy_reports_the_device_epoch() 
     let mut dave = build_client(b"wire-format-invitee");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut alice,
         "wire-format-refusal",
-        vec![bob_kp],
+        bob_kp,
         vec![bob.self_id()],
     );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Bob commits from epoch 1; Alice advances past the rewind horizon so the
     // commit reaches the direct-ingest path rather than convergence.
@@ -1165,13 +1145,9 @@ fn incumbent_committer_defers_to_deeper_convergence_branch() {
     let mut frank = build_client(b"seam-frank");
 
     let loser_kp = loser.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
-        &mut winner,
-        "cross-seam",
-        vec![loser_kp],
-        vec![loser.self_id()],
-    );
-    join_raw(&mut loser, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut winner, "cross-seam", loser_kp, vec![loser.self_id()]);
+    join_raw(&mut loser, welcome).unwrap();
     assert_eq!(winner.epoch(&group_id).unwrap().0, 1);
     assert_eq!(loser.epoch(&group_id).unwrap().0, 1);
 
@@ -1444,9 +1420,7 @@ fn rival_win_leaves_displaced_own_commit_reconsiderable() {
     david
         .ingest(route_group_message(follow_on, &group_id))
         .unwrap();
-    david
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut david, &group_id, u64::MAX);
     assert_eq!(david.epoch(&group_id).unwrap(), x.epoch(&group_id).unwrap());
     let crypto = cgka_engine::provider::new_crypto();
     let mls_id = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -2761,13 +2735,13 @@ fn reparked_and_readopted_commit_announces_once_and_is_revalidated() {
     let mut frank = build_client(b"wd-frank");
 
     let rival_kp = rival.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut a,
         "withdrawal-lifecycle",
-        vec![rival_kp],
+        rival_kp,
         vec![rival.self_id()],
     );
-    join_raw(&mut rival, welcomes.remove(0)).unwrap();
+    join_raw(&mut rival, welcome).unwrap();
     assert_eq!(a.epoch(&group_id).unwrap().0, 1);
 
     // Rival branch root, authored from epoch 1 and never delivered to A until
@@ -3184,13 +3158,9 @@ fn inbound_commit_at_the_live_epoch_takes_the_convergence_door() {
 
     let joiner_kp = joiner.fresh_key_package().unwrap();
     let creator_id = creator.self_id();
-    let (group_id, mut welcomes) = create_with_welcomes(
-        &mut creator,
-        "same epoch",
-        vec![joiner_kp],
-        vec![creator_id],
-    );
-    join_raw(&mut joiner, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut creator, "same epoch", joiner_kp, vec![creator_id]);
+    join_raw(&mut joiner, welcome).unwrap();
     joiner.drain_events();
 
     let invitee_kp = invitee.fresh_key_package().unwrap();
@@ -3212,9 +3182,7 @@ fn inbound_commit_at_the_live_epoch_takes_the_convergence_door() {
         "a live-epoch commit is buffered for the pass, never applied directly"
     );
     let _ = joiner.drain_pending_convergence_groups();
-    joiner
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut joiner, &group_id, u64::MAX);
 
     assert_eq!(
         joiner.epoch(&group_id).unwrap(),
@@ -3239,19 +3207,12 @@ fn a_welcome_retired_with_its_lost_commit_reads_as_superseded() {
     let mut y = build_client(b"sup-y");
     let mut david = build_client(b"sup-david");
     let mut erin = build_client(b"sup-erin");
-    let (group_id, create) = x
-        .create_group(CreateGroupRequest {
-            name: "superseded-welcome".into(),
-            description: String::new(),
-            members: vec![y.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = create else {
-        unreachable!()
-    };
+    let (group_id, pending, _) = stage_group(
+        &mut x,
+        "superseded-welcome",
+        vec![y.fresh_key_package().unwrap()],
+        vec![],
+    );
     x.confirm_published(pending).unwrap();
     let (lost_commit, lost) =
         invite_with_welcome(&mut x, &group_id, david.fresh_key_package().unwrap());
@@ -3387,9 +3348,7 @@ fn current_profile_creator_rejects_unverified_epoch_zero_commit_without_halting(
         ),
         "epoch-0 claim on Current creator must be stale, not buffered for MissingRetainedAnchor; got {outcome:?}"
     );
-    let pass_after_normal = alice
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let pass_after_normal = converge_at(&mut alice, &group_id, u64::MAX);
     assert!(pass_after_normal.errors.is_empty());
     assert!(!alice_storage.get_group(&group_id).unwrap().unrecoverable);
 
@@ -3425,9 +3384,7 @@ fn current_profile_creator_rejects_unverified_epoch_zero_commit_without_halting(
         "active pass must not admit an unanchored epoch-0 claim; got {outcome_during_pass:?}"
     );
 
-    let settled = alice
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let settled = converge_at(&mut alice, &group_id, u64::MAX);
     assert!(
         settled.errors.is_empty(),
         "active pass must settle without MissingRetainedAnchor; got {:?}",
@@ -3455,8 +3412,7 @@ fn join_carol_at_epoch_two(
     join_raw(carol, welcome).unwrap();
     bob.ingest(route_group_message(invite_commit, group_id))
         .unwrap();
-    bob.converge_stored_openmls_messages_at(group_id, u64::MAX)
-        .unwrap();
+    converge_at(bob, group_id, u64::MAX);
 }
 
 fn advance_to_epoch_three(
@@ -3467,12 +3423,9 @@ fn advance_to_epoch_three(
 ) {
     let commit = route_group_message(self_update(alice, group_id), group_id);
     carol.ingest(commit.clone()).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(group_id, u64::MAX)
-        .unwrap();
+    converge_at(carol, group_id, u64::MAX);
     bob.ingest(commit).unwrap();
-    bob.converge_stored_openmls_messages_at(group_id, u64::MAX)
-        .unwrap();
+    converge_at(bob, group_id, u64::MAX);
 }
 
 /// A healthy upgraded legacy database (`join_epoch == 0` and
@@ -3487,13 +3440,9 @@ fn legacy_unrecorded_floor_group_rejects_unanchored_past_epoch_during_normal_and
     let (mut carol, carol_storage) = build_client_with_storage(b"legacy-floor-carol");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
-        &mut alice,
-        "legacy-zero-floor",
-        vec![bob_kp],
-        vec![bob.self_id()],
-    );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let (group_id, welcome) =
+        create_with_single_welcome(&mut alice, "legacy-zero-floor", bob_kp, vec![bob.self_id()]);
+    join_raw(&mut bob, welcome).unwrap();
 
     // Carol joins at epoch 2, then advances to epoch 3 (anchors `{2, 3}`).
     join_carol_at_epoch_two(&mut alice, &mut bob, &mut carol, &group_id);
@@ -3528,9 +3477,7 @@ fn legacy_unrecorded_floor_group_rejects_unanchored_past_epoch_during_normal_and
         "unanchored pre-history claim on legacy DB must be stale; got {outcome:?}"
     );
     assert!(
-        carol
-            .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-            .unwrap()
+        converge_at(&mut carol, &group_id, u64::MAX)
             .errors
             .is_empty()
     );
@@ -3560,9 +3507,7 @@ fn legacy_unrecorded_floor_group_rejects_unanchored_past_epoch_during_normal_and
         ),
         "active pass must reject unanchored non-history claim; got {active_outcome:?}"
     );
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let settled = converge_at(&mut carol, &group_id, u64::MAX);
     assert!(settled.errors.is_empty(), "got {:?}", settled.errors);
     assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(4));
@@ -3576,12 +3521,8 @@ fn legacy_unrecorded_floor_group_rejects_unanchored_past_epoch_during_normal_and
     forged_stored_bytes[last] ^= 0x02;
     let forged_stored = forged_rival_envelope(forged_stored_bytes, &group_id);
     let forged_stored_id = forged_stored.id.clone();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, forged_stored, 1_000)
-        .unwrap();
-    let seeded_result = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, forged_stored, 1_000);
+    let seeded_result = converge_at(&mut carol, &group_id, 1_000_000);
     // CandidateStateUnavailable is the non-blocking empty-candidate verdict
     // when the sole buffered commit drops as BeyondAnchor.
     assert_eq!(
@@ -3624,13 +3565,13 @@ fn seed_enforces_local_copy_install_epoch_when_join_epoch_is_zero() {
     let (mut carol, carol_storage) = build_client_with_storage(b"seed-install-carol");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut alice,
         "seed-install-floor",
-        vec![bob_kp],
+        bob_kp,
         vec![bob.self_id()],
     );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     join_carol_at_epoch_two(&mut alice, &mut bob, &mut carol, &group_id);
 
@@ -3652,9 +3593,7 @@ fn seed_enforces_local_copy_install_epoch_when_join_epoch_is_zero() {
 
     // Buffer directly (bypassing ingest) so `seed_stored_openmls_graph_inputs`
     // and pass seeding must independently enforce `local_copy_install_epoch`.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, below_install, 1_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, below_install, 1_000);
 
     let direct_canonical = canonicalize_stored_openmls_messages(
         &carol_storage,
@@ -3692,9 +3631,7 @@ fn seed_enforces_local_copy_install_epoch_when_join_epoch_is_zero() {
         direct_canonical.dropped_messages
     );
 
-    let pass = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let pass = converge_at(&mut carol, &group_id, 1_000_000);
     assert!(pass.errors.is_empty(), "got {:?}", pass.errors);
     assert!(!carol_storage.get_group(&group_id).unwrap().unrecoverable);
     assert!(
@@ -3732,24 +3669,18 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
     // Interval 1: advance 1 -> 2, then Alice removes Carol at 2 -> 3.
     let epoch1_to_2 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     bob.ingest(epoch1_to_2.clone()).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     carol.ingest(epoch1_to_2).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
 
     let remove_carol = route_group_message(
         commit_and_confirm(&mut alice, remove_member(&group_id, carol.self_id())),
         &group_id,
     );
     bob.ingest(remove_carol.clone()).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     carol.ingest(remove_carol).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert!(carol_storage.get_group(&group_id).unwrap().removed);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
@@ -3757,8 +3688,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
     // commit from epoch 4, then Alice re-invites Carol at 4 -> 5.
     let epoch3_to_4 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     bob.ingest(epoch3_to_4).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(4));
     let gap_commit_epoch4 = raw_self_update_commit(&bob_storage, &bob.self_id(), &group_id);
 
@@ -3767,8 +3697,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
         invite_with_welcome(&mut alice, &group_id, carol_rejoin_kp);
     bob.ingest(route_group_message(reinvite_commit, &group_id))
         .unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
 
     // Automatic rejoin after removal keeps old anchors from Interval 1.
     join_raw(&mut carol, carol_rejoin_welcome).unwrap();
@@ -3806,9 +3735,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
         "delayed gap commit must be rejected as stale despite older retained anchors; got {outcome:?}"
     );
     assert!(
-        carol
-            .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-            .unwrap()
+        converge_at(&mut carol, &group_id, u64::MAX)
             .errors
             .is_empty()
     );
@@ -3819,9 +3746,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
     let epoch5_to_6 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     let bob_rival_epoch5 = raw_self_update_commit(&bob_storage, &bob.self_id(), &group_id);
     carol.ingest(epoch5_to_6.clone()).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(6));
 
     let mut gap_bytes_2 = gap_commit_epoch4.payload.clone();
@@ -3848,12 +3773,8 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
     gap_bytes_3[last] ^= 0x02;
     let buffered_gap = forged_rival_envelope(gap_bytes_3, &group_id);
     let buffered_gap_id = buffered_gap.id.clone();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, buffered_gap, 1_000)
-        .unwrap();
-    let seeded = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, buffered_gap, 1_000);
+    let seeded = converge_at(&mut carol, &group_id, 1_000_000);
     // CandidateStateUnavailable is the non-blocking empty-candidate verdict
     // after dropping the sole buffered commit as BeyondAnchor.
     assert_eq!(
@@ -3875,9 +3796,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
     // belongs to this installed copy, so Bob's epoch-5 rival still fails closed.
     let epoch6_to_7 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     carol.ingest(epoch6_to_7).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(7));
 
     carol_storage
@@ -3894,9 +3813,7 @@ fn upgraded_automatic_rejoin_with_retained_old_anchors_rejects_gap_commit_withou
         ),
         "genuine missing anchor on the installed copy must still buffer for MissingRetainedAnchor; got {rival_outcome:?}"
     );
-    let halted = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let halted = converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(
         halted.errors,
         vec![CanonicalizationError::MissingRetainedAnchor]
@@ -3937,9 +3854,7 @@ fn upgraded_fork_rejoin_does_not_chain_discarded_branch_processed_commits() {
             branch_a_epoch2_commit = Some(commit.clone());
         }
         carol.ingest(commit).unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-            .unwrap();
+        converge_at(&mut carol, &group_id, u64::MAX);
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(4));
     let base_epoch2_commit = branch_a_epoch2_commit.unwrap();
@@ -4003,9 +3918,7 @@ fn upgraded_fork_rejoin_does_not_chain_discarded_branch_processed_commits() {
     // look contiguous up to tip 4, while anchor 3 belongs to Branch B.
     let branch_b_3_to_4 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     carol.ingest(branch_b_3_to_4).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(4));
 
     let mut epoch2_claim_2 = base_epoch2_commit.payload.clone();
@@ -4034,12 +3947,8 @@ fn upgraded_fork_rejoin_does_not_chain_discarded_branch_processed_commits() {
     epoch2_claim_3[last] ^= 0x33;
     let buffered_epoch2 = forged_rival_envelope(epoch2_claim_3, &group_id);
     let buffered_epoch2_id = buffered_epoch2.id.clone();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, buffered_epoch2, 1_000)
-        .unwrap();
-    let seeded = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, buffered_epoch2, 1_000);
+    let seeded = converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(
         seeded.errors,
         vec![CanonicalizationError::CandidateStateUnavailable]
@@ -4074,9 +3983,7 @@ fn upgraded_fork_rejoin_does_not_chain_discarded_branch_processed_commits() {
         ),
         "genuine missing Branch B anchor must still buffer; got {rival_outcome:?}"
     );
-    let halted = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let halted = converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(
         halted.errors,
         vec![CanonicalizationError::MissingRetainedAnchor]
@@ -4110,12 +4017,9 @@ fn collecting_pass_preserves_unanchored_descendant_commit_above_anchored_root() 
     // Shared epoch 2 across Alice, Bob, and Carol (Carol retains anchor 2).
     let epoch1_to_2 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     bob.ingest(epoch1_to_2.clone()).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     carol.ingest(epoch1_to_2).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
@@ -4136,9 +4040,7 @@ fn collecting_pass_preserves_unanchored_descendant_commit_above_anchored_root() 
         &group_id,
     );
     carol.ingest(remove_carol).unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
     self_update(&mut alice, &group_id);
     let carol_rejoin_kp = carol.fresh_key_package().unwrap();
     let (_, carol_rejoin_welcome) = invite_with_welcome(&mut alice, &group_id, carol_rejoin_kp);
@@ -4167,9 +4069,7 @@ fn collecting_pass_preserves_unanchored_descendant_commit_above_anchored_root() 
         );
     }
 
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let settled = converge_at(&mut carol, &group_id, u64::MAX);
     assert!(
         settled.errors.is_empty(),
         "valid rival chain spanning unanchored epoch 4 must converge cleanly from anchored root 2; got {:?}",
@@ -4200,20 +4100,19 @@ fn creator_losing_own_commit_anchor_still_halts_through_convergence() {
     let (mut bob, bob_storage) = build_client_with_storage(b"creator-own-anchor-bob");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, mut welcomes) = create_with_welcomes(
+    let (group_id, welcome) = create_with_single_welcome(
         &mut alice,
         "creator-own-commit-lineage",
-        vec![bob_kp],
+        bob_kp,
         vec![bob.self_id()],
     );
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Alice (real creator, floors naturally 0) advances 1 -> 2 with an own
     // commit and brings Bob to epoch 2, where Bob creates a rival commit.
     let alice_1_to_2 = route_group_message(self_update(&mut alice, &group_id), &group_id);
     bob.ingest(alice_1_to_2).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(2));
     let bob_epoch2_rival = raw_self_update_commit(&bob_storage, &bob.self_id(), &group_id);
 
@@ -4243,9 +4142,7 @@ fn creator_losing_own_commit_anchor_still_halts_through_convergence() {
         ),
         "creator missing its own commit's source anchor must buffer for MissingRetainedAnchor; got {outcome:?}"
     );
-    let halted = alice
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let halted = converge_at(&mut alice, &group_id, u64::MAX);
     assert_eq!(
         halted.errors,
         vec![CanonicalizationError::MissingRetainedAnchor]

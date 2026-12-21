@@ -84,9 +84,9 @@ fn check_historical_sender(
         } else {
             &mut david
         };
-        let (_, mut welcomes) =
-            invite_and_bind(&mut alice, &group, joining.fresh_key_package().unwrap());
-        join_raw(joining, welcomes.remove(0)).unwrap();
+        let (_, welcome) =
+            invite_with_welcome(&mut alice, &group, joining.fresh_key_package().unwrap());
+        join_raw(joining, welcome).unwrap();
         assert_eq!(joining.own_leaf_index(&group).unwrap(), old_leaf);
     }
     assert!(alice.epoch(&group).unwrap() > source_epoch);
@@ -106,9 +106,7 @@ fn check_historical_sender(
             }
         }
         Delivery::BufferedAfterRestart => {
-            alice
-                .buffer_openmls_convergence_message_at(&group, message.clone(), 1_000)
-                .unwrap();
+            buffer_at(&mut alice, &group, message.clone(), 1_000);
             drop(alice);
             alice = build_client_with_storage(b"alice", storage.clone());
             alice.hydrate_all_stored_groups().unwrap();

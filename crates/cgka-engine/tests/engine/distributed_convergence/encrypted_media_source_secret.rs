@@ -37,9 +37,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
         backlog.push(self_update(&mut alice, &group_id));
     }
     for message in backlog {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 1_000);
     }
 
     // A pass admits commits only up to its future horizon, so the backlog
@@ -47,9 +45,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
     // sync batch. The last pass advances the tip past the source epoch's
     // anchor horizon.
     for now_ms in (1..=4).map(|step| step * 1_000_000) {
-        carol
-            .converge_stored_openmls_messages_at(&group_id, now_ms)
-            .unwrap();
+        converge_at(&mut carol, &group_id, now_ms);
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 7));
     assert!(
@@ -113,25 +109,17 @@ fn late_media_application_carries_source_secret_past_anchor_horizon() {
     }
 
     for message in on_time {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 1_000);
     }
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 3));
     carol.drain_events();
 
     for message in late {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 2_000_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 2_000_000);
     }
     for now_ms in (3..=5).map(|step| step * 1_000_000) {
-        carol
-            .converge_stored_openmls_messages_at(&group_id, now_ms)
-            .unwrap();
+        converge_at(&mut carol, &group_id, now_ms);
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 7));
     assert!(
