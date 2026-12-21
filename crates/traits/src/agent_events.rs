@@ -269,12 +269,7 @@ pub fn agent_item_order_seq(kind: u64, tags: &[Vec<String>]) -> u64 {
 /// Whether a chat message is the agent's remark during a turn, which does not
 /// alert (D-078).
 pub fn is_agent_commentary(tags: &[Vec<String>]) -> bool {
-    tags.iter().any(|tag| {
-        tag.first().is_some_and(|name| name == AGENT_PHASE_TAG)
-            && tag
-                .get(1)
-                .is_some_and(|phase| phase == AGENT_PHASE_COMMENTARY)
-    })
+    values(tags, AGENT_PHASE_TAG).any(|phase| phase == AGENT_PHASE_COMMENTARY)
 }
 
 /// On an item in a thread: the thread root, the top-level subagent's `task`
@@ -461,22 +456,20 @@ mod tests {
 
     #[test]
     fn an_item_is_unreadable_without_a_required_tag_or_with_a_bad_one() {
-        for missing in ["v", "state", "title", "harness", "item_id", "seq", "fields"] {
-            let tags: Vec<_> = item_tags("tool", "done")
-                .into_iter()
-                .filter(|t| t[0] != missing)
-                .collect();
+        for (missing, expected) in [
+            ("v", AGENT_ITEM_VERSION_TAG),
+            ("state", AGENT_ITEM_STATE_TAG),
+            ("title", AGENT_ITEM_TITLE_TAG),
+            ("harness", AGENT_ITEM_HARNESS_TAG),
+            ("item_id", AGENT_ITEM_ID_TAG),
+            ("seq", AGENT_ITEM_SEQ_TAG),
+            ("fields", AGENT_ITEM_FIELDS_TAG),
+        ] {
+            let mut tags = item_tags("tool", "done");
+            tags.retain(|t| t[0] != missing);
             assert_eq!(
                 AgentItem::from_tags(&tags),
-                Err(AgentEventError::Missing(match missing {
-                    "v" => AGENT_ITEM_VERSION_TAG,
-                    "state" => AGENT_ITEM_STATE_TAG,
-                    "title" => AGENT_ITEM_TITLE_TAG,
-                    "harness" => AGENT_ITEM_HARNESS_TAG,
-                    "item_id" => AGENT_ITEM_ID_TAG,
-                    "seq" => AGENT_ITEM_SEQ_TAG,
-                    _ => AGENT_ITEM_FIELDS_TAG,
-                })),
+                Err(AgentEventError::Missing(expected)),
                 "{missing}"
             );
         }
@@ -618,33 +611,16 @@ mod tests {
                 tag(&["k", root_kind]),
             ]
         };
-        assert!(is_agent_own_thread_comment(
-            1111,
-            &comment("1201", &agent),
-            &agent
-        ));
-        assert!(is_agent_own_thread_comment(
-            1111,
-            &comment("1201", &agent.to_uppercase()),
-            &agent
-        ));
+        let own = |kind, root_kind, author: &str, sender: &str| {
+            is_agent_own_thread_comment(kind, &comment(root_kind, author), sender)
+        };
+        assert!(own(1111, "1201", &agent, &agent));
+        assert!(own(1111, "1201", &agent.to_uppercase(), &agent));
         // A person's comment in the agent's thread, a comment under a chat
         // message, and a chat message joining the thread all alert.
-        assert!(!is_agent_own_thread_comment(
-            1111,
-            &comment("1201", &agent),
-            &id('8')
-        ));
-        assert!(!is_agent_own_thread_comment(
-            1111,
-            &comment("9", &agent),
-            &agent
-        ));
-        assert!(!is_agent_own_thread_comment(
-            9,
-            &comment("1201", &agent),
-            &agent
-        ));
+        assert!(!own(1111, "1201", &agent, &id('8')));
+        assert!(!own(1111, "9", &agent, &agent));
+        assert!(!own(9, "1201", &agent, &agent));
         // Without `E` the root is found by walking parents, and may be chat.
         let mut rootless = comment("1201", &agent);
         rootless.remove(0);
@@ -725,26 +701,19 @@ mod tests {
     #[test]
     fn a_request_needs_one_agent_and_details_with_an_action() {
         let details = tag(&["details", r#"{"action":"interrupt"}"#]);
-        assert!(AgentRequest::from_tags(std::slice::from_ref(&details)).is_err());
-        assert!(
-            AgentRequest::from_tags(&[tag(&["p", &id('1')]), tag(&["p", &id('2')]), details])
-                .is_err()
-        );
-        assert!(
-            AgentRequest::from_tags(&[
-                tag(&["p", &id('1')]),
-                tag(&["details", r#"{"choice":"x"}"#])
-            ])
-            .is_err()
-        );
+        let invalid =
+            |tags: &[Vec<String>]| assert!(AgentRequest::from_tags(tags).is_err(), "{tags:?}");
+        invalid(std::slice::from_ref(&details));
+        invalid(&[tag(&["p", &id('1')]), tag(&["p", &id('2')]), details]);
+        invalid(&[
+            tag(&["p", &id('1')]),
+            tag(&["details", r#"{"choice":"x"}"#]),
+        ]);
         // The old shape of kind 1202.
-        assert!(
-            AgentRequest::from_tags(&[
-                tag(&["operation", "tool"]),
-                tag(&["operation-status", "done"])
-            ])
-            .is_err()
-        );
+        invalid(&[
+            tag(&["operation", "tool"]),
+            tag(&["operation-status", "done"]),
+        ]);
     }
 
     #[test]

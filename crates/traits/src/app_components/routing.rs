@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::codec::{decode_var_bytes, encode_quic_varint};
+use super::codec::{decode_var_bytes, decode_var_slice, encode_quic_varint};
 
 pub const NOSTR_ROUTING_MAX_RELAYS: usize = 16;
 pub const NOSTR_RELAY_URL_MAX_LEN: usize = 512;
@@ -52,13 +52,10 @@ pub fn encode_nostr_routing_v1(routing: &NostrRoutingV1) -> Result<Vec<u8>, Stri
 }
 
 pub fn decode_nostr_routing_v1(bytes: &[u8]) -> Result<NostrRoutingV1, String> {
-    if bytes.len() < 32 {
-        return Err("Nostr routing component is missing nostr_group_id".into());
-    }
-    let mut nostr_group_id = [0_u8; 32];
-    nostr_group_id.copy_from_slice(&bytes[..32]);
-    let mut cursor = &bytes[32..];
-    let relay_vector = decode_var_bytes(
+    let (&nostr_group_id, mut cursor) = bytes
+        .split_first_chunk()
+        .ok_or_else(|| "Nostr routing component is missing nostr_group_id".to_owned())?;
+    let mut relay_cursor = decode_var_slice(
         &mut cursor,
         NOSTR_RELAY_VECTOR_MAX_LEN,
         "Nostr relay vector",
@@ -66,7 +63,6 @@ pub fn decode_nostr_routing_v1(bytes: &[u8]) -> Result<NostrRoutingV1, String> {
     if !cursor.is_empty() {
         return Err("Nostr routing component has trailing bytes".into());
     }
-    let mut relay_cursor = relay_vector.as_slice();
     let mut relays = Vec::new();
     while !relay_cursor.is_empty() {
         if relays.len() == NOSTR_ROUTING_MAX_RELAYS {
@@ -96,10 +92,7 @@ pub fn decode_nostr_routing_v1(bytes: &[u8]) -> Result<NostrRoutingV1, String> {
 
 fn validate_nostr_routing(routing: &NostrRoutingV1) -> Result<(), String> {
     validate_nostr_relay_count(routing.relays.len())?;
-    let mut sorted = routing.relays.clone();
-    sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    sorted.dedup();
-    if sorted != routing.relays {
+    if !routing.relays.is_sorted_by(|left, right| left < right) {
         return Err("Nostr relay URLs must be sorted and unique".into());
     }
     for relay in &routing.relays {
