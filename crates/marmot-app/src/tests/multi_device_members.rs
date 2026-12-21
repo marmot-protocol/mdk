@@ -659,11 +659,11 @@ async fn direct_chat_with_a_two_device_account_stays_direct() {
         crate::ChatConversationKind::Direct
     );
     let alice_rows = membership_rows(&app, "alice", &group);
+    let bob_rows = membership_rows(&app, "bob", &group);
 
     let bob_second = add_second_bob(&mut alice, &group, &bob_second_app, &relay).await;
     deliver_new(&mut bob, &relay, &mut bob_cursor).await;
     bob.sync().await.unwrap();
-    let bob_rows = membership_rows(&app, "bob", &group);
 
     let two_devices = sorted(vec![(alice_id.clone(), 1), (bob_id.clone(), 2)]);
     for (app, client, peer) in [

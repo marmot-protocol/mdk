@@ -508,14 +508,8 @@ async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targe
         .account_key_package_records(&account.label, vec![endpoint(DIRECTORY)], Vec::new())
         .await
         .unwrap();
-    assert!(
-        relay
-            .published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| event.kind != 5)
-    );
+    assert!(relay.attempted_events().is_empty());
+    assert!(relay.published_events.lock().unwrap().is_empty());
 
     let results = app
         .delete_key_package_events(
@@ -527,14 +521,35 @@ async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targe
                 },
                 KeyPackageDeletionTarget {
                     event_id_hex: newer.id.clone(),
-                    source_relays: vec![endpoint(DIRECTORY)],
+                    source_relays: vec![endpoint("wss://second.example")],
                 },
             ],
         )
         .await
         .unwrap();
-    assert!(results[0].result.is_ok());
-    assert!(results[1].result.is_err());
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].event_id_hex, older.id);
+    assert_eq!(results[1].event_id_hex, newer.id);
+    let attempts = relay.attempted_events();
+    assert_eq!(attempts.len(), 2);
+    for (event, outcome) in attempts.iter().zip(&results) {
+        assert_eq!(event.kind, 5);
+        assert_eq!(event.tag_value("e"), Some(outcome.event_id_hex.as_str()));
+    }
+    assert_eq!(
+        relay.attempted_routes(),
+        [
+            (5, vec![endpoint(DIRECTORY)]),
+            (5, vec![endpoint("wss://second.example")]),
+        ]
+    );
+    assert_eq!(kind5_targets(&relay), [older.id]);
+    assert!(matches!(results[0].result, Ok(1)));
+    assert!(matches!(
+        &results[1].result,
+        Err(crate::AppError::Transport(cgka_traits::TransportAdapterError::Publish(reason)))
+            if reason == "injected publish failure"
+    ));
 }
 
 fn runtime_inventory_fixture() -> impl Future<
