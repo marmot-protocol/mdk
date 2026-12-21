@@ -777,21 +777,7 @@ pub(crate) async fn server_status(
 
 pub(crate) fn daemon_error(json: bool, code: &str, message: String) -> CliOutput {
     if json {
-        return CliOutput {
-            code: 1,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string(&serde_json::json!({
-                    "ok": false,
-                    "error": {
-                        "code": code,
-                        "message": message,
-                    }
-                }))
-                .expect("JSON response serialization cannot fail")
-            ),
-            stderr: String::new(),
-        };
+        return crate::json_error(1, code, message);
     }
     CliOutput {
         code: 1,

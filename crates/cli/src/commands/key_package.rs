@@ -10,9 +10,8 @@ use marmot_app::{
 use serde_json::{Value, json};
 
 use crate::{
-    CommandOutput, KeyPackageCommand, WnError, account_selector_or_default, ensure_signing_ready,
-    npub_for_account_id, parse_public_key, relay_endpoints, relay_lists_json, resolve_account,
-    terminal_safe_text,
+    CommandOutput, KeyPackageCommand, WnError, account_selector_or_default, npub_for_account_id,
+    parse_public_key, relay_endpoints, relay_lists_json, resolve_account, terminal_safe_text,
 };
 
 pub(crate) async fn key_package_command(
@@ -37,6 +36,11 @@ pub(crate) async fn key_package_command_with_runtime(
     command: KeyPackageCommand,
     account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
+    let signing = super::SigningContext {
+        account_home,
+        app,
+        runtime,
+    };
     match command {
         KeyPackageCommand::List => {
             let account = resolve_account(account_home, account_flag)?;
@@ -96,9 +100,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Publish => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             let key_package_bytes = runtime.publish_key_package(&account.label).await?;
             Ok(CommandOutput {
                 plain: format!(
@@ -114,9 +116,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::MaintenanceStatus => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             let status = runtime
                 .key_package_maintenance_status(&account.label)
                 .await?;
@@ -147,9 +147,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Rotate => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             let key_package_bytes = runtime.rotate_key_package(&account.label).await?;
             Ok(CommandOutput {
                 plain: format!(
@@ -208,9 +206,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Delete { event_id } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             let deleted = runtime
                 .delete_key_package(&account.label, &event_id, Vec::new())
                 .await?;
@@ -233,9 +229,7 @@ pub(crate) async fn key_package_command_with_runtime(
                     reason: "pass --confirm to publish deletion events for every relay-published KeyPackage",
                 });
             }
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             let events = runtime
                 .account_key_package_relay_events(&account.label, Vec::new())
                 .await?;

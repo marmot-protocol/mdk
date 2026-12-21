@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use cgka_traits::GroupId;
 use marmot_account::AccountHome;
 use marmot_app::{
     AppBlobEndpoint, AppError, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
@@ -12,9 +11,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CommandOutput, MediaCommand, WnError, ensure_signing_capable, ensure_signing_ready,
-    normalize_group_id_hex, npub_for_account_id, resolve_account, terminal_safe_text,
-    write_private_output_file,
+    CommandOutput, MediaCommand, WnError, ensure_signing_capable, normalize_group_id_hex,
+    npub_for_account_id, resolve_account, terminal_safe_text, write_private_output_file,
 };
 
 pub(crate) async fn media_command(
@@ -39,6 +37,11 @@ pub(crate) async fn media_command_with_runtime(
     command: MediaCommand,
     account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
+    let signing = super::SigningContext {
+        account_home,
+        app,
+        runtime,
+    };
     match command {
         MediaCommand::Upload {
             group,
@@ -48,11 +51,7 @@ pub(crate) async fn media_command_with_runtime(
             media_type,
             server,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
             // Every file in one request so `--send` publishes a single kind-9
             // message whose `imeta` tags keep the command-line order.
             let mut attachments = Vec::with_capacity(file_paths.len());
@@ -84,9 +83,11 @@ pub(crate) async fn media_command_with_runtime(
                     },
                 )
                 .await?;
-            let first = upload.attachments.first().ok_or_else(|| {
-                WnError::InvalidMediaAttachment("upload returned no attachments".to_owned())
-            })?;
+            if upload.attachments.is_empty() {
+                return Err(WnError::InvalidMediaAttachment(
+                    "upload returned no attachments".to_owned(),
+                ));
+            }
             let uploaded_names = upload
                 .attachments
                 .iter()
@@ -97,14 +98,7 @@ pub(crate) async fn media_command_with_runtime(
                 plain: if upload.sent.is_some() {
                     format!("uploaded and sent {uploaded_names}")
                 } else {
-                    format!(
-                        "uploaded {}",
-                        if upload.attachments.len() == 1 {
-                            terminal_safe_text(&first.reference.file_name)
-                        } else {
-                            uploaded_names
-                        }
-                    )
+                    format!("uploaded {uploaded_names}")
                 },
                 json: json!({
                     "account_id": account.account_id_hex,
@@ -120,11 +114,7 @@ pub(crate) async fn media_command_with_runtime(
             file_hash,
             output,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
             let file_hash_hex = normalize_sha256_hex(&file_hash)?;
             let messages = group_messages(runtime, &account.account_id_hex, &group_id_hex)?;
             let (message_id_hex, reference) = media_message_attachment_for_hash(
@@ -170,11 +160,7 @@ pub(crate) async fn media_command_with_runtime(
             attachments,
             message,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
             let allow_loopback = app.allow_loopback_blob_endpoints();
             // Projected references are looked up lazily so a pure
             // upload-output send never reads the whole group history.
@@ -249,11 +235,7 @@ pub(crate) async fn media_command_with_runtime(
             urls,
             locator_kind,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
             let endpoints = urls
                 .iter()
                 .map(|url| AppBlobEndpoint {

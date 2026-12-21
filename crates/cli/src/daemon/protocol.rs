@@ -280,38 +280,15 @@ pub(crate) async fn send_nip46_pair(
 ) -> Result<CliOutput, RecoverableDaemonExecute> {
     let json_output = cli.json;
     let request = DaemonRequest::Nip46Pair { cli: Box::new(cli) };
-    let bytes = match encode_daemon_request(&request) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let DaemonRequest::Nip46Pair { cli } = request else {
-                unreachable!("send_nip46_pair only constructs Nip46Pair requests")
-            };
-            return Err(RecoverableDaemonExecute {
-                err,
-                cli,
-                import_nsec: None,
-                import_bunker: None,
-            });
-        }
-    };
-    let mut stream = match UnixStream::connect(socket).await {
-        Ok(stream) => stream,
-        Err(source) => {
-            let DaemonRequest::Nip46Pair { cli } = request else {
-                unreachable!("send_nip46_pair only constructs Nip46Pair requests")
-            };
-            return Err(RecoverableDaemonExecute {
-                err: DaemonClientError::Connect {
+    let result = async {
+        let bytes = encode_daemon_request(&request)?;
+        let mut stream =
+            UnixStream::connect(socket)
+                .await
+                .map_err(|source| DaemonClientError::Connect {
                     socket: socket.to_owned(),
                     source,
-                },
-                cli,
-                import_nsec: None,
-                import_bunker: None,
-            });
-        }
-    };
-    let result = async {
+                })?;
         stream.write_all(&bytes).await?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -325,32 +302,11 @@ pub(crate) async fn send_nip46_pair(
             if response.stream_end {
                 return Err(DaemonClientError::EmptyResponse);
             }
-            if let Some(error) = &response.error {
+            if let Some(error) = response.error {
                 if error.code == DAEMON_SERVER_BUSY_CODE {
                     return Err(DaemonClientError::ServerBusy);
                 }
-                if json_output {
-                    return Ok(CliOutput {
-                        code: 1,
-                        stdout: format!(
-                            "{}\n",
-                            serde_json::to_string(&serde_json::json!({
-                                "ok": false,
-                                "error": {
-                                    "code": error.code,
-                                    "message": error.message,
-                                }
-                            }))
-                            .expect("JSON response serialization cannot fail")
-                        ),
-                        stderr: String::new(),
-                    });
-                }
-                return Ok(CliOutput {
-                    code: 1,
-                    stdout: String::new(),
-                    stderr: format!("error: {}\n", crate::terminal_safe_text(&error.message)),
-                });
+                return Ok(daemon_error(json_output, &error.code, error.message));
             }
             if let Some(result) = response.result {
                 match result.get("type").and_then(serde_json::Value::as_str) {
@@ -387,34 +343,6 @@ pub(crate) async fn send_nip46_pair(
     }
 }
 
-pub(crate) async fn send_messages_subscribe(
-    socket: &Path,
-    cli: Cli,
-) -> Result<CliOutput, DaemonClientError> {
-    DaemonClient::new(socket).messages_subscribe(cli).await
-}
-
-pub(crate) async fn send_chats_subscribe(
-    socket: &Path,
-    cli: Cli,
-) -> Result<CliOutput, DaemonClientError> {
-    DaemonClient::new(socket).chats_subscribe(cli).await
-}
-
-pub(crate) async fn send_group_state_subscribe(
-    socket: &Path,
-    cli: Cli,
-) -> Result<CliOutput, DaemonClientError> {
-    DaemonClient::new(socket).group_state_subscribe(cli).await
-}
-
-pub(crate) async fn send_notifications_subscribe(
-    socket: &Path,
-    cli: Cli,
-) -> Result<CliOutput, DaemonClientError> {
-    DaemonClient::new(socket).notifications_subscribe(cli).await
-}
-
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
     pub(crate) socket: PathBuf,
@@ -441,55 +369,6 @@ impl DaemonClient {
 
     pub async fn shutdown(&self) -> Result<CliOutput, DaemonClientError> {
         send_request(&self.socket, &DaemonRequest::Shutdown).await
-    }
-
-    pub(crate) async fn messages_subscribe(
-        &self,
-        cli: Cli,
-    ) -> Result<CliOutput, DaemonClientError> {
-        let json = cli.json;
-        stream_request(
-            &self.socket,
-            &DaemonRequest::MessagesSubscribe { cli: Box::new(cli) },
-            json,
-        )
-        .await
-    }
-
-    pub(crate) async fn chats_subscribe(&self, cli: Cli) -> Result<CliOutput, DaemonClientError> {
-        let json = cli.json;
-        stream_request(
-            &self.socket,
-            &DaemonRequest::ChatsSubscribe { cli: Box::new(cli) },
-            json,
-        )
-        .await
-    }
-
-    pub(crate) async fn group_state_subscribe(
-        &self,
-        cli: Cli,
-    ) -> Result<CliOutput, DaemonClientError> {
-        let json = cli.json;
-        stream_request(
-            &self.socket,
-            &DaemonRequest::GroupStateSubscribe { cli: Box::new(cli) },
-            json,
-        )
-        .await
-    }
-
-    pub(crate) async fn notifications_subscribe(
-        &self,
-        cli: Cli,
-    ) -> Result<CliOutput, DaemonClientError> {
-        let json = cli.json;
-        stream_request(
-            &self.socket,
-            &DaemonRequest::NotificationsSubscribe { cli: Box::new(cli) },
-            json,
-        )
-        .await
     }
 }
 
@@ -886,7 +765,7 @@ pub(crate) fn timeline_stream_page_plain(result: &serde_json::Value) -> String {
     }
     let body = messages
         .iter()
-        .map(timeline_stream_message_plain)
+        .map(crate::commands::messages::timeline_message_plain)
         .collect::<Vec<_>>()
         .join("\n");
     format!("{label} has_more_before={has_more_before} has_more_after={has_more_after}\n{body}")
@@ -910,34 +789,5 @@ pub(crate) fn timeline_projection_stream_plain(result: &serde_json::Value) -> St
         "timeline projection updated group={} changes={changes} chat_list_trigger={}",
         crate::terminal_safe_text(group_id),
         crate::terminal_safe_text(chat_list_trigger)
-    )
-}
-
-pub(crate) fn timeline_stream_message_plain(message: &serde_json::Value) -> String {
-    let deleted = if message
-        .get("deleted")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        " deleted=true"
-    } else {
-        ""
-    };
-    format!(
-        "group={} from={}: {}{}",
-        crate::terminal_safe_text(
-            message
-                .get("group_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("<unknown>")
-        ),
-        crate::terminal_safe_text(
-            message
-                .get("from")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("<unknown>")
-        ),
-        crate::commands::messages::timeline_message_display_text(message),
-        deleted
     )
 }
