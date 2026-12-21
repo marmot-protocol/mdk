@@ -340,6 +340,19 @@ mod tests {
         )
     }
 
+    async fn propose_relay_repair(
+        kit: &Marmot,
+        root: &std::path::Path,
+        id: &str,
+    ) -> OnboardingSnapshotFfi {
+        patch_onboarding_checkpoint(root, id, |value| {
+            value["snapshot"]["steps"][2]["status"] = serde_json::json!("NeedsInput");
+        });
+        kit.propose_onboarding_recommended_relays(id.to_owned(), OnboardingStepFfi::Relays)
+            .await
+            .expect("propose")
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cancel_onboarding_maps_approved_and_ready_attempts_to_signed_out_unit() {
         // Persisted Approved/Ready checkpoints exercise cancellation, terminal
@@ -356,13 +369,7 @@ mod tests {
             .await
             .expect("begin");
         assert!(!snapshot.ready);
-        patch_onboarding_checkpoint(root.path(), &id, |value| {
-            value["snapshot"]["steps"][2]["status"] = serde_json::json!("NeedsInput");
-        });
-        let proposal = kit
-            .propose_onboarding_recommended_relays(id.clone(), OnboardingStepFfi::Relays)
-            .await
-            .expect("propose");
+        let proposal = propose_relay_repair(&kit, root.path(), &id).await;
         // This binding test owns cancellation mapping. Capture the approved
         // checkpoint directly so whether the relay becomes unavailable during
         // inspection or publication cannot change the state under test.
@@ -437,13 +444,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fresh.recovery_epoch.as_deref(), Some(epoch.as_str()));
-        patch_onboarding_checkpoint(root.path(), &id, |value| {
-            value["snapshot"]["steps"][2]["status"] = serde_json::json!("NeedsInput")
-        });
-        let proposal = kit
-            .propose_onboarding_recommended_relays(id.clone(), OnboardingStepFfi::Relays)
-            .await
-            .unwrap();
+        let proposal = propose_relay_repair(&kit, root.path(), &id).await;
         assert!(matches!(
             kit.approve_onboarding_repair(id.clone(), proposal.revision)
                 .await,

@@ -6,10 +6,22 @@ use crate::Marmot;
 use crate::conversions::{
     AppMessageRecordFfi, DiscardFailedSendResultFfi, MediaAttachmentReferenceFfi, PollTypeFfi,
     RetentionSweepDueFfi, RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi,
-    StickerRefFfi, group_id_from_hex,
+    StickerRefFfi, convert_vec, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 use crate::optional_group_id_hex;
+
+pub(super) fn message_query_from_ffi(
+    group_id_hex: Option<String>,
+    limit: Option<u32>,
+    kinds: Option<Vec<u64>>,
+) -> Result<AppMessageQuery, MarmotKitError> {
+    Ok(AppMessageQuery {
+        group_id_hex: optional_group_id_hex(group_id_hex)?,
+        kinds: kinds.filter(|kinds| !kinds.is_empty()),
+        limit: limit.map(|n| n as usize),
+    })
+}
 
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
@@ -214,7 +226,7 @@ impl Marmot {
                 &group_id,
                 &parent_message_id,
                 text,
-                attachments.into_iter().map(Into::into).collect(),
+                convert_vec(attachments),
                 tags,
             )
             .await?;
@@ -464,12 +476,8 @@ impl Marmot {
         limit: Option<u32>,
         kinds: Option<Vec<u64>>,
     ) -> Result<Vec<AppMessageRecordFfi>, MarmotKitError> {
-        let query = AppMessageQuery {
-            group_id_hex: optional_group_id_hex(group_id_hex)?,
-            kinds: kinds.filter(|kinds| !kinds.is_empty()),
-            limit: limit.map(|n| n as usize),
-        };
+        let query = message_query_from_ffi(group_id_hex, limit, kinds)?;
         let records = self.runtime.messages_with_query(&account_ref, query)?;
-        Ok(records.into_iter().map(Into::into).collect())
+        Ok(convert_vec(records))
     }
 }

@@ -244,7 +244,7 @@ impl From<app::PresentedChatRow> for PresentedChatRowFfi {
 impl From<app::PresentedChatListSnapshot> for PresentedChatListSnapshotFfi {
     fn from(v: app::PresentedChatListSnapshot) -> Self {
         Self {
-            rows: v.rows.into_iter().map(Into::into).collect(),
+            rows: super::convert_vec(v.rows),
             presentation_version: v.presentation_version.into(),
         }
     }

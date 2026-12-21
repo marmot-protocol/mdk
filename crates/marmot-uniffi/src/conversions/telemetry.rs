@@ -351,7 +351,7 @@ impl From<marmot_app::AppPerformanceSnapshot> for AppPerformanceSnapshotFfi {
             host_foreground_local_ready,
         } = value;
         Self {
-            runtime_operations: runtime_operations.into_iter().map(Into::into).collect(),
+            runtime_operations: super::convert_vec(runtime_operations),
             app_start: app_start.into(),
             directory_subscription_sync: directory_subscription_sync.into(),
             account_reconcile: account_reconcile.into(),

@@ -97,20 +97,23 @@ fn row_owned_draft_version_compares_and_deep_frees() {
         );
         let group = (*creation).group_id_hex;
         let mut draft = ptr::null_mut();
-        assert_eq!(
-            marmot_save_message_draft(
-                client,
-                (*account).account_id_hex,
-                group,
-                c"same".as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                &mut draft
-            ),
-            MarmotStatus::Ok
-        );
-        marmot_message_draft_free(draft);
+        let mut save_same_draft = || {
+            assert_eq!(
+                marmot_save_message_draft(
+                    client,
+                    (*account).account_id_hex,
+                    group,
+                    c"same".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    &mut draft
+                ),
+                MarmotStatus::Ok
+            );
+            marmot_message_draft_free(draft);
+        };
+        save_same_draft();
         let mut selected = ptr::null_mut();
         assert_eq!(
             marmot_selected_message_draft(client, (*account).account_id_hex, group, &mut selected),
@@ -153,20 +156,7 @@ fn row_owned_draft_version_compares_and_deep_frees() {
         assert_eq!(covered, 0);
         marmot_presented_chat_row_free(row);
         // Same text saved again must not be covered by the older captured revision.
-        assert_eq!(
-            marmot_save_message_draft(
-                client,
-                (*account).account_id_hex,
-                group,
-                c"same".as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                &mut draft
-            ),
-            MarmotStatus::Ok
-        );
-        marmot_message_draft_free(draft);
+        save_same_draft();
         assert_eq!(
             marmot_presented_chat_list_row(client, (*account).account_id_hex, group, &mut row),
             MarmotStatus::Ok

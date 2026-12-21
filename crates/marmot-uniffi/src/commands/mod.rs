@@ -79,7 +79,7 @@ where
     T::Item: Into<U>,
     crate::MarmotKitError: From<E>,
 {
-    Ok(result?.into_iter().map(Into::into).collect())
+    Ok(crate::conversions::convert_vec(result?))
 }
 
 #[cfg(test)]
@@ -123,10 +123,15 @@ mod test_support {
         (dir, kit(app))
     }
 
-    pub(super) async fn mock_kit() -> (MockRelay, TempDir, Marmot, String) {
+    pub(super) async fn relay_home() -> (MockRelay, String, TempDir) {
         let relay = MockRelay::run().await.expect("start mock relay");
         let url = relay.url().await.to_string();
         let dir = tempfile::tempdir().expect("tempdir");
+        (relay, url, dir)
+    }
+
+    pub(super) async fn mock_kit() -> (MockRelay, TempDir, Marmot, String) {
+        let (relay, url, dir) = relay_home().await;
         let app = MarmotApp::with_relay(dir.path(), url.clone());
         (relay, dir, kit(app), url)
     }

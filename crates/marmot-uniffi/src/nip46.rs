@@ -282,15 +282,7 @@ impl Marmot {
                 endpoints(&inbox_relays),
             )
             .await?;
-        Ok(AccountSummaryFfi {
-            label: account.label,
-            account_id_hex: account.account_id_hex,
-            local_signing: account.local_signing,
-            external_signing: account.external_signing,
-            signed_out: account.signed_out,
-            running: true,
-            unlinked: account.unlinked,
-        })
+        Ok(AccountSummaryFfi::from_setup(account))
     }
 
     /// Adopt a verified Ready remote signer into MDK's durable interactive

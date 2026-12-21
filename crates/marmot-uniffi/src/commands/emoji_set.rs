@@ -7,7 +7,7 @@ use crate::Marmot;
 use crate::conversions::{
     EmojiSetAssetFfi, EmojiSetCoverFfi, EmojiSetFfi, EmojiSetInstallControlFfi,
     EmojiSetInstallResultFfi, EmojiSetSyncResultFfi, InstalledCustomEmojiAssetFfi,
-    InstalledCustomEmojiFfi, UserEmojiListFfi,
+    InstalledCustomEmojiFfi, UserEmojiListFfi, convert_vec,
 };
 use crate::errors::MarmotKitError;
 
@@ -32,7 +32,7 @@ impl Marmot {
                 limit.map(|value| value as usize),
             )
             .await
-            .map(|sets| sets.into_iter().map(Into::into).collect())
+            .map(convert_vec)
             .map_err(Into::into)
     }
 

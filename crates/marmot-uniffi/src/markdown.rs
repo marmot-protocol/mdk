@@ -16,6 +16,7 @@ use marmot_markdown::{
     TimestampStyle as MdTimestampStyle,
 };
 
+use crate::conversions::convert_vec;
 use marmot_app::{LinkConfirmationReason, LinkVerdict};
 
 const MAX_FFI_MARKDOWN_DEPTH: usize = 128;
@@ -381,7 +382,7 @@ fn markdown_block_from_md(value: MdBlock, depth: usize) -> MarkdownBlockFfi {
             header,
             rows,
         } => MarkdownBlockFfi::Table {
-            alignments: alignments.into_iter().map(Into::into).collect(),
+            alignments: convert_vec(alignments),
             header: header
                 .into_iter()
                 .map(markdown_table_cell_from_md)
@@ -597,7 +598,7 @@ impl From<LinkVerdict> for MarkdownLinkVerdictFfi {
                     ascii: host.ascii,
                     unicode: host.unicode,
                 }),
-                confirmation_reasons: confirmation_reasons.into_iter().map(Into::into).collect(),
+                confirmation_reasons: convert_vec(confirmation_reasons),
             },
         }
     }
@@ -637,6 +638,63 @@ impl From<MdNostrHrp> for MarkdownNostrHrpFfi {
             MdNostrHrp::Nrelay => Self::Nrelay,
         }
     }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_details_fallbacks(parse: impl Fn(&str) -> MarkdownDocumentFfi) {
+    let fallback = parse("<details>\n<summary>KEEP_THIS_SUMMARY</summary>\nbody");
+    assert!(
+        !fallback
+            .blocks
+            .iter()
+            .any(|block| matches!(block, MarkdownBlockFfi::Details { .. }))
+    );
+    assert!(fallback.blocks.iter().any(|block| match block {
+        MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
+            inline,
+            MarkdownInlineFfi::Text { content } if content.contains("KEEP_THIS_SUMMARY")
+        )),
+        _ => false,
+    }));
+
+    let later =
+        parse("<details>\n    code\n<summary>ordinary later text</summary>\nbody\n</details>");
+    let MarkdownBlockFfi::Details { summary, body, .. } = &later.blocks[0] else {
+        panic!("expected details after indented code");
+    };
+    assert!(summary.is_empty());
+    assert!(body.iter().any(|block| match block {
+            MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
+                inline,
+                MarkdownInlineFfi::Text { content } if content.contains("<summary>ordinary later text</summary>")
+            )),
+            _ => false,
+        }));
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_summary_code_and_break(parse: impl Fn(&str) -> MarkdownDocumentFfi) {
+    let code_span = parse("<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>");
+    let MarkdownBlockFfi::Details { summary, .. } = &code_span.blocks[0] else {
+        panic!("expected multiline code-span details");
+    };
+    assert!(
+        summary
+            .iter()
+            .any(|inline| matches!(inline, MarkdownInlineFfi::Code { .. }))
+    );
+
+    let hard = parse("<details>\n<summary>one  \ntwo</summary>\nbody\n</details>");
+    let MarkdownBlockFfi::Details { summary, .. } = &hard.blocks[0] else {
+        panic!("expected hard-break details");
+    };
+    assert!(
+        summary
+            .iter()
+            .any(|inline| matches!(inline, MarkdownInlineFfi::HardBreak))
+    );
 }
 
 #[cfg(test)]
@@ -1125,6 +1183,14 @@ mod tests {
         );
     }
 
+    fn list_item(content: &str, checked: Option<bool>) -> MarkdownListItemFfi {
+        MarkdownListItemFfi {
+            blocks: vec![paragraph(content)],
+            checked,
+            blank_lines_before: vec![0],
+        }
+    }
+
     #[test]
     fn bridges_bullet_list() {
         for marker in ["-", "*", "+"] {
@@ -1136,18 +1202,7 @@ mod tests {
                         marker: marker.into()
                     },
                     tight: true,
-                    items: vec![
-                        MarkdownListItemFfi {
-                            blocks: vec![paragraph("a")],
-                            checked: Some(false),
-                            blank_lines_before: vec![0]
-                        },
-                        MarkdownListItemFfi {
-                            blocks: vec![paragraph("b")],
-                            checked: Some(true),
-                            blank_lines_before: vec![0]
-                        }
-                    ],
+                    items: vec![list_item("a", Some(false)), list_item("b", Some(true)),],
                 }]
             );
         }
@@ -1166,18 +1221,7 @@ mod tests {
                         delimiter: delimiter.into()
                     },
                     tight: false,
-                    items: vec![
-                        MarkdownListItemFfi {
-                            blocks: vec![paragraph("alpha")],
-                            checked: None,
-                            blank_lines_before: vec![0]
-                        },
-                        MarkdownListItemFfi {
-                            blocks: vec![paragraph("beta")],
-                            checked: None,
-                            blank_lines_before: vec![0]
-                        }
-                    ],
+                    items: vec![list_item("alpha", None), list_item("beta", None),],
                 }]
             );
         }
@@ -1242,36 +1286,7 @@ mod tests {
         );
         assert!(matches!(body[0], MarkdownBlockFfi::Paragraph { .. }));
 
-        let fallback =
-            parse_markdown_document("<details>\n<summary>KEEP_THIS_SUMMARY</summary>\nbody");
-        assert!(
-            !fallback
-                .blocks
-                .iter()
-                .any(|block| matches!(block, MarkdownBlockFfi::Details { .. }))
-        );
-        assert!(fallback.blocks.iter().any(|block| match block {
-            MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
-                inline,
-                MarkdownInlineFfi::Text { content } if content.contains("KEEP_THIS_SUMMARY")
-            )),
-            _ => false,
-        }));
-
-        let later = parse_markdown_document(
-            "<details>\n    code\n<summary>ordinary later text</summary>\nbody\n</details>",
-        );
-        let MarkdownBlockFfi::Details { summary, body, .. } = &later.blocks[0] else {
-            panic!("expected details after indented code");
-        };
-        assert!(summary.is_empty());
-        assert!(body.iter().any(|block| match block {
-            MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
-                inline,
-                MarkdownInlineFfi::Text { content } if content.contains("<summary>ordinary later text</summary>")
-            )),
-            _ => false,
-        }));
+        assert_details_fallbacks(parse_markdown_document);
 
         let protected = parse_markdown_document(
             "<details>\n<summary>`one\n</summary>\n</details>\ntwo`\n</summary>\nbody\n</details>",
@@ -1287,28 +1302,7 @@ mod tests {
         assert!(matches!(body[0], MarkdownBlockFfi::Paragraph { .. }));
         assert_eq!(protected.blocks.len(), 1);
 
-        let code_span = parse_markdown_document(
-            "<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>",
-        );
-        let MarkdownBlockFfi::Details { summary, .. } = &code_span.blocks[0] else {
-            panic!("expected multiline code-span details");
-        };
-        assert!(
-            summary
-                .iter()
-                .any(|inline| matches!(inline, MarkdownInlineFfi::Code { .. }))
-        );
-
-        let hard =
-            parse_markdown_document("<details>\n<summary>one  \ntwo</summary>\nbody\n</details>");
-        let MarkdownBlockFfi::Details { summary, .. } = &hard.blocks[0] else {
-            panic!("expected hard-break details");
-        };
-        assert!(
-            summary
-                .iter()
-                .any(|inline| matches!(inline, MarkdownInlineFfi::HardBreak))
-        );
+        assert_summary_code_and_break(parse_markdown_document);
     }
 
     #[test]

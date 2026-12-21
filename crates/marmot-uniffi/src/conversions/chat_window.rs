@@ -263,7 +263,7 @@ impl From<app::ChatListWindowSnapshot> for ChatListWindowSnapshotFfi {
             subscription_generation: v.subscription_generation,
             sequence: v.sequence,
             view: v.view.into(),
-            rows: v.rows.into_iter().map(Into::into).collect(),
+            rows: super::convert_vec(v.rows),
             has_more_before: v.has_more_before,
             has_more_after: v.has_more_after,
             anchor: match v.anchor {

@@ -32,13 +32,12 @@ use crate::conversions::{
     AppGroupRecordFfi, AppMessageRecordFfi, ChatListRowFfi, ChatListSubscriptionUpdateFfi,
     MarmotEventFfi, MessageUpdateFfi, NotificationSubscriptionEventFfi, NotificationUpdateFfi,
     TimelineMessageRecordFfi, TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
+    convert_vec,
 };
 pub use relay_liveness::RelayLivenessSubscription;
 
 fn take_rows<T, U: From<T>>(rows: &mut Vec<T>) -> StdMutex<Option<Vec<U>>> {
-    StdMutex::new(Some(
-        std::mem::take(rows).into_iter().map(U::from).collect(),
-    ))
+    StdMutex::new(Some(convert_vec(std::mem::take(rows))))
 }
 
 #[derive(uniffi::Object)]

@@ -315,7 +315,7 @@ impl std::fmt::Debug for AttachmentBodyRemovalPageFfi {
 impl From<app::AttachmentBodyRemovalPage> for AttachmentBodyRemovalPageFfi {
     fn from(value: app::AttachmentBodyRemovalPage) -> Self {
         Self {
-            removals: value.removals.into_iter().map(Into::into).collect(),
+            removals: super::convert_vec(value.removals),
             next_cursor: value.next_cursor,
             reset_required: value.reset_required,
             has_more: value.has_more,

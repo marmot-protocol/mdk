@@ -1,4 +1,5 @@
 //! Account-private user blocking and its revisioned subscription.
+use crate::conversions::convert_vec;
 use crate::{Marmot, MarmotKitError};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
@@ -27,7 +28,7 @@ impl From<marmot_app::BlockListSnapshot> for BlockListSnapshotFfi {
     fn from(value: marmot_app::BlockListSnapshot) -> Self {
         Self {
             revision: value.revision,
-            users: value.users.into_iter().map(Into::into).collect(),
+            users: convert_vec(value.users),
         }
     }
 }
