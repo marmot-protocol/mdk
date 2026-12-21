@@ -1288,7 +1288,10 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
         let mut staged = Vec::new();
         let mut since = month.since;
         let mut saw_uncertified_fallback = false;
-        for call in 1..=10 {
+        let mut call = 0;
+        loop {
+            call += 1;
+            assert!(call <= 10, "fallback never finished");
             let range = SweepRange {
                 since,
                 until: month.until,
@@ -1316,6 +1319,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
                 since = last.until + 1;
             }
             if report.end == CompareEnd::Finished {
+                assert_eq!(since, month.until + 1);
                 break;
             }
             assert_eq!(report.end, CompareEnd::BudgetSpent);
@@ -1337,23 +1341,27 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
     // certifies nothing, and never calls `sink.admit` a second time to flush
     // remaining prefetched events.
     {
-        struct RejectOnceSink(usize);
+        struct RejectOnceSink(Option<SweepRange>);
         #[async_trait]
         impl CompareSink for RejectOnceSink {
             async fn admit(
                 &mut self,
-                _window: SweepRange,
-                _certified: bool,
+                window: SweepRange,
+                certified: bool,
                 _events: Vec<Event>,
                 _bytes: u64,
             ) -> Result<(), SweepSinkError> {
-                self.0 += 1;
+                assert!(certified);
+                assert!(
+                    self.0.replace(window).is_none(),
+                    "second admission after rejection"
+                );
                 Err(SweepSinkError)
             }
         }
         let events = signed_spread(burst, 600);
         let relay = ModelRelay::holding(events);
-        let mut sink = RejectOnceSink(0);
+        let mut sink = RejectOnceSink(None);
         let report = run_comparison(
             CompareRequest {
                 route: route(),
@@ -1369,6 +1377,13 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
         .await;
         assert_eq!(report.end, CompareEnd::SinkFailed);
         assert!(report.certified.is_empty());
-        assert_eq!(sink.0, 1, "must not call sink.admit again after SinkFailed");
+        let rejected = sink.0.expect("expected certified admission");
+        let fetched = relay.fetched();
+        assert!(
+            relay.events.iter().any(|event| {
+                event.created_at.as_secs() > rejected.until && fetched.contains(&event.id)
+            }),
+            "the probe must have fetched events beyond the rejected window"
+        );
     }
 }

@@ -7392,6 +7392,16 @@ mod batch_tests {
         coverage.restart_request(&id, RelayIndex(1), ReplayStart::Gap);
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
     }
+    fn backdate_request(coverage: &mut AccountReplayCoverage, id: &str) -> u64 {
+        let endpoint = coverage
+            .endpoint_deadlines
+            .get_mut(id)
+            .unwrap()
+            .get_mut(&RelayIndex(1))
+            .unwrap();
+        endpoint.requested_at -= 600;
+        endpoint.requested_at
+    }
 
     /// A physical EOSE keeps what its relay counted for the whole filter,
     /// with the stamp taken before the REQ went out. The connection dropping
@@ -7404,6 +7414,7 @@ mod batch_tests {
         let (mut coverage, id, _) = replay_coverage(2);
         let requested_at = coverage.endpoint_deadlines[&id][&RelayIndex(1)].requested_at;
         assert!((before..=unix_now_seconds()).contains(&requested_at));
+        let requested_at = backdate_request(&mut coverage, &id);
         for created_at in [150, 120, 130] {
             coverage.record_stored_event(&id, RelayIndex(1), created_at);
         }
@@ -7511,7 +7522,7 @@ mod batch_tests {
         // a resend: the count keeps the stale stamp as its proof's end, but
         // its tail starts at this EOSE.
         let (mut coverage, id, _) = replay_coverage(1);
-        let issued = coverage.endpoint_deadlines[&id][&RelayIndex(1)].requested_at;
+        let issued = backdate_request(&mut coverage, &id);
         coverage.record_eose(&id, RelayIndex(1));
         coverage.end_relay_live_counts(RelayIndex(1));
         coverage.restart_relay(
@@ -7768,7 +7779,7 @@ mod batch_tests {
     #[tokio::test]
     async fn a_kept_close_counts_the_restored_reply() {
         let (mut coverage, id, _) = replay_coverage(1);
-        let requested_at = coverage.endpoint_deadlines[&id][&RelayIndex(1)].requested_at;
+        let requested_at = backdate_request(&mut coverage, &id);
         let counted = |coverage: &AccountReplayCoverage, eose: u64| {
             let count = coverage.endpoint_deadlines[&id][&RelayIndex(1)].live_count?;
             assert_eq!(count.requested_at, requested_at);
@@ -7815,6 +7826,7 @@ mod batch_tests {
     #[tokio::test]
     async fn a_restored_reply_counts_only_its_own_events() {
         let (mut coverage, id, _) = replay_coverage(1);
+        let requested_at = backdate_request(&mut coverage, &id);
         coverage.record_stored_event(&id, RelayIndex(1), 300);
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
         let eose = unix_now_seconds();
@@ -7827,12 +7839,15 @@ mod batch_tests {
             (0, None),
             "the closed reply's event does not count for the restored one"
         );
-        assert!(count.live_from >= eose);
+        assert_eq!(count.requested_at, requested_at);
+        assert!((eose..=unix_now_seconds()).contains(&count.live_from));
 
         let (mut coverage, id, _) = replay_coverage(1);
+        let requested_at = backdate_request(&mut coverage, &id);
         coverage.record_stored_event(&id, RelayIndex(1), 1_000);
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
         coverage.record_stored_event(&id, RelayIndex(1), 1_200);
+        let eose = unix_now_seconds();
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(
             coverage.endpoint_deadlines[&id][&RelayIndex(1)]
@@ -7841,8 +7856,14 @@ mod batch_tests {
             Some((1, Some(1_200))),
             "only the restored reply's oldest counts"
         );
+        let count = coverage.endpoint_deadlines[&id][&RelayIndex(1)]
+            .live_count
+            .unwrap();
+        assert_eq!(count.requested_at, requested_at);
+        assert!((eose..=unix_now_seconds()).contains(&count.live_from));
 
         let (mut coverage, id, _) = replay_coverage(1);
+        let requested_at = backdate_request(&mut coverage, &id);
         coverage.record_stored_event(&id, RelayIndex(1), 400);
         coverage.record_eose(&id, RelayIndex(1));
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
@@ -7851,7 +7872,8 @@ mod batch_tests {
         let endpoint = &coverage.endpoint_deadlines[&id][&RelayIndex(1)];
         let count = endpoint.live_count.expect("an empty recount");
         assert_eq!((count.events, count.oldest), (0, None));
-        assert!(count.live_from >= eose);
+        assert_eq!(count.requested_at, requested_at);
+        assert!((eose..=unix_now_seconds()).contains(&count.live_from));
         assert!(endpoint.ended_count.is_some());
     }
 
@@ -7891,9 +7913,12 @@ mod batch_tests {
         let mut first =
             AccountReplayCoverage::new(account.clone(), losses.clone(), Arc::clone(&clock));
         let generation = first.wire_generation;
+        first.pin_delivery([7; 32], None);
+        assert!(first.admission_pending());
         let mut changes = first.changes.tx.subscribe();
         changes.borrow_and_update();
         first.ack_placement(&MessageId::new(vec![7; 32]));
+        assert!(!first.admission_pending());
         assert_eq!(first.wire_generation, generation);
         assert!(
             changes.has_changed().unwrap(),
@@ -8574,7 +8599,12 @@ mod batch_tests {
     /// `ReceiverLoss`.
     #[tokio::test]
     async fn pre_activation_boundary_preserves_post_eose_reconnect_and_loss() {
-        for repeat_same_epoch in [false, true] {
+        for (repeat_same_epoch, epoch, expected) in [
+            (false, [1, 2], RelayReplay::Awaiting),
+            (true, [1, 2], RelayReplay::Awaiting),
+            (false, [2, 2], RelayReplay::Incomplete),
+            (true, [2, 2], RelayReplay::Incomplete),
+        ] {
             let relay = TransportEndpoint("wss://a.example".to_owned());
             let adapter = NostrTransportAdapter::new(Arc::new(OwingRelayClient {
                 owing: TransportEndpoint("wss://unused.example".to_owned()),
@@ -8601,21 +8631,20 @@ mod batch_tests {
                 .read()
                 .await
                 .account_subscription_ids(&account);
+            assert_eq!(ids.len(), 2);
             for id in &ids {
                 adapter.handle_relay_eose(relay.clone(), id.clone()).await;
             }
             assert!(adapter.account_subscription_eose(&account).await.complete());
 
-            // A reconnect on the same reader must restart completed sources so
-            // replayed history is staged and ordered (not treated as live).
-            assert!(observe_connection(&adapter, &account, &relay, [1, 2], 200).await);
+            assert!(observe_connection(&adapter, &account, &relay, epoch, 200).await);
             assert_replay_status(
                 &adapter,
                 &account,
                 &relay,
                 &ids,
-                RelayReplay::Awaiting,
-                &format!("post-EOSE reconnect must restart completed sources (repeat={repeat_same_epoch})"),
+                expected,
+                &format!("post-EOSE epoch {epoch:?} (repeat={repeat_same_epoch})"),
             )
             .await;
         }
