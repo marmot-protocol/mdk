@@ -19,6 +19,7 @@ fn unrecognized_sign_in_list_deep_free_preserves_every_field() {
             signed_in: true,
             state: marmot_app::UnrecognizedSignInState::Prompt,
             previously_linked_here: true,
+            leaf_signature_key: Some(vec![0xAB; 32]),
             other_pq_key: true,
         }
         .into(),
@@ -32,6 +33,7 @@ fn unrecognized_sign_in_list_deep_free_preserves_every_field() {
             state: UnrecognizedSignInStateFfi::LinkedElsewhere,
             linked_by_slot_id_hex: Some("ef".repeat(32)),
             previously_linked_here: false,
+            signature_key_hex: None,
             other_pq_key: false,
         },
     ]));
@@ -51,6 +53,12 @@ fn unrecognized_sign_in_list_deep_free_preserves_every_field() {
         );
         assert_eq!(first.state, MarmotUnrecognizedSignInState::Prompt);
         assert!(first.linked_by_slot_id_hex.is_null());
+        assert_eq!(
+            std::ffi::CStr::from_ptr(first.signature_key_hex)
+                .to_str()
+                .unwrap(),
+            "ab".repeat(32)
+        );
         let second = &*(*list).items.add(1);
         assert!(
             !second.before_this_device
@@ -58,6 +66,7 @@ fn unrecognized_sign_in_list_deep_free_preserves_every_field() {
                 && !second.previously_linked_here
                 && !second.other_pq_key
         );
+        assert!(second.signature_key_hex.is_null());
         assert_eq!(second.state, MarmotUnrecognizedSignInState::LinkedElsewhere);
         assert_eq!(
             std::ffi::CStr::from_ptr(second.linked_by_slot_id_hex)

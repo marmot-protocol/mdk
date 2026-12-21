@@ -1014,6 +1014,15 @@ pub enum GroupEvent {
         /// hosts receive the event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_leaf_index: Option<u32>,
+        /// The signature key of that leaf at `epoch`. The leaves of one
+        /// account differ by it, and it names the device that made the leaf's
+        /// KeyPackage. A message read after later commits names the leaf as it
+        /// was at `epoch`, from that epoch's retained anchor, never whoever sits
+        /// at the index now. `None` where `sender_leaf_index` is `None`, when no
+        /// anchor for a past `epoch` is retained, and for events stored before it
+        /// was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_signature_key: Option<Vec<u8>>,
         epoch: EpochId,
         payload: Vec<u8>,
         /// Retention policy resolved from the authenticated MLS source epoch.

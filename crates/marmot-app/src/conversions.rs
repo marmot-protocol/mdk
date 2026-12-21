@@ -306,6 +306,7 @@ pub(crate) fn app_message_record_from_stored(record: StoredAppMessageRecord) -> 
         insert_order: record.insert_order,
         invalidated: record.invalidated,
         moderation_grant: record.moderation_grant,
+        sender_signature_key: record.sender_signature_key,
     }
 }
 
@@ -327,6 +328,7 @@ pub(crate) fn stored_app_event_from_projection(
         received_at,
         origin_commit_id: message.origin_commit_id.clone(),
         moderation_grant: message.moderation_grant,
+        sender_signature_key: message.sender_signature_key.clone(),
     }
 }
 
@@ -347,6 +349,7 @@ pub(crate) fn stored_app_event_from_message_record(record: &AppMessageRecord) ->
         // Legacy-import records predate moderation deletes, so none carries a
         // grant.
         moderation_grant: false,
+        sender_signature_key: record.sender_signature_key.clone(),
     }
 }
 

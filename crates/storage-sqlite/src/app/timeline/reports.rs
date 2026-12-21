@@ -832,6 +832,7 @@ mod tests {
             received_at: n as u64,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         }
     }
     fn target() -> StoredAppEvent {
@@ -1340,6 +1341,7 @@ mod tests {
                     received_at: inner.created_at,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 },
                 retention,
                 None,

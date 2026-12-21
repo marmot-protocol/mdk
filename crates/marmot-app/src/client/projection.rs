@@ -234,6 +234,7 @@ impl AppClient {
             // ordinary sent app events do not.
             origin_commit_id: None,
             moderation_grant,
+            sender_signature_key: None,
         };
         let should_mark_read = advance_read_marker
             && (event.kind == MARMOT_APP_EVENT_KIND_POLL
@@ -2314,6 +2315,7 @@ pub(crate) fn build_group_system_projection(
         // Non-unique link to the origin commit so a losing-branch rollback can
         // invalidate every row this commit synthesized (1:N).
         origin_commit_id,
+        sender_signature_key: None,
     })
 }
 
@@ -2460,6 +2462,7 @@ mod deleted_event_scrub_tests {
                 received_at: self.recorded_at,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             };
             storage.record_app_event(&event).unwrap();
             event.kind = cgka_traits::MARMOT_APP_EVENT_KIND_DELETE;

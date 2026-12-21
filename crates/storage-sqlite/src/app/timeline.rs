@@ -187,6 +187,11 @@ pub struct StoredAppEvent {
     /// decisions. A resolved verdict is stable across later admin changes;
     /// convergence invalidation can still withdraw the action's effects.
     pub moderation_grant: bool,
+    /// The signature key of the MLS leaf that sent a received message, which
+    /// tells the leaves of one account apart. `None` for a message this device
+    /// sent, one whose leaf the engine did not name, and one recorded before
+    /// the key was kept. A later record of the same message never erases it.
+    pub sender_signature_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -883,9 +888,10 @@ impl SqliteAppStorage {
                 "INSERT INTO app_events (
                     group_id_hex, message_id_hex, source_message_id_hex, source_epoch, direction, sender,
                     plaintext, kind, tags_json, recorded_at, received_at, origin_commit_id,
-                    moderation_grant, retention_seconds, retention_expires_at, content_scrubbed
+                    moderation_grant, retention_seconds, retention_expires_at, content_scrubbed,
+                    sender_signature_key
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(group_id_hex, message_id_hex) DO UPDATE SET
                     source_message_id_hex = COALESCE(app_events.source_message_id_hex, excluded.source_message_id_hex),
                     source_epoch = COALESCE(app_events.source_epoch, excluded.source_epoch),
@@ -915,6 +921,7 @@ impl SqliteAppStorage {
                     received_at = excluded.received_at,
                     origin_commit_id = COALESCE(excluded.origin_commit_id, app_events.origin_commit_id),
                     moderation_grant = app_events.moderation_grant,
+                    sender_signature_key = COALESCE(app_events.sender_signature_key, excluded.sender_signature_key),
                     retention_seconds = COALESCE(app_events.retention_seconds, excluded.retention_seconds),
                     retention_expires_at = CASE
                         WHEN app_events.retention_seconds IS NULL THEN excluded.retention_expires_at
@@ -958,6 +965,7 @@ impl SqliteAppStorage {
                         .map(u64_to_i64)
                         .transpose()?,
                     i64::from(late_edit_for_scrubbed_target),
+                    &event.sender_signature_key,
                 ],
             )
             .storage()?;

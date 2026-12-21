@@ -335,6 +335,7 @@ fn received_attachment(message_id_hex: String, source: String, tag: Vec<String>)
         received_at: 10,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -434,6 +435,7 @@ fn seed_direction(
             received_at: 10,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
 }
@@ -584,6 +586,7 @@ fn record_sent(
             received_at: 10,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
         retention,
     )
@@ -858,6 +861,7 @@ async fn download_without_engine_and_retain(
                 received_at: 10,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
         let tokens = storage
@@ -893,6 +897,7 @@ async fn download_without_engine_and_retain(
             direction: "sent".into(), sender: "33".repeat(32), plaintext: String::new(),
             kind: 9, tags: vec![tag], recorded_at: 10, received_at: 10,
             origin_commit_id: None, moderation_grant: false,
+            sender_signature_key: None,
         }).unwrap();
         let tokens = storage.app_storage().stage_attachment_uploads(GROUP,3,&[b"retained worker bytes"],10,1_000_000).unwrap();
         bind_upload(&storage.app_storage(), &tokens, &reference);
@@ -1283,6 +1288,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
                 received_at: 10,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
 
@@ -1959,6 +1965,7 @@ async fn outgoing_retention_failure_preserves_all_source_projection_paths() {
         recorded_at: Some(10),
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     client
         .app
@@ -2110,6 +2117,7 @@ fn retain_twin(
             received_at: 11,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let now = crate::unix_now_seconds();
@@ -2930,6 +2938,7 @@ impl HeldBacklog {
                     received_at: 10 + message as u64,
                     origin_commit_id: None,
                     moderation_grant: false,
+                    sender_signature_key: None,
                 })
                 .unwrap();
         }
@@ -3846,6 +3855,7 @@ async fn unified_automatic_fetch_policy_enforces_host_sender_network_and_revocat
             received_at: 11,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
     let own_target = crate::AttachmentLocalTarget {
@@ -4175,6 +4185,7 @@ async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender
                 received_at: 20 + idx as u64,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
     }
@@ -4195,6 +4206,7 @@ async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender
             received_at: 100,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         })
         .unwrap();
 

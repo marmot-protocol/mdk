@@ -132,6 +132,7 @@ fn delivered_chat(group: &str, id: u8, epoch: u64, at: u64) -> StoredAppEvent {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 

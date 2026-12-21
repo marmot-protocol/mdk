@@ -78,6 +78,8 @@ mod user_blocks;
 pub use runtime::RuntimeBlockListSubscription;
 pub use user_blocks::{BlockListSnapshot, BlockedUser};
 mod app_outcome;
+mod sender_device;
+pub use sender_device::{SenderDevice, classify_sender_device};
 mod network_proxy;
 mod performance_timer;
 mod usage_diagnostics;
@@ -1491,6 +1493,11 @@ pub struct AppMessageRecord {
     /// source-state moderation grant when it was recorded.
     #[serde(default)]
     pub moderation_grant: bool,
+    /// The signature key of the MLS leaf that sent a received message (mdk#3682).
+    /// `None` for a message this device sent, when the engine named no leaf, and
+    /// for a row recorded before the key was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_signature_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1977,6 +1984,9 @@ pub(crate) struct AppMessageProjection {
     /// the signed MLS group state when the delete is recorded and persisted
     /// with the event. `false` for every other projection.
     pub(crate) moderation_grant: bool,
+    /// The signature key of the MLS leaf that sent a received message. `None`
+    /// for a message this device sent and when the engine named no leaf.
+    pub(crate) sender_signature_key: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]

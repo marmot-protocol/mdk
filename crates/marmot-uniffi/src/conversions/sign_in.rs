@@ -46,6 +46,12 @@ pub struct UnrecognizedSignInFfi {
     /// current settled roster. Does not authenticate its current publication
     /// or prove permanent loss. False means no affirmative local context.
     pub previously_linked_here: bool,
+    /// The signature key of the leaf its newest KeyPackage builds, as lowercase
+    /// hex. A message from that leaf names this key
+    /// (`AppMessageRecordFfi::sender_signature_key_hex`), which is how a
+    /// message from an unapproved sign-in leads to this entry. `None` until the
+    /// slot publishes again, for an entry recorded before the key was kept.
+    pub signature_key_hex: Option<String>,
     /// Its KeyPackage carries another post-quantum key than the account's,
     /// or none: contacts will see a security warning until it is linked from
     /// this device, which hands it the account's key. Set only while linking
@@ -78,6 +84,7 @@ impl From<UnrecognizedSignIn> for UnrecognizedSignInFfi {
             state,
             linked_by_slot_id_hex,
             previously_linked_here: value.previously_linked_here,
+            signature_key_hex: value.leaf_signature_key.as_deref().map(hex::encode),
             other_pq_key: value.other_pq_key,
         }
     }
@@ -152,8 +159,10 @@ mod tests {
                 signed_in: false,
                 state: native,
                 previously_linked_here: false,
+                leaf_signature_key: Some(vec![0xAB; 32]),
                 other_pq_key: false,
             });
+            assert_eq!(ffi.signature_key_hex, Some("ab".repeat(32)));
             assert_eq!(ffi.state, expected);
             assert_eq!(ffi.linked_by_slot_id_hex.as_deref(), expected_linker);
             assert_eq!(ffi.slot_id_hex, "11".repeat(32));

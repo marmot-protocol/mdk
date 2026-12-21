@@ -157,6 +157,11 @@ pub struct UnrecognizedSignIn {
     /// not authenticate the currently publishing key or prove permanent loss.
     /// False means no affirmative local context, not that it was never linked.
     pub previously_linked_here: bool,
+    /// The signature key of the leaf its newest KeyPackage builds (mdk#3682).
+    /// Every message that leaf sends in a chat it joins names this key, so a
+    /// message can be matched to this entry. `None` until the slot publishes
+    /// again, for an entry recorded before the key was kept.
+    pub leaf_signature_key: Option<Vec<u8>>,
     /// Its newest KeyPackage carries another post-quantum key than the
     /// account's, or none (mdk#4241): contacts who pinned the account's key
     /// see a key change, hold its invites and leave it out of theirs. Linking
@@ -764,6 +769,7 @@ impl AppClient {
                     pq_key_hash,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                     ciphersuite: kp.ciphersuite,
+                    leaf_signature_key: kp.leaf_signature_key,
                 });
                 report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
             };
@@ -1220,6 +1226,7 @@ impl AppClient {
                     signed_in: record.signed_in,
                     state,
                     previously_linked_here,
+                    leaf_signature_key: record.leaf_signature_key,
                     other_pq_key,
                 })
             })
@@ -2073,6 +2080,7 @@ mod tests {
             roster_pending: answer == SignInAnswer::Rejected,
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
             pq_key: storage_sqlite::SignInPqKey::NotRecorded,
+            leaf_signature_key: Some(vec![byte; 32]),
         }
     }
 

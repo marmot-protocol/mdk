@@ -1290,7 +1290,7 @@ mod tests {
             group_id: group(), message_id: MessageId::new(vec![0x43; 32]),
             sender: MemberId::new(hex::decode(CHOICE_SENDER).unwrap()),
             // App host_group_event strips this device destination before FFI.
-            sender_leaf_index: None, epoch: EpochId(7), payload: inner.encode().unwrap(),
+            sender_leaf_index: None, sender_signature_key: None, epoch: EpochId(7), payload: inner.encode().unwrap(),
             authority: None,
             retention: Some(cgka_traits::app_event::AppMessageRetentionDecision::new(11, 0)),
             encrypted_media_secret: None,

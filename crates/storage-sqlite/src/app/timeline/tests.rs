@@ -297,6 +297,7 @@ fn event(id: &str, sender: &str, at: u64, plaintext: &str, direction: &str) -> S
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -1094,6 +1095,7 @@ fn group_system(id: &str, system_type: &str, at: u64) -> StoredAppEvent {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -3130,6 +3132,7 @@ fn retired_stream_start_has_no_row_and_stream_final_is_plain_chat() {
         received_at: 1,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     let final_event = StoredAppEvent {
         message_id_hex: "final".to_owned(),
@@ -4079,6 +4082,7 @@ fn pending_sent(group_id_hex: &str, id: &str, at: u64) -> StoredAppEvent {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -5772,6 +5776,7 @@ fn lineage_chat(
         received_at: at,
         origin_commit_id: Some(format!("c-{id}")),
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -6244,6 +6249,7 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
         received_at: 16,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     record(&app, &g1_chat);
     g1_chat.group_id_hex = g2.clone();

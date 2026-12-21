@@ -119,6 +119,7 @@ fn send_text(app: &SqliteAppStorage, group: &str, id: &str, kind: u64, text: &st
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     })
     .unwrap();
 }
@@ -139,6 +140,7 @@ fn receive(app: &SqliteAppStorage, group: &str, id: &str) {
         received_at: 20,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     })
     .unwrap();
 }
@@ -1242,6 +1244,7 @@ fn event(
         received_at: 30,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     })
     .unwrap();
 }

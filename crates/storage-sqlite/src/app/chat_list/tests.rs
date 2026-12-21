@@ -166,6 +166,7 @@ fn chat_with_tags(
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -193,6 +194,7 @@ fn group_system(
         received_at: at,
         origin_commit_id: Some(format!("commit-{id}")),
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -228,6 +230,7 @@ fn reaction(id: &str, sender: &str, target: &str, at: u64) -> StoredAppEvent {
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 

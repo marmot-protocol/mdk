@@ -265,6 +265,14 @@ impl<S: StorageProvider> Engine<S> {
                                 retention: None,
                                 ..
                             } if *obs_epoch == source_epoch
+                        ) || matches!(
+                            observation,
+                            OpenMlsReplayObservation::ApplicationProcessed {
+                                source_epoch: obs_epoch,
+                                sender_leaf_index: Some(_),
+                                sender_signature_key: None,
+                                ..
+                            } if *obs_epoch == source_epoch
                         )
                     });
                 let mut fetched_source = None;

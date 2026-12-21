@@ -320,6 +320,10 @@ pub enum OpenMlsReplayObservation {
         sender: Vec<u8>,
         /// The MLS leaf that sent it at `source_epoch`.
         sender_leaf_index: Option<u32>,
+        /// That leaf's signature key at `source_epoch`. Left `None` when the
+        /// message was processed against a later tree, until the retained
+        /// anchor of `source_epoch` names it.
+        sender_signature_key: Option<Vec<u8>>,
         payload: Vec<u8>,
         /// Retention policy authenticated at `source_epoch`; `None` when the
         /// source epoch preceded the replay window and no retained anchor was
@@ -3614,6 +3618,12 @@ fn enrich_late_observations_in_active_window<S: StorageProvider>(
                 retention: None,
                 ..
             } => Some(*source_epoch),
+            OpenMlsReplayObservation::ApplicationProcessed {
+                source_epoch,
+                sender_leaf_index: Some(_),
+                sender_signature_key: None,
+                ..
+            } => Some(*source_epoch),
             _ => None,
         })
         .collect();
@@ -3660,6 +3670,8 @@ fn attach_late_application_source_metadata(
     for observation in observations {
         let OpenMlsReplayObservation::ApplicationProcessed {
             source_epoch,
+            sender_leaf_index,
+            sender_signature_key,
             payload,
             retention,
             encrypted_media_secret,
@@ -3668,12 +3680,13 @@ fn attach_late_application_source_metadata(
         else {
             continue;
         };
-        if retention.is_some() && encrypted_media_secret.is_some() {
-            continue;
-        }
         let Some(source) = sources.get(source_epoch) else {
             continue;
         };
+        attach_late_sender_signature_key(*sender_leaf_index, sender_signature_key, source);
+        if retention.is_some() && encrypted_media_secret.is_some() {
+            continue;
+        }
         apply_late_application_source(payload, retention, encrypted_media_secret, source)?;
     }
     Ok(())
@@ -3689,6 +3702,8 @@ pub(crate) fn attach_late_application_source_for_epoch(
     for observation in observations {
         let OpenMlsReplayObservation::ApplicationProcessed {
             source_epoch,
+            sender_leaf_index,
+            sender_signature_key,
             payload,
             retention,
             encrypted_media_secret,
@@ -3697,12 +3712,30 @@ pub(crate) fn attach_late_application_source_for_epoch(
         else {
             continue;
         };
-        if *source_epoch != epoch || (retention.is_some() && encrypted_media_secret.is_some()) {
+        if *source_epoch != epoch {
+            continue;
+        }
+        attach_late_sender_signature_key(*sender_leaf_index, sender_signature_key, source);
+        if retention.is_some() && encrypted_media_secret.is_some() {
             continue;
         }
         apply_late_application_source(payload, retention, encrypted_media_secret, source)?;
     }
     Ok(())
+}
+
+/// Name the key the sender's leaf had at the message's epoch, when the replay
+/// processed the message against a later tree and left it unnamed.
+fn attach_late_sender_signature_key(
+    sender_leaf_index: Option<u32>,
+    sender_signature_key: &mut Option<Vec<u8>>,
+    source: &RetainedAnchorApplicationSource,
+) {
+    if sender_signature_key.is_none()
+        && let Some(leaf) = sender_leaf_index
+    {
+        *sender_signature_key = source.member_signature_keys.get(&leaf).cloned();
+    }
 }
 
 fn apply_late_application_source(
@@ -5128,6 +5161,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             Sender::Member(index) => Some(*index),
             _ => None,
         };
+        // Only while the group sits at the message's epoch is the live tree the
+        // sender's; a late message is filled from its retained anchor.
+        let sender_signature_key = sender_leaf_index
+            .filter(|_| mls_group.epoch().as_u64() == source_epoch)
+            .and_then(|index| mls_group.member_at(index))
+            .map(|member| member.signature_key);
         let sender_id = crate::identity::member_id_of_processed_message(&processed, &mls_group);
 
         match processed.into_content() {
@@ -5582,6 +5621,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         source_epoch,
                         sender: sender.as_slice().to_vec(),
                         sender_leaf_index: sender_leaf_index.map(|leaf| leaf.u32()),
+                        sender_signature_key,
                         payload: payload.clone(),
                         authority: if cgka_traits::reporting::requires_source_authority(
                             app_event.kind,
@@ -5960,6 +6000,10 @@ fn read_epoch_retention_seconds(mls_group: &MlsGroup) -> Result<u64, String> {
 pub(crate) struct RetainedAnchorApplicationSource {
     media_secret: Option<cgka_traits::SecretBytes>,
     retention_seconds: Result<u64, String>,
+    /// The signature key of each leaf in the tree at that epoch (mdk#3682), so
+    /// a late message names the leaf that sent it, not whoever sits at its
+    /// index now.
+    member_signature_keys: BTreeMap<u32, Vec<u8>>,
 }
 
 fn read_retained_anchor_application_source_fields<S: StorageProvider>(
@@ -5969,9 +6013,14 @@ fn read_retained_anchor_application_source_fields<S: StorageProvider>(
     let media_secret =
         crate::app_payload::encrypted_media_exporter_secret(mls_group, provider.crypto())?;
     let retention_seconds = read_epoch_retention_seconds(mls_group);
+    let member_signature_keys = mls_group
+        .members()
+        .map(|member| (member.index.u32(), member.signature_key))
+        .collect();
     Ok(Some(RetainedAnchorApplicationSource {
         media_secret,
         retention_seconds,
+        member_signature_keys,
     }))
 }
 

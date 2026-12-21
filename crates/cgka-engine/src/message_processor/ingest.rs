@@ -33,8 +33,8 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::group::{MlsGroup, MlsGroupStateError, ProcessMessageError};
 use openmls::prelude::{
-    ContentType, MlsMessageBodyIn, MlsMessageIn, ProcessedMessage, ProcessedMessageContent,
-    Proposal, ProtocolMessage, QueuedProposal, Sender, ValidationError,
+    ContentType, LeafNodeIndex, MlsMessageBodyIn, MlsMessageIn, ProcessedMessage,
+    ProcessedMessageContent, Proposal, ProtocolMessage, QueuedProposal, Sender, ValidationError,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -2137,11 +2137,28 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             None
         };
+        // The leaf at that index sent the message in `msg_epoch`. After later
+        // commits the live tree may seat someone else there, or no one, so a
+        // past epoch is read from its own retained anchor and a missing anchor
+        // leaves the key unrecorded rather than naming a stranger's.
+        let sender_signature_key = match sender_leaf_index {
+            None => None,
+            Some(leaf) if msg_epoch == current_epoch => mls_group
+                .member_at(LeafNodeIndex::new(leaf))
+                .map(|member| member.signature_key),
+            Some(leaf) => self.sender_signature_key_at_retained_source_epoch(
+                group_id,
+                msg_epoch,
+                current_epoch,
+                leaf,
+            )?,
+        };
         let event = GroupEvent::MessageReceived {
             group_id: group_id.clone(),
             message_id: msg.id.clone(),
             sender,
             sender_leaf_index,
+            sender_signature_key,
             epoch: msg_epoch,
             payload,
             authority,
@@ -3229,6 +3246,43 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
         Ok(false)
+    }
+
+    /// The signature key of the leaf at `leaf_index` as it was at
+    /// `source_epoch`, read from that epoch's retained anchor for a delayed
+    /// application message (mdk#3682). `None` when no anchor is retained or no
+    /// leaf sat at that index then; never another epoch's occupant.
+    fn sender_signature_key_at_retained_source_epoch(
+        &self,
+        group_id: &GroupId,
+        source_epoch: EpochId,
+        current_epoch: EpochId,
+        leaf_index: u32,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"cgka-engine-sender-key-restore/v1");
+        hasher.update(group_id.as_slice());
+        hasher.update(source_epoch.0.to_be_bytes());
+        hasher.update(current_epoch.0.to_be_bytes());
+        hasher.update(leaf_index.to_be_bytes());
+        crate::openmls_projection::with_retained_anchor_group(
+            self.storage.as_ref(),
+            &self.rewinds,
+            &self.crypto,
+            group_id,
+            source_epoch,
+            RewindSite::RetentionSource,
+            &format!(
+                "{}-{}",
+                current_epoch.0,
+                hex::encode(&hasher.finalize()[..8])
+            ),
+            |historical_group, _| {
+                Ok(historical_group
+                    .member_at(LeafNodeIndex::new(leaf_index))
+                    .map(|member| member.signature_key))
+            },
+        )
     }
 
     /// Resolve retention from the exact retained MLS state for a delayed

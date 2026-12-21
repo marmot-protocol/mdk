@@ -815,6 +815,7 @@ mod tests {
             insert_order: 0,
             invalidated: false,
             moderation_grant: false,
+            sender_signature_key: None,
         };
 
         let ffi = AppMessageRecordFfi::from(record.clone());
@@ -825,12 +826,19 @@ mod tests {
         assert_eq!(ffi.retention_seconds, Some(5));
         assert_eq!(ffi.retention_expires_at, Some(15));
         assert!(!ffi.invalidated);
+        assert_eq!(ffi.sender_signature_key_hex, None);
 
         let invalidated = AppMessageRecordFfi::from(AppMessageRecord {
             invalidated: true,
-            ..record
+            ..record.clone()
         });
         assert!(invalidated.invalidated);
+
+        let keyed = AppMessageRecordFfi::from(AppMessageRecord {
+            sender_signature_key: Some(vec![0xCD; 32]),
+            ..record
+        });
+        assert_eq!(keyed.sender_signature_key_hex, Some("cd".repeat(32)));
     }
 
     #[test]

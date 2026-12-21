@@ -2653,6 +2653,7 @@ impl AgentNotifications {
                 received_at: at,
                 origin_commit_id: None,
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
         let message = RuntimeMessageReceived {
@@ -3377,6 +3378,7 @@ fn recovery_skips_rows_before_the_subscription_watermark() {
         insert_order: 1,
         invalidated: false,
         moderation_grant: false,
+        sender_signature_key: None,
     };
 
     assert!(
@@ -3667,6 +3669,7 @@ fn group_state_live_and_recovery_share_a_deterministic_key() {
             insert_order: 1,
             invalidated: false,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .unwrap()
@@ -3695,6 +3698,7 @@ fn recovery_skips_invalidated_group_system_rows() {
         insert_order: 1,
         invalidated: true,
         moderation_grant: false,
+        sender_signature_key: None,
     };
     assert!(!notification_recovery_should_project(&record, Some(10)));
     record.invalidated = false;
@@ -3817,6 +3821,7 @@ fn recover_notification_updates_rebuilds_fresh_kind_1210_rows() {
             recorded_at: Some(40),
             origin_commit_id: Some("ab".repeat(32)),
             moderation_grant: false,
+            sender_signature_key: None,
         },
         40,
     )
@@ -3928,6 +3933,7 @@ fn system_reaction_notifications_use_stored_actor_and_respect_origin_withdrawal(
             recorded_at: Some(10),
             origin_commit_id: Some(hex::encode(origin.as_slice())),
             moderation_grant: false,
+            sender_signature_key: None,
         };
         app.record_account_app_event("alice", &projection).unwrap();
         let mut reaction = received_reaction("👍", &projection.message_id_hex);

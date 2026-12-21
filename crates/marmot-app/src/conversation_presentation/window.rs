@@ -723,6 +723,7 @@ mod budget_tests {
                 received_at: 1,
                 origin_commit_id: Some("aa".repeat(32)),
                 moderation_grant: false,
+                sender_signature_key: None,
             })
             .unwrap();
 

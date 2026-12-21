@@ -26,6 +26,7 @@ fn source(message: &str) -> StoredAppEvent {
         received_at: 10,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 /// Build the acquisition descriptor without gallery-only source metadata.

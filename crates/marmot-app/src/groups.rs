@@ -2624,8 +2624,8 @@ pub(crate) fn observe_event(
 }
 
 /// The copy of an engine event that hosts receive. A departure's removed leaves
-/// and a message's sender leaf are device destinations MDK consumes itself, so
-/// no leaf index reaches a host. Hosts still learn which accounts left, and
+/// and a message's sender leaf and its signature key are device destinations
+/// MDK consumes itself, so no leaf index or leaf key reaches a host. Hosts still learn which accounts left, and
 /// `LocalGroupCopyTerminated` tells them when this device's own leaf was
 /// removed.
 pub(crate) fn host_group_event(event: &GroupEvent) -> GroupEvent {
@@ -2633,13 +2633,20 @@ pub(crate) fn host_group_event(event: &GroupEvent) -> GroupEvent {
         GroupEvent::MessageReceived {
             sender_leaf_index: Some(_),
             ..
+        }
+        | GroupEvent::MessageReceived {
+            sender_signature_key: Some(_),
+            ..
         } => {
             let mut event = event.clone();
             if let GroupEvent::MessageReceived {
-                sender_leaf_index, ..
+                sender_leaf_index,
+                sender_signature_key,
+                ..
             } = &mut event
             {
                 *sender_leaf_index = None;
+                *sender_signature_key = None;
             }
             event
         }
@@ -3513,6 +3520,7 @@ mod group_roster_api_tests {
                 message_id: cgka_traits::MessageId::new(vec![id; 32]),
                 sender: sender.clone(),
                 sender_leaf_index: Some(1),
+                sender_signature_key: None,
                 epoch: cgka_traits::EpochId(1),
                 payload,
                 retention: None,

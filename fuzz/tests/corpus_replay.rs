@@ -511,6 +511,7 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
             received_at: 1_700_000_101,
             origin_commit_id: None,
             moderation_grant: false,
+            sender_signature_key: None,
         },
     )
     .expect("seed mixed accepted/rejected imeta StoredAppEvent");

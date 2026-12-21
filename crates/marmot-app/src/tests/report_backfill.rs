@@ -76,6 +76,7 @@ async fn report_backfill_retries_entire_batch_after_projection_failure() {
                 received_at: now,
                 origin_commit_id: None,
                 moderation_grant: true,
+                sender_signature_key: None,
             },
             None,
             Some(cgka_traits::app_event::AppMessageAuthority {

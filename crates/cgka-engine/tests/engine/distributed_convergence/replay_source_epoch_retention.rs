@@ -769,3 +769,174 @@ fn background_application_replay_defers_anchor_lookup_until_authenticated() {
         "retrying after transient anchor fault must deliver authentic late message with e_0 retention"
     );
 }
+
+/// An application message released by convergence replay names the signature
+/// key of the leaf that sent it, as one ingested directly does (mdk#3682).
+#[test]
+fn replayed_application_events_name_the_signature_key_of_the_leaf_that_sent_them() {
+    let mut alice = client(b"alice-replay-leaf-key");
+    let mut carol = client(b"carol-replay-leaf-key");
+    let group_id = joined_group("replay-leaf-key", vec![], &mut alice, &mut [&mut carol]);
+    let alice_key = alice
+        .own_signature_key_for_ciphersuite(cgka_engine::DEFAULT_CIPHERSUITE)
+        .unwrap();
+    carol.drain_events();
+
+    let app = send_app_at(&mut alice, &group_id, 1_700_003_000, "replayed");
+    drain_app_at(&mut carol, &group_id, app, 1_000, 2_000_000);
+
+    let keys: Vec<_> = carol
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            GroupEvent::MessageReceived {
+                sender_signature_key,
+                ..
+            } => Some(sender_signature_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, vec![Some(alice_key)]);
+}
+
+/// Carol has not yet received Bob's message when Alice removes Bob and then
+/// invites Dave into the leaf Bob freed. Returns Carol's group, Bob's late
+/// message and the signature keys of Bob and Dave (mdk#3682).
+fn late_message_from_a_leaf_that_changed_hands() -> (
+    Engine<SqliteAccountStorage>,
+    SqliteAccountStorage,
+    GroupId,
+    EpochId,
+    TransportMessage,
+    Vec<u8>,
+    Vec<u8>,
+) {
+    let mut alice = client(b"alice-leaf-reuse");
+    let mut bob = client(b"bob-leaf-reuse");
+    let (mut carol, carol_storage) = client_and_storage(b"carol-leaf-reuse");
+    let mut dave = client(b"dave-leaf-reuse");
+    let group_id = joined_group(
+        "leaf-reuse",
+        vec![],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
+    let message_epoch = alice.epoch(&group_id).unwrap();
+    let suite = cgka_engine::DEFAULT_CIPHERSUITE;
+    let bob_key = bob.own_signature_key_for_ciphersuite(suite).unwrap();
+    let dave_key = dave.own_signature_key_for_ciphersuite(suite).unwrap();
+    assert_ne!(bob_key, dave_key);
+
+    let late = send_app_at(
+        &mut bob,
+        &group_id,
+        1_700_004_000,
+        "from before the removal",
+    );
+
+    let (removal, pending) = evolution(
+        alice
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![bob.self_id()],
+            })
+            .unwrap(),
+    );
+    alice.confirm_published(pending).unwrap();
+    apply_commit_at(
+        &mut carol,
+        &group_id,
+        route(removal, &group_id),
+        1_000,
+        2_000_000,
+    );
+    let invite = confirmed_invite(&mut alice, &group_id, &mut dave);
+    apply_commit_at(&mut carol, &group_id, invite, 3_000_000, 4_000_000);
+    carol.drain_events();
+    (
+        carol,
+        carol_storage,
+        group_id,
+        message_epoch,
+        late,
+        bob_key,
+        dave_key,
+    )
+}
+
+fn received_keys(events: Vec<GroupEvent>) -> Vec<Option<Vec<u8>>> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            GroupEvent::MessageReceived {
+                sender_signature_key,
+                ..
+            } => Some(sender_signature_key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message read after later commits names the key of the leaf as it was at
+/// the message's epoch, never of whoever sits at that index now.
+#[test]
+fn a_late_message_names_the_key_of_its_leaf_at_its_own_epoch() {
+    let (mut carol, _, group_id, _, late, bob_key, dave_key) =
+        late_message_from_a_leaf_that_changed_hands();
+    let outcome = carol.ingest(late).unwrap();
+    assert!(
+        matches!(outcome, cgka_traits::ingest::IngestOutcome::Processed),
+        "{outcome:?}"
+    );
+    let keys = received_keys(carol.drain_events());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_ne!(
+        keys[0].as_deref(),
+        Some(dave_key.as_slice()),
+        "the key of the leaf's new occupant"
+    );
+    assert_eq!(
+        keys[0].as_deref(),
+        Some(bob_key.as_slice()),
+        "the retained anchor names the leaf as it was"
+    );
+    let _ = group_id;
+}
+
+/// With no retained anchor for the message's epoch the key stays unrecorded:
+/// better no key than the key of whoever sits at the index now.
+#[test]
+fn a_late_message_without_a_retained_anchor_names_no_key() {
+    let (mut carol, carol_storage, group_id, message_epoch, late, _, dave_key) =
+        late_message_from_a_leaf_that_changed_hands();
+    carol_storage
+        .release_group_snapshot(
+            &group_id,
+            &format!("openmls-retained-anchor-{}", message_epoch.0),
+        )
+        .unwrap();
+    carol.ingest(late).unwrap();
+    let keys = received_keys(carol.drain_events());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0], None, "never the new occupant's {dave_key:?}");
+}
+
+/// The same holds when convergence replay releases the late message.
+#[test]
+fn a_late_replayed_message_names_the_key_of_its_leaf_at_its_own_epoch() {
+    let (mut carol, _, group_id, _, late, bob_key, dave_key) =
+        late_message_from_a_leaf_that_changed_hands();
+    drain_app_at(&mut carol, &group_id, late, 5_000_000, 6_000_000);
+    let keys = received_keys(carol.drain_events());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_ne!(
+        keys[0].as_deref(),
+        Some(dave_key.as_slice()),
+        "the key of the leaf's new occupant"
+    );
+    assert_eq!(
+        keys[0].as_deref(),
+        Some(bob_key.as_slice()),
+        "the retained anchor names the leaf as it was"
+    );
+}

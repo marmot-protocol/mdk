@@ -283,6 +283,7 @@ fn chat_event(id: &str, source: &str, text: &str) -> crate::StoredAppEvent {
         received_at: 10,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 

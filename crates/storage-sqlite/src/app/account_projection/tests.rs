@@ -110,6 +110,38 @@ fn secure_delete_restore_failure_preserves_committed_outcome() {
     assert_eq!(result, 7);
 }
 
+/// A received message keeps the signature key of the MLS leaf that sent it
+/// (mdk#3682): an account can hold several leaves, and the key tells them
+/// apart. A relay echo or replay that carries no key never erases it, and a
+/// row recorded without one stays without.
+#[test]
+fn an_app_event_keeps_the_signature_key_of_the_leaf_that_sent_it() {
+    let store = SqliteAccountStorage::in_memory_for_test()
+        .unwrap()
+        .app_storage();
+    let mut keyed = app_event("keyed", "aa", 1);
+    keyed.sender_signature_key = Some(vec![0x5A; 32]);
+    store.record_app_event(&keyed).unwrap();
+    let mut echo = keyed.clone();
+    echo.sender_signature_key = None;
+    store.record_app_event(&echo).unwrap();
+    store
+        .record_app_event(&app_event("plain", "aa", 2))
+        .unwrap();
+
+    let records = store.app_messages(messages_in("aa".into())).unwrap();
+    let key_of = |id: &str| {
+        records
+            .iter()
+            .find(|record| record.message_id_hex == id)
+            .unwrap()
+            .sender_signature_key
+            .clone()
+    };
+    assert_eq!(key_of("keyed"), Some(vec![0x5A; 32]));
+    assert_eq!(key_of("plain"), None);
+}
+
 #[test]
 fn source_epoch_retention_decisions_are_frozen_and_drive_expiry() {
     let dir = tempfile::tempdir().unwrap();
@@ -567,6 +599,7 @@ fn event_from(
         received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
+        sender_signature_key: None,
     }
 }
 
@@ -3106,6 +3139,7 @@ fn failed_resurrection_projection_save_retains_local_deletion_frontier() {
         message_id: fresh_message_id.clone(),
         sender: MemberId::new(vec![7; 32]),
         sender_leaf_index: None,
+        sender_signature_key: None,
         epoch: EpochId(0),
         payload: b"fresh chat".to_vec(),
         retention: None,

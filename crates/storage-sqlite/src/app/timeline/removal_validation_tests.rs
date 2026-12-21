@@ -23,6 +23,7 @@ fn source(kind: u64, at: u64, tags: Vec<Vec<String>>, text: &str) -> StoredAppEv
         received_at: at,
         origin_commit_id: None,
         moderation_grant: kind == MARMOT_APP_EVENT_KIND_REMOVE,
+        sender_signature_key: None,
     }
 }
 fn removal(target: &StoredAppEvent, at: u64, duplicate: bool) -> StoredAppEvent {
