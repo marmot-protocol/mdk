@@ -105,16 +105,18 @@ mod tests {
             waveform_samples: Vec::new(),
         };
 
+        let reply = Some("aa".repeat(32));
         let saved = kit
             .save_message_draft(
                 account_ref.clone(),
                 group_id_hex.clone(),
                 "draft content".to_owned(),
-                Some("aa".repeat(32)),
+                reply.clone(),
                 vec![attachment],
             )
             .expect("save draft");
         assert_eq!(saved.content, "draft content");
+        assert_eq!(saved.reply_to_message_id_hex, reply);
         assert_eq!(saved.media_attachments.len(), 1);
         assert_eq!(saved.media_attachments[0].plaintext, b"private attachment");
 
@@ -124,6 +126,7 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].group_id_hex, group_id_hex);
         assert_eq!(summaries[0].content, "draft content");
+        assert_eq!(summaries[0].reply_to_message_id_hex, reply);
         assert_eq!(summaries[0].media_attachments.len(), 1);
         assert_eq!(summaries[0].media_attachments[0].plaintext_size, 18);
 
@@ -131,6 +134,7 @@ mod tests {
             .message_draft(account_ref.clone(), group_id_hex.clone())
             .expect("load draft")
             .expect("saved draft exists");
+        assert_eq!(loaded.reply_to_message_id_hex, reply);
         assert_eq!(loaded.media_attachments[0].plaintext, b"private attachment");
 
         let invalid = kit

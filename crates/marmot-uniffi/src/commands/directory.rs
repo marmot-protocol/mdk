@@ -504,18 +504,18 @@ mod tests {
         let account_id_hex = account.account.account_id_hex;
         support::wait_for_network_ready(&publisher_kit, &account_id_hex).await;
 
-        let payload = "  first\r\nsecond\u{1b}[2J\n\nthird  ";
+        let field = |prefix: &str| Some(format!("  {prefix}first\r\nsecond\u{1b}[2J\n\nthird  "));
         publisher_kit
             .publish_user_profile(
                 account_id_hex.clone(),
                 UserProfileMetadataFfi {
-                    name: Some(payload.to_owned()),
-                    display_name: Some(payload.to_owned()),
-                    about: Some(payload.to_owned()),
-                    picture: Some(payload.to_owned()),
-                    banner: Some(payload.to_owned()),
-                    nip05: Some(payload.to_owned()),
-                    lud16: Some(payload.to_owned()),
+                    name: field("name-"),
+                    display_name: field("display_name-"),
+                    about: field(""),
+                    picture: field("picture-"),
+                    banner: field("banner-"),
+                    nip05: field("nip05-"),
+                    lud16: field("lud16-"),
                 },
                 Vec::new(),
                 Vec::new(),
@@ -532,42 +532,40 @@ mod tests {
             .expect("reader fetches published profile");
 
         let expected_about = "first\nsecond[2J\n\nthird";
-        let expected_single = "firstsecond[2Jthird";
+        let check_profile = |profile: &UserProfileMetadataFfi| {
+            assert_eq!(profile.about.as_deref(), Some(expected_about));
+            assert_eq!(profile.name.as_deref(), Some("name-firstsecond[2Jthird"));
+            assert_eq!(
+                profile.display_name.as_deref(),
+                Some("display_name-firstsecond[2Jthird")
+            );
+            assert_eq!(
+                profile.picture.as_deref(),
+                Some("picture-firstsecond[2Jthird")
+            );
+            assert_eq!(
+                profile.banner.as_deref(),
+                Some("banner-firstsecond[2Jthird")
+            );
+            assert_eq!(profile.nip05.as_deref(), Some("nip05-firstsecond[2Jthird"));
+            assert_eq!(profile.lud16.as_deref(), Some("lud16-firstsecond[2Jthird"));
+        };
         let fetched = reader_kit
             .user_profile(account_id_hex.clone())
             .expect("cached profile")
             .expect("profile present");
-        assert_eq!(fetched.about.as_deref(), Some(expected_about));
-        assert_eq!(fetched.name.as_deref(), Some(expected_single));
-        assert_eq!(fetched.display_name.as_deref(), Some(expected_single));
-        assert_eq!(fetched.picture.as_deref(), Some(expected_single));
-        assert_eq!(fetched.banner.as_deref(), Some(expected_single));
-        assert_eq!(fetched.nip05.as_deref(), Some(expected_single));
-        assert_eq!(fetched.lud16.as_deref(), Some(expected_single));
+        check_profile(&fetched);
 
         let page = reader_kit
             .cached_identity_projections(vec![account_id_hex.clone()])
             .expect("projection");
-        assert_eq!(
-            page[0]
-                .profile
-                .as_ref()
-                .and_then(|profile| profile.about.as_deref()),
-            Some(expected_about)
-        );
-        assert_eq!(
-            page[0]
-                .profile
-                .as_ref()
-                .and_then(|profile| profile.name.as_deref()),
-            Some(expected_single)
-        );
+        check_profile(page[0].profile.as_ref().expect("projected profile"));
 
         let reread = reader_kit
             .user_profile(account_id_hex.clone())
             .expect("reread")
             .expect("still cached");
-        assert_eq!(reread.about.as_deref(), Some(expected_about));
+        check_profile(&reread);
 
         drop(reader_kit);
         let reopened = MarmotApp::with_relays(reader_root.path(), Vec::new());
@@ -576,8 +574,7 @@ mod tests {
             .user_profile(account_id_hex)
             .expect("reopened profile")
             .expect("persisted");
-        assert_eq!(persisted.about.as_deref(), Some(expected_about));
-        assert_eq!(persisted.name.as_deref(), Some(expected_single));
+        check_profile(&persisted);
     }
 
     #[test]
@@ -634,6 +631,13 @@ mod tests {
 
         // The stream must terminate, and terminate exactly once, on the
         // terminal trigger — a host loops on `next_update` until it sees `None`.
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|update| matches!(update.trigger, SearchUpdateTriggerFfi::SearchCompleted))
+                .count(),
+            1
+        );
         assert!(matches!(
             updates.last().expect("at least one update").trigger,
             SearchUpdateTriggerFfi::SearchCompleted

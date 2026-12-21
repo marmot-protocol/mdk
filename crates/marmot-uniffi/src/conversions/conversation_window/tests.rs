@@ -425,15 +425,19 @@ fn bench_prepared_conversation_conversion() {
                     ];
                     row.source_epoch = Some(7);
                     row.media = Some(serde_json::json!({"imeta": [tag.clone(), tag]}));
-                    assert!(
-                        presented_timeline(row, false)
-                            .media
-                            .iter()
-                            .all(|outcome| matches!(
-                                outcome,
-                                MediaAttachmentOutcomeFfi::Accepted { .. }
-                            ))
-                    );
+                    assert!(matches!(
+                        presented_timeline(row, false).media.as_slice(),
+                        [
+                            MediaAttachmentOutcomeFfi::Accepted {
+                                attachment_index: 0,
+                                ..
+                            },
+                            MediaAttachmentOutcomeFfi::Accepted {
+                                attachment_index: 1,
+                                ..
+                            },
+                        ]
+                    ));
                 }
             }
             let mut cache = ConversationConversionCache::default();
