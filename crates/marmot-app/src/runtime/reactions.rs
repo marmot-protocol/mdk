@@ -86,19 +86,20 @@ mod tests {
     /// Repeated events count once; timestamp ties use the event id, regardless of input order.
     #[test]
     fn duplicate_events_choose_latest_with_stable_tie_break() {
+        let winner = reaction("z", "alice", "👍", 5);
+        let other = reaction("other", "alice", "🔥", 4);
         let reactions = vec![
-            reaction("z", "alice", "👍", 5),
+            winner.clone(),
+            other.clone(),
             reaction("a", "alice", "👍", 5),
-            reaction("old", "alice", "👍", 1),
-            reaction("other", "alice", "🔥", 6),
+            reaction("zz", "alice", "👍", 1),
         ];
-        let expected = effective_participants(reactions.clone());
-        assert_eq!(expected.len(), 2);
-        assert_eq!(expected[0].reaction_message_id_hex, "z");
+        let expected = [other, winner];
         assert_eq!(
-            effective_participants(reactions.into_iter().rev().collect()),
+            effective_participants(reactions.iter().rev().cloned().collect()),
             expected
         );
+        assert_eq!(effective_participants(reactions), expected);
     }
 
     /// Exercise the actual account-scoped materialized read, additions, retractions and target guards.
