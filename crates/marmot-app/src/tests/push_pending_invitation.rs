@@ -395,11 +395,11 @@ async fn declining_waits_for_a_failed_token_lookup() {
     storage
         .execute_batch_for_test("ALTER TABLE group_push_tokens RENAME TO held_aside")
         .unwrap();
-    fx.bob
-        .client
-        .decline_group_invite(&fx.invited)
-        .await
-        .unwrap_err();
+    let refused = fx.bob.client.decline_group_invite(&fx.invited).await;
+    assert!(
+        matches!(refused, Err(AppError::Transport(_))),
+        "the withdrawal is still owed"
+    );
     assert_eq!(gossip_kinds(&fx.bob, &fx.invited), Vec::<u64>::new());
     assert_eq!(fx.wire_messages(&fx.invited), before);
     assert!(is_pending(&fx.bob, &fx.invited));
