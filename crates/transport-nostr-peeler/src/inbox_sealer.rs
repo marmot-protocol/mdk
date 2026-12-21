@@ -1437,9 +1437,27 @@ mod tests {
             None,
             Some(nostr::prelude::EventId::from_byte_array([0x77; 32])),
         ] {
-            let mut rumor = base.clone();
-            rumor.id = claimed;
-            let message = wrap_rumor(&sender, &receiver, rumor);
+            let mut rumor = serde_json::to_value(&base).unwrap();
+            match claimed {
+                Some(id) => rumor["id"] = id.to_hex().into(),
+                None => {
+                    rumor.as_object_mut().unwrap().remove("id");
+                }
+            }
+            let ciphertext = nostr::nips::nip44::encrypt(
+                sender.secret_key(),
+                &receiver.public_key(),
+                rumor.to_string(),
+                nostr::nips::nip44::Version::default(),
+            )
+            .unwrap();
+            let seal = EventBuilder::new(Kind::Seal, ciphertext)
+                .finalize(&sender)
+                .unwrap();
+            let wrap = crate::nip59::wrap_seal_with_pow(seal, receiver.public_key(), 0)
+                .await
+                .unwrap();
+            let message = transport_message(&wrap);
             let (peeled, provenance) = peeler.unseal_with_provenance(&message).await.unwrap();
             assert!(matches!(peeled.content, PeeledContent::Welcome { .. }));
             let provenance = provenance.expect("Welcome has authenticated provenance");
@@ -1570,7 +1588,11 @@ mod tests {
             rumor_single_tag_values(&unwrapped.rumor, WELCOME_RELAYS_TAG).unwrap(),
             vec!["wss://group-a.example", "wss://group-b.example"]
         );
-        assert!(rumor_single_tag_value(&unwrapped.rumor, "encoding").is_err());
+        assert!(!unwrapped.rumor.tags.iter().any(|tag| {
+            tag.as_slice()
+                .first()
+                .is_some_and(|name| name == "encoding")
+        }));
         // Content is base64 of the welcome bytes.
         assert_eq!(
             BASE64_STANDARD
@@ -1782,8 +1804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn welcome_peel_parses_valid_ratchet_tree_tag_and_skips_unknown_or_non_canonical_locators()
-     {
+    async fn welcome_peel_preserves_mixed_ratchet_tree_locators_in_wire_order() {
         let sender = sender_keys();
         let receiver = receiver_keys();
         let receiver_peeler = sealer(&receiver);
@@ -1822,7 +1843,27 @@ mod tests {
         assert_eq!(reference.blob_sha256, [0xab; 32]);
         assert_eq!(reference.blob_size, u32::MAX);
         assert_eq!(reference.available_until, 0);
-        assert_eq!(reference.locators.len(), 4);
+        assert_eq!(
+            reference.locators,
+            [
+                RatchetTreeLocator {
+                    kind: "blossom-v1".into(),
+                    value: format!("https://blossom.example/{hash_hex}")
+                },
+                RatchetTreeLocator {
+                    kind: "blossom-v1".into(),
+                    value: format!("https://cdn.example/{hash_hex}.bin")
+                },
+                RatchetTreeLocator {
+                    kind: "ipfs-v1".into(),
+                    value: format!("ipfs://{hash_hex}")
+                },
+                RatchetTreeLocator {
+                    kind: "other-v1".into(),
+                    value: "x".repeat(2176)
+                },
+            ]
+        );
 
         // u64::MAX available_until and blob_size == 64 also accepted.
         let min_size_max_ttl = format!("blossom-v1 https://b2.example/{hash_hex}");
@@ -1837,7 +1878,17 @@ mod tests {
                 &min_size_max_ttl,
             ]],
         );
-        assert!(receiver_peeler.unseal(&msg).await.is_ok());
+        assert!(matches!(
+            receiver_peeler.unseal(&msg).await.unwrap().content,
+            PeeledContent::Welcome {
+                ratchet_tree_reference: Some(RatchetTreeReference {
+                    blob_size: 64,
+                    available_until: u64::MAX,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2323,12 +2374,13 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct UnreachableSenderSigner;
+    struct UnreachableSenderSigner(std::sync::atomic::AtomicUsize);
 
     impl crate::MarmotNostrSigner for UnreachableSenderSigner {
         fn get_public_key(
             &self,
         ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
@@ -2336,6 +2388,7 @@ mod tests {
             &self,
             _unsigned: UnsignedEvent,
         ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
@@ -2344,6 +2397,7 @@ mod tests {
             _public_key: &'a PublicKey,
             _content: &'a str,
         ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
@@ -2352,6 +2406,7 @@ mod tests {
             _public_key: &'a PublicKey,
             _payload: &'a str,
         ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
@@ -2360,6 +2415,7 @@ mod tests {
             _recipient: &'a PublicKey,
             _plaintext: &'a str,
         ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
@@ -2368,13 +2424,14 @@ mod tests {
             _sender: &'a PublicKey,
             _ciphertext: &'a str,
         ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
     }
 
     fn pq_sender() -> NostrInboxSealer {
         NostrInboxSealer::new(
-            Arc::new(UnreachableSenderSigner),
+            Arc::new(UnreachableSenderSigner(Default::default())),
             Arc::new(FixedClock(FIXED_CREATED_AT)),
         )
     }
@@ -2416,7 +2473,9 @@ mod tests {
             cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
         );
 
-        let sender_sealer = pq_sender();
+        let signer = Arc::new(UnreachableSenderSigner(Default::default()));
+        let sender_sealer =
+            NostrInboxSealer::new(signer.clone(), Arc::new(FixedClock(FIXED_CREATED_AT)));
         let receiver_sealer = pq_receiver(&receiver, vec![unrelated_local, local_a.clone()]);
 
         let sha = [0x42; 32];
@@ -2441,10 +2500,13 @@ mod tests {
             let mls_bytes = b"pq-mls-welcome-payload".to_vec();
             let welcome = outbound(&receiver_member, mls_bytes.clone(), metadata);
 
+            let before = NostrTimestamp::now().as_secs();
             let (sealed, rewrap_material) = sender_sealer
                 .seal_welcome_for_pow(&welcome, 0)
                 .await
                 .expect("442 seal must succeed with zero signer calls");
+            let after = NostrTimestamp::now().as_secs();
+            assert_eq!(signer.0.load(std::sync::atomic::Ordering::Relaxed), 0);
             assert_eq!(sealed.payload.len(), sealed_welcome_event_len(&welcome));
 
             // Inspect outer kind 1059, kind 13 seal (E2 != E1, tags == []), and kind 442 rumor.
@@ -2466,13 +2528,10 @@ mod tests {
                 nostr::nips::nip44::decrypt(receiver.secret_key(), &seal.pubkey, &seal.content)
                     .unwrap();
             let rumor_val: serde_json::Value = serde_json::from_str(&rumor_json).unwrap();
-            assert!(
-                rumor_val
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|id| id.len() == 64),
-                "kind 442 rumor must carry its computed NIP-01 id"
-            );
+            let rumor = UnsignedEvent::from_json(&rumor_json).unwrap();
+            let expected_id = rumor.compute_id();
+            assert_eq!(rumor.id, Some(expected_id));
+            assert_eq!(rumor.pubkey, seal.pubkey);
             assert!(rumor_val.get("sig").is_none());
             assert_eq!(
                 rumor_val.get("kind").and_then(serde_json::Value::as_u64),
@@ -2485,19 +2544,11 @@ mod tests {
                     .map(Vec::len),
                 Some(0)
             );
-            assert_ne!(
-                rumor_val
-                    .get("created_at")
-                    .and_then(serde_json::Value::as_u64),
-                Some(FIXED_CREATED_AT.0)
+            assert!(
+                (before.saturating_sub(2 * 24 * 60 * 60)..=after)
+                    .contains(&rumor.created_at.as_secs())
             );
-
-            let base_content_b64 = rumor_val
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap()
-                .to_owned();
-            let decoded_base = BASE64_STANDARD.decode(&base_content_b64).unwrap();
+            let decoded_base = BASE64_STANDARD.decode(&rumor.content).unwrap();
 
             let (peeled, provenance) = receiver_sealer
                 .unseal_with_provenance(&sealed)
@@ -2519,6 +2570,7 @@ mod tests {
                 }
             );
             let provenance = provenance.expect("provenance present");
+            assert_eq!(provenance.rumor_event_id, expected_id.to_bytes());
             assert_eq!(provenance.key_package_event_id, None);
             assert_eq!(
                 provenance.key_package_ref,
@@ -2531,6 +2583,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("rewrap produces fresh wrap");
+            assert_eq!(signer.0.load(std::sync::atomic::Ordering::Relaxed), 0);
             assert!(sender_sealer.message_pow_difficulty(&rewrapped) >= 8);
             assert!(
                 rewrapped.payload.len() <= sender_sealer.sealed_welcome_len_with_pow(&welcome, 8)
@@ -2967,13 +3020,25 @@ mod tests {
         let binary_rewrap = rewrap_material.expect("PQ welcome must return rewrap_material");
         assert!(binary_rewrap.starts_with(b"MDKPQRW\0\x01"));
 
-        let legacy_json_rewrap = serde_json::to_vec(&PqWelcomeRewrapMaterial {
+        #[derive(Serialize)]
+        struct LegacyRewrap<'a> {
+            pq_welcome_rewrap_v1: u8,
+            target: serde_json::Value,
+            mls_welcome: &'a [u8],
+            ratchet_tree_reference: serde_json::Value,
+        }
+        let legacy_json_rewrap = serde_json::to_vec(&LegacyRewrap {
             pq_welcome_rewrap_v1: 1,
-            target: wrap_target,
-            mls_welcome: mls_welcome.clone(),
-            ratchet_tree_reference: Some(reference.clone()),
-        })
-        .unwrap();
+            target: serde_json::json!({
+                "kem_id": wrap_target.kem_id, "wrap_pk": wrap_target.wrap_pk,
+                "key_package_ref": kp_ref, "delivery_kind": wrap_target.delivery_kind,
+            }),
+            mls_welcome: &mls_welcome,
+            ratchet_tree_reference: serde_json::json!({
+                "version": 1, "blob_sha256": sha, "blob_size": 4096, "available_until": 1_900_000_000,
+                "locators": [{"kind": "blossom-v1", "value": format!("https://blossom.example/{}", "99".repeat(32))}],
+            }),
+        }).unwrap();
         assert!(
             legacy_json_rewrap.len() >= binary_rewrap.len() * 3 + binary_rewrap.len() / 2,
             "expected >=3.5x reduction on PQ rewrap_material: json={} bin={}",

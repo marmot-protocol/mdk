@@ -13,9 +13,10 @@ use nostr::prelude::{
     UnsignedEvent,
 };
 use transport_nostr_peeler::{
-    GROUP_RECOVERY_PROTOCOL_TAG, GROUP_RECOVERY_PROTOCOL_VERSION, KIND_MDK_GROUP_RECOVERY_RUMOR,
-    MAX_GROUP_RECOVERY_EVENT_BYTES, MarmotNostrSigner, MarmotSignerError, NostrInboxSealer,
-    NostrTransportEvent, SignerFuture, gift_wrap_rumor,
+    AccountGiftWrap, GROUP_RECOVERY_PROTOCOL_TAG, GROUP_RECOVERY_PROTOCOL_VERSION,
+    KIND_MDK_GROUP_RECOVERY_RUMOR, MAX_GROUP_RECOVERY_EVENT_BYTES, MarmotNostrSigner,
+    MarmotSignerError, NostrInboxSealer, NostrPeelerError, NostrTransportEvent, SignerFuture,
+    gift_wrap_rumor,
 };
 
 #[derive(Debug)]
@@ -245,28 +246,58 @@ async fn welcome_stays_ordinary() {
     }
 }
 
+async fn assert_malformed(to: &NostrInboxSealer, message: &TransportMessage, expected: &str) {
+    match to.unseal(message).await {
+        Err(PeelerError::Malformed(reason)) => assert_eq!(reason, expected),
+        other => panic!("expected malformed {expected}, got {other:?}"),
+    }
+}
+
+async fn assert_unsupported(to: &NostrInboxSealer, message: &TransportMessage) {
+    let opened = to.open_account_gift_wrap(message).await.unwrap();
+    assert!(matches!(opened, AccountGiftWrap::Other(gift) if gift.rumor.kind == Kind::TextNote));
+    assert_malformed(
+        to,
+        message,
+        "expected Marmot welcome rumor kind 442 or 444, got 1",
+    )
+    .await;
+}
+
+fn bad_protocol_tags(duplicate: Tag) -> [(Vec<Tag>, &'static str); 4] {
+    let invalid = "invalid authenticated recovery protocol tag";
+    [
+        (vec![], "welcome rumor is missing mdk_group_recovery tag"),
+        (
+            vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["2"])],
+            invalid,
+        ),
+        (
+            vec![protocol_tag(), duplicate],
+            "welcome rumor must contain exactly one mdk_group_recovery tag",
+        ),
+        (
+            vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["1", "extra"])],
+            invalid,
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn unmarked_bad_inner_rejected() {
     let sender = Keys::generate();
     let receiver = Keys::generate();
     let to = sealer(receiver.clone());
     let content = String::from_utf8(request().encode().unwrap()).unwrap();
-    for markers in [
-        Vec::new(),
-        vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["2"])],
-        vec![protocol_tag(), protocol_tag()],
-        vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["1", "extra"])],
-    ] {
+    for (markers, expected) in bad_protocol_tags(protocol_tag()) {
         let inner = rumor(&sender, &receiver, content.clone(), markers);
         let message = unmarked_carrier(&sender, &receiver, inner);
-        assert!(peel_recovery(&to, &message).await.is_err());
-        assert!(to.unseal(&message).await.is_err());
+        assert_malformed(&to, &message, expected).await;
     }
     let mut unsupported = rumor(&sender, &receiver, content, vec![protocol_tag()]);
     unsupported.kind = Kind::TextNote;
     let message = unmarked_carrier(&sender, &receiver, unsupported);
-    assert!(peel_recovery(&to, &message).await.is_err());
-    assert!(to.unseal(&message).await.is_err());
+    assert_unsupported(&to, &message).await;
 }
 
 #[tokio::test]
@@ -420,7 +451,7 @@ async fn recovery_forged_sender() {
     );
     let forged = signed_carrier(&sender, &receiver, forged_rumor);
     assert!(
-        peel_recovery(&to, &forged).await.is_err(),
+        matches!(to.unseal(&forged).await, Err(PeelerError::DecryptFailed)),
         "valid seal must not authenticate a different rumor author"
     );
     let wrapped = sealer(sender)
@@ -431,7 +462,10 @@ async fn recovery_forged_sender() {
     event.sig = None;
     let unsigned = event.to_transport_message().unwrap();
     assert!(
-        peel_recovery(&to, &unsigned).await.is_err(),
+        matches!(
+            to.unseal(&unsigned).await,
+            Err(PeelerError::InvalidSignature)
+        ),
         "routing conversion does not authenticate a carrier"
     );
 }
@@ -442,29 +476,14 @@ async fn recovery_strict_tags() {
     let receiver = Keys::generate();
     let to = sealer(receiver.clone());
     let content = String::from_utf8(request().encode().unwrap()).unwrap();
-    for tags in [
-        vec![],
-        vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["2"])],
-        vec![
-            protocol_tag(),
-            Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["2"]),
-        ],
-        vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["1", "extra"])],
-    ] {
+    for (tags, expected) in bad_protocol_tags(Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["2"])) {
         let inner = rumor(&sender, &receiver, content.clone(), tags);
         let wrapped = signed_carrier(&sender, &receiver, inner);
-        assert!(
-            peel_recovery(&to, &wrapped).await.is_err(),
-            "signed outer hint cannot replace authenticated inner version"
-        );
+        assert_malformed(&to, &wrapped, expected).await;
     }
     let mut wrong_kind = rumor(&sender, &receiver, content.clone(), vec![protocol_tag()]);
     wrong_kind.kind = Kind::TextNote;
-    assert!(
-        peel_recovery(&to, &signed_carrier(&sender, &receiver, wrong_kind))
-            .await
-            .is_err()
-    );
+    assert_unsupported(&to, &signed_carrier(&sender, &receiver, wrong_kind)).await;
     let inner = rumor(&sender, &receiver, content, vec![protocol_tag()]);
     let wrapped = gift_wrap_rumor(Arc::new(sender.clone()), receiver.public_key(), inner)
         .await
@@ -506,13 +525,15 @@ async fn recovery_strict_tags() {
     let mut duplicate_recipient = valid.clone();
     duplicate_recipient.tags.push(vec!["p".into()]);
     duplicate_recipient.id = duplicate_recipient.computed_id();
-    assert!(duplicate_recipient.to_transport_message().is_err());
+    assert!(
+        matches!(duplicate_recipient.to_transport_message(), Err(NostrPeelerError::Malformed(reason)) if reason == "Nostr event must contain exactly one p tag")
+    );
     let mut tampered = valid.clone();
     tampered.tags.push(vec!["untrusted".into(), "value".into()]);
     tampered.id = tampered.computed_id();
     let tampered = tampered.to_transport_message().unwrap();
     assert!(
-        peel_recovery(&to, &tampered).await.is_err(),
+        matches!(to.unseal(&tampered).await, Err(PeelerError::DecryptFailed)),
         "recomputed outer id does not repair a broken signature"
     );
 }
@@ -533,10 +554,21 @@ async fn recovery_rejects_oversize() {
         wrapped.payload.len() < MAX_GROUP_RECOVERY_EVENT_BYTES,
         "exercise inner body bound after real authenticated unwrap"
     );
-    assert!(peel_recovery(&to, &wrapped).await.is_err());
-    let mut oversize = wrapped;
-    oversize.payload = vec![b' '; MAX_GROUP_RECOVERY_EVENT_BYTES + 1];
-    assert!(peel_recovery(&to, &oversize).await.is_err());
+    assert_malformed(&to, &wrapped, "recovery body exceeds limit").await;
+
+    let mut at_limit = sealer(sender)
+        .seal_group_recovery(&request(), &member(&receiver))
+        .await
+        .unwrap();
+    at_limit
+        .payload
+        .resize(MAX_GROUP_RECOVERY_EVENT_BYTES, b' ');
+    assert_eq!(
+        peel_recovery(&to, &at_limit).await.unwrap().message,
+        request()
+    );
+    at_limit.payload.push(b' ');
+    assert_malformed(&to, &at_limit, "recovery carrier exceeds limit").await;
 }
 
 #[tokio::test]
