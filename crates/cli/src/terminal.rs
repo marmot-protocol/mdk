@@ -6,7 +6,20 @@
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub(crate) fn terminal_safe_text(value: &str) -> String {
-    value.chars().filter(|ch| is_terminal_safe(*ch)).collect()
+    let mut out = String::with_capacity(value.len());
+    let mut prev = None;
+    for ch in value.chars() {
+        let keep = if is_mongolian_free_variation_selector(ch) {
+            prev.is_some_and(is_mongolian_letter)
+        } else {
+            is_terminal_safe(ch)
+        };
+        if keep {
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    out
 }
 
 /// Sanitize freshly serialized JSON for a human-facing dump.
@@ -44,17 +57,25 @@ pub(crate) fn terminal_safe_json_display(serialized: &str) -> String {
 ///   VOWEL SEPARATOR, the musical-beam formatter, the BOM, and the language
 ///   tag / tag characters (U+E0001, U+E0020–U+E007F) — now and for any future
 ///   `Cf` additions, so the guard no longer drifts as Unicode evolves.
-/// - Drop a small, explicit set of invisible glyphs that render blank but are
-///   *not* `Cf` (so a category-only rule would miss them) and cannot be
-///   distinguished from legitimate text by category alone: the Hangul fillers
-///   (category `Lo`, alongside real CJK) and BRAILLE PATTERN BLANK (category
-///   `So`, alongside real emoji).
+/// - Drop a small, explicit set of invisible scalars that are *not* `Cf` (so a
+///   category-only rule would miss them) and cannot be distinguished from
+///   legitimate text by category alone: the Hangul fillers (category `Lo`,
+///   alongside real CJK), BRAILLE PATTERN BLANK (category `So`, alongside real
+///   emoji), and the unconditionally invisible `Default_Ignorable_Code_Point`
+///   nonspacing marks (category `Mn`: COMBINING GRAPHEME JOINER U+034F and
+///   Khmer inherent vowels U+17B4–U+17B5).
+/// - Drop Mongolian free variation selectors (U+180B–U+180D, U+180F, category
+///   `Mn`) unless they immediately follow a Mongolian letter (U+1820–U+18AA,
+///   category `Lo`/`Lm`), so standalone or misplaced selectors cannot spoof
+///   non-Mongolian text while legitimate Mongolian shaping (e.g., U+182D U+180B
+///   U+1820 U+182F, Unicode 17 Figure 13-8) is preserved.
 ///
-/// Legitimate zero-width characters are intentionally kept: combining marks
-/// (categories `Mn`/`Mc`/`Me`, e.g. accents, the Devanagari virama, Arabic
-/// vowel marks, and emoji variation selectors) render as part of a visible base
-/// glyph and must not be stripped, or accented/Indic/Arabic/emoji text would be
-/// mangled. They are excluded from the `Cf` and explicit-filler rules above.
+/// Legitimate zero-width characters are intentionally kept: visible combining
+/// marks (categories `Mn`/`Mc`/`Me`, e.g. accents, the Devanagari virama,
+/// Arabic vowel marks), Mongolian free variation selectors attached to a
+/// Mongolian letter, and emoji/text variation selectors (U+FE00–U+FE0F,
+/// U+E0100–U+E01EF) render as part of a visible base glyph and must not be
+/// stripped, or accented/Indic/Arabic/Mongolian/emoji text would be mangled.
 fn is_terminal_safe(ch: char) -> bool {
     if ch.is_control() {
         return false;
@@ -65,10 +86,29 @@ fn is_terminal_safe(ch: char) -> bool {
     !is_invisible_non_format_glyph(ch)
 }
 
-/// Invisible glyphs that are not Unicode `Cf` and therefore are not caught by
-/// the general-category rule, yet render as a blank cell and can be used for
-/// the same name/label spoofing. Enumerated explicitly because their categories
-/// (`Lo`, `So`) also contain legitimate, visible text (CJK, emoji).
+/// Mongolian free variation selectors (category `Mn`), which are valid shaping
+/// selectors immediately after a Mongolian letter but invisible spoofing
+/// characters elsewhere.
+fn is_mongolian_free_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{180b}'..='\u{180d}' | '\u{180f}')
+}
+
+/// Mongolian block base letters (Mongolian, Todo, Sibe, Manchu, Ali Gali)
+/// excluding unassigned code points and combining marks (`U+1885..=U+1886`,
+/// `U+18A9`).
+fn is_mongolian_letter(ch: char) -> bool {
+    matches!(ch, '\u{1820}'..='\u{18aa}')
+        && matches!(
+            ch.general_category(),
+            GeneralCategory::OtherLetter | GeneralCategory::ModifierLetter
+        )
+}
+
+/// Invisible scalars that are not Unicode `Cf` and therefore are not caught by
+/// the general-category rule, yet render blank or zero-width and can be used
+/// for the same name/label spoofing. Enumerated explicitly because their
+/// categories (`Lo`, `So`, `Mn`) also contain legitimate, visible text and
+/// combining marks (CJK, emoji, accents, variation selectors).
 fn is_invisible_non_format_glyph(ch: char) -> bool {
     matches!(
         ch,
@@ -76,6 +116,11 @@ fn is_invisible_non_format_glyph(ch: char) -> bool {
         '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
         // BRAILLE PATTERN BLANK (category So) — renders as a blank cell.
             | '\u{2800}'
+        // Unconditionally invisible Default_Ignorable_Code_Point nonspacing
+        // marks (category Mn): COMBINING GRAPHEME JOINER and Khmer inherent
+        // vowels.
+            | '\u{034f}'
+            | '\u{17b4}'..='\u{17b5}'
     )
 }
 
@@ -173,6 +218,60 @@ mod tests {
     }
 
     #[test]
+    fn terminal_safe_text_strips_default_ignorable_combining_marks() {
+        let default_ignorable_mn: &[(char, &str)] = &[
+            ('\u{034f}', "COMBINING GRAPHEME JOINER"),
+            ('\u{17b4}', "KHMER VOWEL INHERENT AQ"),
+            ('\u{17b5}', "KHMER VOWEL INHERENT AA"),
+            ('\u{180b}', "MONGOLIAN FREE VARIATION SELECTOR ONE"),
+            ('\u{180c}', "MONGOLIAN FREE VARIATION SELECTOR TWO"),
+            ('\u{180d}', "MONGOLIAN FREE VARIATION SELECTOR THREE"),
+            ('\u{180f}', "MONGOLIAN FREE VARIATION SELECTOR FOUR"),
+        ];
+
+        for (ch, name) in default_ignorable_mn {
+            let input = format!("a{ch}b");
+            assert_eq!(
+                terminal_safe_text(&input),
+                "ab",
+                "expected {name} (U+{:04X}) to be stripped",
+                *ch as u32
+            );
+            assert_eq!(
+                terminal_safe_text(&ch.to_string()),
+                "",
+                "expected standalone {name} (U+{:04X}) to be stripped",
+                *ch as u32
+            );
+            let json_line = format!("{{\n  \"name\": \"a{ch}b\"\n}}");
+            assert_eq!(
+                terminal_safe_json_display(&json_line),
+                "{\n  \"name\": \"ab\"\n}",
+                "expected {name} (U+{:04X}) to be stripped from JSON display",
+                *ch as u32
+            );
+        }
+
+        // Legitimate Mongolian shaping uses FVS1–FVS4 immediately after a
+        // Mongolian letter (e.g., Unicode 17 Figure 13-8 "fire": GA + FVS1 + A + LA).
+        let mongolian_fire = "\u{182d}\u{180b}\u{1820}\u{182f}";
+        assert_eq!(terminal_safe_text(mongolian_fire), mongolian_fire);
+        let mongolian_json = format!("{{\n  \"name\": \"{mongolian_fire}\"\n}}");
+        assert_eq!(terminal_safe_json_display(&mongolian_json), mongolian_json);
+
+        // Chained selectors or a selector separated by a dropped format char
+        // do not immediately follow a Mongolian letter and must be stripped.
+        assert_eq!(
+            terminal_safe_text("\u{182d}\u{180b}\u{180c}\u{1820}\u{182f}"),
+            mongolian_fire
+        );
+        assert_eq!(
+            terminal_safe_text("\u{182d}\u{200b}\u{180b}\u{1820}\u{182f}"),
+            "\u{182d}\u{1820}\u{182f}"
+        );
+    }
+
+    #[test]
     fn terminal_safe_text_preserves_legitimate_visible_and_combining_text() {
         let preserved = [
             "plain ascii",
@@ -181,7 +280,10 @@ mod tests {
             "cafe\u{0301}",
             "नमस्ते",
             "سَلَام",
+            "\u{182d}\u{180b}\u{1820}\u{182f}",
             "❤\u{fe0f}",
+            "a\u{fe00}",
+            "葛\u{e0100}",
             "emoji 😀 ok",
             "a b\u{00a0}c",
         ];
