@@ -1646,14 +1646,14 @@ mod tests {
             .admin_policies
             .push(ScenarioAdminPolicyObservation {
                 client: "alice".into(),
-                admins: vec!["bob".into(), "alice".into()],
+                admins: vec!["bob".into(), "alice".into(), "carol".into()],
             });
 
         let failures = compare_trace_expectations(
             None,
             &[TraceExpectation::AdminPolicy {
                 client: "alice".into(),
-                admins: vec!["alice".into(), "bob".into()],
+                admins: vec!["carol".into(), "alice".into(), "bob".into()],
             }],
             &observed,
         );
@@ -2207,13 +2207,21 @@ mod tests {
         let failures = compare_trace_expectations(
             None,
             std::slice::from_ref(&expectation),
-            &trace(vec![alice.clone(), bob, carol.clone()]),
+            &trace(vec![alice.clone(), bob.clone(), carol.clone()]),
         );
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].kind, "clients_unexpectedly_equivalent");
 
         alice.canonical_state = Some(exact_snapshot("alice-id", "alice-commitment"));
-        let mut bob = observation("bob", 7, 1);
+        bob.canonical_state = carol.canonical_state.clone();
+        let failures = compare_trace_expectations(
+            None,
+            std::slice::from_ref(&expectation),
+            &trace(vec![alice.clone(), bob.clone(), carol.clone()]),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].kind, "clients_unexpectedly_equivalent");
+        assert!(failures[0].message.contains("bob and carol"));
         bob.canonical_state = Some(exact_snapshot("bob-id", "bob-commitment"));
         let failures =
             compare_trace_expectations(None, &[expectation], &trace(vec![alice, bob, carol]));
@@ -2342,12 +2350,16 @@ mod tests {
         let kind = AuditEventKind::ConvergenceDecision {
             current_tip_epoch: 1,
             max_rewind_commits: 5,
-            candidates: vec![scored("winner", true, 2), scored("loser", false, 0)],
+            candidates: vec![
+                scored("loser", false, 0),
+                scored("winner", true, 2),
+                scored("other", false, 1),
+            ],
             decisive_rule: Some("witness_quorum_met".into()),
             selected_branch_id: Some("winner".into()),
             selected_fork_epoch: Some(1),
             selected_tip_epoch: Some(2),
-            losing_branch_ids: vec!["loser".into()],
+            losing_branch_ids: vec!["loser".into(), "other".into()],
             error_kinds: vec!["missing_retained_anchor".into()],
         };
 
@@ -2363,7 +2375,7 @@ mod tests {
             "winner met the app-witness quorum"
         );
         assert_eq!(projected.selected_app_witness_score, Some(2));
-        assert_eq!(projected.candidate_count, 2);
+        assert_eq!(projected.candidate_count, 3);
         assert_eq!(projected.error_kinds, vec!["missing_retained_anchor"]);
     }
 
@@ -2436,35 +2448,28 @@ mod tests {
         )];
         let observed = trace(vec![carol]);
 
-        let at_threshold = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
-                client: None,
-                selected_branch_id: None,
-                selected_tip_epoch: None,
-                decisive_rule: None,
-                witness_quorum_met: None,
-                min_app_witness_score: Some(3),
-            }],
-            &observed,
-        );
-        assert!(
-            at_threshold.is_empty(),
-            "score 3 meets min 3: {at_threshold:#?}"
-        );
-
-        let above_threshold = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
-                client: None,
-                selected_branch_id: None,
-                selected_tip_epoch: None,
-                decisive_rule: None,
-                witness_quorum_met: None,
-                min_app_witness_score: Some(4),
-            }],
-            &observed,
-        );
+        let check = |minimum| {
+            compare_trace_expectations(
+                None,
+                &[TraceExpectation::ConvergenceDecision {
+                    client: None,
+                    selected_branch_id: None,
+                    selected_tip_epoch: None,
+                    decisive_rule: None,
+                    witness_quorum_met: None,
+                    min_app_witness_score: Some(minimum),
+                }],
+                &observed,
+            )
+        };
+        for minimum in [2, 3] {
+            let failures = check(minimum);
+            assert!(
+                failures.is_empty(),
+                "score 3 meets min {minimum}: {failures:#?}"
+            );
+        }
+        let above_threshold = check(4);
         assert_eq!(above_threshold.len(), 1, "score 3 is below min 4");
     }
 

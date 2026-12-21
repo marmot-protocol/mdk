@@ -582,6 +582,7 @@ mod tests {
                     .disposition,
                 ScenarioInputDisposition::Pending
             );
+            assert_eq!(tracker.pending_count(), 1);
             tracker.record_storage_state(&metadata.scenario_id, kind, MessageState::Processed);
             assert_eq!(
                 tracker
@@ -592,6 +593,7 @@ mod tests {
                     .disposition,
                 ScenarioInputDisposition::Accepted
             );
+            assert_eq!(tracker.pending_count(), 0);
         }
     }
 

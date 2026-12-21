@@ -2250,6 +2250,7 @@ pub(super) async fn ordered_backlog_regression() {
         bob.start_audit_log().await?;
         subject.set_online("bob", false).await?;
         let sent = publish(subject, &group, "owed-", 6_000).await?;
+        wait_lanes_published(subject, &group, "owed-", 6_000, SETTLEMENT).await?;
         let mut expected = payloads(&sent);
         save(out, "expected.json", &expected)?;
         note(started, "6,000-message failure backlog published");
@@ -2267,12 +2268,23 @@ pub(super) async fn ordered_backlog_regression() {
             Duration::from_secs(3),
             "live-",
         );
+        expected.sort_unstable();
+        let mut owed_at_first_live = None;
         let recovery = wait_for(
-            "all 6,000 older messages visible",
+            "first live input with all 6,000 older messages visible",
             Duration::from_secs(180),
             async || {
-                let (_, chat) = bob.chat_view(&group, None).await?;
-                Ok(chat.iter().filter(|text| text.starts_with("owed-")).count() == 6_000)
+                let (_, mut chat) = bob.chat_view(&group, None).await?;
+                if !chat.iter().any(|text| text.starts_with("live-")) {
+                    return Ok(false);
+                }
+                chat.retain(|text| text.starts_with("owed-"));
+                chat.sort_unstable();
+                owed_at_first_live = Some(chat.len());
+                if chat.len() != 6_000 || chat != expected {
+                    return Err("first live input overtook the owed backlog".into());
+                }
+                Ok(true)
             },
         )
         .await;
@@ -2295,13 +2307,16 @@ pub(super) async fn ordered_backlog_regression() {
         save(out, "runner-trace.json", &runner_trace::since(trace_from))?;
         save(out, "audit.json", &bob.finish_audit_log().await?)?;
         save(out, "expected.json", &expected)?;
-        let proof = json!({"owed_messages": 6_000, "recovery_seconds": recovery_seconds,
+        let proof = json!({"owed_messages": 6_000, "owed_at_first_live": owed_at_first_live, "recovery_seconds": recovery_seconds,
             "timeline_exact": exact, "timeline": timeline, "live_visibility_ms": visibility,
             "pacing": pacing(trace_from, recovered_trace), "worker_command_ms": worker_command_ms,
             "bandwidth": bandwidth_view(&bob_traffic(subject, &sessions).await?),
             "native_paging_requests_per_endpoint": native_pages(&history)});
         save(out, "before-reopen.json", &proof)?;
-        if recovery.is_err() || !exact || !live_complete(&visibility) {
+        if let Err(error) = recovery {
+            return Err(format!("ordered backlog: {error}: {proof}").into());
+        }
+        if !exact || !live_complete(&visibility) {
             return Err(format!("ordered backlog lost history: {proof}").into());
         }
         if native_pages(&history).iter().any(|pages| *pages > 0) {

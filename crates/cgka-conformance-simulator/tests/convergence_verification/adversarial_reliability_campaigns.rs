@@ -15,15 +15,112 @@ use cgka_traits::group::ProtocolProfile;
 
 #[test]
 fn adversarial_reliability_catalog_covers_every_required_workload_shape() {
-    let cases = generate_adversarial_reliability_family(7, 12);
-    let names = cases
-        .iter()
-        .map(|case| case.family_name.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(names.len(), 12);
-    for case in &cases {
-        compile_scenario(&case.scenario)
-            .unwrap_or_else(|error| panic!("{}: {error}", case.family_name));
+    use cgka_conformance_simulator::ScenarioStep;
+    let shapes = [
+        (
+            "offline-retained-history-flood",
+            "set_client_offline send_app_message update_group_data invite_members remove_members reconnect_client sync_relay_history",
+        ),
+        (
+            "sustained-mixed-traffic",
+            "send_app_message self_update send_app_message self_update leave",
+        ),
+        (
+            "self-update-admin-race",
+            "self_update self_update remove_members acknowledge_outbound acknowledge_outbound deliver_all",
+        ),
+        (
+            "losing-invite-unrecoverable",
+            "invite_members invite_members withhold_message withhold_message release_withheld release_withheld advance_time observe_exact",
+        ),
+        (
+            "unequal-relay-reconciliation",
+            "set_client_offline update_group_data reconnect_client sync_relay_history reconcile_relay_histories sync_relay_history",
+        ),
+        (
+            "restart-boundaries",
+            "restart_client update_group_data restart_client deliver_all restart_client",
+        ),
+        (
+            "multi-group-noisy-neighbor",
+            "create_group create_group send_app_message send_app_message",
+        ),
+        (
+            "candidate-replay-pressure",
+            "update_group_data update_group_data duplicate_message reorder_messages deliver_all",
+        ),
+        (
+            "multi-device-account",
+            "create_group send_app_message send_app_message",
+        ),
+        (
+            "app-witness-value",
+            "invite_members invite_members withhold_message withhold_message send_app_message send_app_message send_app_message release_withheld release_withheld",
+        ),
+        (
+            "mixed-binary-compatibility-preflight",
+            "create_group acknowledge_outbound deliver_all",
+        ),
+        (
+            "clock-scheduler-cursor",
+            "set_client_offline send_app_message advance_time reconnect_client configure_relay sync_relay_history sync_relay_history",
+        ),
+    ];
+    let cases = generate_adversarial_reliability_family(7, shapes.len());
+    assert_eq!(cases.len(), shapes.len());
+    for (case, (name, required)) in cases.iter().zip(shapes) {
+        assert_eq!(
+            case.family_name,
+            format!("adversarial-reliability/{name}/v1")
+        );
+        let compiled =
+            compile_scenario(&case.scenario).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let mut steps = compiled.actions.iter();
+        for kind in required.split_ascii_whitespace() {
+            assert!(
+                steps.any(|action| action.step.kind() == kind),
+                "{name} missing or misplaced {kind}"
+            );
+        }
+        let topology = &compiled.topology;
+        match name {
+            "multi-group-noisy-neighbor" => {
+                let mut groups = compiled
+                    .actions
+                    .iter()
+                    .filter(|a| matches!(a.step, ScenarioStep::SendAppMessage { .. }))
+                    .map(|a| a.scenario_group.as_deref().unwrap());
+                assert_eq!(groups.next_back(), Some("quiet"));
+                assert_eq!(groups.filter(|group| *group == "noisy").count(), 10);
+            }
+            "multi-device-account" => {
+                let mut devices = compiled.actions.iter().filter_map(|a| match &a.step {
+                    ScenarioStep::SendAppMessage { sender, .. } => Some(
+                        topology
+                            .devices
+                            .iter()
+                            .find(|d| d.client == *sender)
+                            .unwrap(),
+                    ),
+                    _ => None,
+                });
+                let first = devices.next().unwrap();
+                let second = devices.next().unwrap();
+                assert_ne!(first.id, second.id);
+                assert_eq!(first.account, second.account);
+            }
+            "mixed-binary-compatibility-preflight" => {
+                assert_ne!(
+                    topology.processes[0].binary_version,
+                    topology.processes[1].binary_version
+                );
+                assert_eq!(
+                    topology.processes[0].policy_version,
+                    topology.processes[1].policy_version
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -238,8 +335,24 @@ async fn mixed_binary_versions_run_but_mixed_policies_are_rejected() {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn full_engine_witness_ab_pair_can_select_different_canonical_branches() {
-    let cases = generate_adversarial_reliability_family(7, 10);
-    let case = &cases[9];
+    use cgka_conformance_simulator::{
+        ScenarioAssertionV2, ScenarioPredicateV2, ScenarioStep, TraceExpectation,
+    };
+    let mut case = generate_adversarial_reliability_case(7, 9);
+    // Bob wins the committer tie. Put the two witnesses on Alice's branch.
+    for step in &mut case.scenario.steps {
+        if let ScenarioStep::InviteMembers {
+            inviter, invitees, ..
+        } = step
+        {
+            *invitees = match inviter.as_str() {
+                "alice" => vec!["eve".into(), "frank".into()],
+                "bob" => vec!["david".into()],
+                other => panic!("unexpected inviter {other}"),
+            };
+        }
+    }
+
     let mut standard = EngineHarnessSubject::new_with_topology(
         &case.scenario.clients,
         &case.scenario.topology,
@@ -263,6 +376,28 @@ async fn full_engine_witness_ab_pair_can_select_different_canonical_branches() {
         HarnessStorageMode::InMemorySqlite,
     )
     .expect("witness-disabled subject");
+    for step in &mut case.scenario.steps {
+        if let ScenarioStep::Assert {
+            assertion:
+                ScenarioAssertionV2::Exactly {
+                    predicate: ScenarioPredicateV2::PayloadCount { payload, count, .. },
+                },
+        } = step
+        {
+            *count = usize::from(payload == "david-witness-9");
+        }
+    }
+    for expectation in &mut case.expected_outcomes {
+        if let TraceExpectation::ClientState {
+            client,
+            member_count,
+            ..
+        } = expectation
+            && client == "carol"
+        {
+            *member_count = 4;
+        }
+    }
     let disabled_report = run_scenario_report_with_subject(
         &case.scenario,
         None,
@@ -272,28 +407,50 @@ async fn full_engine_witness_ab_pair_can_select_different_canonical_branches() {
     .await
     .expect("witness-disabled run");
 
-    for report in [&standard_report, &disabled_report] {
+    for (report, members, payloads, score, rule) in [
+        (
+            &standard_report,
+            5,
+            &["eve-witness-9", "frank-witness-9"][..],
+            2,
+            "effective_commit_depth",
+        ),
+        (
+            &disabled_report,
+            4,
+            &["david-witness-9"][..],
+            0,
+            "tip_committer",
+        ),
+    ] {
         assert_reliability_report(&case.family_name, report);
-    }
-    let selected_state = |report: &cgka_conformance_simulator::ScenarioReport| {
-        report
+        let carol = report
             .observed_trace
             .as_ref()
-            .and_then(|trace| {
-                trace
-                    .observations
-                    .iter()
-                    .find(|item| item.client == "carol")
-            })
-            .and_then(|item| item.canonical_state.as_ref())
-            .cloned()
-            .expect("carol exact state")
-    };
-    assert_ne!(
-        selected_state(&standard_report),
-        selected_state(&disabled_report),
-        "the paired fixture must make witness admission causally observable"
-    );
+            .unwrap()
+            .observations
+            .iter()
+            .find(|o| o.client == "carol" && o.canonical_state.is_some())
+            .expect("carol exact state");
+        assert_eq!(carol.member_count, members);
+        let mut actual = carol
+            .received_payloads
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, payloads);
+        assert!(
+            carol
+                .convergence_decisions
+                .iter()
+                .any(|d| d.candidate_count == 2
+                    && d.selected_app_witness_score == Some(score)
+                    && d.decisive_rule.as_deref() == Some(rule)),
+            "{:?}",
+            carol.convergence_decisions
+        );
+    }
     assert_eq!(
         standard_report.metadata.subject.as_ref().unwrap().adapter,
         "mdk-engine-harness"
@@ -343,6 +500,7 @@ async fn replay_budget_exhaustion_fails_closed_then_repairs_with_same_durable_in
     // stays in flight while the observer adopts Alice's branch and delivers an
     // application sent on it, above the floor.
     let alice_pending = alice.self_update().await;
+    bob.name_next_scenario_input("rival");
     let bob_pending = bob.self_update().await;
     alice.confirm(alice_pending).await;
     bob.confirm(bob_pending).await;
@@ -364,13 +522,8 @@ async fn replay_budget_exhaustion_fails_closed_then_repairs_with_same_durable_in
     bus.deliver_all();
     let outcomes = observer.tick().await;
     assert!(
-        outcomes.iter().any(|outcome| {
-            outcome
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.to_string().contains("replay budget exceeded"))
-        }),
-        "the shared BFS-plus-fallback budget must surface a typed fail-closed error: {outcomes:?}"
+        outcomes.iter().any(|outcome|matches!(outcome,Err(cgka_traits::EngineError::Backend(message)) if message.contains("replay budget exceeded"))),
+        "the shared BFS-plus-fallback budget must surface a fail-closed backend error: {outcomes:?}"
     );
     assert!(
         observer.has_pending_convergence_inputs(),
@@ -382,5 +535,28 @@ async fn replay_budget_exhaustion_fails_closed_then_repairs_with_same_durable_in
         .try_converge_stored_at(&group_id, 2_000_000)
         .expect("same durable inputs repair under the production budget");
     assert!(repaired.errors.is_empty(), "{:#?}", repaired.errors);
+    assert!(!observer.has_pending_convergence_inputs());
+    assert_eq!(repaired.candidate_count, 2);
+    assert_eq!(repaired.selected_tip, Some(2));
+    assert_eq!(
+        observer.canonical_state_snapshot(),
+        alice.canonical_state_snapshot()
+    );
+    let ledger = observer.scenario_input_ledger();
+    let rival = ledger
+        .iter()
+        .find(|entry| entry.scenario_id == "rival")
+        .unwrap();
+    assert_eq!(rival.ingest_attempts, 1);
+    assert_eq!(
+        rival.disposition,
+        cgka_conformance_simulator::ScenarioInputDisposition::Deferred
+    );
+    assert!(!rival.pending);
+    assert_eq!(
+        observer.received_app_payloads(),
+        vec![b"retained-witness".to_vec()]
+    );
+
     assert_eq!(observer.epoch().0, 2);
 }
