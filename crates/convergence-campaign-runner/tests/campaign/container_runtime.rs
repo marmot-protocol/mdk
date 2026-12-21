@@ -286,6 +286,50 @@ async fn mixed_classical_and_pq_containers_converge_on_classical_under_faults_an
     assert!(receipt.cleanup_failures.is_empty(), "{receipt:#?}");
     let process_report = process_report(&receipt);
     assert!(process_report.completed, "{process_report:#?}");
+    let mut commands = receipt.command_receipts.iter();
+    for purpose in [
+        "shape_network",
+        "reset_network_shape",
+        "partition_network_inbound",
+        "partition_network_outbound",
+        "activate_inbound_partition",
+        "activate_outbound_partition",
+        "verify_inbound_partition_active",
+        "verify_outbound_partition_active",
+        "heal_inbound_network_partition",
+        "heal_outbound_network_partition",
+        "verify_inbound_partition_healed",
+        "verify_outbound_partition_healed",
+        "verify_network_partition_chain_removed",
+        "remove_crashed_participant_container",
+    ] {
+        let command = commands
+            .find(|command| command.purpose == purpose)
+            .unwrap_or_else(|| panic!("missing {purpose} receipt"));
+        assert!(command.accepted, "{command:?}");
+    }
+    let [crash, cleanup, restart] = process_report
+        .actions
+        .array_windows::<3>()
+        .find(|actions| actions[0].action_type == "crash_process")
+        .expect("lowered host crash");
+    assert_eq!(cleanup.action_type, "barrier");
+    assert_eq!(restart.action_type, "restart_process");
+    assert_eq!(crash.participants, ["bob"]);
+    assert_eq!(restart.participants, ["bob"]);
+    assert!(
+        process_report
+            .lifecycle
+            .iter()
+            .filter(|event| event.participant == "bob" && event.event != "launched")
+            .map(|event| (event.event.as_str(), &event.action_id))
+            .eq([
+                ("killed", &crash.action_id),
+                ("restarted", &restart.action_id)
+            ]),
+        "{:?}",
+        process_report.lifecycle
+    );
     let (alice, bob) = terminal_pair(&process_report.observations);
     assert_converged_pair(
         alice,

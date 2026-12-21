@@ -622,21 +622,22 @@ mod tests {
         let manifest = load_manifest(&manifest_path).unwrap();
         manifest.validate_mixed_builds().unwrap();
         assert_eq!(manifest.campaign_id, RELEASE_CAMPAIGN_ID);
-        assert_eq!(
-            manifest
-                .participants
-                .iter()
-                .map(|participant| participant.build_id.as_str())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([CURRENT_REVISION, BASELINE_REVISION])
-        );
-        assert_eq!(
-            manifest
-                .participants
-                .iter()
-                .filter_map(|participant| participant.container_image.as_deref())
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([CURRENT_IMAGE, BASELINE_IMAGE])
+        let assignments = manifest.participants.iter().map(|participant| {
+            (
+                participant.id.as_str(),
+                participant.build_id.as_str(),
+                participant.container_image.as_deref(),
+            )
+        });
+        assert!(
+            assignments.eq([
+                ("zeta", CURRENT_REVISION, Some(CURRENT_IMAGE)),
+                ("alpha", BASELINE_REVISION, Some(BASELINE_IMAGE)),
+                ("yankee", CURRENT_REVISION, Some(CURRENT_IMAGE)),
+                ("observer", BASELINE_REVISION, Some(BASELINE_IMAGE)),
+            ]),
+            "unexpected build assignments: {:?}",
+            manifest.participants
         );
         let selected =
             resolve_scenario_input_bytes(&verify_manifest_inputs(&manifest).unwrap()).unwrap();

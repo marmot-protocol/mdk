@@ -77,6 +77,25 @@ async fn mixed_classical_and_pq_process_campaign_converges_on_classical_across_o
 
     assert!(report.completed, "{report:#?}");
     assert!(report.failure_capsules.is_empty(), "{report:#?}");
+    let mut actions = report.actions.iter();
+    let mut lifecycle = report
+        .lifecycle
+        .iter()
+        .filter(|event| event.participant == "bob" && event.event != "launched");
+    for (kind, events) in [
+        ("set_client_offline", &["disconnected"][..]),
+        ("reconnect_client", &["reconnected"][..]),
+        ("restart_client", &["killed", "restarted"][..]),
+    ] {
+        let action = actions.find(|action| action.action_type == kind).unwrap();
+        assert_eq!(action.participants, ["bob"]);
+        for expected in events {
+            let event = lifecycle.next().expect("missing Bob lifecycle event");
+            assert_eq!(event.event, *expected);
+            assert_eq!(event.action_id, action.action_id);
+        }
+    }
+    assert_eq!(lifecycle.next(), None);
     let (alice, bob) = terminal_pair(&report.observations);
     assert_converged_pair(
         alice,
