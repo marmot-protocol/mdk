@@ -510,6 +510,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
 #[test]
 fn conversation_scope_and_row_limit_fail_before_directory_hydration() {
     let (_dir, app, mut input) = setup();
+    let before = app.directory_handle_acquire_count_for_test();
     let row = message("22", &"aa".repeat(32));
     assert!(matches!(
         app.conversation_window_presentation(
@@ -520,18 +521,21 @@ fn conversation_scope_and_row_limit_fail_before_directory_hydration() {
         ),
         Err(ConversationPresentationError::GroupMismatch)
     ));
+    assert_eq!(app.directory_handle_acquire_count_for_test(), before);
     let row = message(&input.group_id_hex, &"aa".repeat(32));
-    assert!(
+    assert!(matches!(
         app.account_storage("alice")
             .unwrap()
             .app_storage()
-            .conversation_presentation_page(page(vec![row; 201]))
-            .is_err()
-    );
+            .conversation_presentation_page(page(vec![row; 201])),
+        Err(cgka_traits::StorageError::Serialization(reason)) if reason == "conversation page limit exceeded"
+    ));
+    assert_eq!(app.directory_handle_acquire_count_for_test(), before);
     // Opaque MLS ids are not pubkeys or 32-byte routing ids. The input id is
     // not copied into this bounded output, so do not impose a new length rule.
     input.group_id_hex = "ab".repeat(600);
     project(&app, &input, page(vec![]));
+    let before = app.directory_handle_acquire_count_for_test();
     input.source_version.store_epoch = vec![0; 32];
     assert!(matches!(
         app.conversation_window_presentation(
@@ -542,6 +546,7 @@ fn conversation_scope_and_row_limit_fail_before_directory_hydration() {
         ),
         Err(ConversationPresentationError::StoreMismatch)
     ));
+    assert_eq!(app.directory_handle_acquire_count_for_test(), before);
 }
 
 #[test]
@@ -725,26 +730,31 @@ fn conversation_viewer_reaction_is_account_scoped_and_independent_of_preview() {
 #[test]
 fn custom_emoji_reaction_names_its_earliest_event() {
     let (_dir, app, input) = setup();
-    let target = "ff".repeat(32);
-    let mut row = message(&input.group_id_hex, &target);
+    let mut row = message(&input.group_id_hex, &"ff".repeat(32));
     let reaction = |id: &str, emoji: &str, at| TimelineUserReaction {
         reaction_message_id_hex: id.into(),
-        target_message_id_hex: target.clone(),
+        target_message_id_hex: row.message_id_hex.clone(),
         sender: "00".repeat(32),
         emoji: emoji.into(),
         reacted_at: at,
     };
     row.reactions.user_reactions = vec![
-        reaction("first-cat", ":cat:", 1),
-        reaction("thumb", "👍", 2),
+        reaction("thumb", "👍", 1),
+        reaction("first-cat", ":cat:", 2),
         reaction("second-cat", ":cat:", 3),
     ];
-    row.reactions
-        .by_emoji
-        .insert(":cat:".into(), vec!["00".repeat(32)]);
+    for emoji in [":cat:", "👍"] {
+        row.reactions
+            .by_emoji
+            .insert(emoji.into(), vec!["00".repeat(32)]);
+    }
     let result = project(&app, &input, page(vec![row]));
-    let cat = &result.messages[0].reactions.items[0];
-    assert_eq!(cat.reaction_message_id_hex.as_deref(), Some("first-cat"));
+    let items = &result.messages[0].reactions.items;
+    assert_eq!(items.len(), 2);
+    for (emoji, id) in [(":cat:", "first-cat"), ("👍", "thumb")] {
+        let item = items.iter().find(|item| item.emoji == emoji).unwrap();
+        assert_eq!(item.reaction_message_id_hex.as_deref(), Some(id));
+    }
 }
 
 #[test]

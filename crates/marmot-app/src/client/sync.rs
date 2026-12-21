@@ -9562,6 +9562,14 @@ mod tests {
         bob.fail_next_released_backfill_reload = true;
         let initial_receipts = bob.transport_receipts().unwrap();
         let bob_storage = app_b.account_storage("bob").unwrap();
+        let scanned = || {
+            bob_storage
+                .app_storage()
+                .pq_key_scanned_groups()
+                .unwrap()
+                .contains(&group_hex)
+        };
+        assert!(!scanned());
         let raw = MessageRecord {
             id: MessageId::new(vec![0xfc; 32]),
             group_id: dummy_group,
@@ -9596,12 +9604,8 @@ mod tests {
             1,
             "committed GroupJoined effects must stay queued when transport_receipts() fails"
         );
-        // Verify `note_peer_pq_keys` still ran despite the receipt error.
-        let dup_scan = bob_storage.execute_batch_for_test(&format!(
-            "INSERT INTO group_pq_key_scans (group_id_hex) VALUES ('{group_hex}');"
-        ));
         assert!(
-            dup_scan.is_err(),
+            scanned(),
             "note_peer_pq_keys must still populate group_pq_key_scans on receipt reload failure"
         );
 
@@ -10925,13 +10929,17 @@ mod tests {
                 follows_created_at: 0,
             })
             .unwrap();
+        let before = app.directory_handle_acquire_count_for_test();
         assert!(
             app.directory().directory_entries().is_err(),
             "unrelated profile is corrupt"
         );
+        let after_read = app.directory_handle_acquire_count_for_test();
+        assert!(after_read > before);
         tokio::time::pause();
         let summary = client.sync_sdk_relay(None).await.unwrap();
         assert!(summary.messages.is_empty());
+        assert_eq!(app.directory_handle_acquire_count_for_test(), after_read);
     }
 
     #[test]

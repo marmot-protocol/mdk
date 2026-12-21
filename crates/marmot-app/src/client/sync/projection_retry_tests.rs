@@ -1022,25 +1022,44 @@ async fn eventless_failed_messages_retry_committed_conversion_and_prefix_once() 
             reason: "test publish failure".into(),
         });
     }
-    let second = failed_app_messages[1].app_event_id.clone();
+    let second = &failed_app_messages[1].app_event_id;
     let connection = fault_connection(&app);
     connection.execute_batch(&format!("CREATE TRIGGER fail_metadata_conversion BEFORE INSERT ON chat_list_rows WHEN EXISTS (SELECT 1 FROM app_events WHERE message_id_hex = '{second}' AND invalidated = 1) BEGIN SELECT RAISE(FAIL, 'injected metadata conversion'); END;")).unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         failed_app_messages,
         ..Default::default()
     };
+    let error = client
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap_err();
     assert!(
-        client
-            .observe_drained_session_events(&effects)
-            .await
-            .is_err()
+        matches!(&error, AppError::Storage(cgka_traits::StorageError::Backend(details))
+        if details.contains("injected metadata conversion")),
+        "{error:?}"
     );
-    assert!(
-        timeline(&app, &group)
-            .messages
-            .iter()
-            .all(|row| row.invalidation_status.is_some())
-    );
+    let first_id = &effects.failed_app_messages[0].app_event_id;
+    let second_id = &effects.failed_app_messages[1].app_event_id;
+    assert_ne!(first_id, second_id);
+    let page = timeline(&app, &group);
+    assert_eq!(page.messages.len(), 2);
+    for id in [first_id, second_id] {
+        assert!(
+            page.messages
+                .iter()
+                .any(|row| &row.message_id_hex == id && row.invalidation_status.is_some()),
+            "missing invalidation for {id}"
+        );
+    }
+    let assert_update = |summary: &SyncSummary, id: &str| {
+        assert_eq!(summary.projection_updates.len(), 1);
+        let changes = &summary.projection_updates[0].timeline_changes;
+        assert!(
+            matches!(changes.as_slice(), [crate::TimelineMessageChange::Upsert { message, .. }]
+            if message.message_id_hex == id && message.invalidation_status.is_some()),
+            "expected one invalidation for {id}, got {changes:?}"
+        );
+    };
     assert_eq!(client.pending_applied_effects.len(), 1);
     assert_eq!(client.pending_applied_effects[0].failed_message_cursor, 1);
     assert!(
@@ -1049,7 +1068,7 @@ async fn eventless_failed_messages_retry_committed_conversion_and_prefix_once() 
             .is_some()
     );
     let first = client.take_pending_applied_sync_summary();
-    assert_eq!(first.projection_updates.len(), 1);
+    assert_update(&first, first_id);
     connection
         .execute_batch("DROP TRIGGER fail_metadata_conversion")
         .unwrap();
@@ -1057,7 +1076,7 @@ async fn eventless_failed_messages_retry_committed_conversion_and_prefix_once() 
         .observe_drained_session_events(&Default::default())
         .await
         .unwrap();
-    assert_eq!(repaired.projection_updates.len(), 1);
+    assert_update(&repaired, second_id);
     assert!(client.pending_applied_effects.is_empty());
     assert!(
         client

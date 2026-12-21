@@ -527,24 +527,26 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
     let control = Arc::new(crate::MediaFileTransferControl::default());
     control.cancel();
     let request = file_request(&path, 4096, url, true);
-    assert!(
-        runtime
-            .upload_media_files_with_client_token(
-                "alice",
-                &group,
-                request.clone(),
-                control.clone(),
-                "generated-cancel".into(),
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        runtime
-            .upload_media_files("alice", &group, request, control)
-            .await
-            .is_err()
-    );
+    let token_error = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            request.clone(),
+            control.clone(),
+            "generated-cancel".into(),
+        )
+        .await
+        .unwrap_err();
+    let plain_error = runtime
+        .upload_media_files("alice", &group, request, control)
+        .await
+        .unwrap_err();
+    for error in [token_error, plain_error] {
+        assert!(
+            matches!(&error, crate::AppError::InvalidEncryptedMedia(reason) if reason == "media transfer cancelled"),
+            "{error:?}"
+        );
+    }
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(media_files_on_disk(&app), 0, "nothing was staged");
     assert!(
