@@ -225,8 +225,10 @@ just dependents-nextest                                                        #
 ```
 
 - `just dependents-nextest` runs fast local verification by default: full nextest suites on every crate you changed
-  (with Canary's test features) plus `cargo check --locked --all-targets` on every reverse-dependent crate, so
-  compile/signature breaks fail locally in seconds while post-merge Canary runs the full workspace suite. Pass `--full`
+  (with Canary's test features) plus `cargo check --locked --lib --bins --tests` with default features on shipped
+  reverse-dependent crates (skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses unless directly
+  touched or on simulator-only edits), so compile/signature breaks fail locally while reusing `clippy`'s warmed
+  artifacts and post-merge Canary runs the full workspace suite. Pass `--full`
   (`just dependents-nextest --full`) when changing a cross-crate `pub` item or core engine/storage invariants (shared
   build inputs select the full workspace automatically). The default `origin/master` base already resolves to the
   correct merge-base for branches cut from `origin/canary` or `origin/master`. Record `just dependents-nextest` in
