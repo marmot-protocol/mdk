@@ -1332,9 +1332,7 @@ pub struct NostrSdkRelayClient {
     /// get in place of [`SDK_RELAY_RETRY_INTERVAL`], so unreachable-relay tests
     /// run faster without second-granularity SDK jitter.
     #[cfg(test)]
-    relay_retry_interval: Duration,
-    #[cfg(test)]
-    adjust_retry_interval: bool,
+    retry_override: Option<(Duration, bool)>,
     /// Per-account, per-relay subscription-registration outcomes accumulated
     /// since that account's last
     /// [`take_subscription_registrations`](Self::take_subscription_registrations)
@@ -1854,9 +1852,7 @@ impl NostrSdkRelayClient {
             #[cfg(test)]
             publish_relay_pin_failure_stage: Arc::new(AtomicU8::new(0)),
             #[cfg(test)]
-            relay_retry_interval: SDK_RELAY_RETRY_INTERVAL,
-            #[cfg(test)]
-            adjust_retry_interval: true,
+            retry_override: None,
             registration_log: Arc::new(Mutex::new(HashMap::new())),
             neg_credits: Arc::default(),
             eose_hints: None,
@@ -3419,11 +3415,10 @@ impl NostrSdkRelayClient {
         }
         let relay = self.pool_relay(endpoint).await.ok_or(())?;
         let capabilities = relay.capabilities().load();
-        #[cfg(not(test))]
-        let (retry_interval, adjust_retry_interval) = (SDK_RELAY_RETRY_INTERVAL, true);
+        let retry = (SDK_RELAY_RETRY_INTERVAL, true);
         #[cfg(test)]
-        let (retry_interval, adjust_retry_interval) =
-            (self.relay_retry_interval, self.adjust_retry_interval);
+        let retry = self.retry_override.unwrap_or(retry);
+        let (retry_interval, adjust_retry_interval) = retry;
         let options = relay
             .opts()
             .clone()
@@ -8439,22 +8434,31 @@ mod tests {
         RelayUrl::parse(url).expect("relay url")
     }
 
-    #[test]
-    fn registration_log_pairs_each_endpoint_with_its_acceptance() {
-        let one = relay("wss://one.example");
-        let two = relay("wss://two.example");
-        let mut log = HashMap::new();
-        // The requested endpoints are the authoritative key set: `two` failed
-        // to register (absent from the success set), `one` succeeded.
-        let success: HashSet<RelayUrl> = [one.clone()].into_iter().collect();
-        merge_registration_log(
-            &mut log,
-            [&one, &two]
-                .into_iter()
-                .map(|endpoint| (endpoint.clone(), success.contains(endpoint))),
-        );
-        assert_eq!(log.get(&one), Some(&true));
-        assert_eq!(log.get(&two), Some(&false));
+    #[tokio::test]
+    async fn registration_log_pairs_each_endpoint_with_its_acceptance() {
+        let up = MockRelay::run().await.unwrap();
+        let healthy = up.url().await;
+        let (_, down) = unreachable_endpoint().await;
+        let sdk = fast_retry_sdk();
+        wait_until_refusing(&sdk, &down).await;
+        let subscription = group_subscription(0xa1, 0xc3, &[down.clone(), healthy.clone()]);
+        let report = sdk.subscribe_reporting(subscription).await.unwrap();
+        assert_eq!(report.owed_relays, 1);
+        assert_eq!(report.refused_relays, 0);
+        let outcomes = sdk
+            .take_subscription_registrations(&MemberId::new(vec![0xa1; 32]))
+            .await;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.contains(&RelayRegistrationOutcome {
+            relay_url: healthy.to_string(),
+            accepted: true
+        }));
+        assert!(outcomes.contains(&RelayRegistrationOutcome {
+            relay_url: down.to_string(),
+            accepted: false
+        }));
+        sdk.shutdown().await;
+        up.shutdown();
     }
 
     #[test]
@@ -8868,23 +8872,26 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_does_not_wait_for_silent_relays_once_required_acks_are_met() {
-        let relay = MockRelay::run().await.unwrap();
-        let reachable = TransportEndpoint(relay.url().await.to_string());
-        let silent = TransportEndpoint(silent_relay_url().await);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
-        // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
-        // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
+        let (silent, silent_listener) = publish_listener().await;
+        let (reachable, healthy_listener) = publish_listener().await;
+        let sdk = signed_sdk(Keys::generate());
         let dto = signed_group_event_dto();
-
-        let outcome = timeout(
-            Duration::from_secs(2),
-            sdk.publish_event(&[silent, reachable.clone()], &dto, 1),
-        )
-        .await
-        .expect("publish should return as soon as the required ack arrives")
-        .expect("one good relay should satisfy the publish");
-
+        let endpoints = [silent.clone(), reachable.clone()];
+        let publish = sdk.publish_event(&endpoints, &dto, 1);
+        tokio::pin!(publish);
+        let (_silent_socket, mut healthy_socket) = tokio::select! {
+            result = &mut publish => panic!("completed before either relay acknowledged: {result:?}"),
+            sockets = timeout(Duration::from_secs(2), async {
+                tokio::join!(receive_publish(silent_listener, &dto.id), receive_publish(healthy_listener, &dto.id))
+            }) => sockets.expect("both relays must receive the event before quorum"),
+        };
+        let ok = serde_json::json!(["OK", dto.id, true, ""]);
+        healthy_socket.send(ok.to_string().into()).await.unwrap();
+        let outcome = timeout(Duration::from_secs(2), publish)
+            .await
+            .expect("publish should return as soon as the required ack arrives")
+            .expect("one good relay should satisfy the publish");
+        assert_relay_removed(&sdk, &silent).await;
         assert_eq!(outcome.accepted.len(), 1);
         assert_eq!(outcome.accepted[0].endpoint, reachable);
         assert!(
@@ -9174,41 +9181,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn publish_event_retains_relay_promoted_to_durable_during_publish() {
-        let endpoint = TransportEndpoint(silent_relay_url().await);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
-        // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
-        // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
+        let (endpoint, listener) = publish_listener().await;
+        let sdk = signed_sdk(Keys::generate());
         let dto = signed_group_event_dto();
-        let publish_sdk = sdk.clone();
-        let publish_endpoint = endpoint.clone();
-        let publish_dto = dto.clone();
-        let publish = tokio::spawn(async move {
-            publish_sdk
-                .publish_event(std::slice::from_ref(&publish_endpoint), &publish_dto, 1)
-                .await
-        });
-
-        let mut write_relay_added = false;
-        for _ in 0..100 {
-            if sdk.relay_health().await.total_relays == 1 {
-                write_relay_added = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(write_relay_added, "publish should add the WRITE-only relay");
-
+        let started_at = tokio::time::Instant::now();
+        let publish = sdk.publish_event(std::slice::from_ref(&endpoint), &dto, 1);
+        tokio::pin!(publish);
+        let _socket = tokio::select! {
+            result = &mut publish => panic!("publish finished before promotion: {result:?}"),
+            socket = receive_publish(listener, &dto.id) => socket,
+            () = hold_clock_until_wire_deadline() => panic!("relay must receive EVENT before promotion"),
+        };
         sdk.client().add_relay(endpoint.as_str()).await.unwrap();
-
-        advance(SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1)).await;
         let err = publish
             .await
-            .expect("publish task should not panic")
-            .expect_err("silent relay should miss the required ack deadline");
-
-        assert_eq!(err.publish_endpoint_failures().len(), 1);
+            .expect_err("relay withheld its acknowledgement");
+        assert_ack_timeout(&err, &endpoint, &dto.id, started_at.elapsed());
         assert_eq!(sdk.relay_health().await.total_relays, 1);
+        assert!(
+            sdk.client()
+                .relay(endpoint.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .capabilities()
+                .can_read()
+        );
     }
 
     #[tokio::test]
@@ -10345,32 +10343,38 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn publish_batch_all_stalled_requests_share_one_deadline_window() {
-        let first_silent = TransportEndpoint(silent_relay_url().await);
-        let second_silent = TransportEndpoint(silent_relay_url().await);
+        let (first, first_listener) = publish_listener().await;
+        let (second, second_listener) = publish_listener().await;
         let sdk = NostrSdkRelayClient::new(Client::builder().build());
+        let requests = [first, second].map(|endpoint| NostrEventPublishRequest {
+            endpoints: vec![endpoint],
+            event: signed_group_event_dto(),
+            required_acks: 1,
+        });
         let started_at = tokio::time::Instant::now();
-
-        let outcomes = sdk
-            .publish_events(&[
-                NostrEventPublishRequest {
-                    endpoints: vec![first_silent],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
-                NostrEventPublishRequest {
-                    endpoints: vec![second_silent],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
-            ])
-            .await;
-
-        assert!(outcomes.iter().all(Result::is_err));
-        assert!(
-            started_at.elapsed() <= SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1),
-            "all-unavailable latency {:?} must stay within one concurrent request window",
-            started_at.elapsed(),
-        );
+        let publish = sdk.publish_events(&requests);
+        tokio::pin!(publish);
+        let _sockets = tokio::select! {
+            result = &mut publish => panic!("batch completed before both EVENTs arrived: {result:?}"),
+            sockets = async {
+                tokio::join!(
+                    receive_publish(first_listener, &requests[0].event.id),
+                    receive_publish(second_listener, &requests[1].event.id),
+                )
+            } => sockets,
+            () = hold_clock_until_wire_deadline() => panic!("both sends must be pending in the first attempt window"),
+        };
+        let outcomes = publish.await;
+        assert_eq!(outcomes.len(), requests.len());
+        for (request, outcome) in requests.iter().zip(outcomes) {
+            let err = outcome.expect_err("relay withheld its acknowledgement");
+            assert_ack_timeout(
+                &err,
+                &request.endpoints[0],
+                &request.event.id,
+                started_at.elapsed(),
+            );
+        }
         assert_eq!(sdk.relay_health().await.total_relays, 0);
     }
 
@@ -10564,7 +10568,24 @@ mod tests {
 
         let outcomes = sdk.publish_events(&requests).await;
 
-        assert!(outcomes.into_iter().all(|outcome| outcome.is_ok()));
+        assert_eq!(outcomes.len(), requests.len());
+        for (request, outcome) in requests.iter().zip(outcomes) {
+            let outcome = outcome.expect("all distinct targets acknowledged");
+            assert_eq!(
+                outcome.message_id.unwrap().as_slice(),
+                hex::decode(&request.event.id).unwrap()
+            );
+            assert!(outcome.failed.is_empty());
+            assert_eq!(outcome.accepted.len(), request.required_acks);
+            for endpoint in &request.endpoints {
+                assert!(
+                    outcome
+                        .accepted
+                        .iter()
+                        .any(|receipt| receipt.endpoint == *endpoint)
+                );
+            }
+        }
         let attempts = sdk.publish_connect_attempts.lock().await;
         assert_eq!(attempts.get(&relay_url_a), Some(&1));
         assert_eq!(attempts.get(&relay_url_b), Some(&1));
@@ -11535,6 +11556,62 @@ mod tests {
         );
     }
 
+    async fn hold_clock_until_wire_deadline() {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn publish_listener() -> (TransportEndpoint, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (
+            TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap())),
+            listener,
+        )
+    }
+
+    async fn receive_publish(
+        listener: TcpListener,
+        expected_id: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(
+            next_publish_id(&mut socket).await.as_deref(),
+            Some(expected_id)
+        );
+        socket
+    }
+
+    fn assert_ack_timeout(
+        err: &TransportAdapterError,
+        endpoint: &TransportEndpoint,
+        id: &str,
+        elapsed: Duration,
+    ) {
+        let attempts = SDK_RELAY_PUBLISH_ATTEMPTS as u32;
+        let minimum =
+            SDK_RELAY_SDK_OK_WAIT * attempts + SDK_RELAY_PUBLISH_RETRY_BACKOFF * (attempts - 1);
+        assert!(
+            (minimum..SDK_RELAY_PUBLISH_OVERALL_WAIT).contains(&elapsed),
+            "expected all ACK waits in one publish window, got {elapsed:?}"
+        );
+        assert_eq!(
+            err.publish_message_id().unwrap().as_slice(),
+            hex::decode(id).unwrap()
+        );
+        let failures = err.publish_endpoint_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(&failures[0].endpoint, endpoint);
+        assert_eq!(failures[0].reason, "publish acknowledgement unknown");
+        assert_eq!(
+            failures[0].kind,
+            TransportEndpointFailureKind::PossiblyExposed
+        );
+        assert!(!failures[0].pre_send);
+    }
+
     async fn next_publish_id(
         websocket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     ) -> Option<String> {
@@ -11651,8 +11728,7 @@ mod tests {
     /// seconds, so nostr-sdk refuses an unreachable relay's REQs sooner.
     fn fast_retry_sdk() -> NostrSdkRelayClient {
         let mut sdk = NostrSdkRelayClient::new(Client::default());
-        sdk.relay_retry_interval = Duration::from_millis(200);
-        sdk.adjust_retry_interval = false;
+        sdk.retry_override = Some((Duration::from_millis(200), false));
         sdk
     }
 
@@ -12319,7 +12395,7 @@ mod tests {
 
         let client = Client::builder().build();
         let mut sdk = NostrSdkRelayClient::new(client.clone());
-        sdk.relay_retry_interval = Duration::from_secs(60);
+        sdk.retry_override = Some((Duration::from_secs(60), true));
         sdk.add_subscription_relay(healthy_url.clone(), &SubscriptionId::new("healthy"))
             .await
             .unwrap();
