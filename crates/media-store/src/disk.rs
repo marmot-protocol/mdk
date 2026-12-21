@@ -92,12 +92,12 @@ mod tests {
 
     #[test]
     fn admission_keeps_the_reserve_free() {
-        let policy = DiskPolicy { reserve_bytes: 100 };
+        let policy = DiskPolicy { reserve_bytes: 40 };
         let needed = DiskPolicy::download_need(50, 0);
         assert_eq!(needed, 100);
-        assert_eq!(policy.admit(200, needed), Admission::Admitted);
+        assert_eq!(policy.admit(140, needed), Admission::Admitted);
         assert_eq!(
-            policy.admit(199, needed),
+            policy.admit(139, needed),
             Admission::StorageFull { headroom: 100 }
         );
     }
