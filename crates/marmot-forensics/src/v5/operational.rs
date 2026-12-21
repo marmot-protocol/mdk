@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::primitives::lower_hex;
 use super::{ContractError, EndpointRef, EngineMessageRef, GroupRef};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -482,87 +483,64 @@ fn safe_metadata(input: &str, punctuation: &[u8]) -> String {
 }
 
 fn preserve_legacy_hex(input: &str, bytes: usize) -> Result<String, ContractError> {
-    if input.len() == bytes * 2
-        && input
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if lower_hex(input, &[bytes * 2]) {
         Ok(input.to_owned())
     } else {
         Err(ContractError::rule("invalid legacy diagnostic hash"))
     }
 }
 
+const LEGACY_FIELD_RENAMES: &[(&str, &str)] = &[
+    ("relay_url", "endpoint_ref"),
+    ("relay_urls", "endpoint_refs"),
+    ("accepted_relay_urls", "accepted_endpoint_refs"),
+    ("msg_id", "message_ref"),
+    ("origin_commit_id", "origin_commit_ref"),
+    ("basis_commit_id", "basis_commit_ref"),
+    ("invalidated_msg_id", "invalidated_message_ref"),
+    ("commit_ids", "commit_refs"),
+    ("message_ids", "message_refs"),
+    ("wire_id", "wire_ref"),
+    ("wire_pubkey_hex", "wire_pubkey_ref"),
+    ("transport_group_id", "transport_group_ref"),
+    ("nostr_event_id", "nostr_event_diagnostic_ref"),
+    ("nostr_pubkey_hex", "nostr_pubkey_ref"),
+    ("gift_wrap_event_id", "gift_wrap_event_diagnostic_ref"),
+    (
+        "welcome_nostr_event_id",
+        "welcome_nostr_event_diagnostic_ref",
+    ),
+    (
+        "welcome_rumor_event_id",
+        "welcome_rumor_event_diagnostic_ref",
+    ),
+    ("welcome_key_package_tag", "welcome_key_package_tag_ref"),
+    ("publish_result_id", "publish_result_ref"),
+    ("subscription_id", "subscription_ref"),
+    ("branch_id", "branch_ref"),
+    ("selected_branch_id", "selected_branch_ref"),
+    ("losing_branch_ids", "losing_branch_refs"),
+    ("run_id", "run_ref"),
+    ("operation_id", "operation_ref"),
+    ("snapshot_name", "snapshot_ref"),
+    ("fallback_snapshot_name", "fallback_snapshot_ref"),
+    ("device_id", "device_ref"),
+    ("obligation_id", "obligation_ref"),
+    ("obligation_ids", "obligation_refs"),
+];
+
 fn renamed(key: &str) -> &str {
-    match key {
-        "relay_url" => "endpoint_ref",
-        "relay_urls" => "endpoint_refs",
-        "accepted_relay_urls" => "accepted_endpoint_refs",
-        "msg_id" => "message_ref",
-        "origin_commit_id" => "origin_commit_ref",
-        "basis_commit_id" => "basis_commit_ref",
-        "invalidated_msg_id" => "invalidated_message_ref",
-        "commit_ids" => "commit_refs",
-        "message_ids" => "message_refs",
-        "wire_id" => "wire_ref",
-        "wire_pubkey_hex" => "wire_pubkey_ref",
-        "transport_group_id" => "transport_group_ref",
-        "nostr_event_id" => "nostr_event_diagnostic_ref",
-        "nostr_pubkey_hex" => "nostr_pubkey_ref",
-        "gift_wrap_event_id" => "gift_wrap_event_diagnostic_ref",
-        "welcome_nostr_event_id" => "welcome_nostr_event_diagnostic_ref",
-        "welcome_rumor_event_id" => "welcome_rumor_event_diagnostic_ref",
-        "welcome_key_package_tag" => "welcome_key_package_tag_ref",
-        "publish_result_id" => "publish_result_ref",
-        "subscription_id" => "subscription_ref",
-        "branch_id" => "branch_ref",
-        "selected_branch_id" => "selected_branch_ref",
-        "losing_branch_ids" => "losing_branch_refs",
-        "run_id" => "run_ref",
-        "operation_id" => "operation_ref",
-        "snapshot_name" => "snapshot_ref",
-        "fallback_snapshot_name" => "fallback_snapshot_ref",
-        "device_id" => "device_ref",
-        "obligation_id" => "obligation_ref",
-        "obligation_ids" => "obligation_refs",
-        other => other,
-    }
+    LEGACY_FIELD_RENAMES
+        .iter()
+        .find_map(|&(legacy, protected)| (legacy == key).then_some(protected))
+        .unwrap_or(key)
 }
 
 fn old_name(key: &str) -> &str {
-    match key {
-        "endpoint_ref" => "relay_url",
-        "endpoint_refs" => "relay_urls",
-        "accepted_endpoint_refs" => "accepted_relay_urls",
-        "message_ref" => "msg_id",
-        "origin_commit_ref" => "origin_commit_id",
-        "basis_commit_ref" => "basis_commit_id",
-        "invalidated_message_ref" => "invalidated_msg_id",
-        "commit_refs" => "commit_ids",
-        "message_refs" => "message_ids",
-        "wire_ref" => "wire_id",
-        "wire_pubkey_ref" => "wire_pubkey_hex",
-        "transport_group_ref" => "transport_group_id",
-        "nostr_event_diagnostic_ref" => "nostr_event_id",
-        "nostr_pubkey_ref" => "nostr_pubkey_hex",
-        "gift_wrap_event_diagnostic_ref" => "gift_wrap_event_id",
-        "welcome_nostr_event_diagnostic_ref" => "welcome_nostr_event_id",
-        "welcome_rumor_event_diagnostic_ref" => "welcome_rumor_event_id",
-        "welcome_key_package_tag_ref" => "welcome_key_package_tag",
-        "publish_result_ref" => "publish_result_id",
-        "subscription_ref" => "subscription_id",
-        "branch_ref" => "branch_id",
-        "selected_branch_ref" => "selected_branch_id",
-        "losing_branch_refs" => "losing_branch_ids",
-        "run_ref" => "run_id",
-        "operation_ref" => "operation_id",
-        "snapshot_ref" => "snapshot_name",
-        "fallback_snapshot_ref" => "fallback_snapshot_name",
-        "device_ref" => "device_id",
-        "obligation_ref" => "obligation_id",
-        "obligation_refs" => "obligation_ids",
-        other => other,
-    }
+    LEGACY_FIELD_RENAMES
+        .iter()
+        .find_map(|&(legacy, protected)| (protected == key).then_some(legacy))
+        .unwrap_or(key)
 }
 
 fn map_strings(
@@ -746,11 +724,7 @@ fn validate_protected(value: &Value) -> Result<(), ContractError> {
                     return Err(ContractError::rule("unsafe operation field"));
                 }
                 if old_name(key) != key {
-                    let valid = |s: &str| {
-                        s.len() == 64
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    };
+                    let valid = |s: &str| lower_hex(s, &[64]);
                     let ok = match child {
                         Value::String(s) => valid(s),
                         Value::Array(items) => {
@@ -786,8 +760,32 @@ fn validate_protected(value: &Value) -> Result<(), ContractError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{diagnostic_ref, protect};
+    use super::{LEGACY_FIELD_RENAMES, diagnostic_ref, old_name, protect, renamed};
     use serde_json::json;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn legacy_field_rename_table_is_a_disjoint_bijection() {
+        let mut legacy_keys = BTreeSet::new();
+        let mut protected_keys = BTreeSet::new();
+        for &(legacy, protected) in LEGACY_FIELD_RENAMES {
+            assert_ne!(legacy, protected, "rename entry must change the field name");
+            assert!(
+                legacy_keys.insert(legacy),
+                "duplicate legacy field name: {legacy}"
+            );
+            assert!(
+                protected_keys.insert(protected),
+                "duplicate protected field name: {protected}"
+            );
+            assert_eq!(renamed(legacy), protected);
+            assert_eq!(old_name(protected), legacy);
+        }
+        assert!(
+            legacy_keys.is_disjoint(&protected_keys),
+            "legacy and protected field names must not overlap"
+        );
+    }
 
     #[test]
     fn operational_branch_and_snapshot_aliases_share_their_semantic_domains() {
