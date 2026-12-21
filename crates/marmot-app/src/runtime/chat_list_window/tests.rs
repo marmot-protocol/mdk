@@ -103,6 +103,48 @@ impl Fixture {
             store,
         }
     }
+    async fn open(
+        &self,
+        query: impl Into<ChatListViewQuery>,
+        count: usize,
+    ) -> RuntimeChatListWindowSubscription {
+        self.runtime
+            .open_chat_list_window("alice", query, Some(count))
+            .await
+            .unwrap()
+    }
+    async fn all_ids(&self, query: &ChatListViewQuery) -> Vec<String> {
+        self.runtime
+            .chat_list_ids("alice", query.clone())
+            .await
+            .unwrap()
+    }
+    fn save_profile(&self, account_id_hex: String, profile: UserProfileMetadata) {
+        self.app
+            .directory()
+            .save_directory_entry_for_test(&UserDirectoryRecord {
+                account_id_hex,
+                npub: "fixture".into(),
+                local_account: None,
+                profile: Some(profile),
+                follows: vec![],
+                follow_source_relays: vec![],
+                follows_created_at: 0,
+                relay_lists: AccountRelayListStatus::empty(),
+                key_package: None,
+            })
+            .unwrap();
+    }
+    fn rename_peer(&self, account_id_hex: String, name: &str, created_at: u64) {
+        self.save_profile(
+            account_id_hex,
+            UserProfileMetadata {
+                name: Some(name.into()),
+                created_at,
+                ..Default::default()
+            },
+        );
+    }
     fn signal(&self) {
         let _ = self
             .app
@@ -156,6 +198,15 @@ impl Fixture {
         self.signal();
     }
 }
+async fn assert_closed(sub: &mut RuntimeChatListWindowSubscription) {
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}
 async fn next(sub: &mut RuntimeChatListWindowSubscription) -> ChatListWindowSnapshot {
     tokio::time::timeout(Duration::from_secs(10), sub.recv())
         .await
@@ -167,16 +218,13 @@ async fn next_with_unread(
     sub: &mut RuntimeChatListWindowSubscription,
     id: &str,
 ) -> ChatListWindowSnapshot {
-    loop {
-        let window = next(sub).await;
-        if window
+    next_where(sub, |window| {
+        window
             .rows
             .iter()
             .any(|r| r.row.group_id_hex == id && r.row.has_unread)
-        {
-            return window;
-        }
-    }
+    })
+    .await
 }
 /// The subscription keeps only the latest window, so a refresh that lands
 /// between two signals may be observed on its own; wait for the window that
@@ -204,11 +252,7 @@ fn ids(window: &ChatListWindowSnapshot) -> Vec<&str> {
 async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() {
     let f = Fixture::new(240);
     let before = f.runtime.events.receiver_count();
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(20))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 20).await;
     assert_eq!(sub.snapshot.rows.len(), 20);
     assert!(
         matches!(
@@ -246,11 +290,7 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
         ChatPresentationRead::Pending
     ));
     // Commit after initial snapshot, before receiver begins: no handoff gap.
-    f.store
-        .app_storage()
-        .set_chat_manually_unread(&f.account_id, "0000", true, &|_, _| false)
-        .unwrap();
-    f.signal();
+    f.mark_unread("0000");
     let update = next(&mut sub).await;
     assert!(update.rows[0].row.has_unread);
     assert!(update.sequence > 0);
@@ -277,11 +317,7 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paging_while_recv_waits_slides_capped_window_and_rejects_old_commands() {
     let f = Fixture::new(450);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(100))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 100).await;
     let handle = sub.window_handle();
     let (paged, received) = tokio::join!(
         handle.page(0, ChatListPageDirection::Forward, 100),
@@ -339,11 +375,7 @@ async fn paging_while_recv_waits_slides_capped_window_and_rejects_old_commands()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_quoting_a_sequence_replaced_only_by_new_content_apply_to_the_current_viewport() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let handle = sub.window_handle();
     f.mark_unread("0000");
     next_with_unread(&mut sub, "0000").await;
@@ -373,11 +405,7 @@ async fn commands_quoting_a_sequence_replaced_only_by_new_content_apply_to_the_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_that_leaves_the_viewport_in_place_does_not_supersede_sequences() {
     let f = Fixture::new(20);
-    let sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let sub = f.open(ChatListView::Chats, 5).await;
     let handle = sub.window_handle();
     let top = handle.return_to_top(0).await.unwrap();
     assert!(top.sequence > 0);
@@ -398,11 +426,7 @@ async fn a_command_that_leaves_the_viewport_in_place_does_not_supersede_sequence
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_dropped_by_a_background_replacement_is_stale_for_an_older_sequence() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let handle = sub.window_handle();
     f.mutate("0004", |g| g.archived = true);
     let replacement = next(&mut sub).await;
@@ -423,11 +447,7 @@ async fn anchor_dropped_by_a_background_replacement_is_stale_for_an_older_sequen
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_quoting_an_unpublished_sequence_are_stale() {
     let f = Fixture::new(5);
-    let sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(3))
-        .await
-        .unwrap();
+    let sub = f.open(ChatListView::Chats, 3).await;
     assert!(matches!(
         sub.window_handle().return_to_top(1).await,
         Err(ChatListWindowError::StaleWindow)
@@ -438,11 +458,7 @@ async fn commands_quoting_an_unpublished_sequence_are_stale() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_and_anchor_loss_recover_neighbors_then_reset_without_stale_splicing() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let h = sub.window_handle();
     let anchored = h.set_visible_anchor(0, "0002").await.unwrap();
     let _ = next(&mut sub).await;
@@ -478,11 +494,7 @@ async fn archive_and_anchor_loss_recover_neighbors_then_reset_without_stale_spli
 #[tokio::test(flavor = "current_thread")]
 async fn lag_and_cancelled_receiver_recover_without_new_events() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 10).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(20), sub.recv())
             .await
@@ -531,11 +543,7 @@ async fn four_views_suppress_invite_and_left_badges_without_erasing_read_intent(
         (ChatListView::Archived, vec!["0002"]),
         (ChatListView::Left, vec!["0003"]),
     ] {
-        let sub = f
-            .runtime
-            .open_chat_list_window("alice", view, Some(10))
-            .await
-            .unwrap();
+        let sub = f.open(view, 10).await;
         assert_eq!(sub.snapshot.view, view);
         assert_eq!(ids(&sub.snapshot), expected);
         for row in &sub.snapshot.rows {
@@ -585,11 +593,7 @@ async fn failed_local_preparation_retries_without_another_invalidation() {
         .unwrap()
         .put_public_directory_user(&profile)
         .unwrap();
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 10).await;
     f.mutate("0000", |g| {
         g.profile_name.clear();
         g.member_count = Some(2);
@@ -619,11 +623,7 @@ async fn failed_local_preparation_retries_without_another_invalidation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_command_outlives_caller_and_reopen_uses_new_generation() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let generation = sub.snapshot.subscription_generation.clone();
     let (reply, reply_rx) = oneshot::channel();
     sub.window_handle()
@@ -659,21 +659,9 @@ async fn accepted_command_outlives_caller_and_reopen_uses_new_generation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_projection_and_lifecycle_routes_update_each_view_directly() {
     let f = Fixture::new(20);
-    let mut chats = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
-    let mut unread = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Unread, Some(10))
-        .await
-        .unwrap();
-    let mut left = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Left, Some(10))
-        .await
-        .unwrap();
+    let mut chats = f.open(ChatListView::Chats, 10).await;
+    let mut unread = f.open(ChatListView::Unread, 10).await;
+    let mut left = f.open(ChatListView::Left, 10).await;
     f.runtime
         .set_chat_manually_unread("alice", "0000", true)
         .unwrap();
@@ -699,24 +687,14 @@ async fn runtime_projection_and_lifecycle_routes_update_each_view_directly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_deactivation_closes_idle_window_even_with_surviving_command_handle() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let handle = sub.window_handle();
     f.runtime
         .accounts
         .deactivate_account("alice")
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
+    assert_closed(&mut sub).await;
     assert!(matches!(
         handle.return_to_top(0).await,
         Err(ChatListWindowError::Closed)
@@ -807,11 +785,7 @@ async fn initial_subscription_is_attached_before_a_concurrent_storage_commit() {
         "paused RO read must observe the pre-commit snapshot"
     );
     assert_eq!(ids(&next(&mut sub).await), ["0000"]);
-    f.store
-        .app_storage()
-        .set_chat_manually_unread(&f.account_id, "0001", true, &|_, _| false)
-        .unwrap();
-    f.signal();
+    f.mark_unread("0001");
     assert_eq!(ids(&next(&mut sub).await), ["0000", "0001"]);
     f.runtime.shutdown_and_close().await.unwrap();
 }
@@ -887,19 +861,9 @@ async fn authoritative_worker_acceptance_preserves_archive_and_rejoin_restores_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_storage_directly_terminates_an_idle_window() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 10).await;
     f.app.close_storage().unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
+    assert_closed(&mut sub).await;
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -931,30 +895,16 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
         .app_storage()
         .refresh_chat_list_row(&f.account_id, "0000", &|_, _| false)
         .unwrap();
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 10).await;
     let version = f.store.app_storage().chat_presentation_version().unwrap();
-    f.app
-        .directory()
-        .save_directory_entry_for_test(&UserDirectoryRecord {
-            account_id_hex: sender.clone(),
-            npub: "fixture".into(),
-            local_account: None,
-            profile: Some(UserProfileMetadata {
-                display_name: Some("New sender name".into()),
-                created_at: 200,
-                ..Default::default()
-            }),
-            follows: vec![],
-            follow_source_relays: vec![],
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
+    f.save_profile(
+        sender.clone(),
+        UserProfileMetadata {
+            display_name: Some("New sender name".into()),
+            created_at: 200,
+            ..Default::default()
+        },
+    );
     let updated = next(&mut sub).await;
     assert_eq!(
         f.store.app_storage().chat_presentation_version().unwrap(),
@@ -1008,11 +958,7 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
 async fn outside_view_navigation_changes_do_not_invalidate_visible_window_sequences() {
     let f = Fixture::new(20);
     f.mutate("0013", |g| g.archived = true);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     f.store
         .app_storage()
         .set_group_self_membership("0013", storage_sqlite::SelfMembership::Left)
@@ -1103,11 +1049,7 @@ async fn invalid_window_query_is_distinct_from_readiness() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_reset_signal_closes_window_even_when_the_durable_epoch_is_unchanged() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     let epoch = f
         .store
         .app_storage()
@@ -1135,24 +1077,14 @@ async fn lost_reset_signal_closes_window_even_when_the_durable_epoch_is_unchange
             .store_epoch,
         epoch
     );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
+    assert_closed(&mut sub).await;
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_source_changes_refresh_selected_display_without_legacy_rebuild() {
     let f = Fixture::new(20);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(5))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 5).await;
     f.mutate("0000", |g| g.profile_name = "Renamed group".into());
     crate::chat_presentation::maintenance::prepare_window(
         &f.store.app_storage(),
@@ -1306,11 +1238,7 @@ async fn system_preview_resolves_subject_fallback_and_refreshes_profile_without_
         .app_storage()
         .refresh_chat_list_row(&f.account_id, "0000", &|_, _| false)
         .unwrap();
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(10))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 10).await;
     let preview = sub.snapshot.rows[0].row.last_message.as_ref().unwrap();
     let system = preview.group_system.as_ref().unwrap();
     assert_eq!(
@@ -1326,24 +1254,14 @@ async fn system_preview_resolves_subject_fallback_and_refreshes_profile_without_
         Some(crate::profile_pseudonyms::default_profile_pseudonym(&subject).as_str())
     );
     let activity = sub.snapshot.rows[0].row.activity_sort_at;
-    f.app
-        .directory()
-        .save_directory_entry_for_test(&UserDirectoryRecord {
-            account_id_hex: subject.clone(),
-            npub: "fixture".into(),
-            local_account: None,
-            profile: Some(UserProfileMetadata {
-                display_name: Some("  New member  ".into()),
-                created_at: 200,
-                ..Default::default()
-            }),
-            follows: vec![],
-            follow_source_relays: vec![],
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
+    f.save_profile(
+        subject.clone(),
+        UserProfileMetadata {
+            display_name: Some("  New member  ".into()),
+            created_at: 200,
+            ..Default::default()
+        },
+    );
     let updated = next(&mut sub).await;
     let preview = updated.rows[0].row.last_message.as_ref().unwrap();
     let system = preview.group_system.as_ref().unwrap();
@@ -1357,11 +1275,7 @@ async fn system_preview_resolves_subject_fallback_and_refreshes_profile_without_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag() {
     let f = Fixture::new(3);
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(3))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 3).await;
     let asset = sub
         .snapshot
         .rows
@@ -1496,11 +1410,7 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_preview_updates_both_list_contracts_without_reordering_or_network() {
     let f = Fixture::with_base_rows(3, true);
-    let mut window = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(3))
-        .await
-        .unwrap();
+    let mut window = f.open(ChatListView::Chats, 3).await;
     let mut legacy = f
         .runtime
         .open_presented_chat_list("alice", false)
@@ -1561,11 +1471,7 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
         matches!(&row.preview, crate::SelectedChatPreview::Draft(d) if d.text == "after reopen")
     );
     drop(window);
-    let reopened = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(3))
-        .await
-        .unwrap();
+    let reopened = f.open(ChatListView::Chats, 3).await;
     assert_eq!(reopened.snapshot.rows[0].preview, row.preview);
     f.runtime.shutdown_and_close().await.unwrap();
 }
@@ -1579,11 +1485,7 @@ async fn chat_list_draft_acceptance_rollback_and_lag_use_authoritative_store() {
         .save_message_draft("alice", "0000", "send", None, vec![])
         .unwrap();
     let selected = f.app.selected_message_draft("alice", "0000").unwrap();
-    let mut sub = f
-        .runtime
-        .open_chat_list_window("alice", ChatListView::Chats, Some(1))
-        .await
-        .unwrap();
+    let mut sub = f.open(ChatListView::Chats, 1).await;
     let group_id = GroupId::new(vec![0, 0]);
     f.store
         .put_group(&cgka_traits::group::Group {
@@ -1794,14 +1696,11 @@ fn filtered(filter: ChatListFilter) -> ChatListViewQuery {
 async fn a_draft_filtered_window_rereads_on_an_off_screen_draft_change() {
     let f = Fixture::new(5);
     let mut window = f
-        .runtime
-        .open_chat_list_window(
-            "alice",
+        .open(
             filtered(ChatListFilter::Condition(ChatListCondition::HasDraft)),
-            Some(3),
+            3,
         )
-        .await
-        .unwrap();
+        .await;
     assert!(window.snapshot.rows.is_empty());
     f.app
         .save_message_draft("alice", "0003", "later", None, vec![])
@@ -1823,40 +1722,13 @@ async fn a_text_filtered_window_picks_up_an_off_screen_peer_profile_change() {
     let f = Fixture::new(12);
     f.mutate("0004", |group| group.profile_name = "Book club".into());
     let query = filtered(ChatListFilter::Text("zebra".into()));
-    let mut window = f
-        .runtime
-        .open_chat_list_window("alice", query.clone(), Some(3))
-        .await
-        .unwrap();
+    let mut window = f.open(query.clone(), 3).await;
     assert!(window.snapshot.rows.is_empty());
-    let rename = |name: &str, created_at| {
-        f.app
-            .directory()
-            .save_directory_entry_for_test(&UserDirectoryRecord {
-                account_id_hex: "bb".repeat(32),
-                npub: "fixture".into(),
-                local_account: None,
-                profile: Some(UserProfileMetadata {
-                    name: Some(name.into()),
-                    created_at,
-                    ..Default::default()
-                }),
-                follows: vec![],
-                follow_source_relays: vec![],
-                follows_created_at: 0,
-                relay_lists: AccountRelayListStatus::empty(),
-                key_package: None,
-            })
-            .unwrap()
-    };
+    let rename = |name, created_at| f.rename_peer("bb".repeat(32), name, created_at);
     rename("Zebra Crossing", 200);
     let direct = ["0001", "0004", "0007", "000a"];
     let updated = next_where(&mut window, |w| !w.rows.is_empty()).await;
-    let all = f
-        .runtime
-        .chat_list_ids("alice", query.clone())
-        .await
-        .unwrap();
+    let all = f.all_ids(&query).await;
     let mut sorted = all.clone();
     sorted.sort();
     assert_eq!(sorted, direct);
@@ -1884,24 +1756,7 @@ fn search_catch_up_is_owed_until_a_selected_peer_is_fanned_out() {
     let app = f.store.app_storage();
     while maintain(&f.store, &shared, &f.account_id).unwrap() {}
     assert!(!search_catch_up_owed(&app, &shared).unwrap());
-    f.app
-        .directory()
-        .save_directory_entry_for_test(&UserDirectoryRecord {
-            account_id_hex: "bb".repeat(32),
-            npub: "fixture".into(),
-            local_account: None,
-            profile: Some(UserProfileMetadata {
-                name: Some("Zebra".into()),
-                created_at: 200,
-                ..Default::default()
-            }),
-            follows: vec![],
-            follow_source_relays: vec![],
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
+    f.rename_peer("bb".repeat(32), "Zebra", 200);
     assert!(search_catch_up_owed(&app, &shared).unwrap());
     assert!(maintain(&f.store, &shared, &f.account_id).unwrap());
     assert!(
@@ -1941,24 +1796,7 @@ fn a_window_batch_read_before_a_catch_up_step_is_read_again() {
     assert_eq!(pending(), ["0001"]);
     let batch = read_window_batch(&app, &shared, &f.account_id, &["0001".into()]).unwrap();
     // Meanwhile another caller's catch-up step passes a directory change.
-    f.app
-        .directory()
-        .save_directory_entry_for_test(&UserDirectoryRecord {
-            account_id_hex: "cc".repeat(32),
-            npub: "fixture".into(),
-            local_account: None,
-            profile: Some(UserProfileMetadata {
-                name: Some("Zebra".into()),
-                created_at: 200,
-                ..Default::default()
-            }),
-            follows: vec![],
-            follow_source_relays: vec![],
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
+    f.rename_peer("cc".repeat(32), "Zebra", 200);
     let checkpoint = app.chat_presentation_checkpoint().unwrap();
     let mut next = checkpoint.state.clone();
     next.revision = shared.directory_presentation_version().unwrap().revision;
@@ -1984,11 +1822,7 @@ async fn filtered_window_tracks_chats_entering_and_leaving_without_duplicates() 
         // Host IDs are normalized before the read.
         ChatListFilter::Not(Box::new(ChatListFilter::GroupIds(vec!["001A".into()]))),
     ]));
-    let mut window = f
-        .runtime
-        .open_chat_list_window("alice", query.clone(), Some(4))
-        .await
-        .unwrap();
+    let mut window = f.open(query.clone(), 4).await;
     assert!(window.snapshot.rows.is_empty());
     let check = |snapshot: &ChatListWindowSnapshot, all: &[String]| {
         let shown = ids(snapshot);
@@ -2010,11 +1844,7 @@ async fn filtered_window_tracks_chats_entering_and_leaving_without_duplicates() 
         if id != "001a" {
             entered.push(id);
         }
-        let all = f
-            .runtime
-            .chat_list_ids("alice", query.clone())
-            .await
-            .unwrap();
+        let all = f.all_ids(&query).await;
         let mut expected = entered.clone();
         expected.sort();
         assert_eq!(all, expected);
@@ -2050,11 +1880,7 @@ async fn filtered_window_tracks_chats_entering_and_leaving_without_duplicates() 
         left.anchor,
         ChatListAnchorOutcome::Recovered { .. }
     ));
-    let all = f
-        .runtime
-        .chat_list_ids("alice", query.clone())
-        .await
-        .unwrap();
+    let all = f.all_ids(&query).await;
     assert_eq!(all, ["0003", "0012", "0017", "001c"]);
     check(&left, &all);
     assert_eq!(

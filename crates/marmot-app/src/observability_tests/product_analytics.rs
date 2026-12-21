@@ -52,10 +52,13 @@ async fn custom_host_timing_events() {
     app.inner_mut().product_analytics = collector.clone().into();
     let runtime = app.runtime();
     let elapsed = Duration::from_millis(250);
-    assert_eq!(
+    let record = |duration, outcome| {
         runtime
-            .record_host_timing("app_inbox_layout".into(), elapsed, Success)
-            .unwrap(),
+            .record_host_timing("app_inbox_layout".into(), duration, outcome)
+            .unwrap()
+    };
+    assert_eq!(
+        record(elapsed, Success),
         ProductRecordResult::IgnoredDisabled
     );
     grant(&collector);
@@ -70,12 +73,7 @@ async fn custom_host_timing_events() {
         (elapsed, Success),
         (elapsed + Duration::from_nanos(1), Failure),
     ] {
-        assert_eq!(
-            runtime
-                .record_host_timing("app_inbox_layout".into(), duration, outcome)
-                .unwrap(),
-            ProductRecordResult::Recorded
-        );
+        assert_eq!(record(duration, outcome), ProductRecordResult::Recorded);
     }
     let rows = collector.test_payloads();
     let timings: Vec<_> = rows
@@ -98,9 +96,7 @@ async fn custom_host_timing_events() {
         String::new(),
     );
     assert_eq!(
-        runtime
-            .record_host_timing("app_inbox_layout".into(), elapsed, Success)
-            .unwrap(),
+        record(elapsed, Success),
         ProductRecordResult::IgnoredDisabled
     );
     assert!(collector.test_payloads().is_empty());
@@ -279,18 +275,19 @@ async fn runtime_reconfiguration_restores_only_matching_analytics_consent() {
     let runtime = app.runtime();
     let (collector, _) = configured();
     let original = collector.config_for_test();
-    runtime
-        .set_product_analytics_runtime_config(original.clone())
-        .unwrap();
+    let configure = |config| {
+        runtime
+            .set_product_analytics_runtime_config(config)
+            .unwrap()
+    };
+    configure(original.clone());
     let saved = runtime.set_usage_diagnostics_consent(true).unwrap();
     let original_id = runtime.telemetry_install_id().unwrap();
     let old = app.usage_diagnostics_permit().unwrap();
 
     let mut changed = original.clone();
     changed.operator = "other_operator".into();
-    runtime
-        .set_product_analytics_runtime_config(changed.clone())
-        .unwrap();
+    configure(changed.clone());
     assert!(!permit_valid(&old));
     let assert_blocked = || {
         assert_eq!(
@@ -309,18 +306,14 @@ async fn runtime_reconfiguration_restores_only_matching_analytics_consent() {
     runtime.start().await.unwrap();
     assert_blocked();
 
-    runtime
-        .set_product_analytics_runtime_config(original)
-        .unwrap();
+    configure(original);
     assert_eq!(runtime.usage_diagnostics_settings().unwrap(), saved);
     assert_eq!(runtime.telemetry_install_id().unwrap(), original_id);
     let restored = app.usage_diagnostics_permit().unwrap();
     assert!(permit_valid(&restored));
     assert!(!permit_valid(&old));
 
-    runtime
-        .set_product_analytics_runtime_config(changed)
-        .unwrap();
+    configure(changed);
     assert_blocked();
     runtime.set_usage_diagnostics_consent(true).unwrap();
     assert_ne!(runtime.telemetry_install_id().unwrap(), original_id);
