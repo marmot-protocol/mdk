@@ -15,6 +15,33 @@ use storage_sqlite::{
     MuteSetting, SmallStateBroadcast, SmallStateItem, SmallStateValue, SmallStateVersion,
 };
 
+async fn leave_pending_publish(devices: &mut Devices, group: &GroupId) {
+    devices.relay.fail_publishes_as_possibly_exposed();
+    devices
+        .phone
+        .runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        devices.phone.runtime.epoch_state(group),
+        Some(cgka_traits::EpochState::PendingPublish(_))
+    ));
+}
+
+fn invalidate_commit(phone: &mut AppClient, group: &GroupId, byte: u8) {
+    phone
+        .observe_device_group_event(&cgka_traits::engine::GroupEvent::GroupStateInvalidated {
+            group_id: group.clone(),
+            epoch: cgka_traits::EpochId(0),
+            invalidated_commit_id: MessageId::new(vec![byte; 32]),
+            reason: cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
+        })
+        .unwrap();
+}
+
 /// Bob, with a published KeyPackage on `relay`, and a chat the phone starts
 /// with him.
 async fn chat_with_bob(
@@ -38,6 +65,15 @@ async fn chat_with_bob(
         .operation
         .expect("eligible fixture members");
     (bob_dir, chat)
+}
+
+fn devices_with_chat() -> impl Future<Output = (Devices, tempfile::TempDir, GroupId)> {
+    boxed(|| async {
+        let mut devices = phone_and_laptop().await;
+        let (bob_dir, chat) =
+            chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+        (devices, bob_dir, chat)
+    })
 }
 
 /// The laptop joins the device group the phone creates for their link.
@@ -79,9 +115,7 @@ fn triggers(client: &mut AppClient) -> Vec<(String, ChatListUpdateTrigger)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_records_this_devices_changes_and_applies_its_siblings() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     let chat_hex = hex::encode(chat.as_slice());
     let phone_app = devices.phone_app.clone();
     let storage = || phone_app.account_storage("alice").unwrap().app_storage();
@@ -145,9 +179,7 @@ async fn a_pass_records_this_devices_changes_and_applies_its_siblings() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unarchive_right_after_a_siblings_archive_is_this_devices_change() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     let chat_hex = hex::encode(chat.as_slice());
     link(&mut devices).await;
     let storage = devices
@@ -177,9 +209,7 @@ async fn an_unarchive_right_after_a_siblings_archive_is_this_devices_change() {
 /// flag goes back, hosts hear of none, and the next pass applies them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_archives_are_saved_together_or_not_at_all() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     let notes = devices
         .phone
         .create_group("Notes", &[])
@@ -248,9 +278,7 @@ async fn siblings_archives_are_saved_together_or_not_at_all() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pin_for_an_archived_chat_is_applied_once_it_is_unarchived() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     devices.phone.set_group_archived(&chat, true).unwrap();
     let chat_hex = hex::encode(chat.as_slice());
     link(&mut devices).await;
@@ -473,9 +501,7 @@ fn withdrawn(group: &GroupId, message_id: &MessageId) -> cgka_traits::engine::Gr
 /// withdrawn request owes a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_exchange_small_state_through_the_device_group() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     let chat_hex = hex::encode(chat.as_slice());
     devices
         .phone_app
@@ -659,19 +685,7 @@ async fn siblings_exchange_small_state_through_the_device_group() {
     // the device group's epoch is still settling, as when the fork that
     // withdrew it resolves, the engine refuses that send; it goes out on
     // the turn after the epoch settles (mdk#3573).
-    devices.relay.fail_publishes_as_possibly_exposed();
-    devices
-        .phone
-        .runtime
-        .send(cgka_traits::engine::SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        devices.phone.runtime.epoch_state(&group),
-        Some(cgka_traits::EpochState::PendingPublish(_))
-    ));
+    leave_pending_publish(&mut devices, &group).await;
     let records = phone_storage().device_group_messages().unwrap();
     assert!(devices.phone.drive_changed_invitation_decisions().await);
     // A maintenance pass in between clears the turn's flag and is refused
@@ -769,15 +783,7 @@ async fn siblings_exchange_small_state_through_the_device_group() {
     // the next turn: an update sent on the commit's branch is parked with
     // that branch, never withdrawn on its own (mdk#3594).
     settle();
-    devices
-        .phone
-        .observe_device_group_event(&cgka_traits::engine::GroupEvent::GroupStateInvalidated {
-            group_id: group.clone(),
-            epoch: cgka_traits::EpochId(0),
-            invalidated_commit_id: MessageId::new(vec![0x66; 32]),
-            reason: cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
-        })
-        .unwrap();
+    invalidate_commit(&mut devices.phone, &group, 0x66);
     assert_eq!(phone.unsent_small_state_items().unwrap().len(), 401);
     assert_eq!(phone.unsent_invitation_decisions().unwrap().len(), 1);
     assert!(devices.phone.drive_changed_invitation_decisions().await);
@@ -788,9 +794,7 @@ async fn siblings_exchange_small_state_through_the_device_group() {
 /// sends them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_update_that_reached_no_one_is_sent_again() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     let chat_hex = hex::encode(chat.as_slice());
     link(&mut devices).await;
     let phone_app = devices.phone_app.clone();
@@ -1061,9 +1065,7 @@ async fn small_state_waits_out_this_devices_unsettled_device_group_commit() {
 /// armed as the 15 s fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invitation_answers_awaiting_epoch_do_not_spin_while_device_group_is_settling() {
-    let mut devices = phone_and_laptop().await;
-    let (_bob_dir, chat) =
-        chat_with_bob(&devices.phone_app, &mut devices.phone, &devices.relay).await;
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
     link(&mut devices).await;
     let group = devices.phone.trusted_device_group().unwrap().unwrap();
     devices.phone.run_due_maintenance().await.unwrap();
@@ -1072,28 +1074,8 @@ async fn invitation_answers_awaiting_epoch_do_not_spin_while_device_group_is_set
 
     // 1. Local PendingPublish on the device group: first turn records the
     //    unsettled refusal, subsequent turns do not spin until it settles.
-    devices.relay.fail_publishes_as_possibly_exposed();
-    devices
-        .phone
-        .runtime
-        .send(cgka_traits::engine::SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        devices.phone.runtime.epoch_state(&group),
-        Some(cgka_traits::EpochState::PendingPublish(_))
-    ));
-    devices
-        .phone
-        .observe_device_group_event(&cgka_traits::engine::GroupEvent::GroupStateInvalidated {
-            group_id: group.clone(),
-            epoch: cgka_traits::EpochId(0),
-            invalidated_commit_id: MessageId::new(vec![0x51; 32]),
-            reason: cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
-        })
-        .unwrap();
+    leave_pending_publish(&mut devices, &group).await;
+    invalidate_commit(&mut devices.phone, &group, 0x51);
     assert_eq!(
         phone_storage().unsent_invitation_decisions().unwrap().len(),
         1
@@ -1173,14 +1155,7 @@ async fn invitation_answers_awaiting_epoch_do_not_spin_while_device_group_is_set
             .unwrap()
     );
 
-    phone
-        .observe_device_group_event(&cgka_traits::engine::GroupEvent::GroupStateInvalidated {
-            group_id: group.clone(),
-            epoch: cgka_traits::EpochId(0),
-            invalidated_commit_id: MessageId::new(vec![0x52; 32]),
-            reason: cgka_traits::engine::GroupStateInvalidationReason::SupersededByBranchSelection,
-        })
-        .unwrap();
+    invalidate_commit(&mut phone, &group, 0x52);
     let _ = chat;
     assert!(phone.drive_changed_invitation_decisions().await);
     assert!(

@@ -135,6 +135,53 @@ impl RecordingRelayClient {
     }
 }
 
+fn loopback_app(dir: &tempfile::TempDir, url: &str) -> crate::MarmotApp {
+    crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.to_owned(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    )
+}
+
+fn remember_lists(
+    app: &crate::MarmotApp,
+    account_id: &str,
+    lists: &mut crate::AccountRelayListStatus,
+) {
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(account_id, lists)
+        .unwrap();
+}
+
+async fn wait_for_connected_client(
+    app: &crate::MarmotApp,
+    account_id: &MemberId,
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    receive_url: Option<&str>,
+) -> Result<transport_nostr_adapter::NostrSdkRelayClient, tokio::time::error::Elapsed> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            changes.borrow_and_update();
+            if let Some(client) = app
+                .inner
+                .relay_plane
+                .account_history_relay_client(account_id)
+                .await
+                && client.relay_liveness().await.iter().any(|row| {
+                    receive_url.is_none_or(|url| {
+                        row.url.trim_end_matches('/') == url.trim_end_matches('/')
+                    }) && row.status == crate::RelayLivenessStatus::Connected
+                })
+            {
+                break client;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+}
+
 fn inbox_subscription_count(relay: &RecordingRelayClient) -> usize {
     relay
         .subscriptions
@@ -143,6 +190,23 @@ fn inbox_subscription_count(relay: &RecordingRelayClient) -> usize {
         .iter()
         .filter(|subscription| matches!(subscription, NostrSubscription::AccountInbox { .. }))
         .count()
+}
+
+async fn managed_runtime(
+    app: crate::MarmotApp,
+    relay: &RecordingRelayClient,
+) -> crate::MarmotAppRuntime {
+    let runtime = crate::MarmotAppRuntime::new(app);
+
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while inbox_subscription_count(relay) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the managed account worker should activate its initial inbox subscription");
+    runtime
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -156,16 +220,7 @@ async fn managed_account_worker_reopens_transport_after_notification_consumer_ex
         .with_test_relay_client(relay.clone());
     relay.connect_relays(&["wss://relay.example"]).await;
     let relay_plane = app.inner.relay_plane.clone();
-    let runtime = crate::MarmotAppRuntime::new(app);
-
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while inbox_subscription_count(&relay) < 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the managed account worker should activate its initial inbox subscription");
+    let runtime = managed_runtime(app, &relay).await;
 
     relay_plane.simulate_notification_consumer_exit_for_test();
 
@@ -197,16 +252,7 @@ async fn managed_account_worker_keeps_its_session_through_notification_lag() {
     relay.connect_relays(&["wss://relay.example"]).await;
     let relay_plane = app.inner.relay_plane.clone();
     let storage = app.account_storage("alice").unwrap().app_storage();
-    let runtime = crate::MarmotAppRuntime::new(app);
-
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while inbox_subscription_count(&relay) < 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the managed account worker should activate its initial inbox subscription");
+    let runtime = managed_runtime(app, &relay).await;
     let subscriptions = inbox_subscription_count(&relay);
     let before_loss = storage.recovery_coverage_mark().unwrap();
     let retained_since = crate::unix_now_seconds()
@@ -332,6 +378,38 @@ async fn notification_lag_reaches_the_receive_boundary_and_survives_receiver_rep
     app.inner.relay_plane.shutdown().await;
 }
 
+fn sdk_runtime_with_group(
+    app: crate::MarmotApp,
+    label: &str,
+    name: &str,
+    url: String,
+) -> impl Future<Output = crate::MarmotAppRuntime> {
+    crate::client::boxed(|| async move {
+        let runtime = crate::MarmotAppRuntime::new(app);
+        runtime.reconcile_accounts().await.unwrap();
+        timeout(Duration::from_secs(30), runtime.catch_up_accounts())
+            .await
+            .expect("initial catch-up finishes")
+            .unwrap();
+        let group = runtime
+            .create_group_with_options(
+                label,
+                name,
+                &[],
+                crate::AppCreateGroupOptions {
+                    relays: Some(vec![url]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        runtime.group_members(label, &group).await.unwrap();
+        runtime
+    })
+}
+
 /// An unexpected notification consumer exit closes the account delivery
 /// route and the managed worker reopens its session. The reopened session
 /// registers a new signer with the SDK, which refuses while the previous
@@ -351,27 +429,7 @@ async fn sdk_account_worker_reopens_after_notification_consumer_exit() {
         url.clone(),
         crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
-    let runtime = crate::MarmotAppRuntime::new(app);
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(30), runtime.catch_up_accounts())
-        .await
-        .expect("initial catch-up finishes")
-        .unwrap();
-    let group = runtime
-        .create_group_with_options(
-            &alice.label,
-            "notification loss",
-            &[],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime.group_members(&alice.label, &group).await.unwrap();
+    let runtime = sdk_runtime_with_group(app, &alice.label, "notification loss", url).await;
 
     runtime
         .shared_services()
@@ -423,27 +481,7 @@ async fn sdk_account_worker_keeps_serving_through_notification_lag() {
     let mut state = app.load_state(&alice.label).unwrap();
     state.last_transport_timestamp = Some(crate::unix_now_seconds());
     app.save_state(&state).unwrap();
-    let runtime = crate::MarmotAppRuntime::new(app);
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(30), runtime.catch_up_accounts())
-        .await
-        .expect("initial catch-up finishes")
-        .unwrap();
-    let group = runtime
-        .create_group_with_options(
-            &alice.label,
-            "notification lag",
-            &[],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime.group_members(&alice.label, &group).await.unwrap();
+    let runtime = sdk_runtime_with_group(app, &alice.label, "notification lag", url).await;
     let plane = runtime.shared_services().relay_plane().clone();
     let sdk = plane.sdk_relay_client_for_test().unwrap();
     let floor = sdk.notification_loss_floor_for_account(&account).await;
@@ -582,11 +620,7 @@ async fn liveness_cache_failure() {
     let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
-    let app = crate::MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    let app = loopback_app(&dir, &url);
     let alice = app.account_home().create_account("alice").unwrap();
     let mut client = app
         .local_client_with_relay_plane(&alice.label, &app.inner.relay_plane, None)
@@ -636,20 +670,13 @@ async fn late_activation_liveness() {
     let receive_url = receive.url().await.to_string();
     let writer_url = writer.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
-    let app = crate::MarmotApp::with_relay_and_config(
-        dir.path(),
-        receive_url.clone(),
-        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    let app = loopback_app(&dir, &receive_url);
     let account = app.account_home().create_account("alice").unwrap();
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = crate::unix_now_seconds();
     lists.nip65.relays = vec![receive_url];
     lists.nip65.write_relays = vec![writer_url.clone()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&account.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &account.account_id_hex, &mut lists);
     app.inner
         .test_fail_runner_preparation
         .store(true, std::sync::atomic::Ordering::Release);
@@ -657,27 +684,9 @@ async fn late_activation_liveness() {
     let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
-    let sdk = timeout(Duration::from_secs(5), async {
-        loop {
-            changes.borrow_and_update();
-            if let Some(client) = app
-                .inner
-                .relay_plane
-                .account_history_relay_client(&account_id)
-                .await
-                && client
-                    .relay_liveness()
-                    .await
-                    .iter()
-                    .any(|row| row.status == crate::RelayLivenessStatus::Connected)
-            {
-                break client;
-            }
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("the subscription retry activates transport after preparation recovers");
+    let sdk = wait_for_connected_client(&app, &account_id, &mut changes, None)
+        .await
+        .expect("the subscription retry activates transport after preparation recovers");
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .unwrap();
@@ -737,44 +746,20 @@ async fn liveness_manual_lifetime() {
     let account = marmot_account::AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = crate::MarmotApp::with_relay_and_config(
-        dir.path(),
-        receive_url.clone(),
-        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    let app = loopback_app(&dir, &receive_url);
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = crate::unix_now_seconds();
     lists.nip65.relays = vec![receive_url.clone()];
     lists.inbox.created_at = lists.nip65.created_at;
     lists.inbox.relays = vec![receive_url.clone(), "relay.example.com".into()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&account.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &account.account_id_hex, &mut lists);
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
     let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
-    let sdk = timeout(Duration::from_secs(5), async {
-        loop {
-            changes.borrow_and_update();
-            if let Some(client) = app
-                .inner
-                .relay_plane
-                .account_history_relay_client(&account_id)
-                .await
-                && client.relay_liveness().await.iter().any(|row| {
-                    row.url.trim_end_matches('/') == receive_url.trim_end_matches('/')
-                        && row.status == crate::RelayLivenessStatus::Connected
-                })
-            {
-                break client;
-            }
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("the managed account activates its receive socket");
+    let sdk = wait_for_connected_client(&app, &account_id, &mut changes, Some(&receive_url))
+        .await
+        .expect("the managed account activates its receive socket");
 
     // An existing pool socket outside the configured union is not a retry target.
     sdk.client().add_relay(&unconfigured_url).await.unwrap();
@@ -799,10 +784,7 @@ async fn liveness_manual_lifetime() {
 
     lists.nip65.created_at += 1;
     lists.nip65.write_relays = vec![manual_url.clone()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&account.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &account.account_id_hex, &mut lists);
     runtime
         .reconnect_relay(&account.label, &manual_url)
         .await
@@ -822,10 +804,7 @@ async fn liveness_manual_lifetime() {
     // No UI subscription or read drives cleanup after this configuration commit.
     lists.nip65.created_at += 1;
     lists.nip65.write_relays.clear();
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&account.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &account.account_id_hex, &mut lists);
     timeout(Duration::from_secs(5), async {
         loop {
             changes.borrow_and_update();
@@ -907,20 +886,13 @@ async fn liveness_socket_watch() {
     let alice = marmot_account::AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = crate::MarmotApp::with_relay_and_config(
-        dir.path(),
-        slash_url.clone(),
-        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    let app = loopback_app(&dir, &slash_url);
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = crate::unix_now_seconds();
     lists.nip65.relays = vec![slash_url.clone()];
     lists.inbox.created_at = lists.nip65.created_at;
     lists.inbox.relays = vec![slash_url];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&alice.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &alice.account_id_hex, &mut lists);
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let subscription = runtime
         .subscribe_relay_liveness(&alice.label)
@@ -946,10 +918,7 @@ async fn liveness_socket_watch() {
     // Add a configured-only URL after activation so it never joins the pool.
     lists.nip65.created_at += 1;
     lists.nip65.write_relays = vec!["wss://configured-only.example".into()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&alice.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &alice.account_id_hex, &mut lists);
     let rows = runtime.account_relay_liveness(&alice.label).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(
@@ -1027,10 +996,7 @@ async fn relay_liveness_account_watch() {
     lists.nip65.read_relays = vec!["wss://read.example/path/".into()];
     lists.inbox.created_at = lists.nip65.created_at;
     lists.inbox.relays = vec!["wss://relay.example".into()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&alice.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &alice.account_id_hex, &mut lists);
     let rows = timeout(Duration::from_secs(2), subscription.recv())
         .await
         .unwrap()
@@ -1066,10 +1032,7 @@ async fn relay_liveness_account_watch() {
     lists.nip65.read_relays.clear();
     lists.inbox.created_at += 1;
     lists.inbox.relays.clear();
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&alice.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &alice.account_id_hex, &mut lists);
     let rows = timeout(Duration::from_secs(2), subscription.recv())
         .await
         .unwrap()
@@ -1139,20 +1102,13 @@ async fn relay_health_changed_follows_lists_not_liveness() {
     let account = marmot_account::AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = crate::MarmotApp::with_relay_and_config(
-        dir.path(),
-        receive_url.clone(),
-        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    let app = loopback_app(&dir, &receive_url);
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = crate::unix_now_seconds();
     lists.nip65.relays = vec![receive_url.clone()];
     lists.inbox.created_at = lists.nip65.created_at;
     lists.inbox.relays = vec![receive_url.clone(), dead_url.clone()];
-    lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&account.account_id_hex, &lists)
-        .unwrap();
+    remember_lists(&app, &account.account_id_hex, &mut lists);
     let mut liveness = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut events = runtime.subscribe();
@@ -1500,25 +1456,39 @@ async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
         crate::client::boxed(|| alice_classical_app.client("alice-classical"))
             .await
             .unwrap();
-    let classical_group = alice_classical
-        .create_group_with_options(
-            "classical-welcome-auth",
-            &[],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![public_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("classical group created");
-    alice_classical
-        .invite_members(&classical_group, &[carol_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("classical invite staged and committed");
+    let invite = async |client: &mut crate::AppClient,
+                        name: &str,
+                        member: &str,
+                        created: &str,
+                        committed: &str| {
+        let group = client
+            .create_group_with_options(
+                name,
+                &[],
+                crate::AppCreateGroupOptions {
+                    relays: Some(vec![public_url.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect(created);
+        client
+            .invite_members(&group, &[member])
+            .await
+            .unwrap()
+            .operation
+            .expect(committed);
+    };
+    invite(
+        &mut alice_classical,
+        "classical-welcome-auth",
+        &carol_id_hex,
+        "classical group created",
+        "classical invite staged and committed",
+    )
+    .await;
 
     // 2. Post-quantum 0x0020 group inviting PQ peer Bob -> kind:442 PQ Welcome.
     let alice_app = crate::MarmotApp::with_relay_and_config(
@@ -1533,25 +1503,14 @@ async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
     let mut alice_client = crate::client::boxed(|| alice_app.client("alice"))
         .await
         .unwrap();
-    let pq_group = alice_client
-        .create_group_with_options(
-            "pq-welcome-auth",
-            &[],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![public_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("pq group created");
-    alice_client
-        .invite_members(&pq_group, &[bob_account.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("pq invite staged and committed");
+    invite(
+        &mut alice_client,
+        "pq-welcome-auth",
+        &bob_account.account_id_hex,
+        "pq group created",
+        "pq invite staged and committed",
+    )
+    .await;
 
     // Decrypt the attempted kind:1059 Welcomes observed by `auth_reject_relay`
     // to prove BOTH kind:444 (Carol) and kind:442 (Bob) actually reached the relay.

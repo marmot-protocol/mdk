@@ -13,23 +13,25 @@
 
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sends_and_group_changes_continue_while_the_group_subscription_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+fn scripted_app(
+    dir: &tempfile::TempDir,
+    endpoint: &str,
+) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = MarmotApp::with_relay(dir.path(), endpoint).with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_and_group_changes_continue_while_the_group_subscription_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
     relay.refuse_group_subscribes(true);
-    let group = client
-        .create_group("unreachable", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_plans::create_solo_group(&mut client, "unreachable").await;
     assert!(
         client.has_pending_runtime_group_subscription_refresh(),
         "the new group's subscription was refused, so its refresh stays owed"
@@ -79,11 +81,7 @@ async fn sends_and_group_changes_continue_while_the_group_subscription_is_refuse
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tolerated_refresh_failure_arms_the_subscription_retry() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (app, _) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
     assert!(!client.pending_runtime_group_subscription_refresh);
 
@@ -186,18 +184,9 @@ async fn assert_profile_commit_rolls_back_then_advances(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_relay_the_safety_rule_refuses_is_a_definite_non_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unsafe route", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_plans::create_solo_group(&mut client, "unsafe route").await;
     route_group_through(&mut client, &group, &[SAFE_RELAY, UNSAFE_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_routes().len();
@@ -220,18 +209,9 @@ async fn a_group_relay_the_safety_rule_refuses_is_a_definite_non_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_whose_relays_all_fail_the_safety_rule_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unsafe route", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_plans::create_solo_group(&mut client, "unsafe route").await;
     route_group_through(&mut client, &group, &[UNSAFE_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_routes().len();
@@ -273,18 +253,9 @@ const RESPELLED_GROUP_RELAY: &str = "wss://Relay.example:443";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_counts_the_answer_of_a_group_relay_spelled_another_way() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("respelled route", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_plans::create_solo_group(&mut client, "respelled route").await;
     route_group_through(&mut client, &group, &[RESPELLED_GROUP_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
 
@@ -302,21 +273,11 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     const STALLED_RELAY: &str = "wss://stalled-b.example/";
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), HEALTHY_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, HEALTHY_RELAY);
     let mut client = app.client("alice").await.unwrap();
 
     // 1. Healthy Group A is already subscribed on HEALTHY_RELAY.
-    let group_a = client
-        .create_group("healthy-a", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_a = invite_plans::create_solo_group(&mut client, "healthy-a").await;
     assert!(
         relay
             .accepted_subscriptions()
@@ -328,12 +289,7 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     //    subscription refresh leaves `retry_repacks` and `pending_unsubscribes`
     //    dirty on STALLED_RELAY while `pending_runtime_group_subscription_refresh`
     //    is armed.
-    let group_b = client
-        .create_group("dirty-b", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_b = invite_plans::create_solo_group(&mut client, "dirty-b").await;
     // Give Group B a live route on STALLED_RELAY first, then rotate it while
     // STALLED_RELAY fails both subscribe and unsubscribe so both dirty paths
     // (`retry_repacks` and `pending_unsubscribes`) are active.
@@ -355,12 +311,7 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
 
     // Now forget a third group on STALLED_RELAY while unsubscribe fails,
     // leaving a pending unsubscribe queued on STALLED_RELAY.
-    let group_stale = client
-        .create_group("stale-b", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_stale = invite_plans::create_solo_group(&mut client, "stale-b").await;
     let route_stale = NostrRoutingV1::new([0xB9; 32], vec![STALLED_RELAY.to_owned()]).unwrap();
     client
         .runtime
@@ -446,12 +397,7 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     relay.block_subscribes_for_endpoint(None);
     relay.block_unsubscribes_for_endpoint(None);
     relay.refuse_group_subscribes(true);
-    let group_c = client
-        .create_group("new-healthy-c", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_c = invite_plans::create_solo_group(&mut client, "new-healthy-c").await;
     relay.refuse_group_subscribes(false);
     relay.block_subscribes_for_endpoint(Some(STALLED_RELAY));
     relay.block_unsubscribes_for_endpoint(Some(STALLED_RELAY));
