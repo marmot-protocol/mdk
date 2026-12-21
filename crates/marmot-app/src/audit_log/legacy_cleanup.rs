@@ -195,7 +195,10 @@ mod classifier_tests {
 
     #[test]
     fn retired_upload_checkpoint_names_match_exactly() {
-        for name in RETIRED_UPLOAD_CHECKPOINT_FILES {
+        for name in [
+            "audit-upload-checkpoint.json",
+            "audit-upload-checkpoint.json.tmp",
+        ] {
             assert!(is_retired_audit_file_name(name), "{name}");
         }
         for name in [
@@ -242,7 +245,10 @@ mod tests {
         let mut old_files = ["", "-v2", "-v3", "-v3-seg000001"]
             .map(|suffix| format!("audit-{ENGINE}{suffix}.jsonl"))
             .to_vec();
-        old_files.extend(RETIRED_UPLOAD_CHECKPOINT_FILES.map(str::to_owned));
+        old_files.extend([
+            "audit-upload-checkpoint.json".to_owned(),
+            "audit-upload-checkpoint.json.tmp".to_owned(),
+        ]);
         for name in &old_files {
             fs::write(account.join(name), b"PRIVATE_OLD_CONTENT\n{truncated").unwrap();
         }
@@ -347,14 +353,18 @@ mod tests {
         fs::create_dir_all(&account).unwrap();
         let file = account.join(format!("audit-{ENGINE}-v3.jsonl"));
         fs::write(&file, b"OUTSIDE_LEASED_ROOT").unwrap();
-        // A mismatched embedding must never redirect deletion to the unleased
-        // AccountHome, whether the constructor accepts or rejects that config.
+        let inside = AccountHome::open(root.path()).account_dir("alice");
+        fs::create_dir_all(&inside).unwrap();
+        let victim = inside.join(format!("audit-{ENGINE}-v3.jsonl"));
+        fs::write(&victim, b"INSIDE").unwrap();
         let _app = MarmotApp::try_with_relays_and_account_home_and_config(
             root.path(),
             Vec::new(),
             home,
             MarmotAppConfig::white_noise(),
-        );
+        )
+        .unwrap();
+        assert!(!victim.exists());
         assert_eq!(fs::read(file).unwrap(), b"OUTSIDE_LEASED_ROOT");
     }
 
@@ -406,28 +416,43 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = AccountHome::open(root.path());
         let blocked = home.account_dir("blocked");
-        let healthy = home.account_dir("healthy");
-        fs::create_dir_all(&blocked).unwrap();
-        fs::create_dir_all(&healthy).unwrap();
+        let sibling = home.account_dir("healthy");
+        let tombstone = root.path().join(".wipe-tombstones/healthy");
         let name = format!("audit-{ENGINE}-v2.jsonl");
-        fs::write(blocked.join(&name), b"OLD").unwrap();
-        fs::write(healthy.join(&name), b"OLD").unwrap();
+        for dir in [&blocked, &sibling, &tombstone] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(&name), b"OLD").unwrap();
+        }
         // Probe whether this test process bypasses directory permissions (root).
         let probe = blocked.join("permission-probe");
         fs::write(&probe, b"").unwrap();
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
-        if fs::remove_file(&probe).is_ok() {
+        let denied = fs::remove_file(&probe);
+        let accounts = root.path().join("accounts");
+        let moved = root.path().join("held-accounts");
+        if denied.is_ok() {
             fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-            return;
+            fs::rename(&accounts, &moved).unwrap();
+            symlink(&moved, &accounts).unwrap();
+            let error = clean_container(&accounts, &mut CleanupCounts::default()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
         let result = open_app(root.path());
-        // Restore permissions before assertions so temp cleanup works on failure.
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Err(error) = denied {
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!sibling.join(&name).exists());
+        } else {
+            fs::remove_file(&accounts).unwrap();
+            fs::rename(&moved, &accounts).unwrap();
+            assert_eq!(fs::read(sibling.join(&name)).unwrap(), b"OLD");
+        }
         let app = result.unwrap();
-        assert!(blocked.join(&name).exists());
-        assert!(!healthy.join(&name).exists());
+        assert_eq!(fs::read(blocked.join(&name)).unwrap(), b"OLD");
+        assert!(!tombstone.join(&name).exists());
         drop(app);
         drop(open_app(root.path()).unwrap());
-        assert!(!blocked.join(name).exists());
+        assert!(!blocked.join(&name).exists());
+        assert!(!sibling.join(name).exists());
     }
 }

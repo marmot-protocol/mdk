@@ -843,6 +843,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
 
+        let account = app.account_home().create_account("alice").unwrap();
+        let owned = app.account_dir("alice").join("audit-orphan.jsonl");
+        std::fs::write(&owned, b"{}\n").unwrap();
+        assert_eq!(
+            app.resolve_audit_log_path(&owned.to_string_lossy())
+                .unwrap()
+                .1,
+            Some(account.account_id_hex)
+        );
+
         // A valid audit file directly under the app root belongs to no account.
         let orphan = dir.path().join("audit-orphan.jsonl");
         std::fs::write(&orphan, b"{}\n").unwrap();
@@ -1351,20 +1361,19 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
 
-        // A sensitive non-audit file under the app root.
-        let secret = app.account_dir("alice").join("shared-storage.db");
-        std::fs::write(&secret, b"do-not-delete").unwrap();
-
-        // A symlink with an audit-looking name pointing at it.
+        let target = app.account_dir("alice").join("audit-real.jsonl");
+        std::fs::write(&target, b"do-not-delete").unwrap();
+        assert_eq!(
+            app.validate_audit_log_path(&target.to_string_lossy())
+                .unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
         let link = app.account_dir("alice").join("audit-evil.jsonl");
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
-
-        // Resolution (and therefore delete) refuses the symlink outright, so the
-        // target is never followed and never removed.
+        std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(matches!(
             app.resolve_audit_log_path(&link.to_string_lossy()),
-            Err(AppError::InvalidAuditLogFile(_))
+            Err(AppError::InvalidAuditLogFile(reason)) if reason == "audit log file must not be a symlink"
         ));
-        assert!(secret.exists(), "symlink target must be untouched");
+        assert_eq!(std::fs::read(target).unwrap(), b"do-not-delete");
     }
 }

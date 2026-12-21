@@ -86,7 +86,7 @@
       "sleep": 2
     },
     "crates/marmot-app/src/audit_log/retention.rs": {
-      "sleep": 4
+      "sleep": 3
     },
     "crates/marmot-app/src/client/audit_v5_probe/tests.rs": {
       "short_timeout": 1
