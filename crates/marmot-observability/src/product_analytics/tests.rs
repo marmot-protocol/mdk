@@ -741,7 +741,7 @@ fn backlog_aggregates_sources_without_counting_scheduler_ticks() {
             &c.permit().unwrap(),
             ProductFamily::Maintenance,
             "pending",
-            3,
+            4,
         );
     }
     c.seal_partial();
@@ -752,7 +752,7 @@ fn backlog_aggregates_sources_without_counting_scheduler_ticks() {
         .filter(|r| r.payload["eventName"] == "mdk_maintenance_summary")
         .collect();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].payload["props"]["count_bucket"], "3_5");
+    assert_eq!(rows[0].payload["props"]["count_bucket"], "6_10");
     assert_eq!(rows[0].payload["props"]["unit"], "backlog");
     drop(s);
     drop(b);
@@ -777,7 +777,7 @@ fn backlog_aggregates_sources_without_counting_scheduler_ticks() {
         .collect();
     assert_eq!(
         buckets,
-        ["3_5", "2"],
+        ["6_10", "2"],
         "a departed worker must stop contributing backlog"
     );
     drop(a);
@@ -1523,10 +1523,20 @@ fn media_measurements_must_fit_entirely_within_the_current_grant() {
     assert_eq!(media[0]["props"]["outcome"], "success");
     assert_eq!(media[0]["props"]["duration_bucket"], "le_100ms");
     assert_eq!(media[0]["props"]["count_bucket"], "1");
-    let local = telemetry.snapshot().media_upload;
-    assert_eq!((local.attempts, local.successes, local.failures), (2, 1, 1));
-    assert_eq!(local.duration_ms.sample_count(), 2);
-    assert_eq!(local.duration_ms.sum_ms, 200);
+    let assert_local = |attempts, successes, failures, sum_ms| {
+        let local = telemetry.snapshot().media_upload;
+        if cfg!(feature = "app-performance-telemetry") {
+            assert_eq!(
+                (local.attempts, local.successes, local.failures),
+                (attempts, successes, failures)
+            );
+            assert_eq!(local.duration_ms.sample_count(), attempts);
+            assert_eq!(local.duration_ms.sum_ms, sum_ms);
+        } else {
+            assert_eq!(local, Default::default());
+        }
+    };
+    assert_local(2, 1, 1, 200);
 
     clock.mono.store(2000, Ordering::Relaxed);
     collector.revoke_memory();
@@ -1557,10 +1567,7 @@ fn media_measurements_must_fit_entirely_within_the_current_grant() {
     assert_eq!(media[0]["props"]["operation"], "upload");
     assert_eq!(media[0]["props"]["duration_bucket"], "le_10ms");
     assert_eq!(media[0]["props"]["count_bucket"], "1");
-    let local = telemetry.snapshot().media_upload;
-    assert_eq!((local.attempts, local.successes, local.failures), (4, 3, 1));
-    assert_eq!(local.duration_ms.sample_count(), 4);
-    assert_eq!(local.duration_ms.sum_ms, 310);
+    assert_local(4, 3, 1, 310);
 }
 
 #[cfg(not(feature = "product-analytics-export"))]
@@ -1638,30 +1645,39 @@ fn notification_setting_operations_remain_separate_aggregate_cells() {
 #[test]
 fn local_ready_handoff_does_not_duplicate_the_complete_phase_observation() {
     use crate::app_telemetry::{AppPerformanceOperation, AppPerformanceTelemetry};
-    let (collector, _) = configured();
+    let (collector, clock) = configured();
     grant(&collector);
     let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
-    collector
+    let phase = collector
         .begin(ProductFamily::Account, "local_ready", ProductUnit::Attempt)
-        .unwrap()
-        .finish("success");
+        .unwrap();
+    clock.mono.store(10, Ordering::Relaxed);
+    phase.finish("success");
     telemetry.record(
         AppPerformanceOperation::AccountSetupLocalReadyHandoff,
         Duration::from_millis(10),
         true,
     );
+    telemetry.record(
+        AppPerformanceOperation::AccountSetupNetworkReady,
+        Duration::from_millis(10),
+        true,
+    );
     let state = collector.lock();
-    let attempts: u64 = state
-        .cells
-        .iter()
-        .filter(|((event, props), _)| {
-            event == "mdk_account_summary"
-                && props.get("operation").is_some_and(|v| v == "local_ready")
-                && props.get("unit").is_some_and(|v| v == "attempt")
-        })
-        .map(|(_, count)| *count)
-        .sum();
-    assert_eq!(attempts, 1);
+    let attempts = |operation| {
+        state
+            .cells
+            .iter()
+            .filter(|((event, props), _)| {
+                event == "mdk_account_summary"
+                    && props.get("operation").is_some_and(|v| v == operation)
+                    && props.get("unit").is_some_and(|v| v == "attempt")
+            })
+            .map(|(_, count)| *count)
+            .sum::<u64>()
+    };
+    assert_eq!(attempts("network_ready"), 1);
+    assert_eq!(attempts("local_ready"), 1);
 }
 
 #[cfg(feature = "product-analytics-export")]

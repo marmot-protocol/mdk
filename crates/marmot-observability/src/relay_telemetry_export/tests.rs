@@ -276,16 +276,11 @@ fn build_export_batch_includes_unlabeled_message_counters() {
     let batch = build_export_batch(&rollup, &RelayLabelResolution::default());
 
     for (name, value) in [
-        (metric_names::MESSAGE_OBSERVED, 5),
-        (metric_names::MESSAGE_CORROBORATED, 4),
-        (metric_names::MESSAGE_SINGLE_SOURCE, 1),
+        ("message_observed", 5),
+        ("message_corroborated", 4),
+        ("message_single_source", 1),
     ] {
-        assert!(batch.points.iter().any(|point| {
-            point.name == name
-                && point.relay.is_none()
-                && point.value == ExportMetricValue::Counter(value)
-        }));
-        assert!(!name.ends_with("_total"));
+        assert_population_value(&batch, name, ExportMetricValue::Counter(value));
     }
 }
 
@@ -891,31 +886,34 @@ fn message_journey_metric_export() {
         HostPerformanceOutcome,
     };
     let telemetry = AppPerformanceTelemetry::default();
-    for operation in [
-        AppPerformanceOperation::OutboundMessageQueueWait,
-        AppPerformanceOperation::OutboundMessageLocalProjection,
-        AppPerformanceOperation::OutboundMessageLocalAccept,
-        AppPerformanceOperation::OutboundMessagePublish,
-        AppPerformanceOperation::OutboundMessageResponse,
-        AppPerformanceOperation::InboundDeliveryProjection,
+    let samples = |n: u64| {
+        let duration = std::time::Duration::from_millis(n * 10);
+        (0..2 * n + 1).map(move |i| (duration, i < n))
+    };
+    for (operation, n) in [
+        (AppPerformanceOperation::OutboundMessageQueueWait, 1),
+        (AppPerformanceOperation::OutboundMessageLocalProjection, 2),
+        (AppPerformanceOperation::OutboundMessageLocalAccept, 3),
+        (AppPerformanceOperation::OutboundMessagePublish, 4),
+        (AppPerformanceOperation::OutboundMessageResponse, 5),
+        (AppPerformanceOperation::InboundDeliveryProjection, 6),
     ] {
-        telemetry.record(operation, std::time::Duration::from_millis(60), true);
-        telemetry.record(operation, std::time::Duration::from_millis(120), false);
+        for (duration, success) in samples(n) {
+            telemetry.record(operation, duration, success);
+        }
     }
-    for operation in [
-        HostPerformanceOperation::OutboundMessageVisible,
-        HostPerformanceOperation::InboundMessageVisible,
+    for (operation, n) in [
+        (HostPerformanceOperation::OutboundMessageVisible, 7),
+        (HostPerformanceOperation::InboundMessageVisible, 8),
     ] {
-        telemetry.record_host_performance(
-            operation,
-            std::time::Duration::from_millis(60),
-            HostPerformanceOutcome::Success,
-        );
-        telemetry.record_host_performance(
-            operation,
-            std::time::Duration::from_millis(120),
-            HostPerformanceOutcome::Failure,
-        );
+        for (duration, success) in samples(n) {
+            let outcome = if success {
+                HostPerformanceOutcome::Success
+            } else {
+                HostPerformanceOutcome::Failure
+            };
+            telemetry.record_host_performance(operation, duration, outcome);
+        }
     }
     let snapshot = telemetry.snapshot();
     let batch = build_export_batch_with_app_performance(
@@ -924,60 +922,90 @@ fn message_journey_metric_export() {
         Some(&snapshot),
     );
     let mut legacy = serde_json::to_value(&snapshot).unwrap();
-    for (name, operation) in [
+    for (name, operation, successes, failures, sum_ms) in [
         (
             "outbound_message_queue_wait",
             &snapshot.outbound_message_queue_wait,
+            1,
+            2,
+            30,
         ),
         (
             "outbound_message_local_projection",
             &snapshot.outbound_message_local_projection,
+            2,
+            3,
+            100,
         ),
         (
             "outbound_message_local_accept",
             &snapshot.outbound_message_local_accept,
+            3,
+            4,
+            210,
         ),
         (
             "outbound_message_publish",
             &snapshot.outbound_message_publish,
+            4,
+            5,
+            360,
         ),
         (
             "outbound_message_response",
             &snapshot.outbound_message_response,
+            5,
+            6,
+            550,
         ),
         (
             "inbound_delivery_projection",
             &snapshot.inbound_delivery_projection,
+            6,
+            7,
+            780,
         ),
         (
             "host_outbound_message_visible",
             &snapshot.host_outbound_message_visible,
+            7,
+            8,
+            1050,
         ),
         (
             "host_inbound_message_visible",
             &snapshot.host_inbound_message_visible,
+            8,
+            9,
+            1360,
         ),
     ] {
-        assert_eq!(operation.attempts, 2);
-        assert_eq!(operation.successes, 1);
-        assert_eq!(operation.failures, 1);
-        assert_eq!(operation.duration_ms.sum_ms, 180);
+        let attempts = successes + failures;
+        assert_eq!(operation.attempts, attempts, "{name}");
+        assert_eq!(operation.successes, successes, "{name}");
+        assert_eq!(operation.failures, failures, "{name}");
+        assert_eq!(operation.duration_ms.sum_ms, sum_ms, "{name}");
         for suffix in ["duration_ms", "attempts", "successes", "failures"] {
             let name = format!("app_{name}_{suffix}");
             let point = single_point(&batch, &name);
             assert!(point.relay.is_none() && point.failure.is_none());
             match (suffix, &point.value) {
                 ("duration_ms", ExportMetricValue::Histogram(histogram)) => {
-                    assert_eq!(histogram.sum_ms, 180, "{name}");
+                    assert_eq!(histogram.sum_ms, sum_ms, "{name}");
                     assert_eq!(
                         histogram.bucket_counts.iter().sum::<u64>() + histogram.overflow_count,
-                        2,
+                        attempts,
                         "{name}"
                     );
                 }
-                ("attempts", value) => assert_eq!(*value, ExportMetricValue::Counter(2), "{name}"),
-                ("successes" | "failures", value) => {
-                    assert_eq!(*value, ExportMetricValue::Counter(1), "{name}")
+                ("attempts", value) => {
+                    assert_eq!(*value, ExportMetricValue::Counter(attempts), "{name}")
+                }
+                ("successes", value) => {
+                    assert_eq!(*value, ExportMetricValue::Counter(successes), "{name}")
+                }
+                ("failures", value) => {
+                    assert_eq!(*value, ExportMetricValue::Counter(failures), "{name}")
                 }
                 _ => panic!("unexpected metric value for {name}"),
             }
@@ -1070,9 +1098,9 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     let fixture = AccountPublishFixture::activate().await;
     let exporter = exporter(&fixture.plane);
     let expected = [
-        (metric_names::PUBLISH_ATTEMPTS, 3),
-        (metric_names::PUBLISH_SUCCESSES, 1),
-        (metric_names::PUBLISH_FAILURES, 1),
+        (metric_names::PUBLISH_ATTEMPTS, 6),
+        (metric_names::PUBLISH_SUCCESSES, 3),
+        (metric_names::PUBLISH_FAILURES, 2),
         (metric_names::PUBLISH_CANCELLATIONS, 1),
     ];
     #[cfg(feature = "otlp-export")]
@@ -1092,14 +1120,18 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
         }
     }
 
-    fixture
-        .publish(PublishScript::Accept, 1)
-        .await
-        .expect("success");
-    fixture
-        .publish(PublishScript::Error, 1)
-        .await
-        .expect_err("failure");
+    for _ in 0..3 {
+        fixture
+            .publish(PublishScript::Accept, 1)
+            .await
+            .expect("success");
+    }
+    for _ in 0..2 {
+        fixture
+            .publish(PublishScript::Error, 1)
+            .await
+            .expect_err("failure");
+    }
     fixture.cancel_in_flight().await;
     let batch = exporter.build_batch(None).await;
     for (name, count) in expected {
@@ -1230,18 +1262,20 @@ fn host_stages_use_registry() {
         (Host::SettingsSave, Op::HostSettingsSave),
     ];
     for (index, (operation, _)) in stages.into_iter().enumerate() {
-        for outcome in [
-            Outcome::Success,
-            Outcome::Failure,
-            Outcome::Cancelled,
-            Outcome::Timeout,
-            Outcome::Unavailable,
+        for (outcome, count) in [
+            (Outcome::Success, 1),
+            (Outcome::Failure, 2),
+            (Outcome::Cancelled, 3),
+            (Outcome::Timeout, 4),
+            (Outcome::Unavailable, 5),
         ] {
-            telemetry.record_host_performance(
-                operation,
-                std::time::Duration::from_millis(index as u64 + 1),
-                outcome,
-            );
+            for _ in 0..count {
+                telemetry.record_host_performance(
+                    operation,
+                    std::time::Duration::from_millis(index as u64 + 1),
+                    outcome,
+                );
+            }
         }
     }
     let snapshot = telemetry.snapshot();
@@ -1256,7 +1290,10 @@ fn host_stages_use_registry() {
             .iter()
             .find(|s| s.operation == operation)
             .unwrap();
-        assert_eq!((stage.started, stage.completed, stage.in_flight), (5, 5, 0));
+        assert_eq!(
+            (stage.started, stage.completed, stage.in_flight),
+            (15, 15, 0)
+        );
         assert_eq!(
             [
                 stage.successes,
@@ -1265,10 +1302,10 @@ fn host_stages_use_registry() {
                 stage.timeouts,
                 stage.not_ready
             ],
-            [1; 5]
+            [1, 2, 3, 4, 5]
         );
         let names = operation.metric_names();
-        for (name, expected) in names[..7].iter().zip([5, 5, 1, 1, 1, 1, 1]) {
+        for (name, expected) in names[..7].iter().zip([15, 15, 1, 2, 3, 4, 5]) {
             let point = single_point(&batch, name);
             assert!(point.relay.is_none() && point.failure.is_none());
             assert_eq!(point.value, ExportMetricValue::Counter(expected));
@@ -1278,10 +1315,10 @@ fn host_stages_use_registry() {
         let ExportMetricValue::Histogram(histogram) = &histogram.value else {
             panic!("expected histogram")
         };
-        assert_eq!(histogram.sum_ms, (index as u64 + 1) * 5);
+        assert_eq!(histogram.sum_ms, (index as u64 + 1) * 15);
         assert_eq!(
             histogram.bucket_counts.iter().sum::<u64>() + histogram.overflow_count,
-            5
+            15
         );
         for name in &names[8..] {
             let point = batch.points.iter().find(|p| p.name == *name).unwrap();
