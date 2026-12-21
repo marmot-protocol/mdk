@@ -389,7 +389,9 @@ fn query_only_and_nested_transaction_preserve_ownership_and_rollback() {
         assert!(!store.lock()?.is_autocommit());
         Err(StorageError::Backend("intentional rollback".into()))
     });
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(StorageError::Backend(reason)) if reason == "intentional rollback")
+    );
     assert_eq!(
         open(&store.app_storage(), ConversationOpenTarget::Automatic, 1)
             .read_state
@@ -779,13 +781,16 @@ fn account_capture_rejects_unprepared_state_without_writing() {
             [GROUP],
         )
         .unwrap();
+    let before = store.lock().unwrap().total_changes();
     assert!(matches!(
         store
             .app_storage()
             .conversation_account_snapshot(GROUP, Default::default()),
         Err(ConversationOpenError::ReadStateNotReady)
     ));
-    assert!(store.lock().unwrap().is_autocommit());
+    let conn = store.lock().unwrap();
+    assert!(conn.is_autocommit());
+    assert_eq!(conn.total_changes(), before);
 }
 
 #[test]

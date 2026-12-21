@@ -1569,44 +1569,31 @@ mod tests {
         app.record_app_event(&chat(&orig_ev.id, ALICE, 1, 100, "original live text"))
             .unwrap();
 
-        let edit_kept = cgka_traits::MarmotAppEvent::new(
-            ALICE.to_owned(),
-            105,
+        let modifier = |kind, at, text: &str, tags: Vec<Vec<String>>| {
+            let inner = cgka_traits::MarmotAppEvent::new(ALICE.to_owned(), at, kind, tags, text);
+            app.record_app_event(&event(&inner.id, kind, ALICE, 1, at, text, inner.tags))
+                .unwrap();
+            inner.id
+        };
+        let reference = || vec!["e".to_owned(), orig_ev.id.clone()];
+        let edit_kept = modifier(
             MARMOT_APP_EVENT_KIND_EDIT,
-            vec![vec!["e".to_owned(), orig_ev.id.clone()]],
-            "kept edit v1".to_owned(),
-        );
-        app.record_app_event(&event(
-            &edit_kept.id,
-            MARMOT_APP_EVENT_KIND_EDIT,
-            ALICE,
-            1,
             105,
             "kept edit v1",
-            vec![vec!["e".to_owned(), orig_ev.id.clone()]],
-        ))
-        .unwrap();
-
-        let edit_retracted = event(
-            "edit-retracted",
+            vec![reference()],
+        );
+        let edit_retracted = modifier(
             MARMOT_APP_EVENT_KIND_EDIT,
-            ALICE,
-            1,
             106,
             "retracted sensitive edit",
-            vec![vec!["e".to_owned(), orig_ev.id.clone()]],
+            vec![reference()],
         );
-        app.record_app_event(&edit_retracted).unwrap();
-
-        let react_retracted = event(
-            "react-retracted",
+        let react_retracted = modifier(
             MARMOT_APP_EVENT_KIND_REACTION,
-            ALICE,
-            1,
             107,
             ":secret:",
             vec![
-                vec!["e".to_owned(), orig_ev.id.clone()],
+                reference(),
                 imeta_tag(
                     "https://blossom.example/custom-emoji",
                     "secret-emoji.png",
@@ -1615,9 +1602,18 @@ mod tests {
                 ),
             ],
         );
-        app.record_app_event(&react_retracted).unwrap();
+        let exported_ids = || {
+            app.history_export_page(GROUP, None, 20, 200)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| row.event.map(|e| e.event.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            exported_ids(),
+            [&orig_ev.id, &edit_kept, &edit_retracted, &react_retracted].map(String::as_str)
+        );
 
-        // Author retracts edit-retracted and react-retracted only.
         app.record_app_event(&event(
             "d-modifiers",
             MARMOT_APP_EVENT_KIND_DELETE,
@@ -1626,16 +1622,16 @@ mod tests {
             110,
             "",
             vec![
-                vec!["e".to_owned(), "edit-retracted".to_owned()],
-                vec!["e".to_owned(), "react-retracted".to_owned()],
+                vec!["e".to_owned(), edit_retracted.clone()],
+                vec!["e".to_owned(), react_retracted.clone()],
             ],
         ))
         .unwrap();
 
         let scrubbed = scrub_before(&app, 10);
         assert_eq!(scrubbed.scrubbed_events, 2);
-        assert_scrubbed(&store, GROUP, "edit-retracted");
-        assert_scrubbed(&store, GROUP, "react-retracted");
+        assert_scrubbed(&store, GROUP, &edit_retracted);
+        assert_scrubbed(&store, GROUP, &react_retracted);
 
         // Live target + kept edit remain intact for both edit history and NIP-01 export.
         assert_eq!(
@@ -1648,15 +1644,7 @@ mod tests {
         assert_eq!(history.versions.len(), 1);
         assert_eq!(history.versions[0].plaintext, "kept edit v1");
 
-        let exported = app.history_export_page(GROUP, None, 20, 200).unwrap();
-        let exported_ids: Vec<&str> = exported
-            .iter()
-            .filter_map(|row| row.event.as_ref().map(|e| e.event.id.as_str()))
-            .collect();
-        assert!(exported_ids.contains(&orig_ev.id.as_str()));
-        assert!(exported_ids.contains(&edit_kept.id.as_str()));
-        assert!(!exported_ids.contains(&"edit-retracted"));
-        assert!(!exported_ids.contains(&"react-retracted"));
+        assert_eq!(exported_ids(), [orig_ev.id, edit_kept]);
     }
 
     #[test]
