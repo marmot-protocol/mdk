@@ -684,7 +684,10 @@ async fn check_disk_reserve(length: ResponseLength) {
     context.updates = Some(updates);
     let server_store = store.app_storage();
     let mut policy = context.policy.clone();
-    let unavailable_reserve = fs4::total_space(dir.path()).unwrap().saturating_add(1);
+    let unavailable_reserve = fs_private::disk_space(dir.path())
+        .unwrap()
+        .total
+        .saturating_add(1);
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         request_headers(&mut socket).await;
@@ -2197,7 +2200,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
         storage_sqlite::AttachmentTransferState::StorageBlocked
     );
     let now = crate::unix_now_seconds();
-    let free = fs4::available_space(dir.path()).unwrap();
+    let free = media_store::free_space(dir.path()).unwrap();
     assert_eq!(
         store
             .app_storage()

@@ -81,9 +81,9 @@ impl DiskPolicy {
     }
 }
 
-/// Free bytes on the volume holding `path`.
+/// Bytes the caller can use on the volume holding `path`.
 pub fn free_space(path: &Path) -> std::io::Result<u64> {
-    fs4::available_space(path)
+    Ok(fs_private::disk_space(path)?.available)
 }
 
 #[cfg(test)]

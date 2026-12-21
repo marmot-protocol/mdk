@@ -15,6 +15,9 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
+mod disk;
+pub use disk::{DiskSpace, disk_space};
+
 #[cfg(unix)]
 mod publication;
 #[cfg(unix)]

@@ -26,6 +26,8 @@ these helpers is
   (`bind_unix_listener_private`, `bind_unix_listener_private_tracked`, `verify_unix_socket_inode`).
 - Publishes a complete staging file without replacing a concurrent publisher's destination, on platforms that forbid
   hard links such as Android (`rename_noreplace_with_lock`).
+- Reports available bytes and total capacity for an existing path (`disk_space`). On Windows, both values in
+  `DiskSpace` reflect the caller’s quota.
 - Exposes the workspace's single octal permission-mode parser (`parse_octal_mode`).
 
 Mode application is Unix-only; on other platforms the helpers still create the artifacts. The crate holds no
