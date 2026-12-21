@@ -358,8 +358,90 @@ pub enum RelayHealthFaultFfi {
     Unexplained,
 }
 
-/// The problem a relay warning reports. Each needs a published inbox list.
-/// Later versions may add kinds: keep a default branch.
+/// Outcome of the latest NIP-11 relay information document fetch.
+/// Later versions may add statuses: keep a default branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayNip11StatusFfi {
+    /// No fresh NIP-11 fetch outcome is cached (never fetched, expired, or refused).
+    #[default]
+    Unknown,
+    /// A valid NIP-11 document was fetched and parsed.
+    Available,
+    /// The relay was unreachable, timed out, or returned a non-2xx reply.
+    Unavailable,
+    /// The relay returned an oversized, non-UTF-8, or invalid JSON reply.
+    Malformed,
+}
+
+impl From<marmot_app::RelayNip11Status> for RelayNip11StatusFfi {
+    fn from(status: marmot_app::RelayNip11Status) -> Self {
+        match status {
+            marmot_app::RelayNip11Status::Unknown => Self::Unknown,
+            marmot_app::RelayNip11Status::Available => Self::Available,
+            marmot_app::RelayNip11Status::Unavailable => Self::Unavailable,
+            marmot_app::RelayNip11Status::Malformed => Self::Malformed,
+        }
+    }
+}
+
+/// Cached NIP-11 capability summary and effective limits for one relay.
+///
+/// `name`, `software`, and `version` are untrusted operator-supplied metadata
+/// sanitized by MDK to bounded plain text; render them as static plain text
+/// only (never Markdown, HTML, auto-linked URLs, or terminal escapes) and keep
+/// the canonical relay URL as the primary row title.
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct RelayCapabilitiesSummaryFfi {
+    /// Outcome of the latest NIP-11 fetch.
+    pub nip11_status: RelayNip11StatusFfi,
+    /// Effective overall event limit in bytes (minimum of deployment override,
+    /// `max_message_length - 10`, `max_content_length`, and fresh learned
+    /// `TooLarge` refusal). `None` when unknown.
+    pub effective_max_event_bytes: Option<u64>,
+    /// Raw NIP-11 `limitation.max_content_length`, when advertised.
+    pub max_content_length: Option<u64>,
+    /// Effective NIP-13 PoW difficulty (maximum of NIP-11 `min_pow_difficulty`
+    /// and fresh learned `pow:` refusal). `None` when 0 or absent.
+    pub min_pow_difficulty: Option<u8>,
+    /// `true` when NIP-11 `limitation.auth_required` is true.
+    pub auth_required: bool,
+    /// `true` when NIP-11 `limitation.payment_required` is true.
+    pub payment_required: bool,
+    /// `true` when NIP-11 `limitation.restricted_writes` is true.
+    pub restricted_writes: bool,
+    /// `true` when NIP-11 `supported_nips` includes NIP-77 (`77`).
+    pub supports_negentropy: bool,
+    /// Sanitized NIP-11 `name`, bounded to <= 128 UTF-8 bytes.
+    pub name: Option<String>,
+    /// Sanitized NIP-11 `software`, bounded to <= 256 UTF-8 bytes.
+    pub software: Option<String>,
+    /// Sanitized NIP-11 `version`, bounded to <= 64 UTF-8 bytes.
+    pub version: Option<String>,
+}
+
+redact!(RelayCapabilitiesSummaryFfi);
+
+impl From<marmot_app::RelayCapabilitiesSummary> for RelayCapabilitiesSummaryFfi {
+    fn from(caps: marmot_app::RelayCapabilitiesSummary) -> Self {
+        Self {
+            nip11_status: caps.nip11_status.into(),
+            effective_max_event_bytes: caps.effective_max_event_bytes,
+            max_content_length: caps.max_content_length,
+            min_pow_difficulty: caps.min_pow_difficulty,
+            auth_required: caps.auth_required,
+            payment_required: caps.payment_required,
+            restricted_writes: caps.restricted_writes,
+            supports_negentropy: caps.supports_negentropy,
+            name: caps.name,
+            software: caps.software,
+            version: caps.version,
+        }
+    }
+}
+
+/// The problem a relay warning reports. Inbox-specific kinds need a published
+/// inbox list; NIP-65, total-count, and NIP-11 capability kinds apply whenever
+/// matching rows exist. Later versions may add kinds: keep a default branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum RelayWarningKindFfi {
     /// Critical: the published inbox list names no relay, so an invitation
@@ -420,6 +502,24 @@ pub enum RelayWarningKindFfi {
     /// Warning: the NIP-65 list names relays refused by policy.
     /// `observed_value` and `recommended_value` are `None`.
     Nip65RelaysNotAllowed,
+    /// Warning (< 128 KiB) or Notice (128 KiB .. 512 KiB): one or more allowed
+    /// account relays advertise or enforce an effective max event size below
+    /// recommended limits. `observed_value` is the smallest limit among `relays`
+    /// in bytes; `recommended_value` is `131_072` (`Warning`) or `524_288`
+    /// (`Notice`). Emitted separately per severity tier when relays fall into
+    /// both buckets. Never emitted when the limit is unknown.
+    RelayEventLimitTooSmall,
+    /// Warning: one or more allowed inbox relays advertise NIP-11
+    /// `auth_required`, `payment_required`, or `restricted_writes`, which can
+    /// block third-party Welcome senders even when the owner's own read passes.
+    /// `observed_value` and `recommended_value` are `None`.
+    InboxRelayRestrictsSenders,
+    /// Warning (> 22 bits) or Notice (16..=22 bits): one or more allowed
+    /// account relays require high NIP-13 proof-of-work difficulty.
+    /// `observed_value` is the highest required difficulty in bits among
+    /// `relays`; `recommended_value` is `22` (`Warning`) or `15` (`Notice`).
+    /// Emitted separately per severity tier when relays fall into both buckets.
+    RelayRequiresHighPow,
 }
 
 impl From<RelayWarningKindFfi> for marmot_app::RelayWarningKind {
@@ -436,6 +536,9 @@ impl From<RelayWarningKindFfi> for marmot_app::RelayWarningKind {
             RelayWarningKindFfi::AllInboxRelaysUnreachable => Self::AllInboxRelaysUnreachable,
             RelayWarningKindFfi::Nip65RelayUnreachable => Self::Nip65RelayUnreachable,
             RelayWarningKindFfi::Nip65RelaysNotAllowed => Self::Nip65RelaysNotAllowed,
+            RelayWarningKindFfi::RelayEventLimitTooSmall => Self::RelayEventLimitTooSmall,
+            RelayWarningKindFfi::InboxRelayRestrictsSenders => Self::InboxRelayRestrictsSenders,
+            RelayWarningKindFfi::RelayRequiresHighPow => Self::RelayRequiresHighPow,
         }
     }
 }
@@ -494,6 +597,8 @@ pub struct RelayHealthRowFfi {
     /// Number of consecutive failed checks in the current non-healthy streak,
     /// persisted across restarts; `0` when healthy or unchecked.
     pub consecutive_failures: u32,
+    /// Cached NIP-11 capabilities and effective event/PoW limits for this relay.
+    pub capabilities: RelayCapabilitiesSummaryFfi,
 }
 
 redact!(RelayHealthRowFfi);
@@ -586,6 +691,13 @@ impl From<marmot_app::AccountRelayHealth> for AccountRelayHealthFfi {
                         }
                         Kind::Nip65RelayUnreachable => RelayWarningKindFfi::Nip65RelayUnreachable,
                         Kind::Nip65RelaysNotAllowed => RelayWarningKindFfi::Nip65RelaysNotAllowed,
+                        Kind::RelayEventLimitTooSmall => {
+                            RelayWarningKindFfi::RelayEventLimitTooSmall
+                        }
+                        Kind::InboxRelayRestrictsSenders => {
+                            RelayWarningKindFfi::InboxRelayRestrictsSenders
+                        }
+                        Kind::RelayRequiresHighPow => RelayWarningKindFfi::RelayRequiresHighPow,
                     },
                     severity: severity(warning.severity),
                     relays: warning.relays,
@@ -652,6 +764,7 @@ impl From<marmot_app::RelayHealthRow> for RelayHealthRowFfi {
             last_healthy_unix: row.last_healthy_unix,
             unhealthy_since_unix: row.unhealthy_since_unix,
             consecutive_failures: row.consecutive_failures,
+            capabilities: row.capabilities.into(),
         }
     }
 }
@@ -1000,9 +1113,9 @@ mod tests {
     #[test]
     fn relay_health_converts_every_field_and_debug_hides_urls() {
         use marmot_app::{
-            AccountRelayHealth, AccountRelayWarning, RelayHealthFault, RelayHealthRow,
-            RelayHealthState, RelayListPresence, RelayLivenessStatus, RelayRepairAction, RelayRole,
-            RelayWarningKind, RelayWarningSeverity,
+            AccountRelayHealth, AccountRelayWarning, RelayCapabilitiesSummary, RelayHealthFault,
+            RelayHealthRow, RelayHealthState, RelayListPresence, RelayLivenessStatus,
+            RelayNip11Status, RelayRepairAction, RelayRole, RelayWarningKind, RelayWarningSeverity,
         };
         let health = AccountRelayHealthFfi::from(AccountRelayHealth {
             inbox_list: RelayListPresence::Published,
@@ -1018,6 +1131,7 @@ mod tests {
                     last_healthy_unix: None,
                     unhealthy_since_unix: None,
                     consecutive_failures: 0,
+                    capabilities: RelayCapabilitiesSummary::default(),
                 },
                 RelayHealthRow {
                     url: "wss://failing.example".into(),
@@ -1030,6 +1144,19 @@ mod tests {
                     last_healthy_unix: Some(1_699_900_000),
                     unhealthy_since_unix: Some(1_699_950_000),
                     consecutive_failures: 3,
+                    capabilities: RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Available,
+                        effective_max_event_bytes: Some(65_536),
+                        max_content_length: Some(65_536),
+                        min_pow_difficulty: Some(24),
+                        auth_required: true,
+                        payment_required: false,
+                        restricted_writes: true,
+                        supports_negentropy: true,
+                        name: Some("Secret Relay Name".into()),
+                        software: Some("https://git.example/secret-relay".into()),
+                        version: Some("1.2.3-secret".into()),
+                    },
                 },
             ],
             warnings: vec![
@@ -1079,6 +1206,7 @@ mod tests {
                         last_healthy_unix: None,
                         unhealthy_since_unix: None,
                         consecutive_failures: 0,
+                        capabilities: RelayCapabilitiesSummaryFfi::default(),
                     },
                     RelayHealthRowFfi {
                         url: "wss://failing.example".into(),
@@ -1091,6 +1219,19 @@ mod tests {
                         last_healthy_unix: Some(1_699_900_000),
                         unhealthy_since_unix: Some(1_699_950_000),
                         consecutive_failures: 3,
+                        capabilities: RelayCapabilitiesSummaryFfi {
+                            nip11_status: RelayNip11StatusFfi::Available,
+                            effective_max_event_bytes: Some(65_536),
+                            max_content_length: Some(65_536),
+                            min_pow_difficulty: Some(24),
+                            auth_required: true,
+                            payment_required: false,
+                            restricted_writes: true,
+                            supports_negentropy: true,
+                            name: Some("Secret Relay Name".into()),
+                            software: Some("https://git.example/secret-relay".into()),
+                            version: Some("1.2.3-secret".into()),
+                        },
                     },
                 ],
                 warnings: vec![
@@ -1171,12 +1312,33 @@ mod tests {
                 RelayWarningKindFfi::Nip65RelaysNotAllowed,
                 RelayWarningKind::Nip65RelaysNotAllowed,
             ),
+            (
+                RelayWarningKindFfi::RelayEventLimitTooSmall,
+                RelayWarningKind::RelayEventLimitTooSmall,
+            ),
+            (
+                RelayWarningKindFfi::InboxRelayRestrictsSenders,
+                RelayWarningKind::InboxRelayRestrictsSenders,
+            ),
+            (
+                RelayWarningKindFfi::RelayRequiresHighPow,
+                RelayWarningKind::RelayRequiresHighPow,
+            ),
         ] {
             assert_eq!(RelayWarningKind::from(ffi), core);
         }
-        let rendered = format!("{health:?} {:?} {:?}", health.rows, health.warnings);
-        for url in ["refused.example", "failing.example"] {
-            assert!(!rendered.contains(url), "{rendered}");
+        let rendered = format!(
+            "{health:?} {:?} {:?} {:?}",
+            health.rows, health.rows[1].capabilities, health.warnings
+        );
+        for secret in [
+            "refused.example",
+            "failing.example",
+            "Secret Relay Name",
+            "secret-relay",
+            "1.2.3-secret",
+        ] {
+            assert!(!rendered.contains(secret), "{rendered}");
         }
     }
 

@@ -1433,6 +1433,7 @@ async fn run_app_runtime_account_worker(
     let publish = WorkerEvents::new(&events, &account_id_hex, &account_label);
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
     let mut relay_config_updates = app.inner.presentation_signals.profile_updates.subscribe();
+    let mut relay_caps_learned_updates = app.inner.relay_caps.subscribe_learned_limit_changes();
     let mut device_group_wakes = app.inner.device_group_wakes.subscribe();
     let startup = Box::new(
         shared
@@ -1886,8 +1887,15 @@ async fn run_app_runtime_account_worker(
     let periodic_relay_check_override = app.inner.config.periodic_relay_check_interval;
     #[cfg(not(test))]
     let periodic_relay_check_override = None;
-    let mut relay_checks =
-        relay_checks::RelayChecks::new(&account_id_hex, periodic_relay_check_override);
+    #[cfg(test)]
+    let caps_refresh_override = app.inner.config.caps_refresh_interval;
+    #[cfg(not(test))]
+    let caps_refresh_override = None;
+    let mut relay_checks = relay_checks::RelayChecks::new(
+        &account_id_hex,
+        periodic_relay_check_override,
+        caps_refresh_override,
+    );
     let startup_catch_up_coalesced = deferred
         .iter()
         .any(|deferred_command| matches!(deferred_command, DeferredStartupCommand::CatchUp(_)));
@@ -2502,10 +2510,15 @@ async fn run_app_runtime_account_worker(
                     &mut relay_checks,
                     &mut announced_relay_health,
                 );
-                // Once per client, beside it: the first configuration with
-                // checkable relays starts the worker's automatic check (local key only).
-                if health_read && relay_checks.start_own(&client, &account_label) {
-                    publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                // On worker start and every relay-list change, trigger bounded
+                // non-blocking NIP-11 warming beside the worker (skips fresh
+                // entries and respects offline/dial-safety policy), and once
+                // per client start the worker's automatic check (local key only).
+                if health_read {
+                    relay_checks.start_warm(&client, &account_label);
+                    if relay_checks.start_own(&client, &account_label) {
+                        publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                    }
                 }
                 relay_config_work = match client.sync_relay_liveness().await {
                     // A failed health or KeyPackage routing read still owes reconciliation.
@@ -2607,6 +2620,7 @@ async fn run_app_runtime_account_worker(
                         }
                     }
                     relay_checks::RelayCheckEvent::PeriodicDue => {
+                        relay_checks.start_warm(&client, &account_label);
                         if relay_checks.start_periodic(&client, &account_label) {
                             publish_relay_check_state(&relay_check_state, &client, &relay_checks);
                         }
@@ -2625,6 +2639,41 @@ async fn run_app_runtime_account_worker(
                             relay_config_work = RelayConfigWork::Ready;
                         }
                     }
+                    relay_checks::RelayCheckEvent::CapsWarmed => {
+                        let health_read = publish_relay_health_change(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                            &relay_check_state,
+                            &mut relay_checks,
+                            &mut announced_relay_health,
+                        );
+                        if !health_read {
+                            relay_config_work = RelayConfigWork::Ready;
+                        }
+                        relay_checks.sync_caps_refresh(&client, &account_label);
+                        relay_checks.finish_warm(&client, &account_label);
+                    }
+                    relay_checks::RelayCheckEvent::CapsRefreshDue => {
+                        relay_checks.start_warm_refresh(&client, &account_label);
+                    }
+                }
+            }
+            Ok(()) = relay_caps_learned_updates.changed() => {
+                let _ = relay_caps_learned_updates.borrow_and_update();
+                client.open_read_state_unit();
+                let health_read = publish_relay_health_change(
+                    &mut client,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                    &relay_check_state,
+                    &mut relay_checks,
+                    &mut announced_relay_health,
+                );
+                if !health_read {
+                    relay_config_work = RelayConfigWork::Ready;
                 }
             }
             result = relay_config_updates.recv() => {
@@ -12031,6 +12080,8 @@ fn publish_relay_health_change(
 
 /// A host asks for an inbox check: answer now when it is refused or has
 /// nothing to dial, else publish that a check runs; it answers when it ends.
+/// Also kicks bounded non-blocking NIP-11 warming whenever the check request
+/// is accepted (not refused with `RelayCheckRunning`).
 fn take_relay_check_request(
     relay_checks: &mut relay_checks::RelayChecks,
     client: &AppClient,
@@ -12040,9 +12091,15 @@ fn take_relay_check_request(
 ) {
     match relay_checks.request(client, account_label, respond) {
         Some((respond, result)) => {
+            if !matches!(result, Err(AppError::RelayCheckRunning)) {
+                relay_checks.start_warm(client, account_label);
+            }
             let _ = reply(respond, result, client);
         }
-        None => publish_relay_check_state(state, client, relay_checks),
+        None => {
+            relay_checks.start_warm(client, account_label);
+            publish_relay_check_state(state, client, relay_checks);
+        }
     }
 }
 

@@ -474,9 +474,10 @@ pub use notifications::{
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
-    AccountRelayHealth, AccountRelayWarning, DEFAULT_RELAY_WARNING_SNOOZE_SECS, RelayHealthFault,
-    RelayHealthRow, RelayHealthState, RelayListPresence, RelayRepairAction, RelayRole,
-    RelayWarningKind, RelayWarningSeverity,
+    AccountRelayHealth, AccountRelayWarning, DEFAULT_RELAY_WARNING_SNOOZE_SECS,
+    RelayCapabilitiesSummary, RelayHealthFault, RelayHealthRow, RelayHealthState,
+    RelayListPresence, RelayNip11Status, RelayRepairAction, RelayRole, RelayWarningKind,
+    RelayWarningSeverity,
 };
 pub use relay_repair::{
     RelayRepairApplyOutcome, RelayRepairEntry, RelayRepairMode, RelayRepairProposal,
@@ -2103,13 +2104,6 @@ impl MarmotApp {
 
     /// Non-dialing read of the cached NIP-11 capability snapshot and effective
     /// limits for `endpoint`, ready for `AccountRelayHealth` projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) fn cached_relay_info(&self, endpoint: &str) -> relay_caps::CachedRelayInfo {
         let deployment_limit = relay_event_limits::configured_limit_for(
             &self.inner.config.deployment.relay_event_limits,
@@ -2123,13 +2117,7 @@ impl MarmotApp {
     }
 
     /// Non-dialing read of effective cached limits for `endpoint`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn cached_effective_limits(
         &self,
         endpoint: &str,
@@ -2145,15 +2133,54 @@ impl MarmotApp {
         )
     }
 
+    /// Whether proactive NIP-11 warming is enabled for this app instance.
+    pub(crate) fn relay_caps_warming_enabled(&self) -> bool {
+        !self.inner.relay_caps.is_offline_disabled()
+    }
+
+    /// Run one bounded NIP-11 capability warming pass for `label`'s
+    /// policy-allowed account and deployment default relays (up to
+    /// `MAX_WARM_RELAYS`, skipping fresh entries and deduplicating against any
+    /// in-flight background worker fetch).
+    ///
+    /// Intended for one-shot callers such as `wn relays health --check` that
+    /// shut down the runtime immediately after reading health so in-flight
+    /// NIP-11 fetches complete and persist before teardown.
+    pub async fn warm_account_relay_caps(&self, label: &str) -> Result<(), AppError> {
+        if !self.relay_caps_warming_enabled() {
+            return Ok(());
+        }
+        let targets = self.relay_caps_warm_targets(label)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .relay_caps
+            .warm_relays_with_policy(&targets, &self.inner.config.relay_safety_policy())
+            .await;
+        Ok(())
+    }
+
+    /// Earliest proactive NIP-11 refresh delay for `label`'s cached `Available`
+    /// relay documents, if any are currently in memory.
+    pub(crate) fn next_relay_caps_refresh_delay(&self, label: &str) -> Option<Duration> {
+        if !self.relay_caps_warming_enabled() {
+            return None;
+        }
+        let targets = self.relay_caps_warm_targets(label).ok()?;
+        if targets.is_empty() {
+            return None;
+        }
+        self.inner.relay_caps.next_nip11_refresh_delay_with_policy(
+            &targets,
+            &self.inner.config.relay_safety_policy(),
+            tokio::time::Instant::now(),
+        )
+    }
+
     /// Proactively warm cached NIP-11 documents for up to
     /// [`relay_caps::MAX_WARM_RELAYS`] allowed unique relays.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from account worker startup and relay checks in follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) async fn warm_relay_caps(&self, endpoints: &[String]) {
         self.inner
             .relay_caps

@@ -32,7 +32,9 @@ use transport_nostr_adapter::{
 use transport_nostr_peeler::NostrTransportEvent;
 
 use crate::relay_health::{
-    CheckSnapshot, ProbeKind, is_persistently_unreachable, observation_is_persistently_unreachable,
+    CheckSnapshot, ProbeKind, RELAY_EVENT_LIMIT_NOTICE_BYTES, RELAY_EVENT_LIMIT_WARNING_BYTES,
+    RELAY_POW_NOTICE_MIN_BITS, RELAY_POW_WARNING_MAX_BITS, RelayCapabilitiesSummary,
+    is_persistently_unreachable, observation_is_persistently_unreachable,
 };
 use crate::{
     AccountRelayHealth, AppError, MarmotApp, PublicIndexerCopy, QuorumCancelledDelivery,
@@ -800,6 +802,13 @@ pub(crate) struct RelayRepairInput {
     /// during excess-count trimming so `Suspected`/`Unchecked` relays trim before
     /// confirmed `Healthy` ones).
     pub(crate) confirmed_healthy: BTreeSet<String>,
+    /// Optional effective event limit in bytes for relays with limited headroom
+    /// (`128 KiB <= effective_max_event_bytes < 512 KiB`), trimmed first during
+    /// excess-count trimming (smallest limit first).
+    pub(crate) limited_headroom_bytes: BTreeMap<String, u64>,
+    /// Optional NIP-13 PoW difficulty for relays with moderate PoW (`16..=22`
+    /// bits), trimmed next during excess-count trimming (highest difficulty first).
+    pub(crate) moderate_pow_bits: BTreeMap<String, u8>,
     /// Count floor, target maximum, and hard cap.
     pub(crate) bounds: RelayRepairBounds,
     /// Deployment default relays (already dial-policy-safe), in preference order.
@@ -818,6 +827,8 @@ impl RelayRepairInput {
             diagnoses: BTreeMap::new(),
             fault_tiebreakers: BTreeMap::new(),
             confirmed_healthy: BTreeSet::new(),
+            limited_headroom_bytes: BTreeMap::new(),
+            moderate_pow_bits: BTreeMap::new(),
             bounds: RelayRepairBounds::for_kind(list_kind),
             default_relays,
         }
@@ -882,6 +893,9 @@ impl fmt::Debug for RelayRepairInput {
 pub(crate) struct RelayRemoval {
     pub(crate) endpoint: String,
     pub(crate) reason: RelayRepairReason,
+    /// Worst-first intra-tier tie-breaker from `EndpointSummary::fault_tiebreak`
+    /// so cross-list summary aggregation preserves capability ordering.
+    pub(crate) fault_tiebreak: u64,
 }
 
 impl fmt::Debug for RelayRemoval {
@@ -965,6 +979,8 @@ struct EndpointSummary {
     health_fault: Option<RelayRepairReason>,
     fault_tiebreak: u64,
     confirmed_healthy: bool,
+    limited_headroom_bytes: Option<u64>,
+    moderate_pow_bits: Option<u8>,
     flagged_excess: bool,
     is_default: bool,
 }
@@ -1061,6 +1077,8 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
                     .copied()
                     .unwrap_or(u64::MAX),
                 confirmed_healthy: input.confirmed_healthy.contains(&key),
+                limited_headroom_bytes: input.limited_headroom_bytes.get(&key).copied(),
+                moderate_pow_bits: input.moderate_pow_bits.get(&key).copied(),
                 flagged_excess: flagged_excess.contains(&key),
                 is_default: default_set.contains(&key),
                 canonical_url: key,
@@ -1329,6 +1347,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
         .map(|(entry, reason)| RelayRemoval {
             endpoint: entry.canonical_url.clone(),
             reason,
+            fault_tiebreak: entry.fault_tiebreak,
         })
         .collect();
 
@@ -1349,42 +1368,57 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
     proposal_from_diff(input.list_kind, relays_to_remove, relays_to_add, diff)
 }
 
-fn removal_rank(
-    entry: &EndpointSummary,
-    reason: RelayRepairReason,
-) -> (
-    RelayRepairReason,
-    u64,
-    Reverse<bool>,
-    bool,
-    bool,
-    Reverse<usize>,
-    &str,
-) {
-    (
-        reason,
-        entry.fault_tiebreak,
-        // For ExcessCount, explicitly flagged entries trim first; for tiers
-        // 1..=6 this is secondary to `reason`.
-        Reverse(entry.flagged_excess && reason == RelayRepairReason::ExcessCount),
-        // Non-defaults are removed before deployment defaults.
-        entry.is_default,
-        // For ExcessCount, unchecked/suspected trim before confirmed healthy.
-        entry.confirmed_healthy && reason == RelayRepairReason::ExcessCount,
-        // Later-declared relays are removed before earlier-declared relays.
-        Reverse(entry.first_index),
-        entry.canonical_url.as_str(),
-    )
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ExcessTrimRank<'a> {
+    flagged_excess: Reverse<bool>,
+    // Per account-relay-health.md §6:
+    // 1. Relays with < 512 KiB headroom first (smallest limit first).
+    no_limited_headroom: bool,
+    limited_headroom_bytes: u64,
+    // 2. Relays with moderate PoW (16..=22 bits) next (highest bits first).
+    no_moderate_pow: bool,
+    moderate_pow_bits: Reverse<u8>,
+    // 3. Suspected/Unchecked before confirmed Healthy.
+    confirmed_healthy: bool,
+    // 4. Reverse lexicographical URL tie-breaking.
+    reverse_url: Reverse<&'a str>,
 }
 
-fn excess_trim_rank(entry: &EndpointSummary) -> (Reverse<bool>, bool, Reverse<&str>) {
-    (
-        Reverse(entry.flagged_excess),
-        // Per account-relay-health.md §6: Suspected/Unchecked trim before
-        // confirmed Healthy, with reverse lexicographical URL tie-breaking.
-        entry.confirmed_healthy,
-        Reverse(entry.canonical_url.as_str()),
-    )
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RemovalRank<'a> {
+    reason: RelayRepairReason,
+    fault_tiebreak: u64,
+    // Populated for `ExcessCount` so removal ordering shares `excess_trim_rank` exactly.
+    excess_trim: Option<ExcessTrimRank<'a>>,
+    // Non-defaults are removed before deployment defaults (tiers 1..=6).
+    is_default: bool,
+    // Later-declared relays are removed before earlier-declared relays (tiers 1..=6).
+    first_index: Reverse<usize>,
+    canonical_url: &'a str,
+}
+
+fn removal_rank(entry: &EndpointSummary, reason: RelayRepairReason) -> RemovalRank<'_> {
+    let is_excess = reason == RelayRepairReason::ExcessCount;
+    RemovalRank {
+        reason,
+        fault_tiebreak: entry.fault_tiebreak,
+        excess_trim: is_excess.then(|| excess_trim_rank(entry)),
+        is_default: !is_excess && entry.is_default,
+        first_index: Reverse(if is_excess { 0 } else { entry.first_index }),
+        canonical_url: entry.canonical_url.as_str(),
+    }
+}
+
+fn excess_trim_rank(entry: &EndpointSummary) -> ExcessTrimRank<'_> {
+    ExcessTrimRank {
+        flagged_excess: Reverse(entry.flagged_excess),
+        no_limited_headroom: entry.limited_headroom_bytes.is_none(),
+        limited_headroom_bytes: entry.limited_headroom_bytes.unwrap_or(u64::MAX),
+        no_moderate_pow: entry.moderate_pow_bits.is_none(),
+        moderate_pow_bits: Reverse(entry.moderate_pow_bits.unwrap_or(0)),
+        confirmed_healthy: entry.confirmed_healthy,
+        reverse_url: Reverse(entry.canonical_url.as_str()),
+    }
 }
 
 fn proposal_from_diff(
@@ -1515,51 +1549,94 @@ fn retain_all_changes(
         .collect()
 }
 
+/// Role-specific NIP-11 / effective-limit fault diagnoses for a relay's
+/// capabilities, ordered in strict §6 priority tiers:
+/// - Tier 4: `EventLimitTooSmall` (`< 128 KiB`), smallest byte limit first
+/// - Tier 5: `RestrictsSenders` (Inbox only), `payment_required` < `restricted_writes` < `auth_required`
+/// - Tier 6: `RequiresHighPow` (`> 22` bits), highest difficulty first
+fn diagnose_capabilities_for_list(
+    capabilities: &RelayCapabilitiesSummary,
+    list_kind: RelayListKind,
+) -> Vec<(RelayRepairReason, u64)> {
+    let mut faults = Vec::new();
+    if let Some(limit) = capabilities.effective_max_event_bytes
+        && limit < RELAY_EVENT_LIMIT_WARNING_BYTES
+    {
+        faults.push((RelayRepairReason::EventLimitTooSmall, limit));
+    }
+    if list_kind == RelayListKind::Inbox && capabilities.restricts_senders() {
+        // Per account-relay-health.md §6: payment_required < restricted_writes < auth_required.
+        let tiebreak = if capabilities.payment_required {
+            0
+        } else if capabilities.restricted_writes {
+            1
+        } else {
+            2
+        };
+        faults.push((RelayRepairReason::RestrictsSenders, tiebreak));
+    }
+    if let Some(pow) = capabilities.min_pow_difficulty
+        && pow > RELAY_POW_WARNING_MAX_BITS
+    {
+        // Highest difficulty first -> smaller `u8::MAX - pow` sorts first.
+        faults.push((RelayRepairReason::RequiresHighPow, u64::from(u8::MAX - pow)));
+    }
+    faults
+}
+
 /// Derive per-relay repair fault diagnoses and intra-tier tie-breaker for
 /// `list_kind` from an [`AccountRelayHealth`] row.
 ///
-/// Structured so future NIP-11 capability fields on [`RelayHealthRow`] plug
-/// directly into `EventLimitTooSmall`, `RestrictsSenders` (inbox only), and
-/// `RequiresHighPow` without changing the planner or ranking contract.
+/// The returned tie-breaker always belongs to the highest-priority (minimum)
+/// fault diagnosed on this row per `docs/marmot-architecture/account-relay-health.md` §6.
 fn diagnose_row_for_list(
     row: &RelayHealthRow,
     list_kind: RelayListKind,
     now_unix: u64,
 ) -> (Vec<RelayRepairReason>, Option<u64>) {
-    let mut reasons = Vec::new();
-    let mut tiebreak = None;
+    if row.state == RelayHealthState::NotAllowed {
+        let reason = match row.fault {
+            Some(RelayHealthFault::Retired) => RelayRepairReason::Retired,
+            Some(RelayHealthFault::Invalid) => RelayRepairReason::Invalid,
+            Some(RelayHealthFault::Unsafe) | None | Some(_) => RelayRepairReason::Unsafe,
+        };
+        return (vec![reason], None);
+    }
 
+    let mut ranked_faults: Vec<(RelayRepairReason, u64)> = Vec::new();
     match row.state {
-        RelayHealthState::NotAllowed => {
-            let reason = match row.fault {
-                Some(RelayHealthFault::Retired) => RelayRepairReason::Retired,
-                Some(RelayHealthFault::Invalid) => RelayRepairReason::Invalid,
-                Some(RelayHealthFault::Unsafe) | None => RelayRepairReason::Unsafe,
-                Some(_) => RelayRepairReason::Unsafe,
-            };
-            reasons.push(reason);
-        }
         RelayHealthState::Failing if list_kind == RelayListKind::Inbox => {
-            reasons.push(RelayRepairReason::Failing);
             // PaymentRequired < Restricted < AuthenticationRequired per §6.
-            tiebreak = Some(match row.fault {
+            let score = match row.fault {
                 Some(RelayHealthFault::PaymentRequired) => 0,
                 Some(RelayHealthFault::Restricted) => 1,
                 Some(RelayHealthFault::AuthenticationRequired) => 2,
                 _ => 3,
-            });
+            };
+            ranked_faults.push((RelayRepairReason::Failing, score));
         }
         RelayHealthState::Suspected if is_persistently_unreachable(row, now_unix) => {
-            reasons.push(RelayRepairReason::PersistentlyUnreachable);
             // Longest unhealthy duration first -> smallest `unhealthy_since_unix` first.
-            tiebreak = row.unhealthy_since_unix;
+            ranked_faults.push((
+                RelayRepairReason::PersistentlyUnreachable,
+                row.unhealthy_since_unix.unwrap_or(u64::MAX),
+            ));
         }
         RelayHealthState::Unchecked
         | RelayHealthState::Healthy
         | RelayHealthState::Suspected
-        | RelayHealthState::Failing => {}
+        | RelayHealthState::Failing
+        | RelayHealthState::NotAllowed => {}
     }
 
+    ranked_faults.extend(diagnose_capabilities_for_list(&row.capabilities, list_kind));
+    // `ranked_faults` is pushed in strict tier order (2 -> 3 -> 4 -> 5 -> 6),
+    // so the first element is always the highest-priority fault.
+    let tiebreak = ranked_faults.first().map(|&(_, score)| score);
+    let reasons = ranked_faults
+        .into_iter()
+        .map(|(reason, _)| reason)
+        .collect();
     (reasons, tiebreak)
 }
 
@@ -1568,6 +1645,7 @@ fn default_is_eligible(
     list_kind: RelayListKind,
     checks: &CheckSnapshot,
     health: &AccountRelayHealth,
+    default_capabilities: &dyn Fn(&str) -> RelayCapabilitiesSummary,
     now_unix: u64,
 ) -> bool {
     if let Some(row) = health.rows.iter().find(|row| row.url == canonical_url) {
@@ -1575,6 +1653,10 @@ fn default_is_eligible(
         if reasons.iter().any(|reason| reason.is_health_fault()) {
             return false;
         }
+    }
+    let caps = default_capabilities(canonical_url);
+    if !diagnose_capabilities_for_list(&caps, list_kind).is_empty() {
+        return false;
     }
     for probe_kind in [ProbeKind::Inbox, ProbeKind::Nip65] {
         if let Some(obs) = checks.results.get(&(canonical_url.to_owned(), probe_kind)) {
@@ -1598,12 +1680,22 @@ fn build_list_input(
     health: &AccountRelayHealth,
     checks: &CheckSnapshot,
     allowed_defaults: &[String],
+    default_capabilities: &dyn Fn(&str) -> RelayCapabilitiesSummary,
     now_unix: u64,
 ) -> (RelayRepairInput, HashSet<String>) {
     let eligible_defaults: Vec<String> = allowed_defaults
         .iter()
         .map(|url| canonical_relay_key(url))
-        .filter(|url| default_is_eligible(url, list_kind, checks, health, now_unix))
+        .filter(|url| {
+            default_is_eligible(
+                url,
+                list_kind,
+                checks,
+                health,
+                default_capabilities,
+                now_unix,
+            )
+        })
         .collect();
     let mut input = RelayRepairInput::from_signed_tags(list_kind, raw_tags, eligible_defaults);
     let mut fault_keys = HashSet::new();
@@ -1632,6 +1724,16 @@ fn build_list_input(
                 input.fault_tiebreakers.insert(key.clone(), score);
             }
         }
+        if let Some(limit) = row.capabilities.effective_max_event_bytes
+            && (RELAY_EVENT_LIMIT_WARNING_BYTES..RELAY_EVENT_LIMIT_NOTICE_BYTES).contains(&limit)
+        {
+            input.limited_headroom_bytes.insert(key.clone(), limit);
+        }
+        if let Some(pow) = row.capabilities.min_pow_difficulty
+            && (RELAY_POW_NOTICE_MIN_BITS..=RELAY_POW_WARNING_MAX_BITS).contains(&pow)
+        {
+            input.moderate_pow_bits.insert(key.clone(), pow);
+        }
         if row.state == RelayHealthState::Healthy {
             input.confirmed_healthy.insert(key);
         }
@@ -1649,6 +1751,8 @@ fn merge_role(roles: &mut Vec<RelayRole>, role: RelayRole) {
 fn aggregate_summaries(
     inbox_changes: &[RelayRepairTagChange],
     nip65_changes: &[RelayRepairTagChange],
+    inbox_removals: &[RelayRemoval],
+    nip65_removals: &[RelayRemoval],
 ) -> (
     Vec<RelayRepairEntry>,
     Vec<RelayRepairEntry>,
@@ -1658,6 +1762,19 @@ fn aggregate_summaries(
     let mut adding_map: HashMap<String, RelayRepairEntry> = HashMap::new();
     let mut removing_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
     let mut retaining_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
+    let mut removal_ranks: HashMap<&str, (RelayRepairReason, u64, usize)> = HashMap::new();
+
+    for (idx, removal) in inbox_removals.iter().chain(nip65_removals).enumerate() {
+        let candidate = (removal.reason, removal.fault_tiebreak, idx);
+        removal_ranks
+            .entry(removal.endpoint.as_str())
+            .and_modify(|existing| {
+                if candidate < *existing {
+                    *existing = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
 
     for change in inbox_changes.iter().chain(nip65_changes) {
         let Some(url) = change.url.as_ref() else {
@@ -1719,8 +1836,19 @@ fn aggregate_summaries(
         .collect();
     let mut removing: Vec<RelayRepairEntry> = removing_map.into_values().collect();
     removing.sort_by(|left, right| {
+        let left_rank = removal_ranks
+            .get(left.url.as_str())
+            .copied()
+            .map(|(_, tiebreak, idx)| (tiebreak, idx))
+            .unwrap_or((u64::MAX, usize::MAX));
+        let right_rank = removal_ranks
+            .get(right.url.as_str())
+            .copied()
+            .map(|(_, tiebreak, idx)| (tiebreak, idx))
+            .unwrap_or((u64::MAX, usize::MAX));
         left.reason
             .cmp(&right.reason)
+            .then_with(|| left_rank.cmp(&right_rank))
             .then_with(|| left.url.cmp(&right.url))
     });
     let retaining = retaining_map.into_values().collect();
@@ -1803,14 +1931,15 @@ fn compute_proposal_id(
 }
 
 /// Pure local planner turning cached relay lists, health projection, persisted
-/// check observations, and dial-policy-allowed deployment defaults into a
-/// concrete [`PlannedAccountRelayRepair`]. Performs zero network I/O and never
-/// signs or mutates state.
+/// check observations, dial-policy-allowed deployment defaults, and cached
+/// NIP-11 capabilities into a concrete [`PlannedAccountRelayRepair`]. Performs
+/// zero network I/O and never signs or mutates state.
 pub(crate) fn plan_account_relay_repair(
     lists: &AccountRelayListStatus,
     health: &AccountRelayHealth,
     checks: &CheckSnapshot,
     allowed_defaults: &[String],
+    default_capabilities: impl Fn(&str) -> RelayCapabilitiesSummary,
     scope: RelayRepairScope,
     now_unix: u64,
 ) -> PlannedAccountRelayRepair {
@@ -1849,6 +1978,7 @@ pub(crate) fn plan_account_relay_repair(
             health,
             checks,
             allowed_defaults,
+            &default_capabilities,
             now_unix,
         );
         let plan = plan_relay_repair(&input);
@@ -1891,6 +2021,7 @@ pub(crate) fn plan_account_relay_repair(
             health,
             checks,
             allowed_defaults,
+            &default_capabilities,
             now_unix,
         );
         let mut plan = plan_relay_repair(&input);
@@ -1987,7 +2118,8 @@ pub(crate) fn plan_account_relay_repair(
             }
             SingleListOutcome::OutOfScope | SingleListOutcome::Unknown => Vec::new(),
         };
-        let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+        let (adding, removing, retaining) =
+            aggregate_summaries(&inbox_changes, &nip65_changes, &[], &[]);
         let proposal_id = compute_proposal_id(
             scope,
             RelayRepairMode::ManualReview,
@@ -2022,7 +2154,7 @@ pub(crate) fn plan_account_relay_repair(
         };
     }
 
-    let (inbox_changes, inbox_event) = match inbox_outcome {
+    let (inbox_changes, inbox_removals, inbox_event) = match inbox_outcome {
         SingleListOutcome::Planned { plan, content } => {
             let plan = *plan;
             let has_edits = plan.has_changes();
@@ -2037,14 +2169,14 @@ pub(crate) fn plan_account_relay_repair(
                 .into_iter()
                 .map(public_tag_change)
                 .collect();
-            (changes, event)
+            (changes, plan.relays_to_remove, event)
         }
         SingleListOutcome::OutOfScope
         | SingleListOutcome::Unknown
-        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), Vec::new(), None),
     };
 
-    let (nip65_changes, nip65_event) = match nip65_outcome {
+    let (nip65_changes, nip65_removals, nip65_event) = match nip65_outcome {
         SingleListOutcome::Planned { plan, content } => {
             let plan = *plan;
             let has_edits = plan.has_changes();
@@ -2059,11 +2191,11 @@ pub(crate) fn plan_account_relay_repair(
                 .into_iter()
                 .map(public_tag_change)
                 .collect();
-            (changes, event)
+            (changes, plan.relays_to_remove, event)
         }
         SingleListOutcome::OutOfScope
         | SingleListOutcome::Unknown
-        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), Vec::new(), None),
     };
 
     let mode = if inbox_event.is_some() || nip65_event.is_some() {
@@ -2071,7 +2203,12 @@ pub(crate) fn plan_account_relay_repair(
     } else {
         RelayRepairMode::NoChanges
     };
-    let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+    let (adding, removing, retaining) = aggregate_summaries(
+        &inbox_changes,
+        &nip65_changes,
+        &inbox_removals,
+        &nip65_removals,
+    );
     let proposal_id = compute_proposal_id(
         scope,
         mode,
@@ -2135,6 +2272,7 @@ impl MarmotApp {
             &health,
             &merged_checks,
             &allowed_defaults,
+            |url| self.relay_capabilities_summary(url),
             scope,
             now_unix,
         ))
@@ -3297,7 +3435,12 @@ mod tests {
             last_healthy_unix: Some(1_000),
             unhealthy_since_unix: None,
             consecutive_failures: 0,
+            capabilities: RelayCapabilitiesSummary::default(),
         }
+    }
+
+    fn no_default_caps(_: &str) -> RelayCapabilitiesSummary {
+        RelayCapabilitiesSummary::default()
     }
 
     fn account_plan_health(rows: Vec<RelayHealthRow>) -> AccountRelayHealth {
@@ -3349,6 +3492,7 @@ mod tests {
                 last_healthy_unix: None,
                 unhealthy_since_unix: Some(100),
                 consecutive_failures: 5,
+                capabilities: RelayCapabilitiesSummary::default(),
             },
         ]);
 
@@ -3357,6 +3501,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &[],
+            no_default_caps,
             RelayRepairScope::Nip65Only,
             2_000,
         );
@@ -3407,6 +3552,7 @@ mod tests {
             last_healthy_unix: None,
             unhealthy_since_unix: Some(100),
             consecutive_failures: 3,
+            capabilities: RelayCapabilitiesSummary::default(),
         }]);
 
         // Only 1 allowed default -> cannot satisfy >= 2 inbox relay floor -> ManualReview.
@@ -3415,6 +3561,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &["wss://default-a.example".into()],
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3430,6 +3577,7 @@ mod tests {
                 "wss://default-a.example".into(),
                 "wss://default-b.example".into(),
             ],
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3468,12 +3616,14 @@ mod tests {
             last_healthy_unix: None,
             unhealthy_since_unix: Some(100),
             consecutive_failures: 2,
+            capabilities: RelayCapabilitiesSummary::default(),
         }]);
         let truncated = plan_account_relay_repair(
             &status,
             &health,
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3490,6 +3640,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3505,6 +3656,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3516,6 +3668,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3569,6 +3722,7 @@ mod tests {
             &account_plan_health(rows),
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::All,
             2_000,
         );
@@ -3659,6 +3813,7 @@ mod tests {
             last_healthy_unix: None,
             unhealthy_since_unix: None,
             consecutive_failures: 0,
+            capabilities: RelayCapabilitiesSummary::default(),
         });
         for idx in 1..=8 {
             let url = format!("wss://nip65-{idx}.example");
@@ -3678,6 +3833,7 @@ mod tests {
             &account_plan_health(rows_1),
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::All,
             now,
         );
@@ -3740,6 +3896,7 @@ mod tests {
                 last_healthy_unix: Some(now - 3_600),
                 unhealthy_since_unix: Some(now - 600),
                 consecutive_failures: 1,
+                capabilities: RelayCapabilitiesSummary::default(),
             });
         }
         for idx in 1..=8 {
@@ -3760,6 +3917,7 @@ mod tests {
             &account_plan_health(rows_2),
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::All,
             now,
         );
@@ -3829,6 +3987,7 @@ mod tests {
                 last_healthy_unix: None,
                 unhealthy_since_unix: None,
                 consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummary::default(),
             },
             healthy_row("wss://inbox-2.example", vec![RelayRole::Inbox]),
             healthy_row("wss://inbox-3.example", vec![RelayRole::Inbox]),
@@ -3852,6 +4011,7 @@ mod tests {
             &account_plan_health(rows),
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::All,
             2_000,
         );
@@ -3919,6 +4079,7 @@ mod tests {
                 last_healthy_unix: None,
                 unhealthy_since_unix: None,
                 consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummary::default(),
             },
             healthy_row("wss://custom-1.example", vec![RelayRole::Inbox]),
             healthy_row("wss://custom-2.example", vec![RelayRole::Inbox]),
@@ -3930,6 +4091,7 @@ mod tests {
             &health,
             &CheckSnapshot::default(),
             &defaults(),
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
@@ -3968,11 +4130,502 @@ mod tests {
             &all_healthy,
             &CheckSnapshot::default(),
             &[],
+            no_default_caps,
             RelayRepairScope::InboxOnly,
             2_000,
         );
         assert_eq!(tied.proposal.mode, RelayRepairMode::Applicable);
         assert_eq!(tied.proposal.removing.len(), 1);
         assert_eq!(tied.proposal.removing[0].url, "wss://z-first.example");
+    }
+
+    #[test]
+    fn account_planner_diagnoses_nip11_faults_with_strict_tier_and_tiebreak_ordering() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-nip11",
+            vec![
+                tag(&["relay", "wss://good-1.example"]),
+                tag(&["relay", "wss://good-2.example"]),
+                tag(&["relay", "wss://small-96k.example"]),
+                tag(&["relay", "wss://small-32k.example"]),
+                tag(&["relay", "wss://restrict-auth.example"]),
+                tag(&["relay", "wss://restrict-writes.example"]),
+                tag(&["relay", "wss://restrict-pay.example"]),
+                tag(&["relay", "wss://pow-23.example"]),
+                tag(&["relay", "wss://pow-28.example"]),
+            ],
+            "",
+        );
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-nip11",
+            vec![
+                tag(&["r", "wss://nip65-auth-kept.example"]),
+                tag(&["r", "wss://nip65-small.example"]),
+                tag(&["r", "wss://nip65-pow.example"]),
+            ],
+            "",
+        );
+
+        let with_caps = |url: &str, roles: Vec<RelayRole>, caps: RelayCapabilitiesSummary| {
+            let mut row = healthy_row(url, roles);
+            row.capabilities = caps;
+            row
+        };
+        let health = account_plan_health(vec![
+            healthy_row("wss://good-1.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://good-2.example", vec![RelayRole::Inbox]),
+            with_caps(
+                "wss://small-96k.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(96 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://small-32k.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(32 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://restrict-auth.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    auth_required: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://restrict-writes.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    restricted_writes: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://restrict-pay.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    payment_required: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://pow-23.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    min_pow_difficulty: Some(23),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://pow-28.example",
+                vec![RelayRole::Inbox],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    min_pow_difficulty: Some(28),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://nip65-auth-kept.example",
+                vec![RelayRole::Read, RelayRole::Write],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    auth_required: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://nip65-small.example",
+                vec![RelayRole::Read, RelayRole::Write],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(64 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://nip65-pow.example",
+                vec![RelayRole::Read, RelayRole::Write],
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    min_pow_difficulty: Some(25),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+        ]);
+
+        // Verify exact intra-tier removal ranking on InboxOnly via plan_relay_repair.
+        let (inbox_input, _) = build_list_input(
+            RelayListKind::Inbox,
+            status.inbox.raw_tags.clone().unwrap(),
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            &no_default_caps,
+            2_000,
+        );
+        let inbox_plan = plan_relay_repair(&inbox_input);
+        let ranked: Vec<(&str, RelayRepairReason)> = inbox_plan
+            .relays_to_remove
+            .iter()
+            .map(|r| (r.endpoint.as_str(), r.reason))
+            .collect();
+        assert_eq!(
+            ranked,
+            vec![
+                (
+                    "wss://small-32k.example",
+                    RelayRepairReason::EventLimitTooSmall
+                ),
+                (
+                    "wss://small-96k.example",
+                    RelayRepairReason::EventLimitTooSmall
+                ),
+                (
+                    "wss://restrict-pay.example",
+                    RelayRepairReason::RestrictsSenders
+                ),
+                (
+                    "wss://restrict-writes.example",
+                    RelayRepairReason::RestrictsSenders
+                ),
+                (
+                    "wss://restrict-auth.example",
+                    RelayRepairReason::RestrictsSenders
+                ),
+                ("wss://pow-28.example", RelayRepairReason::RequiresHighPow),
+                ("wss://pow-23.example", RelayRepairReason::RequiresHighPow),
+            ]
+        );
+
+        // NIP-65 removes EventLimitTooSmall and RequiresHighPow, but retains
+        // `auth_required` because sender restriction is Inbox-only per §6.
+        let nip65_planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            no_default_caps,
+            RelayRepairScope::Nip65Only,
+            2_000,
+        );
+        assert_eq!(nip65_planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(
+            nip65_planned
+                .nip65_event
+                .as_ref()
+                .unwrap()
+                .resulting_endpoints,
+            vec!["wss://nip65-auth-kept.example"]
+        );
+        assert_eq!(
+            nip65_planned
+                .proposal
+                .removing
+                .iter()
+                .map(|e| (e.url.as_str(), e.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "wss://nip65-small.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://nip65-pow.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+            ]
+        );
+
+        // Public account proposal (`Scope::All`) must preserve worst-first
+        // capability tie-breakers across both lists instead of sorting equal
+        // reasons alphabetically (32 KiB < 64 KiB < 96 KiB; payment < writes <
+        // auth; 28-bit > 25-bit > 23-bit).
+        let all_planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            no_default_caps,
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(all_planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(
+            all_planned
+                .proposal
+                .removing
+                .iter()
+                .map(|e| (e.url.as_str(), e.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "wss://small-32k.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://nip65-small.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://small-96k.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://restrict-pay.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://restrict-writes.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://restrict-auth.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://pow-28.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+                (
+                    "wss://nip65-pow.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+                (
+                    "wss://pow-23.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn account_planner_excess_trim_ranks_limited_headroom_and_moderate_pow_before_health_and_url() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-headroom-pow",
+            vec![
+                tag(&["relay", "wss://a-headroom-192k.example"]),
+                tag(&["relay", "wss://b-headroom-384k.example"]),
+                tag(&["relay", "wss://c-mod-pow-20.example"]),
+                tag(&["relay", "wss://d-mod-pow-16.example"]),
+                tag(&["relay", "wss://e-unchecked.example"]),
+                tag(&["relay", "wss://f-healthy-1.example"]),
+                tag(&["relay", "wss://g-healthy-2.example"]),
+                tag(&["relay", "wss://h-healthy-3.example"]),
+                tag(&["relay", "wss://i-healthy-4.example"]),
+            ],
+            "",
+        );
+        let with_caps = |url: &str, caps: RelayCapabilitiesSummary| {
+            let mut row = healthy_row(url, vec![RelayRole::Inbox]);
+            row.capabilities = caps;
+            row
+        };
+        let mut unchecked = healthy_row("wss://e-unchecked.example", vec![RelayRole::Inbox]);
+        unchecked.state = RelayHealthState::Unchecked;
+        let health = account_plan_health(vec![
+            with_caps(
+                "wss://a-headroom-192k.example",
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(192 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://b-headroom-384k.example",
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(384 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://c-mod-pow-20.example",
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    min_pow_difficulty: Some(20),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            with_caps(
+                "wss://d-mod-pow-16.example",
+                RelayCapabilitiesSummary {
+                    nip11_status: crate::RelayNip11Status::Available,
+                    min_pow_difficulty: Some(16),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            unchecked,
+            healthy_row("wss://f-healthy-1.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://g-healthy-2.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://h-healthy-3.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://i-healthy-4.example", vec![RelayRole::Inbox]),
+        ]);
+
+        let (input, _) = build_list_input(
+            RelayListKind::Inbox,
+            status.inbox.raw_tags.clone().unwrap(),
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            &no_default_caps,
+            2_000,
+        );
+        let plan = plan_relay_repair(&input);
+        assert_eq!(
+            plan.resulting_endpoints,
+            vec![
+                "wss://f-healthy-1.example",
+                "wss://g-healthy-2.example",
+                "wss://h-healthy-3.example",
+                "wss://i-healthy-4.example",
+            ]
+        );
+        let trimmed: Vec<&str> = plan
+            .relays_to_remove
+            .iter()
+            .map(|r| r.endpoint.as_str())
+            .collect();
+        assert_eq!(
+            trimmed,
+            vec![
+                "wss://a-headroom-192k.example",
+                "wss://b-headroom-384k.example",
+                "wss://c-mod-pow-20.example",
+                "wss://d-mod-pow-16.example",
+                "wss://e-unchecked.example",
+            ]
+        );
+    }
+
+    #[test]
+    fn account_planner_filters_ineligible_defaults_by_role_specific_capabilities() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-defaults",
+            vec![tag(&["relay", "wss://bad-inbox.example"])],
+            "",
+        );
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-defaults",
+            vec![tag(&["r", "wss://bad-nip65.example"])],
+            "",
+        );
+        let health = account_plan_health(vec![
+            RelayHealthRow {
+                url: "wss://bad-inbox.example".into(),
+                roles: vec![RelayRole::Inbox],
+                state: RelayHealthState::NotAllowed,
+                fault: Some(RelayHealthFault::Retired),
+                liveness: crate::RelayLivenessStatus::Offline,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummary::default(),
+            },
+            RelayHealthRow {
+                url: "wss://bad-nip65.example".into(),
+                roles: vec![RelayRole::Read, RelayRole::Write],
+                state: RelayHealthState::NotAllowed,
+                fault: Some(RelayHealthFault::Retired),
+                liveness: crate::RelayLivenessStatus::Offline,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummary::default(),
+            },
+        ]);
+
+        let default_pool = vec![
+            "wss://default-small.example".to_owned(),
+            "wss://default-high-pow.example".to_owned(),
+            "wss://default-restricted.example".to_owned(),
+            "wss://default-good.example".to_owned(),
+        ];
+        let default_caps = |url: &str| match url {
+            "wss://default-small.example" => RelayCapabilitiesSummary {
+                nip11_status: crate::RelayNip11Status::Available,
+                effective_max_event_bytes: Some(64 * 1024),
+                ..RelayCapabilitiesSummary::default()
+            },
+            "wss://default-high-pow.example" => RelayCapabilitiesSummary {
+                nip11_status: crate::RelayNip11Status::Available,
+                min_pow_difficulty: Some(24),
+                ..RelayCapabilitiesSummary::default()
+            },
+            "wss://default-restricted.example" => RelayCapabilitiesSummary {
+                nip11_status: crate::RelayNip11Status::Available,
+                auth_required: true,
+                ..RelayCapabilitiesSummary::default()
+            },
+            _ => RelayCapabilitiesSummary {
+                nip11_status: crate::RelayNip11Status::Available,
+                effective_max_event_bytes: Some(1024 * 1024),
+                ..RelayCapabilitiesSummary::default()
+            },
+        };
+
+        // For InboxOnly, only `default-good` is eligible (small, high-pow, and
+        // auth-restricted are all ineligible) -> < 2 eligible -> ManualReview.
+        let inbox_planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &default_pool,
+            default_caps,
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(inbox_planned.proposal.mode, RelayRepairMode::ManualReview);
+
+        // For Nip65Only, `default-restricted` IS eligible (sender restriction is
+        // Inbox-only), while `default-small` and `default-high-pow` are skipped.
+        let nip65_planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &default_pool,
+            default_caps,
+            RelayRepairScope::Nip65Only,
+            2_000,
+        );
+        assert_eq!(nip65_planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(
+            nip65_planned
+                .nip65_event
+                .as_ref()
+                .unwrap()
+                .resulting_endpoints,
+            vec!["wss://default-restricted.example"]
+        );
     }
 }

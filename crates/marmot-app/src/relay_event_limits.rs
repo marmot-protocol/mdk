@@ -47,13 +47,6 @@ fn parse_relay_url(endpoint: &str) -> Option<RelayUrl> {
 
 /// Lookup the minimum configured deployment override for `endpoint`, matching
 /// any valid spelling of the same relay URL.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by MarmotApp::cached_relay_info / cached_effective_limits for AccountRelayHealth once #4645 lands"
-    )
-)]
 pub(crate) fn configured_limit_for(limits: &[RelayEventLimit], endpoint: &str) -> Option<u64> {
     let target = parse_relay_url(endpoint)?;
     limits

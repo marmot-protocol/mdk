@@ -3996,24 +3996,28 @@ Frees a user emoji list, its sets and missing coordinates. NULL is safe.
 
 ### `marmot_account_relay_health`
 
-Write the account's relay health from its cached lists, the dial policy, persisted reachability observations and warning
-dismissals: `rows` (`roles`, `state`, `fault` read only when `has_fault`, `liveness`, `checked_at_unix` read only when
-`has_checked_at_unix`, `checking`, `last_healthy_unix` read only when `has_last_healthy_unix`, `unhealthy_since_unix`
-read only when `has_unhealthy_since_unix`, `consecutive_failures`), `warnings` ordered from the most severe (with
-`observed_value` read only when `has_observed_value`, `recommended_value` read only when `has_recommended_value`,
-`dismissed`, `affected_relays_fingerprint`, and `dismissed_until_unix` read only when `has_dismissed_until_unix`),
-`highest_severity` read only when `has_highest_severity`, `inbox_list`, `falls_back_to_defaults`, and
-`active_highest_severity` read only when `has_active_highest_severity`. A local read that never dials; the call blocks
-the calling thread. Re-read on `MARMOT_EVENT_RELAY_HEALTH_CHANGED`. Keep a default case over the warning kind, fault,
-action, role and state enums. Free the result with `marmot_account_relay_health_free`.
+Write the account's relay health from its cached lists, the dial policy, persisted reachability observations, warning
+dismissals, and cached NIP-11 capabilities: `rows` (`roles`, `state`, `fault` read only when `has_fault`, `liveness`,
+`checked_at_unix` read only when `has_checked_at_unix`, `checking`, `last_healthy_unix` read only when
+`has_last_healthy_unix`, `unhealthy_since_unix` read only when `has_unhealthy_since_unix`, `consecutive_failures`, and
+inline `capabilities` (`MarmotRelayCapabilitiesSummary`, with `has_effective_max_event_bytes` /
+`effective_max_event_bytes`, `has_max_content_length` / `max_content_length`, `has_min_pow_difficulty` /
+`min_pow_difficulty`, restriction/negentropy flags, and nullable `name` / `software` / `version` strings)), `warnings`
+ordered from the most severe (with `observed_value` read only when `has_observed_value`, `recommended_value` read only
+when `has_recommended_value`, `dismissed`, `affected_relays_fingerprint`, and `dismissed_until_unix` read only when
+`has_dismissed_until_unix`), `highest_severity` read only when `has_highest_severity`, `inbox_list`,
+`falls_back_to_defaults`, and `active_highest_severity` read only when `has_active_highest_severity`. A local read that
+never dials; the call blocks the calling thread. Re-read on `MARMOT_EVENT_RELAY_HEALTH_CHANGED`. Keep a default case
+over the warning kind, fault, action, role, state, and NIP-11 status enums. Free the result with
+`marmot_account_relay_health_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_relay_health)
 
 ### `marmot_account_relay_health_free`
 
 Deep-free a record returned by `marmot_account_relay_health`, `marmot_check_account_relays`,
-`marmot_dismiss_relay_warning`, or `marmot_clear_dismissed_relay_warnings`, including its rows, warnings, URLs,
-fingerprints, and role and action arrays. NULL is a no-op.
+`marmot_dismiss_relay_warning`, or `marmot_clear_dismissed_relay_warnings`, including its rows, capability strings
+(`name`, `software`, `version`), warnings, URLs, fingerprints, and role and action arrays. NULL is a no-op.
 
 ### `marmot_check_account_relays`
 

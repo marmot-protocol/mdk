@@ -3531,11 +3531,12 @@ without configured relay entries. This method does not consume a later update or
 ### `Marmot::account_relay_health`
 
 Read the account's relay health from its cached inbox and NIP-65 lists, the dial policy, persisted reachability
-observations and warning dismissals, and any in-flight check state: one row per relay with its roles, state, policy
-fault, liveness, check timestamps and failure streak, and warnings with severities, affected relays, actions, optional
-metrics (`observed_value`, `recommended_value`), `dismissed` state, `affected_relays_fingerprint`, and
-`dismissed_until_unix`, plus `highest_severity` and `active_highest_severity`. Never dials. An inbox list MDK does not
-hold reads as `inbox_list: Unknown` and raises no inbox-list warning. Re-read on `RelayHealthChanged`. See the
+observations and warning dismissals, cached NIP-11 capabilities and effective limits, and any in-flight check state: one
+row per relay with its roles, state, policy fault, liveness, check timestamps, failure streak, and
+`RelayCapabilitiesSummaryFfi`, plus warnings with severities, affected relays, actions, optional metrics
+(`observed_value`, `recommended_value`), `dismissed` state, `affected_relays_fingerprint`, and `dismissed_until_unix`,
+plus `highest_severity` and `active_highest_severity`. Never dials. An inbox list MDK does not hold reads as
+`inbox_list: Unknown` and raises no inbox-list warning. Re-read on `RelayHealthChanged`. See the
 [conditions for each warning](README.md#account-relay-health); keep a default branch over its enums.
 
 ### `Marmot::check_account_relays`
@@ -3568,11 +3569,11 @@ changes. See [warning dismissals](README.md#warning-dismissals).
 ### `Marmot::propose_relay_repair`
 
 Compute a `RelayRepairProposalFfi` for `account_ref` under `scope` (`All`, `InboxOnly`, or `Nip65Only`) purely from
-cached kind `10050` / `10002` events, dial policy, persisted relay health observations, and deployment defaults. Never
-dials, signs, or publishes. Returns `mode` (`Applicable`, `NoChanges`, or `ManualReview`), staleness guards, exact
-per-list tag diffs preserving unknown tags and original `content`, and summary lists (`adding`, `removing`,
-`retaining`). Modifying the inbox list enforces at least two repair-eligible inbox relays; `Nip65Only` never blocks on
-inbox count. See [consent-gated relay repair](README.md#consent-gated-relay-repair).
+cached kind `10050` / `10002` events, dial policy, persisted relay health observations, cached NIP-11 capabilities, and
+deployment defaults. Never dials, signs, or publishes. Returns `mode` (`Applicable`, `NoChanges`, or `ManualReview`),
+staleness guards, exact per-list tag diffs preserving unknown tags and original `content`, and summary lists (`adding`,
+`removing`, `retaining`). Modifying the inbox list enforces at least two repair-eligible inbox relays; `Nip65Only` never
+blocks on inbox count. See [consent-gated relay repair](README.md#consent-gated-relay-repair).
 
 ### `Marmot::apply_relay_repair`
 

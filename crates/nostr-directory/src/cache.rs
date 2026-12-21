@@ -1233,19 +1233,26 @@ impl DirectoryCache {
         Self::query_relay_warning_dismissals(&conn)
     }
 
-    /// Persist a relay warning dismissal, replacing any prior dismissal for the same warning kind.
+    /// Persist a relay warning dismissal on `(warning_kind, affected_relays_fingerprint)`
+    /// while opportunistically pruning expired rows. Unexpired sibling rows for
+    /// the same warning kind (including a downgraded warning whose stored
+    /// severity still matches the new dismissal's severity) are preserved; stale
+    /// unmatched dismissals are pruned via [`Self::delete_stale_relay_warning_dismissals`].
     pub fn put_relay_warning_dismissal(
         &self,
         dismissal: &RelayWarningDismissalRecord,
     ) -> Result<(), DirectoryError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.prepare_cached("DELETE FROM relay_warning_dismissals WHERE warning_kind = ?1")?
-            .execute(params![&dismissal.warning_kind])?;
         let dismissed_at = i64::try_from(dismissal.dismissed_at_unix).unwrap_or(i64::MAX);
         let expires_at = i64::try_from(dismissal.expires_at_unix).unwrap_or(i64::MAX);
         tx.prepare_cached(
-            "INSERT INTO relay_warning_dismissals (
+            "DELETE FROM relay_warning_dismissals
+             WHERE expires_at_unix <= ?1",
+        )?
+        .execute(params![dismissed_at])?;
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO relay_warning_dismissals (
                 warning_kind,
                 affected_relays_fingerprint,
                 severity,
@@ -2464,16 +2471,89 @@ mod tests {
         };
         cache.put_relay_warning_dismissal(&dismissal_a).unwrap();
         cache.put_relay_warning_dismissal(&dismissal_b).unwrap();
-        // Replacing same warning_kind overwrites previous fingerprint row.
+        // Distinct fingerprints for the same warning_kind (even with the same
+        // stored severity, e.g. after a Warning->Notice downgrade on one bucket
+        // followed by dismissing a sibling Warning bucket) coexist independently.
         let dismissal_a2 = RelayWarningDismissalRecord {
-            affected_relays_fingerprint: "fp1-updated".into(),
-            severity: "warning".into(),
-            ..dismissal_a
+            affected_relays_fingerprint: "fp1-sibling".into(),
+            ..dismissal_a.clone()
         };
         cache.put_relay_warning_dismissal(&dismissal_a2).unwrap();
         assert_eq!(
             cache.relay_warning_dismissals().unwrap(),
-            vec![dismissal_b.clone(), dismissal_a2.clone()]
+            vec![
+                dismissal_b.clone(),
+                dismissal_a.clone(),
+                dismissal_a2.clone(),
+            ]
+        );
+
+        // Distinct severity buckets for the same warning_kind also coexist.
+        let dismissal_a_warning = RelayWarningDismissalRecord {
+            affected_relays_fingerprint: "fp1-warning".into(),
+            severity: "warning".into(),
+            ..dismissal_a.clone()
+        };
+        cache
+            .put_relay_warning_dismissal(&dismissal_a_warning)
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![
+                dismissal_b.clone(),
+                dismissal_a.clone(),
+                dismissal_a2.clone(),
+                dismissal_a_warning.clone(),
+            ]
+        );
+        // Escalating the same (warning_kind, fingerprint) updates the row in place,
+        // while keeping sibling rows intact and pruning expired rows on write.
+        let dismissal_a2_escalated = RelayWarningDismissalRecord {
+            severity: "warning".into(),
+            dismissed_at_unix: 2_000,
+            expires_at_unix: 20_000,
+            ..dismissal_a2.clone()
+        };
+        cache
+            .put_relay_warning_dismissal(&dismissal_a2_escalated)
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![
+                dismissal_b.clone(),
+                dismissal_a.clone(),
+                dismissal_a2_escalated.clone(),
+                dismissal_a_warning.clone(),
+            ]
+        );
+        // Explicit stale-dismissal pruning removes only matching obsolete rows.
+        cache
+            .delete_stale_relay_warning_dismissals(&[
+                dismissal_a.clone(),
+                dismissal_a_warning.clone(),
+            ])
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b.clone(), dismissal_a2_escalated.clone()]
+        );
+
+        // Opportunistic expiry pruning on write removes already-expired rows.
+        let expired_row = RelayWarningDismissalRecord {
+            warning_kind: "single_inbox_relay".into(),
+            affected_relays_fingerprint: "fp-expired".into(),
+            severity: "notice".into(),
+            dismissed_at_unix: 100,
+            expires_at_unix: 500,
+        };
+        cache.put_relay_warning_dismissal(&expired_row).unwrap();
+        assert_eq!(cache.relay_warning_dismissals().unwrap().len(), 3);
+        cache
+            .put_relay_warning_dismissal(&dismissal_a2_escalated)
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b.clone(), dismissal_a2_escalated.clone()]
         );
 
         // Survives close and reopen of encrypted cache.
@@ -2486,13 +2566,13 @@ mod tests {
         );
         assert_eq!(
             reopened.relay_warning_dismissals().unwrap(),
-            vec![dismissal_b, dismissal_a2.clone()]
+            vec![dismissal_b, dismissal_a2_escalated.clone()]
         );
 
         let dismissal_a_stale = RelayWarningDismissalRecord {
             affected_relays_fingerprint: "fp1".into(),
             severity: "notice".into(),
-            ..dismissal_a2.clone()
+            ..dismissal_a2_escalated.clone()
         };
         // Deleting an older snapshot for the same kind must not remove the newer replacement.
         reopened
@@ -2501,7 +2581,7 @@ mod tests {
         assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 2);
         // Deleting the exact observed record removes it.
         reopened
-            .delete_stale_relay_warning_dismissals(&[dismissal_a2])
+            .delete_stale_relay_warning_dismissals(&[dismissal_a2_escalated])
             .unwrap();
         assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 1);
         reopened.clear_relay_warning_dismissals().unwrap();

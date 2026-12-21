@@ -2,11 +2,12 @@ use crate::CEnum;
 use crate::memory::boxed;
 use crate::types::relay::*;
 use marmot_uniffi::conversions::{
-    AccountRelayHealthFfi, AccountRelayWarningFfi, RelayHealthFaultFfi, RelayHealthRowFfi,
-    RelayHealthStateFfi, RelayListPresenceFfi, RelayRepairActionFfi, RelayRepairApplyOutcomeFfi,
-    RelayRepairEntryFfi, RelayRepairModeFfi, RelayRepairProposalFfi, RelayRepairReasonFfi,
-    RelayRepairScopeFfi, RelayRepairTagChangeFfi, RelayRepairTagDispositionFfi, RelayRoleFfi,
-    RelayStatusFfi, RelayWarningKindFfi, RelayWarningSeverityFfi,
+    AccountRelayHealthFfi, AccountRelayWarningFfi, RelayCapabilitiesSummaryFfi,
+    RelayHealthFaultFfi, RelayHealthRowFfi, RelayHealthStateFfi, RelayListPresenceFfi,
+    RelayNip11StatusFfi, RelayRepairActionFfi, RelayRepairApplyOutcomeFfi, RelayRepairEntryFfi,
+    RelayRepairModeFfi, RelayRepairProposalFfi, RelayRepairReasonFfi, RelayRepairScopeFfi,
+    RelayRepairTagChangeFfi, RelayRepairTagDispositionFfi, RelayRoleFfi, RelayStatusFfi,
+    RelayWarningKindFfi, RelayWarningSeverityFfi,
 };
 
 #[test]
@@ -57,6 +58,7 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
                 last_healthy_unix: None,
                 unhealthy_since_unix: None,
                 consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummaryFfi::default(),
             },
             RelayHealthRowFfi {
                 url: "ws://plain.example".into(),
@@ -69,6 +71,7 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
                 last_healthy_unix: None,
                 unhealthy_since_unix: None,
                 consecutive_failures: 0,
+                capabilities: RelayCapabilitiesSummaryFfi::default(),
             },
             RelayHealthRowFfi {
                 url: "wss://failing.example".into(),
@@ -81,6 +84,19 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
                 last_healthy_unix: Some(1_699_900_000),
                 unhealthy_since_unix: Some(1_699_950_000),
                 consecutive_failures: 4,
+                capabilities: RelayCapabilitiesSummaryFfi {
+                    nip11_status: RelayNip11StatusFfi::Available,
+                    effective_max_event_bytes: Some(65_536),
+                    max_content_length: Some(131_072),
+                    min_pow_difficulty: Some(24),
+                    auth_required: true,
+                    payment_required: false,
+                    restricted_writes: true,
+                    supports_negentropy: true,
+                    name: Some("Example Relay".into()),
+                    software: Some("strfry".into()),
+                    version: Some("1.0.0".into()),
+                },
             },
         ],
         warnings: vec![
@@ -131,6 +147,20 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
         assert!(!allowed.has_last_healthy_unix);
         assert!(!allowed.has_unhealthy_since_unix);
         assert_eq!(allowed.consecutive_failures, 0);
+        assert_eq!(
+            allowed.capabilities.nip11_status,
+            MarmotRelayNip11Status::Unknown
+        );
+        assert!(!allowed.capabilities.has_effective_max_event_bytes);
+        assert!(!allowed.capabilities.has_max_content_length);
+        assert!(!allowed.capabilities.has_min_pow_difficulty);
+        assert!(!allowed.capabilities.auth_required);
+        assert!(!allowed.capabilities.payment_required);
+        assert!(!allowed.capabilities.restricted_writes);
+        assert!(!allowed.capabilities.supports_negentropy);
+        assert!(allowed.capabilities.name.is_null());
+        assert!(allowed.capabilities.software.is_null());
+        assert!(allowed.capabilities.version.is_null());
         let refused = &*health.rows.add(1);
         assert_eq!(refused.state, MarmotRelayHealthState::NotAllowed);
         assert!(refused.has_fault);
@@ -150,6 +180,38 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
         assert!(failing.has_unhealthy_since_unix);
         assert_eq!(failing.unhealthy_since_unix, 1_699_950_000);
         assert_eq!(failing.consecutive_failures, 4);
+        assert_eq!(
+            failing.capabilities.nip11_status,
+            MarmotRelayNip11Status::Available
+        );
+        assert!(failing.capabilities.has_effective_max_event_bytes);
+        assert_eq!(failing.capabilities.effective_max_event_bytes, 65_536);
+        assert!(failing.capabilities.has_max_content_length);
+        assert_eq!(failing.capabilities.max_content_length, 131_072);
+        assert!(failing.capabilities.has_min_pow_difficulty);
+        assert_eq!(failing.capabilities.min_pow_difficulty, 24);
+        assert!(failing.capabilities.auth_required);
+        assert!(!failing.capabilities.payment_required);
+        assert!(failing.capabilities.restricted_writes);
+        assert!(failing.capabilities.supports_negentropy);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(failing.capabilities.name)
+                .to_str()
+                .unwrap(),
+            "Example Relay"
+        );
+        assert_eq!(
+            std::ffi::CStr::from_ptr(failing.capabilities.software)
+                .to_str()
+                .unwrap(),
+            "strfry"
+        );
+        assert_eq!(
+            std::ffi::CStr::from_ptr(failing.capabilities.version)
+                .to_str()
+                .unwrap(),
+            "1.0.0"
+        );
         assert_eq!(health.warnings_len, 2);
         let warning = &*health.warnings;
         assert_eq!(warning.kind, MarmotRelayWarningKind::SingleInboxRelay);
@@ -227,6 +289,30 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
     );
     assert_eq!(
         MarmotRelayWarningKind::from_c(11),
+        Ok(MarmotRelayWarningKind::RelayEventLimitTooSmall)
+    );
+    assert_eq!(
+        MarmotRelayWarningKind::from_c(12),
+        Ok(MarmotRelayWarningKind::InboxRelayRestrictsSenders)
+    );
+    assert_eq!(
+        MarmotRelayWarningKind::from_c(13),
+        Ok(MarmotRelayWarningKind::RelayRequiresHighPow)
+    );
+    assert_eq!(
+        MarmotRelayWarningKind::from_c(14),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    assert_eq!(
+        MarmotRelayNip11Status::from_c(0),
+        Ok(MarmotRelayNip11Status::Unknown)
+    );
+    assert_eq!(
+        MarmotRelayNip11Status::from_c(3),
+        Ok(MarmotRelayNip11Status::Malformed)
+    );
+    assert_eq!(
+        MarmotRelayNip11Status::from_c(4),
         Err(crate::MarmotStatus::InvalidArgument)
     );
     assert_eq!(

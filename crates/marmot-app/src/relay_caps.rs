@@ -57,7 +57,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// How long a fetched document's caps and runtime-learned limits hold. A relay
 /// that lowers its cap is trusted at the old one for at most this long.
-const DOCUMENT_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+pub(crate) const DOCUMENT_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+/// Lead window before [`DOCUMENT_FRESH_FOR`] expiry during which background
+/// capability refresh proactively re-fetches positive (`Available`) NIP-11
+/// documents so an idle account never loses known restrictions across expiry.
+pub(crate) const DOCUMENT_REFRESH_LEAD: Duration = Duration::from_secs(10 * 60);
+/// Floor on dynamic proactive refresh scheduling so a near-expiring hydrated
+/// document never triggers a tight refresh loop.
+const MIN_PROACTIVE_REFRESH_DELAY: Duration = Duration::from_secs(60);
 /// How long negative fetch outcomes (`Unavailable` / `Malformed`) hold before
 /// the document is asked for again.
 const UNKNOWN_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
@@ -96,16 +103,19 @@ pub(crate) struct CachedEffectiveLimits {
     /// Effective serialized event byte limit: minimum of deployment override,
     /// `max_message_length - 10`, and fresh learned `TooLarge` upper bound.
     /// Does not fold `max_content_length` (which counts `event.content` chars).
+    #[cfg(test)]
     pub(crate) max_serialized_event_bytes: Option<u64>,
     /// Effective overall event limit for health advisories: minimum of
     /// deployment override, `max_message_length - 10`, `max_content_length`,
     /// and fresh learned `TooLarge` upper bound.
     pub(crate) max_event_bytes: Option<u64>,
     /// Raw NIP-11 `limitation.max_message_length`, when advertised.
+    #[cfg(test)]
     pub(crate) max_message_length: Option<u64>,
     /// Raw NIP-11 `limitation.max_content_length`, when advertised.
     pub(crate) max_content_length: Option<u64>,
     /// Fresh runtime-learned `TooLarge` upper bound, if any.
+    #[cfg(test)]
     pub(crate) learned_max_event_bytes: Option<u64>,
     /// Effective NIP-13 PoW difficulty: maximum of NIP-11 `min_pow_difficulty`
     /// and any fresh runtime-learned `pow:` refusal.
@@ -117,13 +127,6 @@ pub(crate) struct CachedEffectiveLimits {
 ///
 /// Untrusted display metadata (`name`, `software`, `version`) is sanitized and
 /// redacted in [`fmt::Debug`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-    )
-)]
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachedRelayInfo {
     pub(crate) status: Nip11FetchStatus,
@@ -134,36 +137,43 @@ pub(crate) struct CachedRelayInfo {
     pub(crate) payment_required: bool,
     pub(crate) restricted_writes: bool,
     pub(crate) supports_negentropy: bool,
+    #[cfg(test)]
     pub(crate) max_limit: Option<u32>,
+    #[cfg(test)]
     pub(crate) max_event_tags: Option<u32>,
+    #[cfg(test)]
     pub(crate) created_at_lower_limit: Option<u64>,
+    #[cfg(test)]
     pub(crate) supported_nips: Vec<u16>,
     pub(crate) name: Option<String>,
     pub(crate) software: Option<String>,
     pub(crate) version: Option<String>,
+    #[cfg(test)]
     pub(crate) fetched_at_unix: Option<u64>,
 }
 
 impl fmt::Debug for CachedRelayInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedRelayInfo")
-            .field("status", &self.status)
+        let mut s = f.debug_struct("CachedRelayInfo");
+        s.field("status", &self.status)
             .field("max_event_bytes", &self.max_event_bytes)
             .field("max_content_length", &self.max_content_length)
             .field("min_pow_difficulty", &self.min_pow_difficulty)
             .field("auth_required", &self.auth_required)
             .field("payment_required", &self.payment_required)
             .field("restricted_writes", &self.restricted_writes)
-            .field("supports_negentropy", &self.supports_negentropy)
-            .field("max_limit", &self.max_limit)
+            .field("supports_negentropy", &self.supports_negentropy);
+        #[cfg(test)]
+        s.field("max_limit", &self.max_limit)
             .field("max_event_tags", &self.max_event_tags)
             .field("created_at_lower_limit", &self.created_at_lower_limit)
-            .field("supported_nips", &self.supported_nips)
-            .field("has_name", &self.name.is_some())
+            .field("supported_nips", &self.supported_nips);
+        s.field("has_name", &self.name.is_some())
             .field("has_software", &self.software.is_some())
-            .field("has_version", &self.version.is_some())
-            .field("fetched_at_unix", &self.fetched_at_unix)
-            .finish()
+            .field("has_version", &self.version.is_some());
+        #[cfg(test)]
+        s.field("fetched_at_unix", &self.fetched_at_unix);
+        s.finish()
     }
 }
 
@@ -682,14 +692,30 @@ impl Drop for InFlightGuard {
 /// Each relay's NIP-11 caps, capabilities, and runtime-learned limits, cached
 /// in memory and optionally backed by `shared.sqlite3` (`relay_nip11_cache`).
 /// Concurrent callers for one relay share one fetch.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RelayCapsCache {
     entries: Arc<Mutex<HashMap<String, CacheEntry>>>,
     in_flight: InFlightMap,
     storage: Option<SharedStorageOpener>,
     fetch: Nip11Fetch,
+    learned_limit_changes: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(feature = "test-support")]
     offline_disabled: bool,
+}
+
+impl Default for RelayCapsCache {
+    fn default() -> Self {
+        let (learned_limit_changes, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            entries: Arc::default(),
+            in_flight: InFlightMap::default(),
+            storage: None,
+            fetch: Nip11Fetch::default(),
+            learned_limit_changes: Arc::new(learned_limit_changes),
+            #[cfg(feature = "test-support")]
+            offline_disabled: false,
+        }
+    }
 }
 
 impl RelayCapsCache {
@@ -721,7 +747,7 @@ impl RelayCapsCache {
         }
     }
 
-    fn is_offline_disabled(&self) -> bool {
+    pub(crate) fn is_offline_disabled(&self) -> bool {
         #[cfg(feature = "test-support")]
         {
             self.offline_disabled
@@ -730,6 +756,13 @@ impl RelayCapsCache {
         {
             false
         }
+    }
+
+    /// Subscribe to notifications fired whenever a runtime-learned `TooLarge`
+    /// or `pow:` refusal changes an endpoint's effective cached limits so
+    /// active account workers can re-evaluate and announce `RelayHealthChanged`.
+    pub(crate) fn subscribe_learned_limit_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.learned_limit_changes.subscribe()
     }
 
     /// The relay's caps, from cache or a fresh fetch under `policy`.
@@ -868,11 +901,17 @@ impl RelayCapsCache {
         let now_unix = now_unix_secs();
         let fresh_until = now_instant + DOCUMENT_FRESH_FOR;
         let fresh_until_unix = now_unix.saturating_add(DOCUMENT_FRESH_FOR.as_secs());
-        {
+        let changed = {
             let mut entries = self
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = effective_limits_from_entry(
+                entries.get(&target.canonical_relay),
+                now_instant,
+                None,
+            )
+            .min_pow_difficulty;
             let entry = entry_for_insert(&mut entries, &target.canonical_relay);
             match &mut entry.learned_min_pow_difficulty {
                 Some(existing) if now_instant < existing.fresh_until => {
@@ -888,7 +927,10 @@ impl RelayCapsCache {
                     });
                 }
             }
-        }
+            let after =
+                effective_limits_from_entry(Some(entry), now_instant, None).min_pow_difficulty;
+            after != before
+        };
         if target.persistable_in_shared_store {
             self.persist_learned_limits(
                 &target.canonical_relay,
@@ -901,6 +943,10 @@ impl RelayCapsCache {
                     }),
                 },
             );
+        }
+        if changed {
+            self.learned_limit_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 
@@ -924,11 +970,17 @@ impl RelayCapsCache {
         let now_unix = now_unix_secs();
         let fresh_until = now_instant + DOCUMENT_FRESH_FOR;
         let fresh_until_unix = now_unix.saturating_add(DOCUMENT_FRESH_FOR.as_secs());
-        {
+        let changed = {
             let mut entries = self
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = effective_limits_from_entry(
+                entries.get(&target.canonical_relay),
+                now_instant,
+                None,
+            )
+            .max_event_bytes;
             let entry = entry_for_insert(&mut entries, &target.canonical_relay);
             match &mut entry.learned_max_event_bytes {
                 Some(existing) if now_instant < existing.fresh_until => {
@@ -944,7 +996,9 @@ impl RelayCapsCache {
                     });
                 }
             }
-        }
+            let after = effective_limits_from_entry(Some(entry), now_instant, None).max_event_bytes;
+            after != before
+        };
         if target.persistable_in_shared_store {
             self.persist_learned_limits(
                 &target.canonical_relay,
@@ -958,19 +1012,17 @@ impl RelayCapsCache {
                 },
             );
         }
+        if changed {
+            self.learned_limit_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
     }
 
     /// Non-dialing read of the effective cached limits for `endpoint`,
     /// hydrating from `SharedStore` on cold start for public relay URLs and
     /// combining any deployment override, fresh NIP-11 document, and fresh
     /// runtime-learned `TooLarge` / `pow:` bounds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn cached_effective_limits_with_policy(
         &self,
         endpoint: &str,
@@ -1005,13 +1057,6 @@ impl RelayCapsCache {
 
     /// Non-dialing read of the full cached capability snapshot for `endpoint`,
     /// ready for `AccountRelayHealth` projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) fn cached_relay_info_with_policy(
         &self,
         endpoint: &str,
@@ -1043,6 +1088,7 @@ impl RelayCapsCache {
         let fresh_slot = entry
             .and_then(|entry| entry.nip11.as_ref())
             .filter(|slot| now < slot.fresh_until);
+        #[cfg(test)]
         let (status, fetched_at_unix, doc) = match fresh_slot {
             Some(slot) => (
                 slot.status,
@@ -1050,6 +1096,11 @@ impl RelayCapsCache {
                 slot.document.as_ref(),
             ),
             None => (Nip11FetchStatus::Unknown, None, None),
+        };
+        #[cfg(not(test))]
+        let (status, doc) = match fresh_slot {
+            Some(slot) => (slot.status, slot.document.as_ref()),
+            None => (Nip11FetchStatus::Unknown, None),
         };
         CachedRelayInfo {
             status,
@@ -1060,15 +1111,20 @@ impl RelayCapsCache {
             payment_required: doc.is_some_and(|doc| doc.payment_required),
             restricted_writes: doc.is_some_and(|doc| doc.restricted_writes),
             supports_negentropy: doc.is_some_and(|doc| doc.caps.negentropy),
+            #[cfg(test)]
             max_limit: doc.and_then(|doc| doc.caps.max_limit),
+            #[cfg(test)]
             max_event_tags: doc.and_then(|doc| doc.max_event_tags),
+            #[cfg(test)]
             created_at_lower_limit: doc.and_then(|doc| doc.created_at_lower_limit),
+            #[cfg(test)]
             supported_nips: doc
                 .map(|doc| doc.supported_nips.clone())
                 .unwrap_or_default(),
             name: doc.and_then(|doc| doc.name.clone()),
             software: doc.and_then(|doc| doc.software.clone()),
             version: doc.and_then(|doc| doc.version.clone()),
+            #[cfg(test)]
             fetched_at_unix,
         }
     }
@@ -1080,17 +1136,25 @@ impl RelayCapsCache {
     /// fresh cached entries in memory or `SharedStore`. Cancel-safe: dropping
     /// the returned future aborts in-flight HTTP fetches and cleans up
     /// single-flight locks without corrupting completed entries.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from account worker startup and relay checks in follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) async fn warm_relays_with_policy(
         &self,
         endpoints: impl IntoIterator<Item = impl AsRef<str>>,
         policy: &RelaySafetyPolicy,
+    ) {
+        self.warm_relays_with_refresh_lead_and_policy(endpoints, policy, Duration::ZERO)
+            .await;
+    }
+
+    /// Like [`Self::warm_relays_with_policy`], but also refreshes positive
+    /// (`Available`) cached NIP-11 documents whose remaining freshness is at or
+    /// below `refresh_lead` so background workers renew documents before
+    /// [`DOCUMENT_FRESH_FOR`] expires. Negative outcomes (`Unavailable` /
+    /// `Malformed`) continue to honor their [`UNKNOWN_FRESH_FOR`] backoff.
+    pub(crate) async fn warm_relays_with_refresh_lead_and_policy(
+        &self,
+        endpoints: impl IntoIterator<Item = impl AsRef<str>>,
+        policy: &RelaySafetyPolicy,
+        refresh_lead: Duration,
     ) {
         if self.is_offline_disabled() {
             return;
@@ -1128,7 +1192,7 @@ impl RelayCapsCache {
                         if entry
                             .nip11
                             .as_ref()
-                            .is_some_and(|slot| now < slot.fresh_until) =>
+                            .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead)) =>
                     {
                         continue;
                     }
@@ -1189,7 +1253,7 @@ impl RelayCapsCache {
             }
         }
 
-        // Keep only relays still missing a fresh NIP-11 slot after hydration.
+        // Keep only relays still missing a fresh-enough NIP-11 slot after hydration.
         let now = Instant::now();
         let to_fetch: Vec<RelayTarget> = {
             let entries = self
@@ -1202,7 +1266,7 @@ impl RelayCapsCache {
                     !entries
                         .get(&target.canonical_relay)
                         .and_then(|entry| entry.nip11.as_ref())
-                        .is_some_and(|slot| now < slot.fresh_until)
+                        .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead))
                 })
                 .collect()
         };
@@ -1213,9 +1277,43 @@ impl RelayCapsCache {
         let allow_loopback = policy.allow_loopback();
         stream::iter(to_fetch)
             .for_each_concurrent(WARM_CONCURRENCY, |target| async move {
-                let _ = self.fetch_target(target, allow_loopback).await;
+                let _ = self
+                    .fetch_target(target, allow_loopback, refresh_lead)
+                    .await;
             })
             .await;
+    }
+
+    /// Earliest proactive refresh delay for in-memory `Available` NIP-11
+    /// documents among `endpoints`, targeting [`DOCUMENT_REFRESH_LEAD`] before
+    /// expiry (clamped to [`MIN_PROACTIVE_REFRESH_DELAY`]). Returns `None` when
+    /// no fresh `Available` documents are currently cached for `endpoints`.
+    pub(crate) fn next_nip11_refresh_delay_with_policy(
+        &self,
+        endpoints: &[String],
+        policy: &RelaySafetyPolicy,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.is_offline_disabled() {
+            return None;
+        }
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let earliest_remaining = endpoints
+            .iter()
+            .filter_map(|endpoint| resolve_relay_target(endpoint, policy).ok())
+            .filter_map(|target| entries.get(&target.canonical_relay))
+            .filter_map(|entry| entry.nip11.as_ref())
+            .filter(|slot| slot.status == Nip11FetchStatus::Available && now < slot.fresh_until)
+            .map(|slot| slot.fresh_until.saturating_duration_since(now))
+            .min()?;
+        Some(
+            earliest_remaining
+                .saturating_sub(DOCUMENT_REFRESH_LEAD)
+                .max(MIN_PROACTIVE_REFRESH_DELAY),
+        )
     }
 
     fn cached_document_in_memory_with_policy(
@@ -1252,13 +1350,15 @@ impl RelayCapsCache {
                 return None;
             }
         };
-        self.fetch_target(target, policy.allow_loopback()).await
+        self.fetch_target(target, policy.allow_loopback(), Duration::ZERO)
+            .await
     }
 
     async fn fetch_target(
         &self,
         target: RelayTarget,
         allow_loopback: bool,
+        refresh_lead: Duration,
     ) -> Option<Nip11Document> {
         // Fast path: fresh in memory.
         {
@@ -1270,7 +1370,7 @@ impl RelayCapsCache {
             if let Some(slot) = entries
                 .get(&target.canonical_relay)
                 .and_then(|entry| entry.nip11.as_ref())
-                .filter(|slot| now < slot.fresh_until)
+                .filter(|slot| slot_fresh_for_lead(slot, now, refresh_lead))
             {
                 return slot.document.clone();
             }
@@ -1291,7 +1391,7 @@ impl RelayCapsCache {
                     if entry
                         .nip11
                         .as_ref()
-                        .is_some_and(|slot| now < slot.fresh_until) =>
+                        .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead)) =>
                 {
                     return entry.nip11.as_ref().and_then(|slot| slot.document.clone());
                 }
@@ -1329,7 +1429,7 @@ impl RelayCapsCache {
                 if let Some(slot) = entry
                     .nip11
                     .as_ref()
-                    .filter(|slot| now_instant < slot.fresh_until)
+                    .filter(|slot| slot_fresh_for_lead(slot, now_instant, refresh_lead))
                 {
                     return slot.document.clone();
                 }
@@ -1496,6 +1596,15 @@ impl RelayCapsCache {
     }
 }
 
+fn slot_fresh_for_lead(slot: &CachedNip11Slot, now: Instant, refresh_lead: Duration) -> bool {
+    if slot.status == Nip11FetchStatus::Available && !refresh_lead.is_zero() {
+        now.checked_add(refresh_lead)
+            .is_some_and(|cutoff| cutoff < slot.fresh_until)
+    } else {
+        now < slot.fresh_until
+    }
+}
+
 fn effective_limits_from_entry(
     entry: Option<&CacheEntry>,
     now: Instant,
@@ -1513,6 +1622,7 @@ fn effective_limits_from_entry(
         .and_then(|entry| entry.learned_max_event_bytes)
         .filter(|bound| now < bound.fresh_until)
         .map(|bound| bound.value);
+    #[cfg(test)]
     let max_serialized_event_bytes = [
         deployment_max_event_bytes,
         message_event_limit,
@@ -1540,10 +1650,13 @@ fn effective_limits_from_entry(
         (a, b) => a.or(b),
     };
     CachedEffectiveLimits {
+        #[cfg(test)]
         max_serialized_event_bytes,
         max_event_bytes,
+        #[cfg(test)]
         max_message_length,
         max_content_length,
+        #[cfg(test)]
         learned_max_event_bytes,
         min_pow_difficulty,
     }

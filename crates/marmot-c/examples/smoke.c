@@ -208,8 +208,13 @@ int main(int argc, char **argv) {
               MARMOT_RELAY_REPAIR_MODE_APPLICABLE == 0 &&
               MARMOT_RELAY_REPAIR_TAG_DISPOSITION_REMOVED == 1 &&
               MARMOT_RELAY_REPAIR_REASON_RETIRED == 0 &&
+              MARMOT_RELAY_NIP11_STATUS_UNKNOWN == 0 &&
+              MARMOT_RELAY_NIP11_STATUS_AVAILABLE == 1 &&
+              MARMOT_RELAY_WARNING_KIND_RELAY_EVENT_LIMIT_TOO_SMALL == 11 &&
+              MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_RESTRICTS_SENDERS == 12 &&
+              MARMOT_RELAY_WARNING_KIND_RELAY_REQUIRES_HIGH_POW == 13 &&
               MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL == 142,
-          "relay repair symbolic constants and status code exported in header");
+          "relay repair and NIP-11 symbolic constants and status code exported in header");
     check(marmot_presented_chat_list_subscription_next(NULL, 5000, NULL) ==
               MARMOT_STATUS_NULL_POINTER,
           "presented next validates output before reading");
