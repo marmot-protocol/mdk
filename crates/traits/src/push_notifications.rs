@@ -449,91 +449,56 @@ mod tests {
         );
 
         // Whitespace-only relay_hint encodes identically to None (`0x00`).
-        let none_hint = PushSignedRecordV2 {
-            payload: PushSignedRecordV2Payload::Token {
-                relay_hint: None,
-                encrypted_token: &encrypted_token,
-            },
-            ..base
-        };
-        let ws_hint = PushSignedRecordV2 {
-            payload: PushSignedRecordV2Payload::Token {
-                relay_hint: Some(" \t\n "),
-                encrypted_token: &encrypted_token,
-            },
-            ..base
-        };
-        assert_eq!(
-            encode_push_signed_record_v2(&none_hint).unwrap(),
-            encode_push_signed_record_v2(&ws_hint).unwrap()
-        );
-        let too_long_ws_hint = " ".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1);
-        assert!(
+        let encode_hint = |relay_hint: Option<&str>| {
             encode_push_signed_record_v2(&PushSignedRecordV2 {
                 payload: PushSignedRecordV2Payload::Token {
-                    relay_hint: Some(&too_long_ws_hint),
+                    relay_hint,
                     encrypted_token: &encrypted_token,
                 },
                 ..base
             })
-            .is_err(),
+        };
+        assert_eq!(
+            encode_hint(None).unwrap(),
+            encode_hint(Some(" \t\n ")).unwrap()
+        );
+        let too_long_ws_hint = " ".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1);
+        assert!(
+            encode_hint(Some(&too_long_ws_hint)).is_err(),
             "non-empty relay_hint > 2048 bytes must be rejected even if whitespace"
         );
 
         // Boundary rejections.
         let too_long_hint = "a".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1);
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
-                payload: PushSignedRecordV2Payload::Token {
-                    relay_hint: Some(&too_long_hint),
-                    encrypted_token: &encrypted_token,
-                },
-                ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+        assert!(encode_hint(Some(&too_long_hint)).is_err());
+        for invalid in [
+            PushSignedRecordV2 {
                 group_id: &[],
                 ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+            },
+            PushSignedRecordV2 {
                 group_id: &[1; 256],
                 ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+            },
+            PushSignedRecordV2 {
                 leaf_signature_key: &[],
                 ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+            },
+            PushSignedRecordV2 {
                 leaf_signature_key: &[1; PUSH_RECORD_V2_MAX_SIG_KEY_LEN + 1],
                 ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+            },
+            PushSignedRecordV2 {
                 platform: 0x03,
                 ..base
-            })
-            .is_err()
-        );
-        assert!(
-            encode_push_signed_record_v2(&PushSignedRecordV2 {
+            },
+            PushSignedRecordV2 {
                 owner_ts: PUSH_RECORD_V2_MAX_OWNER_TS + 1,
                 ..base
-            })
-            .is_err()
-        );
+            },
+        ] {
+            assert!(encode_push_signed_record_v2(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -550,13 +515,10 @@ mod tests {
             hex::decode("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
                 .unwrap();
 
-        let fp = push_token_fingerprint_v1_str(
-            &group_id,
-            &member_id,
-            PUSH_PLATFORM_APNS_BYTE,
-            &device_token,
-        )
-        .unwrap();
+        let fingerprint = |group: &[u8], member: &[u8; 32], platform| {
+            push_token_fingerprint_v1_str(group, member, platform, &device_token).unwrap()
+        };
+        let fp = fingerprint(&group_id, &member_id, PUSH_PLATFORM_APNS_BYTE);
         assert_eq!(fp, "sha256:6f84acbda1460b2190f07460");
 
         // Unsalted SHA-256(platform || device_token) must not match.
@@ -571,97 +533,62 @@ mod tests {
         other_group[0] ^= 0x01;
         assert_ne!(
             fp,
-            push_token_fingerprint_v1_str(
-                &other_group,
-                &member_id,
-                PUSH_PLATFORM_APNS_BYTE,
-                &device_token
-            )
-            .unwrap()
+            fingerprint(&other_group, &member_id, PUSH_PLATFORM_APNS_BYTE)
         );
         let mut other_member = member_id;
         other_member[0] ^= 0x01;
         assert_ne!(
             fp,
-            push_token_fingerprint_v1_str(
-                &group_id,
-                &other_member,
-                PUSH_PLATFORM_APNS_BYTE,
-                &device_token
-            )
-            .unwrap()
+            fingerprint(&group_id, &other_member, PUSH_PLATFORM_APNS_BYTE)
         );
         assert_ne!(
             fp,
-            push_token_fingerprint_v1_str(
-                &group_id,
-                &member_id,
-                PUSH_PLATFORM_FCM_BYTE,
-                &device_token
-            )
-            .unwrap()
+            fingerprint(&group_id, &member_id, PUSH_PLATFORM_FCM_BYTE)
         );
 
         // Local fingerprint is account-salted and domain-separated from both unsalted and group fps.
-        let local_fp =
-            local_push_token_fingerprint_v1_str(&member_id, PUSH_PLATFORM_APNS_BYTE, &device_token)
-                .unwrap();
+        let local = |member: &[u8; 32]| {
+            local_push_token_fingerprint_v1_str(member, PUSH_PLATFORM_APNS_BYTE, &device_token)
+                .unwrap()
+        };
+        let local_fp = local(&member_id);
         assert_ne!(local_fp, unsalted_fp);
         assert_ne!(local_fp, fp);
-        assert_ne!(
-            local_fp,
-            local_push_token_fingerprint_v1_str(
-                &other_member,
-                PUSH_PLATFORM_APNS_BYTE,
-                &device_token
-            )
-            .unwrap()
-        );
+        assert_ne!(local_fp, local(&other_member));
 
         // Removal fallback is group- and member-scoped.
-        let rem_a = removal_fallback_push_token_fingerprint_v1_str(
-            &group_id,
-            &member_id,
-            PUSH_PLATFORM_APNS_BYTE,
-            local_fp.as_bytes(),
-        )
-        .unwrap();
-        let rem_b = removal_fallback_push_token_fingerprint_v1_str(
-            &other_group,
-            &member_id,
-            PUSH_PLATFORM_APNS_BYTE,
-            local_fp.as_bytes(),
-        )
-        .unwrap();
+        let removal = |group: &[u8]| {
+            removal_fallback_push_token_fingerprint_v1_str(
+                group,
+                &member_id,
+                PUSH_PLATFORM_APNS_BYTE,
+                local_fp.as_bytes(),
+            )
+            .unwrap()
+        };
+        let rem_a = removal(&group_id);
+        let rem_b = removal(&other_group);
         assert_ne!(rem_a, rem_b);
         assert_ne!(rem_a, local_fp);
 
         // Bounds checks.
-        assert!(
-            push_token_fingerprint_v1(&[], &member_id, PUSH_PLATFORM_APNS_BYTE, &device_token)
+        for invalid in [&[][..], &[1; 256]] {
+            assert!(
+                push_token_fingerprint_v1(
+                    invalid,
+                    &member_id,
+                    PUSH_PLATFORM_APNS_BYTE,
+                    &device_token
+                )
                 .is_err()
-        );
-        assert!(
-            push_token_fingerprint_v1(
-                &[1; 256],
-                &member_id,
-                PUSH_PLATFORM_APNS_BYTE,
-                &device_token
-            )
-            .is_err()
-        );
+            );
+        }
         assert!(push_token_fingerprint_v1(&group_id, &member_id, 0x03, &device_token).is_err());
-        assert!(
-            push_token_fingerprint_v1(&group_id, &member_id, PUSH_PLATFORM_APNS_BYTE, &[]).is_err()
-        );
-        assert!(
-            push_token_fingerprint_v1(
-                &group_id,
-                &member_id,
-                PUSH_PLATFORM_APNS_BYTE,
-                &[1; PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN + 1]
-            )
-            .is_err()
-        );
+        for invalid in [&[][..], &[1; PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN + 1]] {
+            assert!(
+                push_token_fingerprint_v1(&group_id, &member_id, PUSH_PLATFORM_APNS_BYTE, invalid)
+                    .is_err()
+            );
+        }
     }
 }

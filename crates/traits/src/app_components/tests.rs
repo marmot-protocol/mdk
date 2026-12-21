@@ -364,34 +364,39 @@ fn encrypted_media_v2_endpoint_validity_is_not_destination_policy() {
     }
 }
 
+fn media_policy_bytes(format: &str, kinds: &[&str], endpoints: &[(&str, &str)]) -> Vec<u8> {
+    let mut allowed = Vec::new();
+    for kind in kinds {
+        encode_var_bytes(kind.as_bytes(), &mut allowed);
+    }
+    let mut encoded = Vec::new();
+    for (kind, url) in endpoints {
+        encode_var_bytes(kind.as_bytes(), &mut encoded);
+        encode_var_bytes(url.as_bytes(), &mut encoded);
+    }
+    encode_component_vectors(&[format.as_bytes(), &allowed, &encoded])
+}
+
+const BLOSSOM: (&str, &str) = (BLOSSOM_LOCATOR_KIND_V1, "https://blossom.primal.net/");
+const MISSING_SLASH: (&str, &str) = (BLOSSOM_LOCATOR_KIND_V1, "https://blossom.primal.net");
+
 #[test]
 fn encrypted_media_v2_decode_rejects_noncanonical_and_duplicate_state() {
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
-    encode_var_bytes(b"https://blossom.primal.net/", &mut endpoints);
-    let duplicate = encode_component_vectors(&[
-        ENCRYPTED_MEDIA_FORMAT_V2.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let duplicate = media_policy_bytes(
+        ENCRYPTED_MEDIA_FORMAT_V2,
+        &[BLOSSOM_LOCATOR_KIND_V1; 2],
+        &[BLOSSOM],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v2(&duplicate),
         Err("encrypted media policy has a duplicate allowed locator kind".into())
     );
 
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
-    encode_var_bytes(b"https://blossom.primal.net", &mut endpoints);
-    let noncanonical = encode_component_vectors(&[
-        ENCRYPTED_MEDIA_FORMAT_V2.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let noncanonical = media_policy_bytes(
+        ENCRYPTED_MEDIA_FORMAT_V2,
+        &[BLOSSOM_LOCATOR_KIND_V1],
+        &[MISSING_SLASH],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v2(&noncanonical),
         Err("encrypted media endpoint base URL is not normalized".into())
@@ -555,17 +560,11 @@ fn encrypted_media_policy_decode_rejects_extra_per_item_endpoint_prefix() {
 /// deduplicating it (canonical-encoding.md "Canonical decoding").
 #[test]
 fn encrypted_media_policy_decode_rejects_duplicate_allowed_locator_kind() {
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
-    encode_var_bytes(b"https://blossom.primal.net/", &mut endpoints);
-    let bytes = encode_component_vectors(&[
-        ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let bytes = media_policy_bytes(
+        ENCRYPTED_MEDIA_FORMAT_V1,
+        &[BLOSSOM_LOCATOR_KIND_V1; 2],
+        &[BLOSSOM],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v1(&bytes),
         Err("encrypted media policy has a duplicate allowed locator kind".into())
@@ -576,18 +575,11 @@ fn encrypted_media_policy_decode_rejects_duplicate_allowed_locator_kind() {
 /// deduplicating it.
 #[test]
 fn encrypted_media_policy_decode_rejects_duplicate_endpoint() {
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    for _ in 0..2 {
-        encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
-        encode_var_bytes(b"https://blossom.primal.net/", &mut endpoints);
-    }
-    let bytes = encode_component_vectors(&[
-        ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let bytes = media_policy_bytes(
+        ENCRYPTED_MEDIA_FORMAT_V1,
+        &[BLOSSOM_LOCATOR_KIND_V1],
+        &[BLOSSOM; 2],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v1(&bytes),
         Err("encrypted media policy has a duplicate default blob endpoint".into())
@@ -598,18 +590,13 @@ fn encrypted_media_policy_decode_rejects_duplicate_endpoint() {
 /// empty-path `/`) rather than repairing it.
 #[test]
 fn encrypted_media_policy_decode_rejects_non_normalized_endpoint_url() {
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
     // WHATWG-normalized form is "https://blossom.primal.net/"; the trailing
     // slash is missing here, so the stored bytes are not canonical.
-    encode_var_bytes(b"https://blossom.primal.net", &mut endpoints);
-    let bytes = encode_component_vectors(&[
-        ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let bytes = media_policy_bytes(
+        ENCRYPTED_MEDIA_FORMAT_V1,
+        &[BLOSSOM_LOCATOR_KIND_V1],
+        &[MISSING_SLASH],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v1(&bytes),
         Err("encrypted media endpoint base URL is not normalized".into())
@@ -632,18 +619,11 @@ fn encrypted_media_policy_decode_rejects_non_canonical_locator_kind() {
             "endpoint locator kind must contain only lowercase ASCII letters, digits, and '-'",
         ),
     ] {
-        let mut allowed = Vec::new();
-        for kind in allowed_kinds {
-            encode_var_bytes(kind.as_bytes(), &mut allowed);
-        }
-        let mut endpoints = Vec::new();
-        encode_var_bytes(endpoint_kind.as_bytes(), &mut endpoints);
-        encode_var_bytes(b"https://blossom.primal.net/", &mut endpoints);
-        let bytes = encode_component_vectors(&[
-            ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(),
-            allowed.as_slice(),
-            endpoints.as_slice(),
-        ]);
+        let bytes = media_policy_bytes(
+            ENCRYPTED_MEDIA_FORMAT_V1,
+            allowed_kinds,
+            &[(endpoint_kind, BLOSSOM.1)],
+        );
         assert_eq!(
             decode_encrypted_media_policy_v1(&bytes),
             Err(expected_error.into())
@@ -655,16 +635,11 @@ fn encrypted_media_policy_decode_rejects_non_canonical_locator_kind() {
 /// whitespace) rather than trimming it.
 #[test]
 fn encrypted_media_policy_decode_rejects_non_canonical_media_format() {
-    let mut allowed = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
-    let mut endpoints = Vec::new();
-    encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut endpoints);
-    encode_var_bytes(b"https://blossom.primal.net/", &mut endpoints);
-    let bytes = encode_component_vectors(&[
-        b" encrypted-media-v1 ",
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]);
+    let bytes = media_policy_bytes(
+        " encrypted-media-v1 ",
+        &[BLOSSOM_LOCATOR_KIND_V1],
+        &[BLOSSOM],
+    );
     assert_eq!(
         decode_encrypted_media_policy_v1(&bytes),
         Err(format!(

@@ -743,16 +743,16 @@ mod outbound_tests {
         assert_eq!(decoded, reference);
         assert!(cursor.is_empty());
 
-        let mut trailing = binary.clone();
-        trailing.push(0);
-        let mut cursor = trailing.as_slice();
+        let encoded_len = binary.len();
+        binary.push(0);
+        let mut cursor = binary.as_slice();
         assert_eq!(
             RatchetTreeReference::decode_binary_v1(&mut cursor).unwrap(),
             reference
         );
         assert_eq!(cursor, &[0]);
 
-        let truncated = &binary[..binary.len() - 1];
+        let truncated = &binary[..encoded_len - 1];
         assert!(RatchetTreeReference::decode_binary_v1(&mut &*truncated).is_err());
 
         assert_eq!(marmot_padded_len(1), Ok(32));
@@ -843,67 +843,49 @@ mod tests {
 
     #[test]
     fn reference_validation_enforces_bounds_and_uniqueness() {
-        let valid_url = format!("https://blossom.example/{}", hash_hex());
-        let locator = RatchetTreeLocator {
+        let blossom = |value| RatchetTreeLocator {
             kind: BLOSSOM_LOCATOR_KIND_V1.into(),
-            value: valid_url.clone(),
+            value,
         };
-        assert!(sample_ref(vec![locator.clone()]).validate().is_ok());
+        let valid_url = || format!("https://blossom.example/{}", hash_hex());
+        let reference = || sample_ref(vec![blossom(valid_url())]);
+        assert!(reference().validate().is_ok());
 
-        let mut bad_version = sample_ref(vec![locator.clone()]);
+        let mut bad_version = reference();
         bad_version.version = 2;
         assert!(bad_version.validate().is_err());
 
-        let mut too_small = sample_ref(vec![locator.clone()]);
+        let mut too_small = reference();
         too_small.blob_size = 63;
         assert!(too_small.validate().is_err());
 
         assert!(sample_ref(vec![]).validate().is_err());
 
-        let mut five = Vec::new();
-        for i in 0..5 {
-            five.push(RatchetTreeLocator {
-                kind: BLOSSOM_LOCATOR_KIND_V1.into(),
-                value: format!("https://b{i}.example/{}", hash_hex()),
-            });
-        }
+        let five = (0..5)
+            .map(|i| blossom(format!("https://b{i}.example/{}", hash_hex())))
+            .collect();
         assert!(sample_ref(five).validate().is_err());
 
-        assert!(
-            sample_ref(vec![locator.clone(), locator.clone()])
-                .validate()
-                .is_err()
-        );
+        let mut duplicate = reference();
+        duplicate.locators.push(blossom(valid_url()));
+        assert!(duplicate.validate().is_err());
 
-        let bad_kind = RatchetTreeLocator {
-            kind: "Blossom_V1".into(),
-            value: valid_url.clone(),
+        let with_kind = |kind| RatchetTreeLocator {
+            kind,
+            value: valid_url(),
         };
-        assert!(bad_kind.validate().is_err());
+        assert!(with_kind("Blossom_V1".into()).validate().is_err());
+        assert!(with_kind("a".repeat(65)).validate().is_err());
 
-        let too_long_kind = RatchetTreeLocator {
-            kind: "a".repeat(65),
-            value: valid_url,
-        };
-        assert!(too_long_kind.validate().is_err());
-
-        let max_len_value = RatchetTreeLocator {
+        let other = |value| RatchetTreeLocator {
             kind: "other-v1".into(),
-            value: "x".repeat(RATCHET_TREE_MAX_LOCATOR_VALUE_LEN),
+            value,
         };
-        assert!(max_len_value.validate().is_ok());
-
-        let over_len_value = RatchetTreeLocator {
-            kind: "other-v1".into(),
-            value: "x".repeat(RATCHET_TREE_MAX_LOCATOR_VALUE_LEN + 1),
-        };
-        assert!(over_len_value.validate().is_err());
-
-        let ws_value = RatchetTreeLocator {
-            kind: "other-v1".into(),
-            value: " https://example.com".into(),
-        };
-        assert!(ws_value.validate().is_err());
+        let mut longest = other("x".repeat(RATCHET_TREE_MAX_LOCATOR_VALUE_LEN));
+        assert!(longest.validate().is_ok());
+        longest.value.push('x');
+        assert!(longest.validate().is_err());
+        assert!(other(" https://example.com".into()).validate().is_err());
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub struct GroupRecoverySource {
 pub struct GroupMemberRecovery {
     pub member: MemberId,
     pub source: GroupRecoverySource,
-    #[serde(with = "strict_key_package")]
+    #[serde(deserialize_with = "strict_key_package::deserialize")]
     pub key_package: KeyPackage,
     pub request_id: [u8; 32],
     pub expires_at: u64,
@@ -72,7 +72,7 @@ pub enum GroupRecoveryBody {
     },
     Grant {
         source: GroupRecoverySource,
-        #[serde(with = "strict_key_package")]
+        #[serde(deserialize_with = "strict_key_package::deserialize")]
         key_package: KeyPackage,
         /// Ciphersuite signature over [`group_recovery_grant_bytes`].
         device_signature: Vec<u8>,
@@ -238,26 +238,22 @@ pub fn group_recovery_grant_bytes(
 mod strict_key_package {
     use crate::group::ProtocolProfile;
     use crate::{KeyPackage, KeyPackageSource, MessageId};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer};
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Package {
         bytes: Vec<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         source: Option<Source>,
         #[serde(default)]
         protocol_profile: ProtocolProfile,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Source {
         event_id: MessageId,
-    }
-
-    pub fn serialize<S: Serializer>(value: &KeyPackage, serializer: S) -> Result<S::Ok, S::Error> {
-        value.serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<KeyPackage, D::Error> {
@@ -287,6 +283,29 @@ mod tests {
         }
     }
 
+    fn assert_invalid_json(value: &serde_json::Value, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut invalid = value.clone();
+        change(&mut invalid);
+        assert!(
+            GroupRecoveryMessage::decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+
+    fn assert_invalid_hash(value: &serde_json::Value, path: &str, field: &str) {
+        assert_invalid_json(value, |v| {
+            v.pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+        });
+        assert_invalid_json(value, |v| {
+            v.pointer_mut(path).unwrap()[field] = serde_json::json!([1, 2])
+        });
+    }
+
     #[test]
     fn recovery_codec_bounds() {
         let message = request();
@@ -295,31 +314,11 @@ mod tests {
             message
         );
         let value = serde_json::to_value(&message).unwrap();
-        let mut unknown = value.clone();
-        unknown["unknown"] = serde_json::json!(true);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&unknown).unwrap()).is_err());
-        let mut unknown_body = value.clone();
-        unknown_body["body"]["unknown"] = serde_json::json!(true);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&unknown_body).unwrap()).is_err());
-        let mut obsolete_leaf = value.clone();
-        obsolete_leaf["body"]["leaf_index"] = serde_json::json!(3);
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&obsolete_leaf).unwrap()).is_err()
-        );
-        let mut missing_device = value.clone();
-        missing_device["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("device_key_hash");
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&missing_device).unwrap()).is_err()
-        );
-        let mut bad_device = value.clone();
-        bad_device["body"]["device_key_hash"] = serde_json::json!([1, 2]);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&bad_device).unwrap()).is_err());
-        let mut bad_nonce = value;
-        bad_nonce["request_id"] = serde_json::json!([1, 2]);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&bad_nonce).unwrap()).is_err());
+        assert_invalid_json(&value, |v| v["unknown"] = serde_json::json!(true));
+        assert_invalid_json(&value, |v| v["body"]["unknown"] = serde_json::json!(true));
+        assert_invalid_json(&value, |v| v["body"]["leaf_index"] = serde_json::json!(3));
+        assert_invalid_hash(&value, "/body", "device_key_hash");
+        assert_invalid_json(&value, |v| v["request_id"] = serde_json::json!([1, 2]));
         assert!(
             GroupRecoveryMessage::decode(&vec![b' '; MAX_GROUP_RECOVERY_BODY_BYTES + 1]).is_err()
         );
@@ -348,65 +347,42 @@ mod tests {
             key_package: KeyPackage::new(vec![1, 2, 3]),
             device_signature: vec![10; 64],
         };
-        let mut value = serde_json::to_value(&message).unwrap();
+        let value = serde_json::to_value(&message).unwrap();
         assert!(message.encode().is_ok());
-        let mut missing_signature = value.clone();
-        missing_signature["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("device_signature");
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&missing_signature).unwrap()).is_err()
-        );
-        for length in [0, MAX_GROUP_RECOVERY_SIGNATURE_BYTES + 1] {
-            let mut invalid = message.clone();
-            if let GroupRecoveryBody::Grant {
+        assert_invalid_json(&value, |v| {
+            v["body"]
+                .as_object_mut()
+                .unwrap()
+                .remove("device_signature")
+                .unwrap();
+        });
+        let with_signature = |signature| {
+            let mut grant = message.clone();
+            let GroupRecoveryBody::Grant {
                 device_signature, ..
-            } = &mut invalid.body
-            {
-                *device_signature = vec![0; length];
-            }
+            } = &mut grant.body
+            else {
+                unreachable!()
+            };
+            *device_signature = signature;
+            grant
+        };
+        for length in [0, MAX_GROUP_RECOVERY_SIGNATURE_BYTES + 1] {
+            let invalid = with_signature(vec![0; length]);
             assert!(invalid.encode().is_err());
             assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
         for length in [64, 2420, 4627] {
-            let mut valid = message.clone();
-            if let GroupRecoveryBody::Grant {
-                device_signature, ..
-            } = &mut valid.body
-            {
-                *device_signature = vec![0x5a; length];
-            }
+            let valid = with_signature(vec![0x5a; length]);
             let encoded = valid.encode().unwrap();
             assert_eq!(GroupRecoveryMessage::decode(&encoded).unwrap(), valid);
         }
-        let mut missing_device = value.clone();
-        missing_device["body"]["source"]
-            .as_object_mut()
-            .unwrap()
-            .remove("device_key_hash");
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&missing_device).unwrap()).is_err()
-        );
-        let mut bad_device = value.clone();
-        bad_device["body"]["source"]["device_key_hash"] = serde_json::json!([1, 2]);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&bad_device).unwrap()).is_err());
-        let mut missing_coordinator = value.clone();
-        missing_coordinator["body"]["source"]
-            .as_object_mut()
-            .unwrap()
-            .remove("coordinator_key_hash");
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&missing_coordinator).unwrap())
-                .is_err()
-        );
-        let mut bad_coordinator = value.clone();
-        bad_coordinator["body"]["source"]["coordinator_key_hash"] = serde_json::json!([1, 2]);
-        assert!(
-            GroupRecoveryMessage::decode(&serde_json::to_vec(&bad_coordinator).unwrap()).is_err()
-        );
-        value["body"]["key_package"]["unknown"] = serde_json::json!(true);
-        assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&value).unwrap()).is_err());
+        for field in ["device_key_hash", "coordinator_key_hash"] {
+            assert_invalid_hash(&value, "/body/source", field);
+        }
+        assert_invalid_json(&value, |v| {
+            v["body"]["key_package"]["unknown"] = serde_json::json!(true)
+        });
         if let GroupRecoveryBody::Grant { key_package, .. } = &mut message.body {
             key_package.bytes = vec![0; MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES + 1];
         }
@@ -470,33 +446,16 @@ mod tests {
             )
             .into()
         };
-        let original = digest(&group, &coordinator, &nonce, expiry, &source, &package);
-        assert_eq!(
-            original,
-            digest(&group, &coordinator, &nonce, expiry, &source, &package)
-        );
+        let routing_digest = |group: &GroupId, coordinator: &MemberId| {
+            digest(group, coordinator, &nonce, expiry, &source, &package)
+        };
+        let original = routing_digest(&group, &coordinator);
+        assert_eq!(original, routing_digest(&group, &coordinator));
         assert_ne!(
             original,
-            digest(
-                &GroupId::new(vec![12; 16]),
-                &coordinator,
-                &nonce,
-                expiry,
-                &source,
-                &package
-            )
+            routing_digest(&GroupId::new([12; 16]), &coordinator)
         );
-        assert_ne!(
-            original,
-            digest(
-                &group,
-                &MemberId::new(vec![12; 32]),
-                &nonce,
-                expiry,
-                &source,
-                &package
-            )
-        );
+        assert_ne!(original, routing_digest(&group, &MemberId::new([12; 32])));
         assert_ne!(
             original,
             digest(&group, &coordinator, &[12; 32], expiry, &source, &package)
@@ -541,22 +500,8 @@ mod tests {
         }
         // Length prefixes rule out ambiguous adjacent variable-width IDs.
         assert_ne!(
-            digest(
-                &GroupId::new(vec![1]),
-                &MemberId::new(vec![2, 3]),
-                &nonce,
-                expiry,
-                &source,
-                &package
-            ),
-            digest(
-                &GroupId::new(vec![1, 2]),
-                &MemberId::new(vec![3]),
-                &nonce,
-                expiry,
-                &source,
-                &package
-            ),
+            routing_digest(&GroupId::new([1]), &MemberId::new([2, 3])),
+            routing_digest(&GroupId::new([1, 2]), &MemberId::new([3])),
         );
         assert!(
             group_recovery_grant_bytes(&group, &coordinator, &nonce, 0, &source, &package).is_err()

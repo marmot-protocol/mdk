@@ -45,38 +45,32 @@ fn mem_id() -> MemberId {
     MemberId::new(b"alice".to_vec())
 }
 
+fn ordering_key(
+    priority: CommitOrderingPriority,
+    committer: &[u8],
+    digest: u8,
+) -> CommitOrderingKey {
+    CommitOrderingKey {
+        source_epoch: EpochId(1),
+        priority,
+        committer: MemberId::new(committer),
+        commit_digest: [digest; 32],
+    }
+}
+
 #[test]
 fn commit_ordering_key_prefers_privileged_commits_before_digest() {
-    let ordinary_low_digest = CommitOrderingKey {
-        source_epoch: EpochId(1),
-        priority: CommitOrderingPriority::Ordinary,
-        committer: MemberId::new(b"alice".to_vec()),
-        commit_digest: [0x00; 32],
-    };
-    let privileged_high_digest = CommitOrderingKey {
-        source_epoch: EpochId(1),
-        priority: CommitOrderingPriority::Privileged,
-        committer: MemberId::new(b"zara".to_vec()),
-        commit_digest: [0xff; 32],
-    };
+    let ordinary_low_digest = ordering_key(CommitOrderingPriority::Ordinary, b"alice", 0x00);
+    let privileged_high_digest = ordering_key(CommitOrderingPriority::Privileged, b"zara", 0xff);
 
     assert!(privileged_high_digest < ordinary_low_digest);
 }
 
 #[test]
 fn commit_ordering_key_prefers_committer_before_same_committer_digest() {
-    let higher_committer_low_digest = CommitOrderingKey {
-        source_epoch: EpochId(1),
-        priority: CommitOrderingPriority::Ordinary,
-        committer: MemberId::new(b"zara".to_vec()),
-        commit_digest: [0x00; 32],
-    };
-    let lower_committer_high_digest = CommitOrderingKey {
-        source_epoch: EpochId(1),
-        priority: CommitOrderingPriority::Ordinary,
-        committer: MemberId::new(b"alice".to_vec()),
-        commit_digest: [0xff; 32],
-    };
+    let higher_committer_low_digest = ordering_key(CommitOrderingPriority::Ordinary, b"zara", 0x00);
+    let lower_committer_high_digest =
+        ordering_key(CommitOrderingPriority::Ordinary, b"alice", 0xff);
 
     assert!(lower_committer_high_digest < higher_committer_low_digest);
 }
@@ -96,10 +90,8 @@ fn group_message(payload: Vec<u8>) -> TransportMessage {
 
 #[test]
 fn snapshot_transport_message_group() {
-    let msg = TransportMessage {
-        causal_deps: vec![mid()],
-        ..group_message(vec![1, 2, 3])
-    };
+    let mut msg = group_message(vec![1, 2, 3]);
+    msg.causal_deps.push(mid());
     assert_json_fixture!("snapshot_transport_message_group", msg);
 }
 
@@ -320,10 +312,7 @@ fn snapshot_transport_adapter_boundary_types() {
 #[test]
 fn stored_message_payload_distinguishes_raw_outbound_welcome_and_openmls_wire() {
     let raw = group_message(vec![1, 2, 3]);
-    let openmls = TransportMessage {
-        payload: vec![0xAB, 0xCD],
-        ..raw.clone()
-    };
+    let openmls = group_message(vec![0xAB, 0xCD]);
     let outbound_welcome = TransportMessage {
         envelope: TransportEnvelope::Welcome {
             recipient: MemberId::new(vec![0xDD; 32]),
@@ -343,7 +332,6 @@ fn stored_message_payload_distinguishes_raw_outbound_welcome_and_openmls_wire() 
 
 #[test]
 fn stored_message_payload_own_commit_wire_round_trips_with_stamp() {
-    use cgka_traits::engine::CommitOrderingPriority;
     use cgka_traits::message::OwnCommitConvergenceStamp;
 
     let message = group_message(vec![0xAB, 0xCD]);
@@ -383,10 +371,7 @@ fn stored_signed_application_payload_round_trips_and_old_rows_default_to_unstamp
     use cgka_traits::message::OwnApplicationConvergenceStamp;
 
     let exact = group_message(vec![0x01, 0x02]);
-    let openmls = TransportMessage {
-        payload: vec![0xAB, 0xCD],
-        ..exact.clone()
-    };
+    let openmls = group_message(vec![0xAB, 0xCD]);
     let stamp = OwnApplicationConvergenceStamp {
         sender: MemberId::new(vec![0xEE; 32]),
         source_epoch_authenticator: "ab".repeat(32),
@@ -428,6 +413,18 @@ fn snapshot_encrypted_payload() {
 
 #[test]
 fn snapshot_ingest_outcomes() {
+    use cgka_traits::ingest::ProposalRejectionCategory;
+    let stale = |reason| IngestOutcome::Stale { reason };
+    let deferred = |lineage| IngestOutcome::TransportDeferred {
+        group_id: gid(),
+        lineage,
+    };
+    let refused = |resource| IngestOutcome::ResourceRefused {
+        group_id: gid(),
+        resource,
+    };
+    let rejected = |category| IngestOutcome::Rejected { category };
+
     assert_json_fixture!("processed", IngestOutcome::Processed);
     assert_json_fixture!(
         "buffered",
@@ -438,114 +435,76 @@ fn snapshot_ingest_outcomes() {
     );
     assert_json_fixture!(
         "stale_already_at_epoch",
-        IngestOutcome::Stale {
-            reason: StaleReason::AlreadyAtEpoch {
-                current: EpochId(2),
-                msg_epoch: EpochId(1),
-            }
-        }
+        stale(StaleReason::AlreadyAtEpoch {
+            current: EpochId(2),
+            msg_epoch: EpochId(1),
+        })
     );
-    assert_json_fixture!(
-        "transport_deferred",
-        IngestOutcome::TransportDeferred {
-            group_id: gid(),
-            lineage: DeferralLineage::Uncontested
-        }
-    );
+    assert_json_fixture!("transport_deferred", deferred(DeferralLineage::Uncontested));
     assert_json_fixture!(
         "transport_deferred_contested_fork",
-        IngestOutcome::TransportDeferred {
-            group_id: gid(),
-            lineage: DeferralLineage::ContestedFork
-        }
+        deferred(DeferralLineage::ContestedFork)
     );
     assert_json_fixture!(
         "resource_refused_deferred_capacity",
-        IngestOutcome::ResourceRefused {
-            group_id: gid(),
-            resource: InboundResourceLimit::TransportDeferredCapacity
-        }
+        refused(InboundResourceLimit::TransportDeferredCapacity)
     );
     assert_json_fixture!(
         "resource_refused_retry_budget",
-        IngestOutcome::ResourceRefused {
-            group_id: gid(),
-            resource: InboundResourceLimit::TransportDeferredRetryBudget
-        }
+        refused(InboundResourceLimit::TransportDeferredRetryBudget)
     );
     assert_json_fixture!(
         "resource_refused_residence_budget",
-        IngestOutcome::ResourceRefused {
-            group_id: gid(),
-            resource: InboundResourceLimit::TransportDeferredResidenceBudget
-        }
+        refused(InboundResourceLimit::TransportDeferredResidenceBudget)
     );
-    assert_json_fixture!(
-        "stale_pre_membership",
-        IngestOutcome::Stale {
-            reason: StaleReason::PreMembership
-        }
-    );
-    assert_json_fixture!(
-        "stale_beyond_anchor",
-        IngestOutcome::Stale {
-            reason: StaleReason::BeyondAnchor
-        }
-    );
+    assert_json_fixture!("stale_pre_membership", stale(StaleReason::PreMembership));
+    assert_json_fixture!("stale_beyond_anchor", stale(StaleReason::BeyondAnchor));
     assert_json_fixture!(
         "stale_beyond_rollback_horizon",
-        IngestOutcome::Stale {
-            reason: StaleReason::BeyondRollbackHorizon
-        }
+        stale(StaleReason::BeyondRollbackHorizon)
     );
     assert_json_fixture!(
         "stale_beyond_app_retention",
-        IngestOutcome::Stale {
-            reason: StaleReason::BeyondAppRetention
-        }
+        stale(StaleReason::BeyondAppRetention)
     );
-    assert_json_fixture!(
-        "stale_losing_branch",
-        IngestOutcome::Stale {
-            reason: StaleReason::LosingBranch
-        }
-    );
+    assert_json_fixture!("stale_losing_branch", stale(StaleReason::LosingBranch));
     assert_json_fixture!(
         "stale_invalid_against_canonical_state",
-        IngestOutcome::Stale {
-            reason: StaleReason::InvalidAgainstCanonicalState
-        }
+        stale(StaleReason::InvalidAgainstCanonicalState)
     );
     assert_json_fixture!(
         "ingest_outcome_rejected_authorization_failed",
-        IngestOutcome::Rejected {
-            category: cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed
-        }
+        rejected(ProposalRejectionCategory::AuthorizationFailed)
     );
     assert_json_fixture!(
         "ingest_outcome_rejected_unsupported_proposal",
-        IngestOutcome::Rejected {
-            category: cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal
-        }
+        rejected(ProposalRejectionCategory::UnsupportedProposal)
     );
     assert_json_fixture!(
         "ingest_outcome_rejected_invalid_encoding",
-        IngestOutcome::Rejected {
-            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding
-        }
+        rejected(ProposalRejectionCategory::InvalidEncoding)
     );
     assert_json_fixture!(
         "ingest_outcome_rejected_invalid_signature",
-        IngestOutcome::Rejected {
-            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidSignature
-        }
+        rejected(ProposalRejectionCategory::InvalidSignature)
     );
     assert_json_fixture!(
         "ingest_outcome_rejected_invalid_self_remove",
-        IngestOutcome::Rejected {
-            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidSelfRemove
-        }
+        rejected(ProposalRejectionCategory::InvalidSelfRemove)
     );
+}
+
+fn empty_group_message(source: &str) -> TransportMessage {
+    TransportMessage {
+        id: mid(),
+        payload: vec![],
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource(source.into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: vec![],
+        },
+    }
 }
 
 #[test]
@@ -557,51 +516,33 @@ fn snapshot_peeled_message() {
         content: PeeledContent::MlsMessage {
             bytes: vec![0xAB; 4],
         },
-        origin: TransportMessage {
-            id: mid(),
-            payload: vec![],
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("test".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        },
+        origin: empty_group_message("test"),
     };
     assert_json_fixture!("snapshot_peeled_message", p);
 }
 
 #[test]
 fn snapshot_send_intents() {
-    assert_json_fixture!(
-        "intent_app_message",
-        SendIntent::AppMessage {
-            group_id: gid(),
-            payload: b"hello".to_vec(),
-            expected_epoch: None,
-            only_to_members: None,
-        }
-    );
+    let app_message = |expected_epoch, only_to_members| SendIntent::AppMessage {
+        group_id: gid(),
+        payload: b"hello".to_vec(),
+        expected_epoch,
+        only_to_members,
+    };
+    assert_json_fixture!("intent_app_message", app_message(None, None));
     assert_json_fixture!(
         "intent_app_message_pinned",
-        SendIntent::AppMessage {
-            group_id: gid(),
-            payload: b"hello".to_vec(),
-            expected_epoch: Some(EpochPin {
+        app_message(
+            Some(EpochPin {
                 epoch: EpochId(7),
                 identity: [0xAB; 32],
             }),
-            only_to_members: None,
-        }
+            None
+        )
     );
     assert_json_fixture!(
         "intent_app_message_only_to_members",
-        SendIntent::AppMessage {
-            group_id: gid(),
-            payload: b"hello".to_vec(),
-            expected_epoch: None,
-            only_to_members: Some(vec![MemberId::new(vec![0xCD; 32])]),
-        }
+        app_message(None, Some(vec![MemberId::new(vec![0xCD; 32])]))
     );
     assert_json_fixture!(
         "intent_invite",
@@ -662,19 +603,9 @@ fn snapshot_send_intents() {
 
 #[test]
 fn snapshot_send_results() {
-    let message = || TransportMessage {
-        id: mid(),
-        payload: vec![],
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("t".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: vec![],
-        },
-    };
     let mut app = SendResult::ApplicationMessage {
         authority: None,
-        msg: message(),
+        msg: empty_group_message("t"),
         group_id: gid(),
         app_event_id: "app-event-id".into(),
         source_epoch: EpochId(1),
@@ -688,7 +619,12 @@ fn snapshot_send_results() {
         });
     }
     assert_json_fixture!("result_application_message_with_authority", app);
-    assert_json_fixture!("result_proposal", SendResult::Proposal { msg: message() });
+    assert_json_fixture!(
+        "result_proposal",
+        SendResult::Proposal {
+            msg: empty_group_message("t"),
+        }
+    );
     assert_json_fixture!(
         "result_group_created",
         SendResult::GroupCreated {

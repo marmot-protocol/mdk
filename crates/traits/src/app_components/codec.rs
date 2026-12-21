@@ -120,6 +120,14 @@ pub(crate) fn decode_var_bytes(
     max_len: usize,
     label: &str,
 ) -> Result<Vec<u8>, String> {
+    decode_var_slice(cursor, max_len, label).map(<[u8]>::to_vec)
+}
+
+pub(super) fn decode_var_slice<'a>(
+    cursor: &mut &'a [u8],
+    max_len: usize,
+    label: &str,
+) -> Result<&'a [u8], String> {
     let (len, prefix_len) =
         decode_quic_varint(cursor).map_err(|e| format!("{label} length decode failed: {e}"))?;
     let len = usize::try_from(len).map_err(|_| format!("{label} length is too large"))?;
@@ -132,7 +140,7 @@ pub(crate) fn decode_var_bytes(
     if cursor.len() < end {
         return Err(format!("{label} is truncated"));
     }
-    let bytes = cursor[prefix_len..end].to_vec();
+    let bytes = &cursor[prefix_len..end];
     *cursor = &cursor[end..];
     Ok(bytes)
 }
