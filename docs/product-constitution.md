@@ -1,7 +1,7 @@
 ---
 title: "MDK Living Product Constitution"
 created: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-21
 tags: [marmot, mdk, strategy, product, governance]
 status: living
 ---
@@ -39,8 +39,9 @@ and is refreshed weekly via a human-reviewed PR (never auto-merged) so strategy 
 
 ## 2. Priorities
 
-*Baseline (`v0.24.0`): post-quantum MLS (`0x0020`), automatic `ReInit` upgrade with lineage continuity,
-`marmot-push-v2`, peer PQ key pinning, linked-device PQ seed sharing, and hostile-content verdicts are shipped.*
+*Baseline (`v0.24.0`): multi-device account linking, post-quantum MLS (`0x0020`), automatic `ReInit` upgrade with
+lineage continuity, `marmot-push-v2`, peer PQ key pinning, linked-device PQ seed sharing, and hostile-content verdicts
+are shipped.*
 
 ### Ongoing Pillars (Continuous)
 
@@ -57,7 +58,7 @@ and is refreshed weekly via a human-reviewed PR (never auto-merged) so strategy 
 2. **Metadata & plumbing privacy hardening (`#4440`, `#4220`):** Land the near-term low- and medium-hanging metadata,
    plumbing, and hostile-content containment improvements across MDK and hosts. *(Deeper transport-level metadata
    protection ultimately depends on a future transport shift; do not block near-term hardening on it.)*
-3. **Multi-device parity & thin-host consolidation (`#4424`, `#2628`):** Move remaining client-local account and
+3. **Multi-device parity & thin-host consolidation (`#4424`):** Move remaining client-local account and
    per-chat state into MDK so iOS, Android, macOS, Linux, and `wn` operate from the same baseline and API calls.
 4. **Larger-community tooling (`#2336` + upcoming design):** Build the primitives and management tools larger
    communities need — including invite links, large-group administration, and relay-limit scale reliability — working
