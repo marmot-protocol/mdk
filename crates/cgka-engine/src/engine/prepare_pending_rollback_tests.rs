@@ -30,6 +30,7 @@ use cgka_traits::engine::{
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::EngineError;
+use cgka_traits::message::MessageRecord;
 use cgka_traits::storage::{
     DisbandCandidateStorage, DisbandRequestStorage, GroupStorage, MessageStorage, StorageProvider,
 };
@@ -145,6 +146,25 @@ fn assert_injected_prepare_pending_error<T: std::fmt::Debug>(result: &Result<T, 
                 if t.from == "FaultInjected" && t.to == "PendingPublish"
         ),
         "expected injected prepare_pending failure, got {result:?}"
+    );
+}
+
+#[track_caller]
+fn assert_no_orphaned_commit(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    before_messages: &[MessageRecord],
+    reason: &str,
+) {
+    assert!(
+        stored_mls_group(storage, group_id)
+            .pending_commit()
+            .is_none()
+    );
+    assert_eq!(
+        storage.list_messages(group_id, EpochId(0)).unwrap(),
+        before_messages,
+        "{reason}"
     );
 }
 
@@ -271,17 +291,7 @@ fn retry_evolution(
     let before_group = storage.get_group(group_id).unwrap();
     engine.epoch_manager.fail_next_prepare_pending_for_test();
     assert_injected_prepare_pending_error(&stage(engine));
-    assert!(
-        stored_mls_group(storage, group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "{}",
-        diagnostics.messages
-    );
+    assert_no_orphaned_commit(storage, group_id, &before_messages, diagnostics.messages);
     let group = storage.get_group(group_id).unwrap();
     match diagnostics.group {
         Some(reason) => assert_eq!(group, before_group, "{reason}"),
@@ -312,15 +322,11 @@ fn self_update_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed SelfUpdate prepare_pending must leave no orphaned Sent commit rows"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed SelfUpdate prepare_pending must leave no orphaned Sent commit rows",
     );
     assert!(
         storage
@@ -374,15 +380,11 @@ fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let result = alice.prepare_pending_disband(&group_id);
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed disband prepare_pending must leave no orphaned Sent commit rows"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed disband prepare_pending must leave no orphaned Sent commit rows",
     );
     assert!(
         storage

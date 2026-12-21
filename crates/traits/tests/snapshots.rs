@@ -81,17 +81,24 @@ fn commit_ordering_key_prefers_committer_before_same_committer_digest() {
     assert!(lower_committer_high_digest < higher_committer_low_digest);
 }
 
-#[test]
-fn snapshot_transport_message_group() {
-    let msg = TransportMessage {
+fn group_message(payload: Vec<u8>) -> TransportMessage {
+    TransportMessage {
         id: mid(),
-        payload: vec![1, 2, 3],
+        payload,
         timestamp: Timestamp(1717171717),
-        causal_deps: vec![mid()],
+        causal_deps: vec![],
         source: TransportSource("nostr".into()),
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: vec![0xCC; 4],
         },
+    }
+}
+
+#[test]
+fn snapshot_transport_message_group() {
+    let msg = TransportMessage {
+        causal_deps: vec![mid()],
+        ..group_message(vec![1, 2, 3])
     };
     assert_json_fixture!("snapshot_transport_message_group", msg);
 }
@@ -225,52 +232,29 @@ fn snapshot_transport_message_welcome() {
     assert_json_fixture!("snapshot_transport_message_welcome", msg);
 }
 
-#[test]
-fn transport_publish_request_validates_matching_group_target() {
-    let request = TransportPublishRequest {
+fn group_publish_request(transport_group_id: Vec<u8>) -> TransportPublishRequest {
+    TransportPublishRequest {
         account_id: mem_id(),
-        message: TransportMessage {
-            id: mid(),
-            payload: vec![1, 2, 3],
-            timestamp: Timestamp(1717171717),
-            causal_deps: vec![],
-            source: TransportSource("nostr".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![0xCC; 4],
-            },
-        },
+        message: group_message(vec![1, 2, 3]),
         target: TransportPublishTarget::Group {
             group_id: gid(),
-            transport_group_id: vec![0xCC; 4],
+            transport_group_id,
             endpoints: vec![TransportEndpoint("wss://relay.example".into())],
         },
         required_acks: 1,
-    };
+    }
+}
+
+#[test]
+fn transport_publish_request_validates_matching_group_target() {
+    let request = group_publish_request(vec![0xCC; 4]);
 
     assert!(request.validate_envelope_matches_target().is_ok());
 }
 
 #[test]
 fn transport_publish_request_rejects_mismatched_group_target() {
-    let request = TransportPublishRequest {
-        account_id: mem_id(),
-        message: TransportMessage {
-            id: mid(),
-            payload: vec![1, 2, 3],
-            timestamp: Timestamp(1717171717),
-            causal_deps: vec![],
-            source: TransportSource("nostr".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![0xCC; 4],
-            },
-        },
-        target: TransportPublishTarget::Group {
-            group_id: gid(),
-            transport_group_id: vec![0xDD; 4],
-            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-        },
-        required_acks: 1,
-    };
+    let request = group_publish_request(vec![0xDD; 4]);
 
     let err = request.validate_envelope_matches_target().unwrap_err();
     assert!(err.to_string().contains("publish target does not match"));
@@ -320,16 +304,7 @@ fn snapshot_transport_adapter_boundary_types() {
         TransportDelivery {
             account_id: mem_id(),
             group_id_hint: Some(gid()),
-            message: TransportMessage {
-                id: mid(),
-                payload: vec![1, 2, 3],
-                timestamp: Timestamp(1717171717),
-                causal_deps: vec![],
-                source: TransportSource("nostr".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![0xCC; 4],
-                },
-            },
+            message: group_message(vec![1, 2, 3]),
             received_at: Timestamp(1717171720),
             source: TransportDeliverySource {
                 transport: TransportSource("nostr".into()),
@@ -344,16 +319,7 @@ fn snapshot_transport_adapter_boundary_types() {
 
 #[test]
 fn stored_message_payload_distinguishes_raw_outbound_welcome_and_openmls_wire() {
-    let raw = TransportMessage {
-        id: mid(),
-        payload: vec![1, 2, 3],
-        timestamp: Timestamp(1717171717),
-        causal_deps: vec![],
-        source: TransportSource("nostr".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: vec![0xCC; 4],
-        },
-    };
+    let raw = group_message(vec![1, 2, 3]);
     let openmls = TransportMessage {
         payload: vec![0xAB, 0xCD],
         ..raw.clone()
@@ -380,16 +346,7 @@ fn stored_message_payload_own_commit_wire_round_trips_with_stamp() {
     use cgka_traits::engine::CommitOrderingPriority;
     use cgka_traits::message::OwnCommitConvergenceStamp;
 
-    let message = TransportMessage {
-        id: mid(),
-        payload: vec![0xAB, 0xCD],
-        timestamp: Timestamp(1717171717),
-        causal_deps: vec![],
-        source: TransportSource("nostr".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: vec![0xCC; 4],
-        },
-    };
+    let message = group_message(vec![0xAB, 0xCD]);
     let stamp = OwnCommitConvergenceStamp {
         committer: MemberId::new(vec![0xEE; 32]),
         priority: CommitOrderingPriority::Privileged,
@@ -425,16 +382,7 @@ fn stored_message_payload_own_commit_wire_round_trips_with_stamp() {
 fn stored_signed_application_payload_round_trips_and_old_rows_default_to_unstamped() {
     use cgka_traits::message::OwnApplicationConvergenceStamp;
 
-    let exact = TransportMessage {
-        id: mid(),
-        payload: vec![0x01, 0x02],
-        timestamp: Timestamp(1717171717),
-        causal_deps: vec![],
-        source: TransportSource("nostr".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: vec![0xCC; 4],
-        },
-    };
+    let exact = group_message(vec![0x01, 0x02]);
     let openmls = TransportMessage {
         payload: vec![0xAB, 0xCD],
         ..exact.clone()
@@ -714,18 +662,19 @@ fn snapshot_send_intents() {
 
 #[test]
 fn snapshot_send_results() {
+    let message = || TransportMessage {
+        id: mid(),
+        payload: vec![],
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("t".into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: vec![],
+        },
+    };
     let mut app = SendResult::ApplicationMessage {
         authority: None,
-        msg: TransportMessage {
-            id: mid(),
-            payload: vec![],
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("t".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        },
+        msg: message(),
         group_id: gid(),
         app_event_id: "app-event-id".into(),
         source_epoch: EpochId(1),
@@ -739,21 +688,7 @@ fn snapshot_send_results() {
         });
     }
     assert_json_fixture!("result_application_message_with_authority", app);
-    assert_json_fixture!(
-        "result_proposal",
-        SendResult::Proposal {
-            msg: TransportMessage {
-                id: mid(),
-                payload: vec![],
-                timestamp: Timestamp(0),
-                causal_deps: vec![],
-                source: TransportSource("t".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![],
-                },
-            },
-        }
-    );
+    assert_json_fixture!("result_proposal", SendResult::Proposal { msg: message() });
     assert_json_fixture!(
         "result_group_created",
         SendResult::GroupCreated {
@@ -832,39 +767,8 @@ fn snapshot_group_events() {
             resource: InboundResourceLimit::TransportDeferredResidenceBudget,
         }
     );
-    assert_json_fixture!(
-        "event_message_received",
-        GroupEvent::MessageReceived {
-            authority: None,
-            group_id: gid(),
-            message_id: mid(),
-            epoch: EpochId(7),
-            sender: mem_id(),
-            sender_leaf_index: None,
-            payload: b"hi".to_vec(),
-            retention: None,
-            encrypted_media_secret: None,
-        }
-    );
-    assert_json_fixture!(
-        "event_message_received_with_authority",
-        GroupEvent::MessageReceived {
-            authority: Some(cgka_traits::app_event::AppMessageAuthority {
-                source_context: [43; 32],
-                moderation_grant: false,
-            }),
-            group_id: gid(),
-            message_id: mid(),
-            epoch: EpochId(7),
-            sender: mem_id(),
-            sender_leaf_index: None,
-            payload: b"hi".to_vec(),
-            retention: None,
-            encrypted_media_secret: None,
-        }
-    );
-    let with_media_secret = GroupEvent::MessageReceived {
-        authority: None,
+    let received = |authority, encrypted_media_secret| GroupEvent::MessageReceived {
+        authority,
         group_id: gid(),
         message_id: mid(),
         epoch: EpochId(7),
@@ -872,10 +776,25 @@ fn snapshot_group_events() {
         sender_leaf_index: None,
         payload: b"hi".to_vec(),
         retention: None,
-        encrypted_media_secret: Some(cgka_traits::EncryptedMediaSecret::new(
+        encrypted_media_secret,
+    };
+    assert_json_fixture!("event_message_received", received(None, None));
+    assert_json_fixture!(
+        "event_message_received_with_authority",
+        received(
+            Some(cgka_traits::app_event::AppMessageAuthority {
+                source_context: [43; 32],
+                moderation_grant: false,
+            }),
+            None
+        )
+    );
+    let with_media_secret = received(
+        None,
+        Some(cgka_traits::EncryptedMediaSecret::new(
             cgka_traits::SecretBytes::new(vec![0xAB; 4]),
         )),
-    };
+    );
     assert!(
         format!("{with_media_secret:?}")
             .contains("encrypted_media_secret: Some(EncryptedMediaSecret([REDACTED]))"),
