@@ -43,6 +43,97 @@ FAST_CHECK_EXCLUDED_PACKAGES = frozenset({"marmot-fuzz", "convergence-campaign-r
 # instead of exiting nonzero with "no tests to run".
 TESTLESS_CRATES = frozenset({"marmot-ffi-runtime", "marmot-uniffi-macros", "workspace-hack"})
 TEST_FILTER = "not (package(wn-cli) & binary(cli))"
+# Slow `marmot-app` tests (>= 20s real-time retry timers, serialized `max-threads = 1`
+# groups, or `threads-required = "num-cpus"` tests) skipped in fast mode unless the
+# diff touches one of their owning source/test paths (or passes `--full` / shared
+# build inputs). Post-merge bare-metal Canary always runs the entire suite.
+FAST_MODE_SLOW_APP_TESTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "test(runtime::account_worker::tests::selective_history_tests::late_commit)",
+        (
+            "crates/marmot-app/src/runtime/account_worker.rs",
+            "crates/marmot-app/src/runtime/account_worker/",
+            "crates/marmot-app/src/client/history_recovery.rs",
+            "crates/marmot-app/src/client/history_recovery/",
+            "crates/marmot-app/src/client/recovery.rs",
+        ),
+    ),
+    (
+        "test(=tests::device_pairing::three_device_journeys::three_linked_devices_converge_after_competing_edits_and_a_durable_reopen)",
+        (
+            "crates/marmot-app/src/tests/device_pairing/",
+            "crates/marmot-app/src/runtime/onboarding.rs",
+            "crates/marmot-app/src/runtime/onboarding/",
+            "crates/marmot-app/src/client/linked_device_chats.rs",
+            "crates/marmot-app/src/client/link_chat_progress.rs",
+            "crates/marmot-app/src/client/sign_ins.rs",
+        ),
+    ),
+    (
+        "test(runtime::account_worker::tests::secondary_retry_scheduler_tests::overdue_secondary_groups_)",
+        (
+            "crates/marmot-app/src/runtime/account_worker.rs",
+            "crates/marmot-app/src/runtime/account_worker/",
+        ),
+    ),
+    (
+        "test(=runtime::account_worker::tests::automatic_group_recovery_tests::auto_rejoin_keeps_history) | "
+        "test(=runtime::account_worker::tests::recovery_runner_host_tests::a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins) | "
+        "test(=client::history_recovery::recovery_runner::host::tests::admission_learns_an_event_was_refused_for_its_groups_resources)",
+        (
+            "crates/marmot-app/src/runtime/account_worker.rs",
+            "crates/marmot-app/src/runtime/account_worker/",
+            "crates/marmot-app/src/client/history_recovery.rs",
+            "crates/marmot-app/src/client/history_recovery/",
+            "crates/marmot-app/src/client/recovery.rs",
+        ),
+    ),
+    (
+        "test(=runtime::account_worker::attachments::tests::resume::attachment_body_idle_deadline_releases_global_capacity_and_retries) | "
+        "test(=media::tests::blossom_upload_allows_continuous_slow_body_ingest)",
+        (
+            "crates/marmot-app/src/runtime/account_worker/attachments.rs",
+            "crates/marmot-app/src/runtime/account_worker/attachments/",
+            "crates/marmot-app/src/media/",
+        ),
+    ),
+    (
+        "test(=tests::a_refused_delivery_stays_fetchable_through_the_catch_up_drain) | "
+        "test(=tests::an_unknown_route_delivery_is_not_marked_seen_but_still_advances_the_cursor) | "
+        "test(=tests::a_refused_delivery_is_neither_marked_seen_nor_allowed_to_advance_the_cursor) | "
+        "test(=tests::an_unknown_route_event_is_never_routed_to_a_delivery)",
+        (
+            "crates/marmot-app/src/tests.rs",
+            "crates/marmot-app/src/runtime/account_worker.rs",
+            "crates/marmot-app/src/runtime/account_worker/",
+            "crates/marmot-app/src/runtime/event_routing.rs",
+            "crates/marmot-app/src/client/sync.rs",
+            "crates/marmot-app/src/client/sync/",
+        ),
+    ),
+)
+
+
+def _is_shared_input(file: str) -> bool:
+    return file in SHARED_INPUTS or any(file.startswith(p) for p in SHARED_INPUTS if p.endswith("/"))
+
+
+def _matches_prefix(file: str, prefix: str) -> bool:
+    return file.startswith(prefix) if prefix.endswith("/") else file == prefix
+
+
+def test_filter(files: list[str], selected: list[str], *, full: bool = False) -> str:
+    """Return the nextest `-E` filter expression for `selected`."""
+    if full or "marmot-app" not in selected or any(_is_shared_input(f) for f in files):
+        return TEST_FILTER
+    excluded = [
+        predicate
+        for predicate, prefixes in FAST_MODE_SLOW_APP_TESTS
+        if not any(_matches_prefix(f, prefix) for f in files for prefix in prefixes)
+    ]
+    if not excluded:
+        return TEST_FILTER
+    return f"{TEST_FILTER} & not (package(marmot-app) & ({' | '.join(excluded)}))"
 
 
 def workspace_graph(metadata: dict) -> tuple[dict[str, Path], dict[str, set[str]]]:
@@ -66,7 +157,7 @@ def changed_packages(files: list[str], dirs: dict[str, Path]) -> set[str]:
     """Map changed paths to the workspace packages that own them; a shared build input selects all."""
     changed: set[str] = set()
     for file in files:
-        if file in SHARED_INPUTS or any(file.startswith(p) for p in SHARED_INPUTS if p.endswith("/")):
+        if _is_shared_input(file):
             return set(dirs)
         if file.endswith(".md") and file not in EXECUTABLE_MARKDOWN and not file.startswith(EXECUTABLE_MARKDOWN_PREFIXES):
             continue
@@ -151,7 +242,7 @@ def nextest_commands(
             command += ["-p", name]
         return command + (["--features", ",".join(kept)] if kept else [])
 
-    commands = [run(selected) + ["-E", TEST_FILTER]]
+    commands = [run(selected) + ["-E", test_filter(files, selected, full=full)]]
     if "wn-cli" in selected:
         commands.append(run(["wn-cli"]) + ["--test", "cli"])
     return commands
