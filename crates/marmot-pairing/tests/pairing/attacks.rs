@@ -44,7 +44,7 @@ fn pairing_attack_substituted_answer_key_shows_different_codes() {
     );
     let new_code = new.code(T0).expect("new device code");
     let real_code = real.code(&request.session_id, T0).expect("real code");
-    assert_ne!(new_code, real_code, "the screens differ");
+    assert!(new_code.emoji() != real_code.emoji(), "the screens differ");
 
     // Careless taps on both screens still link nothing: the real device's
     // confirmation fails at the new device, so the new device's never goes
@@ -190,13 +190,30 @@ fn pairing_attack_swapped_key_package_ref_changes_the_code() {
     let answer = answer_swapped_package(&mut existing, &request.session_id, attacker_ref);
     // Both the attacker and the real new device see the answer.
     let attacker_reveal = deliver_answer(&mut attacker, answer.clone(), T0);
+    let (mut original_ref, _) =
+        attacker_device(request.session_id, request.key_package_ref.clone());
+    let control_reveal = deliver_answer(&mut original_ref, answer.clone(), T0);
+    assert!(
+        control_reveal == attacker_reveal,
+        "only the package ref changes"
+    );
     assert!(matches!(
         new.receive(&PairingMessage::Answer(answer), T0),
         NewDeviceEvent::Reveal(_)
     ));
     existing.receive(&PairingMessage::Reveal(attacker_reveal), T0, T0);
     let existing_code = existing.code(&request.session_id, T0).expect("code");
-    assert_ne!(new.code(T0), Some(existing_code), "the screens differ");
+    let new_code = new.code(T0).expect("new device code");
+    let control_code = original_ref.code(T0).expect("original ref code");
+    assert_eq!(attacker.code(T0), Some(existing_code));
+    assert!(
+        control_code.emoji() != existing_code.emoji(),
+        "the ref changes the display with both keys fixed"
+    );
+    assert!(
+        new_code.emoji() != existing_code.emoji(),
+        "the screens differ"
+    );
 
     // Careless taps: the existing device's confirmation does not verify at
     // the real new device, which then never confirms, so nothing links the
