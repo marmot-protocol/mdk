@@ -236,13 +236,21 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     // An engine-side write inside a transaction and savepoint rollback must
     // keep the foreign half stable across subsequent sibling app writes.
     let after_sibling_proto = engine_side.mls_write_generation().unwrap();
-    let _: Result<(), StorageError> = engine_side.with_transaction(|s| {
-        let _: Result<(), StorageError> = s.with_group_savepoint(&group_id, "sp", |s| {
+    let state = |store: &SqliteAccountStorage| -> Option<TestValue> {
+        let id = openmls::group::GroupId::from_slice(group_id.as_slice());
+        store.mls_storage().group_state(&id).unwrap()
+    };
+    engine_side.with_transaction(|s| {
+        let result: Result<(), StorageError> = s.with_group_savepoint(&group_id, "sp", |s| {
             write_state(s, &group_id, 42);
+            assert_eq!(state(s), Some(TestValue(vec![42])));
             Err(StorageError::Backend("rollback savepoint".into()))
         });
-        Ok(())
-    });
+        assert!(matches!(result, Err(StorageError::Backend(reason)) if reason == "rollback savepoint"));
+        assert_eq!(state(s), None);
+        Ok::<(), StorageError>(())
+    }).unwrap();
+    assert_eq!(state(&app_side), None);
     let after_savepoint = engine_side.mls_write_generation().unwrap();
     assert_ne!(after_savepoint, after_sibling_proto);
     assert_eq!(
@@ -282,9 +290,13 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     let before_rollback = engine_side.mls_write_generation().unwrap();
     let rolled_back: Result<(), StorageError> = engine_side.with_transaction(|s| {
         write_state(s, &group_id, 100);
+        assert_eq!(state(s), Some(TestValue(vec![100])));
         Err(StorageError::Backend("rollback outer tx".into()))
     });
-    assert!(rolled_back.is_err());
+    assert!(
+        matches!(rolled_back, Err(StorageError::Backend(reason)) if reason == "rollback outer tx")
+    );
+    assert_eq!(state(&app_side), Some(TestValue(vec![99])));
     app.begin_recovery_unit_attempt(&route, "wss://relay4.example", None, 204)
         .unwrap();
     let after_rollback = engine_side.mls_write_generation().unwrap();

@@ -437,6 +437,8 @@ mod tests {
     use crate::base::test_support::{gid, sample_group};
     use cgka_traits::storage::StorageError;
 
+    const STATE_SCOPED_V2: &str = "4d444b530002410f7b226964223a5b312c312c312c315d2c226e616d65223a2273616d706c65222c226465736372697074696f6e223a2264657363222c2265706f6368223a302c226d656d62657273223a5b5d2c2272657175697265645f6361706162696c6974696573223a7b2270726f706f73616c73223a5b5d2c22657874656e73696f6e73223a5b5d2c226170705f636f6d706f6e656e7473223a7b22696473223a5b5d7d7d2c2270726f746f636f6c5f70726f66696c65223a226c6567616379222c2272656d6f766564223a66616c73652c22756e7265636f76657261626c65223a66616c73652c226a6f696e5f65706f6368223a302c226c6f63616c5f636f70795f696e7374616c6c5f65706f6368223a307d000000000000";
+
     #[test]
     fn state_scoped_v2_golden_bytes_still_decode_and_v3_uses_binary_group() {
         let snapshot = Snapshot {
@@ -447,10 +449,7 @@ mod tests {
             validated_tree_marker: None,
             openmls_values: Vec::new(),
         };
-        let legacy_v2 = hex::decode(
-            "4d444b530002410f7b226964223a5b312c312c312c315d2c226e616d65223a2273616d706c65222c226465736372697074696f6e223a2264657363222c2265706f6368223a302c226d656d62657273223a5b5d2c2272657175697265645f6361706162696c6974696573223a7b2270726f706f73616c73223a5b5d2c22657874656e73696f6e73223a5b5d2c226170705f636f6d706f6e656e7473223a7b22696473223a5b5d7d7d2c2270726f746f636f6c5f70726f66696c65223a226c6567616379222c2272656d6f766564223a66616c73652c22756e7265636f76657261626c65223a66616c73652c226a6f696e5f65706f6368223a302c226c6f63616c5f636f70795f696e7374616c6c5f65706f6368223a307d000000000000",
-        )
-        .unwrap();
+        let legacy_v2 = hex::decode(STATE_SCOPED_V2).unwrap();
         let decoded_v2 = decode(&legacy_v2).unwrap();
         assert_eq!(decoded_v2.group, snapshot.group);
         assert!(decoded_v2.messages.is_none());
@@ -499,28 +498,34 @@ mod tests {
         );
         let mut old_field = Vec::new();
         var(&caps_body, &mut old_field);
-        // No policy (1 byte), the marker (1 + 1 + 6) and no OpenMLS values (1).
-        let after_caps = 1 + 8 + 1;
-        let bytes = encoded.as_slice();
-        let caps_at = bytes.len() - after_caps - 1;
-        assert_eq!(&bytes[caps_at - 2..caps_at + 1], &[0, 0, 0]);
-        let mut legacy = bytes[..caps_at].to_vec();
-        legacy.extend_from_slice(&old_field);
-        legacy.extend_from_slice(&bytes[caps_at + 1..]);
-
-        let decoded = decode(&legacy).unwrap();
-        assert_eq!(decoded.group, snapshot.group);
-        assert_eq!(
-            decoded.validated_tree_marker,
-            snapshot.validated_tree_marker
-        );
-        assert_eq!(
-            encode(&decoded).unwrap().as_slice(),
-            encoded.as_slice(),
-            "re-encoding drops the retired rows"
-        );
-        let checkpoint = decode_checkpoint(&legacy).unwrap();
-        assert_eq!(checkpoint.group, snapshot.group);
+        let v2 = hex::decode(STATE_SCOPED_V2).unwrap();
+        assert_eq!(&v2[..6], b"MDKS\x00\x02");
+        let v2_prefix = v2.strip_suffix(&[0; 4]).unwrap();
+        let v3_prefix = encoded
+            .as_slice()
+            .strip_suffix(b"\x00\x00\x01\x06marker\x00")
+            .unwrap();
+        for prefix in [v2_prefix, v3_prefix] {
+            assert!(prefix.ends_with(&[0, 0]));
+            let legacy = [prefix, &old_field, b"\x00\x01\x06marker\x00"].concat();
+            let decoded = decode(&legacy).unwrap();
+            assert_eq!(decoded.group, snapshot.group);
+            assert_eq!(
+                decoded.validated_tree_marker,
+                snapshot.validated_tree_marker
+            );
+            assert_eq!(
+                encode(&decoded).unwrap().as_slice(),
+                encoded.as_slice(),
+                "re-encoding drops the retired rows"
+            );
+            let checkpoint = decode_checkpoint(&legacy).unwrap();
+            assert_eq!(
+                checkpoint.validated_tree_marker,
+                snapshot.validated_tree_marker
+            );
+            assert_eq!(checkpoint.group, snapshot.group);
+        }
     }
 
     /// A stored snapshot that is cut short, has bytes left over or carries a

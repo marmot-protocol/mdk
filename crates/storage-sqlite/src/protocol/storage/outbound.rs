@@ -684,7 +684,12 @@ mod tests {
             99,
         )
         .unwrap();
-        assert!(store.put_outbound_fanout(&replacement).is_err());
+        let assert_rejected = |candidate: &OutboundFanout| {
+            assert!(
+                matches!(store.put_outbound_fanout(candidate), Err(cgka_traits::storage::StorageError::Backend(reason)) if reason == "outbound fanout update would alter or regress durable state")
+            );
+        };
+        assert_rejected(&replacement);
         assert_eq!(
             store.outbound_fanout(&mid(9)).unwrap(),
             Some(initial.clone())
@@ -697,7 +702,7 @@ mod tests {
         accepted.mark_target_accepted(0).unwrap();
         store.put_outbound_fanout(&accepted).unwrap();
 
-        assert!(store.put_outbound_fanout(&attempting).is_err());
+        assert_rejected(&attempting);
         assert_eq!(store.outbound_fanout(&mid(9)).unwrap(), Some(accepted));
     }
 

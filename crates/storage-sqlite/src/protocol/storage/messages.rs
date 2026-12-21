@@ -2002,8 +2002,28 @@ mod tests {
             .unwrap();
         let record = sample_message(mid(42), gid(1), 0);
         store.put_message(&record).unwrap();
-        assert!(store.release_message_for_replay(&record).is_err());
+        assert!(
+            matches!(store.release_message_for_replay(&record), Err(StorageError::Backend(reason)) if reason == "released transport receipt journal is full")
+        );
         assert_eq!(store.get_message(&record.id).unwrap(), record);
+        assert_eq!(count_rows(&store, "cgka_released_transport_receipts"), 8192);
+        let existing = sample_message(MessageId::new(42_u64.to_be_bytes().to_vec()), gid(1), 1);
+        store.put_message(&existing).unwrap();
+        store.release_message_for_replay(&existing).unwrap();
+        assert!(matches!(
+            store.get_message(&existing.id),
+            Err(StorageError::NotFound)
+        ));
+        let epoch: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT epoch FROM cgka_released_transport_receipts WHERE id = ?1",
+                [existing.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(epoch, 1);
         assert_eq!(count_rows(&store, "cgka_released_transport_receipts"), 8192);
         store.delete_group(&gid(1)).unwrap();
         assert!(
@@ -2032,6 +2052,28 @@ mod tests {
         store
             .put_message(&sample_message(mid(3), gid(1), 0))
             .unwrap();
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use rusqlite::types::ValueRef;
+        use std::sync::{Arc, Mutex};
+
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&queries);
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_ROW,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Row(stmt) = event {
+                        let mut queries = captured.lock().unwrap();
+                        let sql = stmt.expanded_sql().unwrap();
+                        if queries.last() != Some(&sql) {
+                            queries.push(sql);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
         super::FULL_MESSAGE_READS.with(|stats| stats.set((0, 0)));
         assert_eq!(
             store.list_deferred_message_metadata(&gid(1)).unwrap(),
@@ -2042,6 +2084,28 @@ mod tests {
             (0, 0),
             "scheduler metadata must not materialize normalized message payloads"
         );
+        let metadata_queries = std::mem::take(&mut *queries.lock().unwrap());
+        let full = store.get_message(&mid(9)).unwrap();
+        let mut conn = store.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        let largest_blob = |statements: &[String]| {
+            let mut largest = 0;
+            for sql in statements {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    for i in 0..row.as_ref().column_count() {
+                        if let ValueRef::Blob(bytes) = row.get_ref(i).unwrap() {
+                            largest = largest.max(bytes.len());
+                        }
+                    }
+                }
+            }
+            largest
+        };
+        assert_eq!(largest_blob(&queries.lock().unwrap()), full.payload.len());
+        assert_eq!(largest_blob(&metadata_queries), gid(1).as_slice().len());
     }
 
     #[test]
@@ -2265,12 +2329,20 @@ mod tests {
                 )
                 .unwrap()
         };
+        store.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_payload_update BEFORE UPDATE OF payload ON cgka_messages
+             BEGIN SELECT RAISE(ABORT, 'state update targeted payload'); END;",
+        ).unwrap();
         let before = read_payload();
         assert_eq!(before, (2, true, message.payload.clone()));
 
         store
             .update_message_state(&message.id, MessageState::Processed)
             .unwrap();
+        assert_eq!(
+            store.get_message(&message.id).unwrap().state,
+            MessageState::Processed
+        );
         let after = read_payload();
         assert_eq!(after, before, "state update must not rewrite payload bytes");
     }
@@ -2331,7 +2403,10 @@ mod tests {
             insert_legacy(&store, &id, 0, 1, &record);
         }
 
-        assert!(store.promote_legacy_message_rows(2).is_err());
+        assert!(matches!(
+            store.promote_legacy_message_rows(2),
+            Err(StorageError::Serialization(_))
+        ));
         let legacy_count: i64 = store
             .lock()
             .unwrap()

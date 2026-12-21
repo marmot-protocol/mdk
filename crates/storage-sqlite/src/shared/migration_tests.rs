@@ -247,15 +247,19 @@ fn body_and_ledger_failures_roll_back_and_redact_sqlite_messages() {
         name: "test",
         apply: |tx| {
             tx.execute_batch(
-                "CREATE TABLE probe (value TEXT); INSERT INTO probe VALUES ('private');",
+                "CREATE TABLE probe (value TEXT UNIQUE); INSERT INTO probe VALUES ('private');",
             )
             .map_err(sqlite_error)?;
-            tx.execute_batch("INSERT INTO missing VALUES (1)")
+            tx.execute_batch("INSERT INTO probe VALUES ('private')")
                 .map_err(sqlite_error)?;
             Ok(())
         },
     }];
-    assert!(run(&mut conn, &failing).is_err());
+    let body_error = run(&mut conn, &failing).unwrap_err();
+    assert!(matches!(&body_error, StorageError::Backend(reason) if reason.contains("2067")));
+    let body_message = format!("{body_error:?} {body_error}");
+    assert!(!body_message.contains("probe"));
+    assert!(!body_message.contains("private"));
     assert!(!table_exists(&conn, "probe").unwrap());
     assert!(!table_exists(&conn, "shared_schema_migrations").unwrap());
 
@@ -291,23 +295,189 @@ fn fresh_schema_matches_frozen_contract_and_has_independent_ledger() {
     let storage = SqliteSharedStorage::in_memory().unwrap();
     let conn = storage.lock().unwrap();
     let reference = Connection::open_in_memory().unwrap();
-    reference.execute_batch(VERSION_1_SQL).unwrap();
-    reference.execute_batch(include_str!("v6.sql")).unwrap();
-    for table in TABLES {
-        assert!(table_matches(&conn, &reference, table).unwrap());
-    }
-    reference.execute_batch(include_str!("v5.sql")).unwrap();
-    reference.execute_batch(include_str!("v7.sql")).unwrap();
-    reference.execute_batch(include_str!("v8.sql")).unwrap();
-    for table in [
-        "directory_key_package_replacements",
-        "public_key_package_barriers",
-        "public_key_package_eviction_watermarks",
-        "public_key_package_eviction_fallback",
-        "public_key_package_evidence_revisions",
-        "public_key_package_evidence_clock",
-        "relay_nip11_cache",
+    const FROZEN_SHARED_V8: &str = "
+        CREATE TABLE shared_schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at_unix_seconds INTEGER NOT NULL
+        );
+        CREATE TABLE directory_users (account_id_hex TEXT PRIMARY KEY NOT NULL, npub TEXT NOT NULL,
+            profile_json TEXT, relay_lists_json TEXT NOT NULL, key_package_json TEXT, event_id_hex TEXT,
+            event_kind INTEGER, event_created_at INTEGER);
+        CREATE TABLE directory_user_follows (account_id_hex TEXT NOT NULL REFERENCES directory_users(account_id_hex) ON DELETE CASCADE,
+            follow_account_id_hex TEXT NOT NULL, position INTEGER NOT NULL, event_id_hex TEXT, event_created_at INTEGER,
+            PRIMARY KEY (account_id_hex, follow_account_id_hex));
+        CREATE TABLE relay_telemetry_settings (id INTEGER PRIMARY KEY CHECK (id = 1),
+            export_enabled INTEGER NOT NULL DEFAULT 0, export_interval_seconds INTEGER NOT NULL DEFAULT 60,
+            updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE audit_log_settings (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE telemetry_install (id INTEGER PRIMARY KEY CHECK (id = 1), install_id TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE directory_key_package_replacements (account_id_hex TEXT NOT NULL, key_package_id TEXT NOT NULL,
+            event_id_hex TEXT NOT NULL, event_created_at INTEGER NOT NULL, observed_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id_hex, key_package_id));
+        CREATE TABLE public_key_package_barriers (account_id_hex TEXT NOT NULL, key_package_id TEXT NOT NULL,
+            event_id_hex TEXT NOT NULL, deleted_event_id TEXT, event_created_at INTEGER NOT NULL,
+            observed_at INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('replacement', 'deletion',
+            'exact_deletion')), PRIMARY KEY (account_id_hex, key_package_id, deleted_event_id,
+            kind));
+        CREATE UNIQUE INDEX public_key_package_slot_barriers ON public_key_package_barriers (account_id_hex,
+            key_package_id, kind) WHERE deleted_event_id IS NULL;
+        CREATE TABLE public_key_package_eviction_watermarks (account_id_hex TEXT PRIMARY KEY,
+            key_package_id TEXT NOT NULL, event_id_hex TEXT NOT NULL, deleted_event_id TEXT,
+            event_created_at INTEGER NOT NULL, evicted_at INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('replacement',
+            'deletion', 'exact_deletion')));
+        CREATE TABLE public_key_package_eviction_fallback (id INTEGER PRIMARY KEY CHECK (id = 1),
+            event_id_hex TEXT NOT NULL, event_created_at INTEGER NOT NULL, evicted_at INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('replacement', 'deletion', 'exact_deletion')));
+        CREATE TABLE public_key_package_evidence_revisions (account_id_hex TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL);
+        CREATE TABLE public_key_package_evidence_clock (id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL);
+        ALTER TABLE directory_users ADD COLUMN follows_created_at INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX idx_directory_key_package_replacements_stale ON directory_key_package_replacements (event_created_at);
+        CREATE INDEX idx_directory_key_package_replacements_account_retention ON directory_key_package_replacements (account_id_hex,
+            observed_at DESC, event_created_at DESC, event_id_hex ASC, key_package_id ASC);
+        CREATE INDEX idx_directory_key_package_replacements_global_retention ON directory_key_package_replacements (observed_at DESC,
+            event_created_at DESC, event_id_hex ASC, account_id_hex ASC, key_package_id ASC);
+        CREATE INDEX idx_public_key_package_barriers_stale_deleted ON public_key_package_barriers (observed_at) WHERE deleted_event_id IS NOT NULL;
+        CREATE INDEX idx_public_key_package_barriers_stale_slot ON public_key_package_barriers (event_created_at) WHERE deleted_event_id IS NULL;
+        CREATE INDEX idx_public_key_package_barriers_account_retention ON public_key_package_barriers (account_id_hex,
+            observed_at DESC, event_created_at DESC, event_id_hex ASC, key_package_id ASC, deleted_event_id ASC,
+            kind ASC);
+        CREATE INDEX idx_public_key_package_barriers_global_retention ON public_key_package_barriers (observed_at DESC,
+            event_created_at DESC, event_id_hex ASC, account_id_hex ASC, key_package_id ASC, deleted_event_id ASC,
+            kind ASC);
+        CREATE INDEX idx_public_key_package_eviction_watermarks_stale_exact ON public_key_package_eviction_watermarks (evicted_at) WHERE kind = 'exact_deletion';
+        CREATE INDEX idx_public_key_package_eviction_watermarks_stale_other ON public_key_package_eviction_watermarks (event_created_at) WHERE kind <> 'exact_deletion';
+        CREATE INDEX idx_public_key_package_eviction_watermarks_retention ON public_key_package_eviction_watermarks (evicted_at DESC,
+            event_created_at DESC, event_id_hex ASC, account_id_hex ASC, kind ASC);
+        CREATE TABLE relay_nip11_cache (relay_url TEXT PRIMARY KEY CHECK (length(relay_url) > 0),
+            status TEXT NOT NULL CHECK (status IN ('unfetched', 'available', 'unavailable', 'malformed')),
+            fetched_at_unix INTEGER NOT NULL CHECK (fetched_at_unix >= 0), fresh_until_unix INTEGER NOT NULL CHECK (fresh_until_unix >= 0),
+            max_limit INTEGER CHECK (max_limit IS NULL OR (max_limit BETWEEN 0 AND 4294967295)),
+            negentropy INTEGER NOT NULL DEFAULT 0 CHECK (negentropy IN (0, 1)),
+            max_message_length INTEGER CHECK (max_message_length IS NULL OR max_message_length >= 0),
+            max_content_length INTEGER CHECK (max_content_length IS NULL OR max_content_length >= 0),
+            min_pow_difficulty INTEGER CHECK (min_pow_difficulty IS NULL OR (min_pow_difficulty BETWEEN 0 AND 255)),
+            auth_required INTEGER NOT NULL DEFAULT 0 CHECK (auth_required IN (0, 1)),
+            payment_required INTEGER NOT NULL DEFAULT 0 CHECK (payment_required IN (0, 1)),
+            restricted_writes INTEGER NOT NULL DEFAULT 0 CHECK (restricted_writes IN (0, 1)),
+            max_event_tags INTEGER CHECK (max_event_tags IS NULL OR (max_event_tags BETWEEN 0 AND 4294967295)),
+            created_at_lower_limit INTEGER CHECK (created_at_lower_limit IS NULL OR created_at_lower_limit >= 0),
+            supported_nips_json TEXT NOT NULL DEFAULT '[]', name TEXT, software TEXT, version TEXT,
+            learned_max_event_bytes INTEGER CHECK (learned_max_event_bytes IS NULL OR learned_max_event_bytes > 0),
+            learned_max_event_fresh_until_unix INTEGER CHECK (learned_max_event_fresh_until_unix IS NULL OR learned_max_event_fresh_until_unix >= 0),
+            learned_min_pow_difficulty INTEGER CHECK (learned_min_pow_difficulty IS NULL OR (learned_min_pow_difficulty BETWEEN 1 AND 255)),
+            learned_min_pow_fresh_until_unix INTEGER CHECK (learned_min_pow_fresh_until_unix IS NULL OR learned_min_pow_fresh_until_unix >= 0),
+            CHECK (status <> 'unfetched' OR (fetched_at_unix = 0 AND fresh_until_unix = 0)),
+            CHECK ((learned_max_event_bytes IS NULL) = (learned_max_event_fresh_until_unix IS NULL)),
+            CHECK ((learned_min_pow_difficulty IS NULL) = (learned_min_pow_fresh_until_unix IS NULL)),
+            CHECK (status = 'available' OR (max_limit IS NULL AND negentropy = 0 AND max_message_length IS NULL AND max_content_length IS NULL AND min_pow_difficulty IS NULL AND auth_required = 0 AND payment_required = 0 AND restricted_writes = 0 AND max_event_tags IS NULL AND created_at_lower_limit IS NULL AND supported_nips_json = '[]' AND name IS NULL AND software IS NULL AND version IS NULL)));
+        CREATE INDEX idx_relay_nip11_cache_fresh_until ON relay_nip11_cache (fresh_until_unix, fetched_at_unix,
+            relay_url);
+    ";
+    reference.execute_batch(FROZEN_SHARED_V8).unwrap();
+    let schema = |db: &Connection, table: &str| {
+        let mut stmt = db
+            .prepare(
+                "SELECT name, sql FROM sqlite_master
+             WHERE tbl_name = ?1 AND type IN ('table', 'index') AND sql IS NOT NULL
+             ORDER BY type, name",
+            )
+            .unwrap();
+        stmt.query_map([table], |row| {
+            let sql: String = row.get(1)?;
+            Ok((row.get::<_, String>(0)?, normalized_ddl(&sql)))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let mut columns = conn
+        .prepare(
+            "SELECT group_concat(name || ':' || type ||
+            CASE WHEN [notnull] THEN ' NOT NULL' ELSE '' END ||
+            CASE WHEN pk > 0 THEN ' PK' || pk ELSE '' END ||
+            coalesce(' DEFAULT ' || dflt_value, ''), ' ' ORDER BY cid)
+         FROM pragma_table_xinfo(?1)",
+        )
+        .unwrap();
+    for (table, expected) in [
+        (
+            "shared_schema_migrations",
+            "version:INTEGER PK1 name:TEXT NOT NULL applied_at_unix_seconds:INTEGER NOT NULL",
+        ),
+        (
+            "directory_users",
+            "account_id_hex:TEXT NOT NULL PK1 npub:TEXT NOT NULL profile_json:TEXT relay_lists_json:TEXT NOT NULL key_package_json:TEXT event_id_hex:TEXT event_kind:INTEGER event_created_at:INTEGER follows_created_at:INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "directory_user_follows",
+            "account_id_hex:TEXT NOT NULL PK1 follow_account_id_hex:TEXT NOT NULL PK2 position:INTEGER NOT NULL event_id_hex:TEXT event_created_at:INTEGER",
+        ),
+        (
+            "relay_telemetry_settings",
+            "id:INTEGER PK1 export_enabled:INTEGER NOT NULL DEFAULT 0 export_interval_seconds:INTEGER NOT NULL DEFAULT 60 updated_at_ms:INTEGER NOT NULL",
+        ),
+        (
+            "audit_log_settings",
+            "id:INTEGER PK1 enabled:INTEGER NOT NULL DEFAULT 0 updated_at_ms:INTEGER NOT NULL",
+        ),
+        (
+            "telemetry_install",
+            "id:INTEGER PK1 install_id:TEXT NOT NULL updated_at_ms:INTEGER NOT NULL",
+        ),
+        (
+            "directory_key_package_replacements",
+            "account_id_hex:TEXT NOT NULL PK1 key_package_id:TEXT NOT NULL PK2 event_id_hex:TEXT NOT NULL event_created_at:INTEGER NOT NULL observed_at:INTEGER NOT NULL",
+        ),
+        (
+            "public_key_package_barriers",
+            "account_id_hex:TEXT NOT NULL PK1 key_package_id:TEXT NOT NULL PK2 event_id_hex:TEXT NOT NULL deleted_event_id:TEXT PK3 event_created_at:INTEGER NOT NULL observed_at:INTEGER NOT NULL kind:TEXT NOT NULL PK4",
+        ),
+        (
+            "public_key_package_eviction_watermarks",
+            "account_id_hex:TEXT PK1 key_package_id:TEXT NOT NULL event_id_hex:TEXT NOT NULL deleted_event_id:TEXT event_created_at:INTEGER NOT NULL evicted_at:INTEGER NOT NULL kind:TEXT NOT NULL",
+        ),
+        (
+            "public_key_package_eviction_fallback",
+            "id:INTEGER PK1 event_id_hex:TEXT NOT NULL event_created_at:INTEGER NOT NULL evicted_at:INTEGER NOT NULL kind:TEXT NOT NULL",
+        ),
+        (
+            "public_key_package_evidence_revisions",
+            "account_id_hex:TEXT PK1 revision:INTEGER NOT NULL",
+        ),
+        (
+            "public_key_package_evidence_clock",
+            "id:INTEGER PK1 revision:INTEGER NOT NULL",
+        ),
+        (
+            "relay_nip11_cache",
+            concat!(
+                "relay_url:TEXT PK1 status:TEXT NOT NULL fetched_at_unix:INTEGER NOT NULL fresh_until_unix:INTEGER NOT NULL max_limit:INTEGER negentropy:INTEGER NOT NULL DEFAULT 0 ",
+                "max_message_length:INTEGER max_content_length:INTEGER min_pow_difficulty:INTEGER auth_required:INTEGER NOT NULL DEFAULT 0 payment_required:INTEGER NOT NULL DEFAULT 0 restricted_writes:INTEGER NOT NULL DEFAULT 0 ",
+                "max_event_tags:INTEGER created_at_lower_limit:INTEGER supported_nips_json:TEXT NOT NULL DEFAULT '[]' name:TEXT software:TEXT version:TEXT ",
+                "learned_max_event_bytes:INTEGER learned_max_event_fresh_until_unix:INTEGER learned_min_pow_difficulty:INTEGER learned_min_pow_fresh_until_unix:INTEGER",
+            ),
+        ),
     ] {
+        let actual: String = columns.query_row([table], |row| row.get(0)).unwrap();
+        assert_eq!(actual, expected, "{table}");
+        assert_eq!(schema(&conn, table), schema(&reference, table), "{table}");
+        for query in [
+            "SELECT * FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+            "SELECT name, [unique], origin, partial FROM pragma_index_list(?1) ORDER BY name",
+            "SELECT i.name, c.seqno, c.cid, c.name FROM pragma_index_list(?1) i
+             JOIN pragma_index_info(i.name) c ORDER BY i.name, c.seqno",
+        ] {
+            assert_eq!(
+                structure(&conn, query, table).unwrap(),
+                structure(&reference, query, table).unwrap(),
+                "{table}: {query}"
+            );
+        }
         assert!(table_matches(&conn, &reference, table).unwrap(), "{table}");
     }
     for other in ["cgka_schema_migrations", "app_cache_schema_migrations"] {
@@ -406,6 +576,11 @@ fn migration_and_settings_errors_never_log_or_return_private_trigger_text() {
     conn.execute_batch(include_str!("fixtures/legacy_repairs.sql"))
         .unwrap();
     conn.execute_batch("INSERT INTO relay_telemetry_settings VALUES (1, 1, 'https://collector.example/?token=secret', 37, 0)").unwrap();
+    conn.execute_batch(LEDGER_SQL).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_migration BEFORE INSERT ON shared_schema_migrations BEGIN SELECT RAISE(ABORT, 'https://collector.example/?token=secret'); END").unwrap();
+    let migration_error = run_all(&mut conn).unwrap_err();
+    assert!(matches!(&migration_error, StorageError::Backend(reason) if reason.contains("1811")));
+    conn.execute_batch("DROP TRIGGER reject_migration").unwrap();
     run_all(&mut conn).unwrap();
     let storage = SqliteSharedStorage::from_connection(conn).unwrap();
     storage.lock().unwrap().execute_batch("CREATE TRIGGER reject_settings BEFORE UPDATE ON relay_telemetry_settings BEGIN SELECT RAISE(ABORT, 'https://collector.example/?token=secret'); END").unwrap();
@@ -415,8 +590,9 @@ fn migration_and_settings_errors_never_log_or_return_private_trigger_text() {
             export_interval_seconds: 90,
         })
         .unwrap_err();
+    assert!(matches!(&error, StorageError::Backend(reason) if reason.contains("1811")));
     let messages = format!(
-        "{error} {error:?} {}",
+        "{migration_error} {migration_error:?} {error} {error:?} {}",
         String::from_utf8(output.0.lock().unwrap().clone()).unwrap()
     );
     for private in ["collector", "token", "secret"] {
