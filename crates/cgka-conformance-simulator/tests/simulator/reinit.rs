@@ -11,7 +11,7 @@ use cgka_traits::group::ProtocolProfile;
 
 const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-use super::canonical_scenarios::pad32;
+use super::pad32;
 
 mod pq_simulator {
     use super::*;

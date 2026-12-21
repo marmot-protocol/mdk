@@ -8,18 +8,16 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, ConcurrentMutation, ConcurrentMutationReport,
-    ConvergenceSubject, SubjectCreateGroup, SubjectError, SubjectFailureCategory,
-    SubjectInviteMembers, SubjectRemoveMembers, SubjectSelfUpdate, SubjectSendApplication,
-    SubjectUpdateGroupData,
+    ConvergenceSubject, SubjectError, SubjectFailureCategory, SubjectInviteMembers,
+    SubjectRemoveMembers, SubjectSelfUpdate, SubjectUpdateGroupData,
 };
 use cgka_traits::engine::{SupersededIntentKind, SupersededIntentOutcome};
 use serde_json::json;
 
 use super::{
-    SETTLEMENT, TestResult, close_clients, finish_journey, journey_artifacts, labels, multiset,
-    save,
+    SETTLEMENT, TestResult, Timeline, check_timeline, close_clients, complete, create_group,
+    finish_journey, journey_artifacts, labels, multiset, push_all, save, send_in_group as send,
 };
-
 /// A manual self-update publishes only after the protocol's quiet window and
 /// sampled jitter (60 s plus up to 30 s on real clocks). This is the ceiling
 /// for the production-timing run, which stays ignored in ordinary builds.
@@ -36,8 +34,6 @@ const FAST_MAINTENANCE_PUBLICATION_BUDGET: Duration = Duration::from_secs(45);
 /// so allow 30 s for the public-runtime journey without relying on an
 /// unrelated commit or timer (see APP_PATH_COVERAGE.md).
 const STRICT_LEAVE_APPLICATION_BUDGET: Duration = Duration::from_secs(30);
-
-type Timeline = BTreeMap<String, Vec<String>>;
 
 #[derive(Clone, Copy, Debug)]
 enum Journey {
@@ -66,65 +62,6 @@ impl Journey {
             Self::ManualSelfUpdate => "manual_self_update",
         }
     }
-}
-
-fn push_all(expected: &mut Timeline, payload: &str) {
-    for payloads in expected.values_mut() {
-        payloads.push(payload.to_owned());
-    }
-}
-
-/// Every named participant exposes exactly the expected visible chat history,
-/// the same public group commitment, the expected roster size, no pending
-/// confirmation, and an encrypted on-disk database.
-fn complete(observations: &[AppRuntimeObservationV1], expected: &Timeline, members: usize) -> bool {
-    let expected_ciphersuite = cgka_conformance_simulator::expected_default_app_ciphersuite_id();
-    let expects_pq = cgka_engine::provider::is_post_quantum_ciphersuite_id(expected_ciphersuite);
-    observations.len() == expected.len()
-        && !observations.is_empty()
-        && observations.iter().all(|o| {
-            expected.get(&o.participant).is_some_and(|payloads| {
-                multiset(&o.application.visible_plaintexts) == multiset(payloads)
-            }) && !o.application.pending_confirmation
-                && o.protocol.member_count == members
-                && o.protocol.leaf_count == u32::try_from(members).unwrap_or(u32::MAX)
-                && o.protocol.ciphersuite == expected_ciphersuite
-                && (!expects_pq
-                    || o.protocol.required_app_components.contains(
-                        &cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-                    ))
-                && o.protocol.state_commitment_sha256
-                    == observations[0].protocol.state_commitment_sha256
-                && o.local.database_exists
-                && o.local.database_encrypted
-        })
-}
-
-async fn send(
-    subject: &mut AppRuntimeHarness,
-    group: &str,
-    sender: &str,
-    payload: &str,
-) -> TestResult {
-    try_send(subject, group, sender, payload).await?;
-    Ok(())
-}
-
-/// A send whose refusal the journey wants to classify rather than fail on.
-async fn try_send(
-    subject: &mut AppRuntimeHarness,
-    group: &str,
-    sender: &str,
-    payload: &str,
-) -> Result<(), SubjectError> {
-    subject.select_scenario_group(group, false)?;
-    subject
-        .send_application(SubjectSendApplication {
-            action_id: payload,
-            sender,
-            payload,
-        })
-        .await
 }
 
 /// The harness reports a group this device holds no projection of either as
@@ -164,35 +101,39 @@ async fn expect_timeline(
     out: &Path,
     checkpoint: &str,
 ) -> TestResult<Vec<AppRuntimeObservationV1>> {
-    expect_timeline_with_members(subject, group, expected, out, checkpoint, expected.len()).await
+    check_timeline(
+        subject,
+        Some(group),
+        expected,
+        out,
+        checkpoint,
+        expected.len(),
+    )
+    .await
 }
 
-async fn expect_timeline_with_members(
+async fn start_group(
     subject: &mut AppRuntimeHarness,
     group: &str,
-    expected: &Timeline,
-    out: &Path,
-    checkpoint: &str,
-    members: usize,
-) -> TestResult<Vec<AppRuntimeObservationV1>> {
-    let clients = expected.keys().cloned().collect::<Vec<_>>();
-    let deadline = tokio::time::Instant::now() + SETTLEMENT;
-    loop {
-        subject.select_scenario_group(group, false)?;
-        subject.catch_up(&clients).await?;
-        let observations = subject.observations(&clients).await?;
-        if complete(&observations, expected, members) {
-            save(out, checkpoint, &observations)?;
-            return Ok(observations);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            save(out, checkpoint, &observations)?;
-            return Err(
-                format!("public payload/state mismatch at {checkpoint} in group {group}").into(),
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    clients: &[String],
+    admins: &[String],
+) -> TestResult<Timeline> {
+    create_group(subject, group, &format!("{group} group"), clients, admins).await?;
+    Ok(clients
+        .iter()
+        .map(|client| (client.clone(), Vec::new()))
+        .collect())
+}
+
+async fn open_main_group(
+    subject: &mut AppRuntimeHarness,
+    clients: &[String],
+    admins: &[String],
+) -> TestResult<Timeline> {
+    let mut expected = start_group(subject, "main", clients, admins).await?;
+    push_all(&mut expected, "before");
+    send(subject, "main", "alice", "before").await?;
+    Ok(expected)
 }
 
 async fn remove_carol(subject: &mut AppRuntimeHarness, action_id: &str) -> TestResult {
@@ -203,47 +144,6 @@ async fn remove_carol(subject: &mut AppRuntimeHarness, action_id: &str) -> TestR
             members: &labels(&["carol"]),
             pending: action_id,
         })
-        .await?;
-    Ok(())
-}
-
-async fn open_main_group(
-    subject: &mut AppRuntimeHarness,
-    clients: &[String],
-    admins: &[&str],
-) -> TestResult<Timeline> {
-    create_group(subject, "main", &clients[1..], &labels(admins)).await?;
-    let expected = clients
-        .iter()
-        .map(|client| (client.clone(), vec!["before".to_owned()]))
-        .collect::<Timeline>();
-    send(subject, "main", "alice", "before").await?;
-    Ok(expected)
-}
-
-async fn create_group(
-    subject: &mut AppRuntimeHarness,
-    group: &str,
-    invitees: &[String],
-    admins: &[String],
-) -> TestResult {
-    subject.select_scenario_group(group, true)?;
-    subject
-        .create_group(SubjectCreateGroup {
-            action_id: group,
-            creator: "alice",
-            name: &format!("{group} group"),
-            invitees,
-            required_features: &[],
-            initial_admins: admins,
-            pending: group,
-        })
-        .await?;
-    let mut members = vec!["alice".to_owned()];
-    members.extend(invitees.iter().cloned());
-    subject.tick(&members).await?;
-    subject
-        .await_observable_settlement(&members, SETTLEMENT)
         .await?;
     Ok(())
 }
@@ -289,23 +189,9 @@ async fn fresh_traffic_and_reopen(
 /// history or membership across groups. Inviting Bob into the second group
 /// also exercises fetching a fresh KeyPackage after the first one was used.
 async fn two_groups(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
-    create_group(
-        subject,
-        "work",
-        &labels(&["bob", "carol"]),
-        &labels(&["alice"]),
-    )
-    .await?;
-    create_group(subject, "pair", &labels(&["bob"]), &labels(&["alice"])).await?;
-
-    let mut work = labels(&["alice", "bob", "carol"])
-        .into_iter()
-        .map(|client| (client, Vec::new()))
-        .collect::<Timeline>();
-    let mut pair = labels(&["alice", "bob"])
-        .into_iter()
-        .map(|client| (client, Vec::new()))
-        .collect::<Timeline>();
+    let clients = labels(&["alice", "bob", "carol"]);
+    let mut work = start_group(subject, "work", &clients, &clients[..1]).await?;
+    let mut pair = start_group(subject, "pair", &clients[..2], &clients[..1]).await?;
     send(subject, "work", "alice", "work-1").await?;
     push_all(&mut work, "work-1");
     send(subject, "pair", "bob", "pair-1").await?;
@@ -369,28 +255,9 @@ async fn two_groups(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
 /// Side traffic is checked throughout recovery, not
 /// merely after the work group has settled.
 async fn two_group_recovery(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
-    create_group(
-        subject,
-        "work",
-        &labels(&["bob", "carol"]),
-        &labels(&["alice"]),
-    )
-    .await?;
-    create_group(
-        subject,
-        "pair",
-        &labels(&["bob", "carol"]),
-        &labels(&["alice"]),
-    )
-    .await?;
-    let mut work = labels(&["alice", "bob", "carol"])
-        .into_iter()
-        .map(|c| (c, Vec::new()))
-        .collect::<Timeline>();
-    let mut pair = labels(&["alice", "bob", "carol"])
-        .into_iter()
-        .map(|c| (c, Vec::new()))
-        .collect::<Timeline>();
+    let clients = labels(&["alice", "bob", "carol"]);
+    let mut work = start_group(subject, "work", &clients, &clients[..1]).await?;
+    let mut pair = start_group(subject, "pair", &clients, &clients[..1]).await?;
     send(subject, "work", "bob", "work-before-offline").await?;
     push_all(&mut work, "work-before-offline");
     expect_timeline(subject, "work", &work, out, "work-before-offline.json").await?;
@@ -424,8 +291,15 @@ async fn two_group_recovery(subject: &mut AppRuntimeHarness, out: &Path) -> Test
                 .filter(|(client, _)| client.as_str() != "bob")
                 .map(|(client, messages)| (client.clone(), messages.clone()))
                 .collect();
-            expect_timeline_with_members(subject, "pair", &online_pair, out, "pair-live.json", 3)
-                .await?;
+            check_timeline(
+                subject,
+                Some("pair"),
+                &online_pair,
+                out,
+                "pair-live.json",
+                3,
+            )
+            .await?;
         }
     }
     subject.reopen("bob").await?;
@@ -450,7 +324,7 @@ async fn two_group_recovery(subject: &mut AppRuntimeHarness, out: &Path) -> Test
             && observations.iter().all(|o| {
                 o.protocol.group_name == "recovered work"
                     && o.protocol.group_description == "pair remains independent"
-                    && o.protocol.member_identities == labels(&["alice", "bob"])
+                    && o.protocol.member_identities == ["alice", "bob"]
             })
         {
             break;
@@ -473,7 +347,7 @@ async fn two_group_recovery(subject: &mut AppRuntimeHarness, out: &Path) -> Test
     let pair_states = expect_timeline(subject, "pair", &pair, out, "pair-terminal.json").await?;
     if pair_states.iter().any(|o| {
         o.protocol.group_name != "pair group"
-            || o.protocol.member_identities != labels(&["alice", "bob", "carol"])
+            || o.protocol.member_identities != ["alice", "bob", "carol"]
     }) {
         return Err("work mutations changed the pair group".into());
     }
@@ -598,7 +472,7 @@ async fn concurrent_profile_edits(
     strict: bool,
 ) -> TestResult {
     let clients = labels(&["alice", "bob", "carol"]);
-    let mut expected = open_main_group(subject, &clients, &["alice", "bob"]).await?;
+    let mut expected = open_main_group(subject, &clients, &clients[..2]).await?;
     expect_timeline(subject, "main", &expected, out, "before.json").await?;
 
     let report = subject
@@ -661,7 +535,7 @@ async fn concurrent_invite_and_rename(
     strict: bool,
 ) -> TestResult {
     let founders = labels(&["alice", "bob", "carol"]);
-    let mut expected = open_main_group(subject, &founders, &["alice", "bob"]).await?;
+    let mut expected = open_main_group(subject, &founders, &founders[..2]).await?;
     expect_timeline(subject, "main", &expected, out, "before.json").await?;
 
     // Smaller credential identity wins equal-length same-epoch branches.
@@ -854,7 +728,7 @@ async fn concurrent_invite_and_rename(
 /// members' timelines must stay exact.
 async fn removed_while_offline(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let clients = labels(&["alice", "bob", "carol"]);
-    let mut expected = open_main_group(subject, &clients, &["alice"]).await?;
+    let mut expected = open_main_group(subject, &clients, &clients[..1]).await?;
     expect_timeline(subject, "main", &expected, out, "before.json").await?;
 
     subject.set_online("carol", false).await?;
@@ -911,7 +785,7 @@ async fn removed_while_offline(subject: &mut AppRuntimeHarness, out: &Path) -> T
 
     // A removed device must be refused when it tries to send, and nothing it
     // attempts may reach the remaining members.
-    let refusal = try_send(subject, "main", "carol", "stale-from-carol").await;
+    let refusal = send(subject, "main", "carol", "stale-from-carol").await;
     save(
         out,
         "carol-send-refusal.json",
@@ -966,7 +840,7 @@ async fn removed_while_offline(subject: &mut AppRuntimeHarness, out: &Path) -> T
 /// history.
 async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let clients = labels(&["alice", "bob", "carol", "david"]);
-    let mut expected = open_main_group(subject, &clients, &["alice"]).await?;
+    let mut expected = open_main_group(subject, &clients, &clients[..1]).await?;
     send(subject, "main", "david", "before-from-david").await?;
     push_all(&mut expected, "before-from-david");
     expect_timeline(subject, "main", &expected, out, "before.json").await?;
@@ -1043,7 +917,7 @@ async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Pat
     // attempts afterwards may reach the survivors. Whether its own runtime
     // refuses the send is recorded, not asserted: a voluntary leave is a
     // different terminal state from an administrative removal.
-    let attempt = try_send(subject, "main", "david", "stale-from-david").await;
+    let attempt = send(subject, "main", "david", "stale-from-david").await;
     subject.catch_up(&labels(&["david"])).await?;
     let david = subject.observations(&labels(&["david"])).await?.remove(0);
     save(
@@ -1074,7 +948,7 @@ async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Pat
 /// without any message loss, and messaging must continue afterwards.
 async fn manual_self_update(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let clients = labels(&["alice", "bob"]);
-    let mut expected = open_main_group(subject, &clients, &["alice"]).await?;
+    let mut expected = open_main_group(subject, &clients, &clients[..1]).await?;
     let before = expect_timeline(subject, "main", &expected, out, "before.json").await?;
     let epoch_before = before[0].protocol.epoch;
 

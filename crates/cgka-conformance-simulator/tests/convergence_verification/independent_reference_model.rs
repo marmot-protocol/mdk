@@ -162,6 +162,36 @@ fn canonical_input(messages: Vec<PeeledMessage>) -> CanonicalizationInput {
     }
 }
 
+fn commit_at_tip(message: &str, branch: &str) -> ReferenceCommit {
+    ReferenceCommit {
+        message_id: message.into(),
+        branch_id: branch.into(),
+        parent_branch_id: Some("parent".into()),
+        sender: b"alice".to_vec(),
+        source_epoch: 3,
+        fork_epoch: 1,
+        resulting_epoch: 4,
+        tip_priority: ReferencePriority::Ordinary,
+        tip_digest: [4; 32],
+        consumed_proposal_ids: Vec::new(),
+        authenticated: true,
+        authorized: true,
+    }
+}
+
+fn reference_at_tip(commits: Vec<ReferenceCommit>) -> ReferenceInput {
+    ReferenceInput {
+        current_tip_epoch: 3,
+        retained_anchor_epoch: 1,
+        candidates: vec![reference_candidate(&candidate("parent", 1, 3, 0))],
+        commits,
+        proposals: Vec::new(),
+        app_messages: Vec::new(),
+        policy: ReferencePolicy::default(),
+        witness_mode: WitnessMode::Enabled,
+    }
+}
+
 #[test]
 fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer() {
     let messages = vec![
@@ -179,51 +209,20 @@ fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer()
     ];
     let production = canonicalize(canonical_input(messages));
 
-    let reference = evaluate(&ReferenceInput {
-        current_tip_epoch: 3,
-        retained_anchor_epoch: 1,
-        candidates: vec![reference_candidate(&candidate("parent", 1, 3, 0))],
-        commits: vec![ReferenceCommit {
-            message_id: "commit-4".into(),
-            branch_id: "tip".into(),
-            parent_branch_id: Some("parent".into()),
-            sender: b"alice".to_vec(),
-            source_epoch: 3,
-            fork_epoch: 1,
-            resulting_epoch: 4,
-            tip_priority: ReferencePriority::Ordinary,
-            tip_digest: [4; 32],
-            consumed_proposal_ids: vec!["proposal-a".into(), "proposal-b".into()],
+    let mut commit = commit_at_tip("commit-4", "tip");
+    commit.consumed_proposal_ids = vec!["proposal-a".into(), "proposal-b".into()];
+    let mut input = reference_at_tip(vec![commit]);
+    input.proposals = [("proposal-a", 3), ("proposal-b", 3), ("expired", 2)]
+        .into_iter()
+        .map(|(id, source_epoch)| ReferenceProposal {
+            message_id: id.into(),
+            branch_id: "parent".into(),
+            source_epoch,
             authenticated: true,
             authorized: true,
-        }],
-        proposals: vec![
-            ReferenceProposal {
-                message_id: "proposal-a".into(),
-                branch_id: "parent".into(),
-                source_epoch: 3,
-                authenticated: true,
-                authorized: true,
-            },
-            ReferenceProposal {
-                message_id: "proposal-b".into(),
-                branch_id: "parent".into(),
-                source_epoch: 3,
-                authenticated: true,
-                authorized: true,
-            },
-            ReferenceProposal {
-                message_id: "expired".into(),
-                branch_id: "parent".into(),
-                source_epoch: 2,
-                authenticated: true,
-                authorized: true,
-            },
-        ],
-        app_messages: Vec::new(),
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Enabled,
-    });
+        })
+        .collect();
+    let reference = evaluate(&input);
 
     assert_eq!(reference.selected_branch_id, production.selected_branch_id);
     assert_eq!(reference.accepted_commit_path, production.accepted_commits);
@@ -253,29 +252,9 @@ fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer()
 fn missing_parent_disposition_matches_production_canonicalizer() {
     let orphan = commit("orphan", "tip", Some("absent"), 3, 4, &[]);
     let production = canonicalize(canonical_input(vec![orphan]));
-    let reference = evaluate(&ReferenceInput {
-        current_tip_epoch: 3,
-        retained_anchor_epoch: 1,
-        candidates: vec![reference_candidate(&candidate("parent", 1, 3, 0))],
-        commits: vec![ReferenceCommit {
-            message_id: "orphan".into(),
-            branch_id: "tip".into(),
-            parent_branch_id: Some("absent".into()),
-            sender: b"alice".to_vec(),
-            source_epoch: 3,
-            fork_epoch: 1,
-            resulting_epoch: 4,
-            tip_priority: ReferencePriority::Ordinary,
-            tip_digest: [4; 32],
-            consumed_proposal_ids: Vec::new(),
-            authenticated: true,
-            authorized: true,
-        }],
-        proposals: Vec::new(),
-        app_messages: Vec::new(),
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Enabled,
-    });
+    let mut orphan = commit_at_tip("orphan", "tip");
+    orphan.parent_branch_id = Some("absent".into());
+    let reference = evaluate(&reference_at_tip(vec![orphan]));
     assert_eq!(
         reference.dispositions["orphan"],
         ReferenceDisposition::DeferredMissingParent
@@ -341,45 +320,13 @@ fn unselected_pass_application_disposition_matches_production_canonicalizer() {
 
 #[test]
 fn invalid_commit_shape_is_not_misclassified_as_a_missing_parent() {
-    let reference = evaluate(&ReferenceInput {
-        current_tip_epoch: 3,
-        retained_anchor_epoch: 1,
-        candidates: vec![reference_candidate(&candidate("parent", 1, 3, 0))],
-        commits: vec![
-            ReferenceCommit {
-                message_id: "non-advancing".into(),
-                branch_id: "non-advancing-tip".into(),
-                parent_branch_id: Some("parent".into()),
-                sender: b"alice".to_vec(),
-                source_epoch: 3,
-                fork_epoch: 1,
-                resulting_epoch: 3,
-                tip_priority: ReferencePriority::Ordinary,
-                tip_digest: [3; 32],
-                consumed_proposal_ids: Vec::new(),
-                authenticated: true,
-                authorized: true,
-            },
-            ReferenceCommit {
-                message_id: "duplicate-branch".into(),
-                branch_id: "parent".into(),
-                parent_branch_id: Some("parent".into()),
-                sender: b"alice".to_vec(),
-                source_epoch: 3,
-                fork_epoch: 1,
-                resulting_epoch: 4,
-                tip_priority: ReferencePriority::Ordinary,
-                tip_digest: [4; 32],
-                consumed_proposal_ids: Vec::new(),
-                authenticated: true,
-                authorized: true,
-            },
-        ],
-        proposals: Vec::new(),
-        app_messages: Vec::new(),
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Enabled,
-    });
+    let mut non_advancing = commit_at_tip("non-advancing", "non-advancing-tip");
+    non_advancing.resulting_epoch = 3;
+    non_advancing.tip_digest = [3; 32];
+    let reference = evaluate(&reference_at_tip(vec![
+        non_advancing,
+        commit_at_tip("duplicate-branch", "parent"),
+    ]));
 
     assert_eq!(
         reference.dispositions["non-advancing"],
@@ -466,24 +413,17 @@ proptest! {
 
 #[test]
 fn witness_mode_is_a_first_class_input_not_a_policy_rewrite() {
-    let apps = vec![
-        ReferenceAppMessage {
-            message_id: "a".into(),
-            sender: b"alice".to_vec(),
+    let apps = [("a", "alice"), ("b", "bob")]
+        .into_iter()
+        .map(|(id, sender)| ReferenceAppMessage {
+            message_id: id.into(),
+            sender: sender.as_bytes().to_vec(),
             epoch: 2,
             decrypts_on_branches: vec!["online".into()],
             authenticated: true,
             authorized: true,
-        },
-        ReferenceAppMessage {
-            message_id: "b".into(),
-            sender: b"bob".to_vec(),
-            epoch: 2,
-            decrypts_on_branches: vec!["online".into()],
-            authenticated: true,
-            authorized: true,
-        },
-    ];
+        })
+        .collect();
     let base = ReferenceInput {
         current_tip_epoch: 3,
         retained_anchor_epoch: 1,

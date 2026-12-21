@@ -48,25 +48,22 @@ pub struct ApplicationProfileContract {
 impl ApplicationProfileContract {
     /// Standard `current` application profile contract (`0x8003` + `0x8009`).
     pub fn current() -> Self {
-        Self {
-            name: "current".into(),
-            required_group_context_extensions: vec!["0x0006".into()],
-            required_proposals: vec!["0x0008".into()],
-            required_app_components: vec!["0x8003".into(), "0x8009".into()],
-            required_group_context_state_components: vec!["0x8003".into()],
-            leaf_only_app_components: vec!["0x8009".into()],
-        }
+        Self::with_leaf_component("0x8009")
     }
 
     /// Post-quantum `current` application profile contract (`0x8003` + `0x8011`).
     pub fn current_pq() -> Self {
+        Self::with_leaf_component("0x8011")
+    }
+
+    fn with_leaf_component(component: &str) -> Self {
         Self {
             name: "current".into(),
             required_group_context_extensions: vec!["0x0006".into()],
             required_proposals: vec!["0x0008".into()],
-            required_app_components: vec!["0x8003".into(), "0x8011".into()],
+            required_app_components: vec!["0x8003".into(), component.into()],
             required_group_context_state_components: vec!["0x8003".into()],
-            leaf_only_app_components: vec!["0x8011".into()],
+            leaf_only_app_components: vec![component.into()],
         }
     }
 }
@@ -267,6 +264,12 @@ pub enum TraceExpectation {
     },
 }
 
+fn sorted(values: &[String]) -> Vec<&str> {
+    let mut values: Vec<_> = values.iter().map(String::as_str).collect();
+    values.sort_unstable();
+    values
+}
+
 impl TraceExpectation {
     fn compare(&self, observed: &ScenarioTrace, mismatches: &mut Vec<ExpectationFailure>) {
         match self {
@@ -317,19 +320,13 @@ impl TraceExpectation {
                 }
             }
             TraceExpectation::AdminPolicy { client, admins } => {
-                let mut expected_admins = admins.clone();
-                expected_admins.sort();
                 match observed
                     .admin_policies
                     .iter()
                     .rev()
                     .find(|policy| policy.client == *client)
                 {
-                    Some(policy) if {
-                        let mut observed_admins = policy.admins.clone();
-                        observed_admins.sort();
-                        observed_admins == expected_admins
-                    } => {}
+                    Some(policy) if sorted(&policy.admins) == sorted(admins) => {}
                     Some(policy) => mismatches.push(ExpectationFailure {
                         kind: "admin_policy_mismatch".into(),
                         message: format!(
@@ -392,10 +389,8 @@ impl TraceExpectation {
             TraceExpectation::ApplicationPayloadMultiset { client, payloads } => {
                 match client_legacy_observation(observed, client) {
                     Some(observation) => {
-                        let mut expected = payloads.clone();
-                        expected.sort();
-                        let mut actual = observation.received_payloads.clone();
-                        actual.sort();
+                        let expected = sorted(payloads);
+                        let actual = sorted(&observation.received_payloads);
                         if actual != expected {
                             mismatches.push(ExpectationFailure {
                                 kind: "application_payload_multiset_mismatch".into(),
@@ -507,25 +502,20 @@ impl TraceExpectation {
             TraceExpectation::ClientsExactlyEquivalent { clients } => {
                 let mut snapshots = Vec::with_capacity(clients.len());
                 for client in clients {
-                    let Some(latest_observation) = client_observation(observed, client) else {
-                        missing_client(client, self, mismatches);
+                    let Some(snapshot) = client_snapshot(observed, client) else {
+                        if let Some(latest) = client_observation(observed, client) {
+                            missing_projection(
+                                client,
+                                self,
+                                Some(latest),
+                                "missing_canonical_state",
+                                mismatches,
+                            );
+                        } else {
+                            missing_client(client, self, mismatches);
+                        }
                         return;
                     };
-                    let Some(observation) = client_canonical_observation(observed, client) else {
-                        mismatches.push(ExpectationFailure {
-                            kind: "missing_canonical_state".into(),
-                            message: format!(
-                                "client {client} was not observed with observe_client_exact"
-                            ),
-                            expected: json!(self),
-                            actual: json!(latest_observation),
-                        });
-                        return;
-                    };
-                    let snapshot = observation
-                        .canonical_state
-                        .as_ref()
-                        .expect("canonical observation carries canonical state");
                     snapshots.push((client, snapshot));
                 }
                 if snapshots.is_empty() {
@@ -563,17 +553,11 @@ impl TraceExpectation {
             TraceExpectation::ClientsNotEquivalent { clients, reason } => {
                 let mut snapshots = Vec::with_capacity(clients.len());
                 for client in clients {
-                    let Some(observation) = client_canonical_observation(observed, client) else {
+                    let Some(snapshot) = client_snapshot(observed, client) else {
                         missing_client(client, self, mismatches);
                         return;
                     };
-                    snapshots.push((
-                        client,
-                        observation
-                            .canonical_state
-                            .as_ref()
-                            .expect("canonical observation carries canonical state"),
-                    ));
+                    snapshots.push((client, snapshot));
                 }
                 if snapshots.len() < 2 {
                     mismatches.push(ExpectationFailure {
@@ -606,26 +590,23 @@ impl TraceExpectation {
                 }
             }
             TraceExpectation::AccountDevicesState { client, required } => {
-                let Some(observation) = client_canonical_observation(observed, client) else {
-                    mismatches.push(ExpectationFailure {
-                        kind: "missing_canonical_state".into(),
-                        message: format!(
-                            "client {client} was not observed with observe_client_exact"
-                        ),
-                        expected: json!(self),
-                        actual: client_observation(observed, client)
-                            .map_or(Value::Null, |observation| json!(observation)),
-                    });
+                let Some(state) = client_snapshot(observed, client) else {
+                    missing_projection(
+                        client,
+                        self,
+                        client_observation(observed, client),
+                        "missing_canonical_state",
+                        mismatches,
+                    );
                     return;
                 };
-                let Some(ConformanceCanonicalStateSnapshot::Live(snapshot)) =
-                    observation.canonical_state.as_ref()
+                let ConformanceCanonicalStateSnapshot::Live(snapshot) = state
                 else {
                     mismatches.push(ExpectationFailure {
                         kind: "account_devices_state_not_live".into(),
                         message: format!("client {client} has no live canonical group state"),
                         expected: json!(self),
-                        actual: json!(observation.canonical_state),
+                        actual: json!(state),
                     });
                     return;
                 };
@@ -663,22 +644,14 @@ impl TraceExpectation {
                     });
                     return;
                 };
-                let missing_required: Vec<u16> = required_app_components
-                    .iter()
-                    .copied()
-                    .filter(|id| !actual.required_app_components.contains(id))
-                    .collect();
-                let missing_advertised: Vec<u16> = leaf_advertised_app_components
-                    .iter()
-                    .copied()
-                    .filter(|id| !actual.leaf_advertised_app_components.contains(id))
-                    .collect();
-                let pq_matches =
-                    is_post_quantum.is_none_or(|expected| actual.is_post_quantum == expected);
                 if actual.ciphersuite != *ciphersuite
-                    || !pq_matches
-                    || !missing_required.is_empty()
-                    || !missing_advertised.is_empty()
+                    || is_post_quantum.is_some_and(|expected| actual.is_post_quantum != expected)
+                    || required_app_components
+                        .iter()
+                        .any(|id| !actual.required_app_components.contains(id))
+                    || leaf_advertised_app_components
+                        .iter()
+                        .any(|id| !actual.leaf_advertised_app_components.contains(id))
                 {
                     mismatches.push(ExpectationFailure {
                         kind: "group_ciphersuite_mismatch".into(),
@@ -718,13 +691,22 @@ impl TraceExpectation {
                     return;
                 }
                 for client in clients {
-                    let Some(latest_observation) = client_observation(observed, client) else {
+                    let Some((_, pending_work)) =
+                        client_pending_work_observation(observed, client)
+                    else {
+                        if let Some(latest) = client_observation(observed, client) {
+                            missing_projection(
+                                client,
+                                self,
+                                Some(latest),
+                                "missing_pending_work_observation",
+                                mismatches,
+                            );
+                            continue;
+                        }
                         missing_client(client, self, mismatches);
                         return;
                     };
-                let Some((_, pending_work)) = client_pending_work_observation(observed, client, latest_observation, self, mismatches) else {
-                    continue;
-                };
                     if !pending_work.is_empty() {
                         mismatches.push(ExpectationFailure {
                             kind: "pending_work_remaining".into(),
@@ -742,11 +724,20 @@ impl TraceExpectation {
                 }
             }
             TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { client } => {
-                let Some(latest_observation) = client_observation(observed, client) else {
-                    missing_client(client, self, mismatches);
-                    return;
-                };
-                let Some((observation, pending_work)) = client_pending_work_observation(observed, client, latest_observation, self, mismatches) else {
+                let Some((observation, pending_work)) =
+                    client_pending_work_observation(observed, client)
+                else {
+                    if let Some(latest) = client_observation(observed, client) {
+                        missing_projection(
+                            client,
+                            self,
+                            Some(latest),
+                            "missing_pending_work_observation",
+                            mismatches,
+                        );
+                    } else {
+                        missing_client(client, self, mismatches);
+                    }
                     return;
                 };
                 let mut allowed = PendingWorkObservation::default();
@@ -795,8 +786,7 @@ impl TraceExpectation {
                 }
             }
             TraceExpectation::ClientsBidirectionallyDecryptable { clients } => {
-                let mut unique_clients = clients.clone();
-                unique_clients.sort();
+                let mut unique_clients = sorted(clients);
                 unique_clients.dedup();
                 if clients.len() < 2 || unique_clients.len() != clients.len() {
                     mismatches.push(ExpectationFailure {
@@ -895,17 +885,15 @@ fn fixture_ledger_eq(
     expected: &[ScenarioInputLedgerEntry],
     observed: &[ScenarioInputLedgerEntry],
 ) -> bool {
-    let normalize = |entries: &[ScenarioInputLedgerEntry]| {
-        entries
-            .iter()
-            .cloned()
-            .map(|mut entry| {
-                entry.blocked_send_duration_us = 0;
-                entry
-            })
-            .collect::<Vec<_>>()
-    };
-    normalize(expected) == normalize(observed)
+    expected.len() == observed.len()
+        && expected.iter().zip(observed).all(|(expected, observed)| {
+            if expected.blocked_send_duration_us == observed.blocked_send_duration_us {
+                return expected == observed;
+            }
+            let mut normalized = observed.clone();
+            normalized.blocked_send_duration_us = expected.blocked_send_duration_us;
+            &normalized == expected
+        })
 }
 
 fn clear_wall_clock_ledger_measurements(trace: &mut ScenarioTrace) {
@@ -923,6 +911,7 @@ fn clear_wall_clock_ledger_measurements(trace: &mut ScenarioTrace) {
     }
 }
 
+#[derive(Serialize)]
 struct ConvergenceDecisionExpectation<'a> {
     client: Option<&'a str>,
     selected_branch_id: Option<&'a str>,
@@ -951,17 +940,6 @@ impl ConvergenceDecisionExpectation<'_> {
                     .is_some_and(|score| score >= min)
             })
     }
-
-    fn expected_json(&self) -> Value {
-        json!({
-            "client": self.client,
-            "selected_branch_id": self.selected_branch_id,
-            "selected_tip_epoch": self.selected_tip_epoch,
-            "decisive_rule": self.decisive_rule,
-            "witness_quorum_met": self.witness_quorum_met,
-            "min_app_witness_score": self.min_app_witness_score,
-        })
-    }
 }
 
 /// The client's settled convergence decision: the last pass that actually
@@ -981,35 +959,34 @@ fn compare_convergence_decision(
     observed: &ScenarioTrace,
     mismatches: &mut Vec<ExpectationFailure>,
 ) {
-    let settled: Vec<&ConvergenceDecisionObservation> = match expectation.client {
-        Some(client) => match client_observation(observed, client) {
-            Some(observation) => settled_decision(&observation.convergence_decisions)
-                .into_iter()
-                .collect(),
-            None => {
-                mismatches.push(ExpectationFailure {
-                    kind: "missing_client_observation".into(),
-                    message: format!("missing observation for client {client}"),
-                    expected: expectation.expected_json(),
-                    actual: Value::Null,
-                });
-                return;
-            }
-        },
-        None => observed
-            .observations
-            .iter()
-            .filter_map(|observation| settled_decision(&observation.convergence_decisions))
-            .collect(),
+    let observations = if let Some(client) = expectation.client {
+        let Some(observation) = client_observation(observed, client) else {
+            mismatches.push(ExpectationFailure {
+                kind: "missing_client_observation".into(),
+                message: format!("missing observation for client {client}"),
+                expected: json!(expectation),
+                actual: Value::Null,
+            });
+            return;
+        };
+        std::slice::from_ref(observation)
+    } else {
+        &observed.observations
     };
-    if settled.iter().any(|decision| expectation.matches(decision)) {
+    let settled = observations
+        .iter()
+        .filter_map(|observation| settled_decision(&observation.convergence_decisions));
+    if settled
+        .clone()
+        .any(|decision| expectation.matches(decision))
+    {
         return;
     }
     mismatches.push(ExpectationFailure {
         kind: "missing_convergence_decision".into(),
         message: "no settled convergence decision matched the expectation".into(),
-        expected: expectation.expected_json(),
-        actual: json!(settled),
+        expected: json!(expectation),
+        actual: json!(settled.collect::<Vec<_>>()),
     });
 }
 
@@ -1212,30 +1189,37 @@ fn account_devices_state(snapshot: &ConformanceGroupSnapshot) -> AccountDevicesS
 fn client_pending_work_observation<'a>(
     observed: &'a ScenarioTrace,
     client: &str,
-    latest: &ClientObservation,
-    expectation: &TraceExpectation,
-    mismatches: &mut Vec<ExpectationFailure>,
 ) -> Option<(&'a ClientObservation, &'a PendingWorkObservation)> {
-    let found = observed
+    observed
         .observations
         .iter()
         .rev()
-        .filter(|observation| observation.client == client)
-        .find_map(|observation| {
-            observation
-                .pending_work
-                .as_ref()
-                .map(|work| (observation, work))
-        });
-    if found.is_none() {
-        mismatches.push(ExpectationFailure {
-            kind: "missing_pending_work_observation".into(),
-            message: format!("client {client} was not observed with observe_client_exact"),
-            expected: json!(expectation),
-            actual: json!(latest),
-        });
-    }
-    found
+        .filter(|o| o.client == client)
+        .find_map(|o| Some((o, o.pending_work.as_ref()?)))
+}
+
+fn client_snapshot<'a>(
+    observed: &'a ScenarioTrace,
+    client: &str,
+) -> Option<&'a ConformanceCanonicalStateSnapshot> {
+    client_canonical_observation(observed, client)?
+        .canonical_state
+        .as_ref()
+}
+
+fn missing_projection(
+    client: &str,
+    expectation: &TraceExpectation,
+    latest: Option<&ClientObservation>,
+    kind: &str,
+    mismatches: &mut Vec<ExpectationFailure>,
+) {
+    mismatches.push(ExpectationFailure {
+        kind: kind.into(),
+        message: format!("client {client} was not observed with observe_client_exact"),
+        expected: json!(expectation),
+        actual: json!(latest),
+    });
 }
 
 /// Legacy semantic expectations describe the event window captured by an
@@ -1344,45 +1328,46 @@ fn observe_convergence_decision(kind: &AuditEventKind) -> Option<ConvergenceDeci
 pub fn observe_client(label: impl Into<String>, client: &mut HarnessClient) -> ClientObservation {
     let events = client.drain_events();
     let captured_decisions = client.drain_convergence_decisions();
-    let event_counts = ClientEventCounts {
-        message_received: events
-            .iter()
-            .filter(|event| matches!(event, GroupEvent::MessageReceived { .. }))
-            .count(),
-        member_added: events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    GroupEvent::GroupStateChanged {
-                        change: GroupStateChange::MemberAdded { .. },
-                        ..
-                    }
-                )
-            })
-            .count(),
-        member_removed: events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    GroupEvent::GroupStateChanged {
-                        change: GroupStateChange::MemberRemoved { .. }
-                            | GroupStateChange::MemberLeft { .. },
-                        ..
-                    }
-                )
-            })
-            .count(),
-        epoch_changed: events
-            .iter()
-            .filter(|event| matches!(event, GroupEvent::EpochChanged { .. }))
-            .count(),
-        app_invalidated: events
-            .iter()
-            .filter(|event| matches!(event, GroupEvent::AppMessageInvalidated { .. }))
-            .count(),
-    };
+    let mut received_payloads = Vec::new();
+    let mut added_members = Vec::new();
+    let mut removed_members = Vec::new();
+    let mut epoch_changes = Vec::new();
+    let mut app_invalidations = Vec::new();
+    for event in &events {
+        match event {
+            GroupEvent::MessageReceived { payload, .. } => {
+                let content = crate::client::decode_harness_app_payload(payload);
+                received_payloads.push(String::from_utf8_lossy(&content).into_owned());
+            }
+            GroupEvent::GroupStateChanged { change, .. } => match change {
+                GroupStateChange::MemberAdded { member } => {
+                    added_members.push(observe_member_id(member.as_slice()))
+                }
+                GroupStateChange::MemberRemoved { member }
+                | GroupStateChange::MemberLeft { member } => {
+                    removed_members.push(observe_member_id(member.as_slice()))
+                }
+                _ => {}
+            },
+            GroupEvent::EpochChanged { from, to, .. } => {
+                epoch_changes.push(EpochChangeObservation {
+                    from: from.0,
+                    to: to.0,
+                })
+            }
+            GroupEvent::AppMessageInvalidated {
+                epoch,
+                reason,
+                decrypted_payload_ref,
+                ..
+            } => app_invalidations.push(AppInvalidationObservation {
+                epoch: epoch.0,
+                reason: observe_app_invalidation_reason(*reason),
+                payload_ref: decrypted_payload_ref.clone(),
+            }),
+            _ => {}
+        }
+    }
     ClientObservation {
         client: label.into(),
         epoch: client.epoch().0,
@@ -1392,66 +1377,19 @@ pub fn observe_client(label: impl Into<String>, client: &mut HarnessClient) -> C
         canonical_state: None,
         scenario_input_ledger: Vec::new(),
         pending_work: None,
-        event_counts,
-        received_payloads: events
-            .iter()
-            .filter_map(|e| match e {
-                GroupEvent::MessageReceived { payload, .. } => {
-                    let content = crate::client::decode_harness_app_payload(payload);
-                    Some(String::from_utf8_lossy(&content).into_owned())
-                }
-                _ => None,
-            })
-            .collect(),
-        removed_members: events
-            .iter()
-            .filter_map(|e| match e {
-                GroupEvent::GroupStateChanged {
-                    change:
-                        GroupStateChange::MemberRemoved { member }
-                        | GroupStateChange::MemberLeft { member },
-                    ..
-                } => Some(observe_member_id(member.as_slice())),
-                _ => None,
-            })
-            .collect(),
+        event_counts: ClientEventCounts {
+            message_received: received_payloads.len(),
+            member_added: added_members.len(),
+            member_removed: removed_members.len(),
+            epoch_changed: epoch_changes.len(),
+            app_invalidated: app_invalidations.len(),
+        },
+        received_payloads,
+        removed_members,
         withdrawn_added_members: withdrawn_added_members(&events),
-        added_members: events
-            .iter()
-            .filter_map(|e| match e {
-                GroupEvent::GroupStateChanged {
-                    change: GroupStateChange::MemberAdded { member },
-                    ..
-                } => Some(observe_member_id(member.as_slice())),
-                _ => None,
-            })
-            .collect(),
-        epoch_changes: events
-            .iter()
-            .filter_map(|e| match e {
-                GroupEvent::EpochChanged { from, to, .. } => Some(EpochChangeObservation {
-                    from: from.0,
-                    to: to.0,
-                }),
-                _ => None,
-            })
-            .collect(),
-        app_invalidations: events
-            .iter()
-            .filter_map(|e| match e {
-                GroupEvent::AppMessageInvalidated {
-                    epoch,
-                    reason,
-                    decrypted_payload_ref,
-                    ..
-                } => Some(AppInvalidationObservation {
-                    epoch: epoch.0,
-                    reason: observe_app_invalidation_reason(*reason),
-                    payload_ref: decrypted_payload_ref.clone(),
-                }),
-                _ => None,
-            })
-            .collect(),
+        added_members,
+        epoch_changes,
+        app_invalidations,
         convergence_decisions: captured_decisions
             .iter()
             .filter_map(observe_convergence_decision)
@@ -1617,23 +1555,47 @@ mod tests {
         }
     }
 
+    fn compare(observed: &ScenarioTrace, expectation: TraceExpectation) -> Vec<ExpectationFailure> {
+        compare_trace_expectations(None, &[expectation], observed)
+    }
+
+    #[track_caller]
+    fn assert_failure(failures: &[ExpectationFailure], kind: &str) {
+        assert_eq!(failures.len(), 1, "expected one failure: {failures:#?}");
+        assert_eq!(failures[0].kind, kind);
+    }
+
+    fn admin_failures(observed: &[&str], expected: &[&str]) -> Vec<ExpectationFailure> {
+        let mut sample = trace(Vec::new());
+        sample.admin_policies.push(ScenarioAdminPolicyObservation {
+            client: "alice".into(),
+            admins: observed.iter().map(|&name| name.into()).collect(),
+        });
+        compare(
+            &sample,
+            TraceExpectation::AdminPolicy {
+                client: "alice".into(),
+                admins: expected.iter().map(|&name| name.into()).collect(),
+            },
+        )
+    }
+
     #[test]
     fn client_state_expectation_uses_latest_observation() {
         let mut latest = observation("alice", 2, 3);
         latest.received_payloads = vec!["after-fork".into()];
 
         let observed = trace(vec![observation("alice", 1, 2), latest]);
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ClientState {
+        let failures = compare(
+            &observed,
+            TraceExpectation::ClientState {
                 client: "alice".into(),
                 epoch: 2,
                 member_count: 3,
                 received_payloads: Some(vec!["after-fork".into()]),
                 added_members: None,
                 removed_members: None,
-            }],
-            &observed,
+            },
         );
 
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
@@ -1641,23 +1603,7 @@ mod tests {
 
     #[test]
     fn admin_policy_expectation_compares_the_semantic_set() {
-        let mut observed = trace(Vec::new());
-        observed
-            .admin_policies
-            .push(ScenarioAdminPolicyObservation {
-                client: "alice".into(),
-                admins: vec!["bob".into(), "alice".into()],
-            });
-
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::AdminPolicy {
-                client: "alice".into(),
-                admins: vec!["alice".into(), "bob".into()],
-            }],
-            &observed,
-        );
-
+        let failures = admin_failures(&["bob", "alice"], &["alice", "bob"]);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
     }
 
@@ -1678,32 +1624,14 @@ mod tests {
             client: "alice".into(),
             payloads: vec!["from-alice".into(), "from-bob".into()],
         };
-        let failures = compare_trace_expectations(None, &[missing_duplicate], &observed);
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "application_payload_multiset_mismatch");
+        let failures = compare(&observed, missing_duplicate);
+        assert_failure(&failures, "application_payload_multiset_mismatch");
     }
 
     #[test]
     fn admin_policy_expectation_rejects_duplicate_admins() {
-        let mut observed = trace(Vec::new());
-        observed
-            .admin_policies
-            .push(ScenarioAdminPolicyObservation {
-                client: "alice".into(),
-                admins: vec!["alice".into(), "alice".into()],
-            });
-
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::AdminPolicy {
-                client: "alice".into(),
-                admins: vec!["alice".into()],
-            }],
-            &observed,
-        );
-
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "admin_policy_mismatch");
+        let failures = admin_failures(&["alice", "alice"], &["alice"]);
+        assert_failure(&failures, "admin_policy_mismatch");
     }
 
     fn convergence_failures(
@@ -1732,8 +1660,7 @@ mod tests {
         ]);
         let failures = convergence_failures(&observed, None, None);
 
-        assert_eq!(failures.len(), 1, "expected one failure: {failures:#?}");
-        assert_eq!(failures[0].kind, "clients_not_converged");
+        assert_failure(&failures, "clients_not_converged");
     }
 
     #[test]
@@ -1754,13 +1681,13 @@ mod tests {
             client: "alice".into(),
             entries: alice.scenario_input_ledger.clone(),
         }];
-        let failures = compare_trace_expectations(None, &expected, &trace(vec![alice.clone()]));
+        let mut observed = trace(vec![alice]);
+        let failures = compare_trace_expectations(None, &expected, &observed);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
 
-        alice.scenario_input_ledger[0].delivered = 2;
-        let failures = compare_trace_expectations(None, &expected, &trace(vec![alice]));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "scenario_input_ledger_mismatch");
+        observed.observations[0].scenario_input_ledger[0].delivered = 2;
+        let failures = compare_trace_expectations(None, &expected, &observed);
+        assert_failure(&failures, "scenario_input_ledger_mismatch");
     }
 
     #[test]
@@ -1794,21 +1721,18 @@ mod tests {
             clients: vec!["alice".into()],
         };
 
-        let failures = compare_trace_expectations(
-            None,
-            std::slice::from_ref(&expectation),
-            &trace(vec![alice.clone()]),
-        );
+        let mut observed = trace(vec![alice]);
+        let failures =
+            compare_trace_expectations(None, std::slice::from_ref(&expectation), &observed);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
 
-        alice
+        observed.observations[0]
             .pending_work
             .as_mut()
             .expect("pending snapshot")
             .bus_delayed_messages = 1;
-        let failures = compare_trace_expectations(None, &[expectation], &trace(vec![alice]));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "pending_work_remaining");
+        let failures = compare(&observed, expectation);
+        assert_failure(&failures, "pending_work_remaining");
         assert!(
             failures[0].message.contains("bus_delayed"),
             "failure should name the blocking subsystem: {failures:#?}"
@@ -1834,56 +1758,40 @@ mod tests {
             client: "dave".into(),
         };
 
-        let failures = compare_trace_expectations(
-            None,
-            std::slice::from_ref(&expectation),
-            &trace(vec![dave.clone()]),
-        );
+        let mut observed = trace(vec![dave]);
+        let failures =
+            compare_trace_expectations(None, std::slice::from_ref(&expectation), &observed);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
 
         // Same aggregate counts, but the unresolved input is an unrelated
         // deferred application message, not the joiner's own join commit.
-        dave.scenario_input_ledger = vec![ScenarioInputLedgerEntry {
-            scenario_id: "step-19:send_app_message".into(),
-            kind: crate::ScenarioInputKind::Application,
-            sender: "alice".into(),
-            transport_deferred: 1,
-            pending: true,
-            ..Default::default()
-        }];
-        let failures = compare_trace_expectations(
-            None,
-            std::slice::from_ref(&expectation),
-            &trace(vec![dave.clone()]),
-        );
-        assert_eq!(failures.len(), 1);
-        assert_eq!(
-            failures[0].kind,
-            "retained_pending_input_is_not_the_join_commit"
-        );
+        let entry = &mut observed.observations[0].scenario_input_ledger[0];
+        entry.scenario_id = "step-19:send_app_message".into();
+        entry.kind = crate::ScenarioInputKind::Application;
+        let failures =
+            compare_trace_expectations(None, std::slice::from_ref(&expectation), &observed);
+        assert_failure(&failures, "retained_pending_input_is_not_the_join_commit");
 
         // Any category beyond the retained join commit still fails.
-        dave.pending_work
+        observed.observations[0]
+            .pending_work
             .as_mut()
             .expect("pending snapshot")
             .bus_mailbox_messages = 1;
-        let failures = compare_trace_expectations(None, &[expectation], &trace(vec![dave]));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "pending_work_beyond_retained_join_commit");
+        let failures = compare(&observed, expectation);
+        assert_failure(&failures, "pending_work_beyond_retained_join_commit");
     }
 
     #[test]
     fn no_pending_work_rejects_legacy_observation_without_progress_snapshot() {
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::NoPendingWork {
-                clients: vec!["alice".into()],
-            }],
+        let failures = compare(
             &trace(vec![observation("alice", 1, 2)]),
+            TraceExpectation::NoPendingWork {
+                clients: vec!["alice".into()],
+            },
         );
 
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "missing_pending_work_observation");
+        assert_failure(&failures, "missing_pending_work_observation");
     }
 
     #[test]
@@ -1892,38 +1800,27 @@ mod tests {
         observed.decryptability_probes = vec![BidirectionalDecryptabilityObservation {
             step_index: 7,
             clients: vec!["alice".into(), "bob".into()],
-            probes: vec![
-                crate::DirectionalDecryptabilityProbe {
-                    sender: "alice".into(),
-                    recipient: "bob".into(),
-                    payload: "alice-probe".into(),
-                    logical_id: Some("alice-id".into()),
-                    send_status: crate::DecryptabilityProbeSendStatus::Published,
-                    recipient_ledger: Some(ScenarioInputLedgerEntry {
-                        scenario_id: "probe:alice".into(),
-                        logical_id: Some("alice-id".into()),
-                        sender: "alice".into(),
-                        payload: "alice-probe".into(),
+            probes: [("alice", "bob"), ("bob", "alice")]
+                .into_iter()
+                .map(|(sender, recipient)| {
+                    let entry = ScenarioInputLedgerEntry {
+                        scenario_id: format!("probe:{sender}"),
+                        logical_id: Some(format!("{sender}-id")),
+                        sender: sender.into(),
+                        payload: format!("{sender}-probe"),
                         delivered: 1,
                         ..Default::default()
-                    }),
-                },
-                crate::DirectionalDecryptabilityProbe {
-                    sender: "bob".into(),
-                    recipient: "alice".into(),
-                    payload: "bob-probe".into(),
-                    logical_id: Some("bob-id".into()),
-                    send_status: crate::DecryptabilityProbeSendStatus::Published,
-                    recipient_ledger: Some(ScenarioInputLedgerEntry {
-                        scenario_id: "probe:bob".into(),
-                        logical_id: Some("bob-id".into()),
-                        sender: "bob".into(),
-                        payload: "bob-probe".into(),
-                        delivered: 1,
-                        ..Default::default()
-                    }),
-                },
-            ],
+                    };
+                    crate::DirectionalDecryptabilityProbe {
+                        sender: sender.into(),
+                        recipient: recipient.into(),
+                        payload: entry.payload.clone(),
+                        logical_id: entry.logical_id.clone(),
+                        send_status: crate::DecryptabilityProbeSendStatus::Published,
+                        recipient_ledger: Some(entry),
+                    }
+                })
+                .collect(),
         }];
         let expectation = TraceExpectation::ClientsBidirectionallyDecryptable {
             clients: vec!["alice".into(), "bob".into()],
@@ -1938,27 +1835,21 @@ mod tests {
             .as_mut()
             .expect("ledger")
             .delivered = 0;
-        let failures = compare_trace_expectations(None, &[expectation], &observed);
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "bidirectional_decryptability_failed");
+        let failures = compare(&observed, expectation);
+        assert_failure(&failures, "bidirectional_decryptability_failed");
         assert!(failures[0].message.contains("alice->bob"));
     }
 
     #[test]
     fn bidirectional_decryptability_requires_a_matching_active_probe() {
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ClientsBidirectionallyDecryptable {
-                clients: vec!["alice".into(), "bob".into()],
-            }],
+        let failures = compare(
             &trace(Vec::new()),
+            TraceExpectation::ClientsBidirectionallyDecryptable {
+                clients: vec!["alice".into(), "bob".into()],
+            },
         );
 
-        assert_eq!(failures.len(), 1);
-        assert_eq!(
-            failures[0].kind,
-            "missing_bidirectional_decryptability_probe"
-        );
+        assert_failure(&failures, "missing_bidirectional_decryptability_probe");
     }
 
     #[test]
@@ -2001,17 +1892,15 @@ mod tests {
         bob.group_name = "stale".into();
         let observed = trace(vec![alice, bob]);
 
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::GroupProfile {
+        let failures = compare(
+            &observed,
+            TraceExpectation::GroupProfile {
                 client: "alice".into(),
                 name: "requested".into(),
                 description: "requested description".into(),
-            }],
-            &observed,
+            },
         );
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "group_profile_mismatch");
+        assert_failure(&failures, "group_profile_mismatch");
     }
 
     #[test]
@@ -2024,11 +1913,10 @@ mod tests {
         bob.group_description = "bob branch".into();
 
         let failures = convergence_failures(&trace(vec![alice, bob]), Some(2), Some(2));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "clients_not_converged");
+        assert_failure(&failures, "clients_not_converged");
     }
 
-    fn exact_equivalence_failures(
+    fn equivalence_failures(
         alice_state: ConformanceCanonicalStateSnapshot,
         bob_state: ConformanceCanonicalStateSnapshot,
     ) -> Vec<ExpectationFailure> {
@@ -2036,42 +1924,36 @@ mod tests {
         alice.canonical_state = Some(alice_state);
         let mut bob = observation("bob", 7, 1);
         bob.canonical_state = Some(bob_state);
-        compare_trace_expectations(
-            None,
-            &[TraceExpectation::ClientsExactlyEquivalent {
-                clients: vec!["alice".into(), "bob".into()],
-            }],
+        compare(
             &trace(vec![alice, bob]),
+            TraceExpectation::ClientsExactlyEquivalent {
+                clients: vec!["alice".into(), "bob".into()],
+            },
         )
     }
 
     #[test]
     fn exact_equivalence_rejects_same_count_with_different_member_identities() {
-        let failures = exact_equivalence_failures(
+        let failures = equivalence_failures(
             exact_snapshot("alice-id", "commitment"),
             exact_snapshot("bob-id", "commitment"),
         );
-
-        assert_eq!(failures.len(), 1, "expected one failure: {failures:#?}");
-        assert_eq!(failures[0].kind, "clients_not_exactly_equivalent");
+        assert_failure(&failures, "clients_not_exactly_equivalent");
     }
 
     #[test]
     fn exact_equivalence_rejects_different_exporter_commitments() {
-        let failures = exact_equivalence_failures(
+        let failures = equivalence_failures(
             exact_snapshot("shared-id", "alice-commitment"),
             exact_snapshot("shared-id", "bob-commitment"),
         );
-
-        assert_eq!(failures.len(), 1, "expected one failure: {failures:#?}");
-        assert_eq!(failures[0].kind, "clients_not_exactly_equivalent");
+        assert_failure(&failures, "clients_not_exactly_equivalent");
     }
 
     #[test]
     fn exact_equivalence_accepts_identical_canonical_snapshots() {
         let snapshot = exact_snapshot("shared-id", "shared-commitment");
-        let failures = exact_equivalence_failures(snapshot.clone(), snapshot);
-
+        let failures = equivalence_failures(snapshot.clone(), snapshot);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
     }
 
@@ -2120,13 +2002,12 @@ mod tests {
     ) -> Vec<ExpectationFailure> {
         let mut alice = observation("alice", 2, 2);
         alice.canonical_state = Some(snapshot);
-        compare_trace_expectations(
-            None,
-            &[TraceExpectation::AccountDevicesState {
+        compare(
+            &trace(vec![alice]),
+            TraceExpectation::AccountDevicesState {
                 client: "alice".into(),
                 required,
-            }],
-            &trace(vec![alice]),
+            },
         )
     }
 
@@ -2139,8 +2020,7 @@ mod tests {
 
         for (snapshot, expected) in [(required, false), (not_required, true)] {
             let failures = account_devices_failures(snapshot, expected);
-            assert_eq!(failures.len(), 1, "{failures:#?}");
-            assert_eq!(failures[0].kind, "account_devices_state_mismatch");
+            assert_failure(&failures, "account_devices_state_mismatch");
         }
     }
 
@@ -2164,8 +2044,7 @@ mod tests {
             (over_limit, "accounts hold more than 20 leaves"),
         ] {
             let failures = account_devices_failures(snapshot, true);
-            assert_eq!(failures.len(), 1, "{failures:#?}");
-            assert_eq!(failures[0].kind, "account_devices_state_mismatch");
+            assert_failure(&failures, "account_devices_state_mismatch");
             assert!(
                 failures[0].message.contains(violation),
                 "{violation}: {}",
@@ -2178,16 +2057,14 @@ mod tests {
 
     #[test]
     fn account_devices_state_requires_an_exact_observation() {
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::AccountDevicesState {
+        let failures = compare(
+            &trace(vec![observation("alice", 2, 2)]),
+            TraceExpectation::AccountDevicesState {
                 client: "alice".into(),
                 required: true,
-            }],
-            &trace(vec![observation("alice", 2, 2)]),
+            },
         );
-        assert_eq!(failures.len(), 1, "{failures:#?}");
-        assert_eq!(failures[0].kind, "missing_canonical_state");
+        assert_failure(&failures, "missing_canonical_state");
     }
 
     #[test]
@@ -2209,8 +2086,7 @@ mod tests {
             std::slice::from_ref(&expectation),
             &trace(vec![alice.clone(), bob, carol.clone()]),
         );
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, "clients_unexpectedly_equivalent");
+        assert_failure(&failures, "clients_unexpectedly_equivalent");
 
         alice.canonical_state = Some(exact_snapshot("alice-id", "alice-commitment"));
         let mut bob = observation("bob", 7, 1);
@@ -2276,13 +2152,12 @@ mod tests {
         latest.epoch_changes = vec![EpochChangeObservation { from: 2, to: 3 }];
 
         let observed = trace(vec![observation("alice", 1, 2), latest]);
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ClientEpochChanges {
+        let failures = compare(
+            &observed,
+            TraceExpectation::ClientEpochChanges {
                 client: "alice".into(),
                 changes: vec![EpochChangeObservation { from: 2, to: 3 }],
-            }],
-            &observed,
+            },
         );
 
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
@@ -2375,46 +2250,48 @@ mod tests {
         assert!(observe_convergence_decision(&kind).is_none());
     }
 
+    fn carol_trace(decisions: Vec<ConvergenceDecisionObservation>) -> ScenarioTrace {
+        let mut carol = observation("carol", 2, 4);
+        carol.convergence_decisions = decisions;
+        trace(vec![carol])
+    }
+
     #[test]
     fn convergence_decision_expectation_distinguishes_witness_win_from_tiebreak() {
-        let mut carol = observation("carol", 2, 4);
-        carol.convergence_decisions = vec![convergence_decision(
+        let observed = carol_trace(vec![convergence_decision(
             "witnessed",
             2,
             "witness_quorum_met",
             true,
             2,
-        )];
-        let observed = trace(vec![carol]);
+        )]);
 
         // The witness-decided winner is asserted through the new expectation.
-        let matched = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let matched = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("carol".into()),
                 selected_branch_id: Some("witnessed".into()),
                 selected_tip_epoch: Some(2),
                 decisive_rule: Some("witness_quorum_met".into()),
                 witness_quorum_met: Some(true),
                 min_app_witness_score: Some(2),
-            }],
-            &observed,
+            },
         );
         assert!(matched.is_empty(), "witness win should match: {matched:#?}");
 
         // The same decision must NOT satisfy a digest-tiebreak expectation — the
         // decisive rule and quorum flag are what tell the two apart.
-        let mismatch = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let mismatch = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("carol".into()),
                 selected_branch_id: None,
                 selected_tip_epoch: None,
                 decisive_rule: Some("tip_digest".into()),
                 witness_quorum_met: Some(false),
                 min_app_witness_score: None,
-            }],
-            &observed,
+            },
         );
         assert_eq!(
             mismatch.len(),
@@ -2426,66 +2303,57 @@ mod tests {
 
     #[test]
     fn convergence_decision_min_app_witness_score_is_a_threshold() {
-        let mut carol = observation("carol", 2, 4);
-        carol.convergence_decisions = vec![convergence_decision(
+        let observed = carol_trace(vec![convergence_decision(
             "winner",
             2,
             "app_witness_score",
             true,
             3,
-        )];
-        let observed = trace(vec![carol]);
+        )]);
 
-        let at_threshold = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
-                client: None,
-                selected_branch_id: None,
-                selected_tip_epoch: None,
-                decisive_rule: None,
-                witness_quorum_met: None,
-                min_app_witness_score: Some(3),
-            }],
-            &observed,
-        );
+        let check_score = |score| {
+            compare(
+                &observed,
+                TraceExpectation::ConvergenceDecision {
+                    client: None,
+                    selected_branch_id: None,
+                    selected_tip_epoch: None,
+                    decisive_rule: None,
+                    witness_quorum_met: None,
+                    min_app_witness_score: Some(score),
+                },
+            )
+        };
+        let at_threshold = check_score(3);
         assert!(
             at_threshold.is_empty(),
             "score 3 meets min 3: {at_threshold:#?}"
         );
 
-        let above_threshold = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
-                client: None,
-                selected_branch_id: None,
-                selected_tip_epoch: None,
-                decisive_rule: None,
-                witness_quorum_met: None,
-                min_app_witness_score: Some(4),
-            }],
-            &observed,
-        );
+        let above_threshold = check_score(4);
         assert_eq!(above_threshold.len(), 1, "score 3 is below min 4");
     }
 
     #[test]
     fn convergence_decision_expectation_reports_missing_client() {
-        let mut carol = observation("carol", 2, 4);
-        carol.convergence_decisions =
-            vec![convergence_decision("winner", 2, "tip_committer", false, 0)];
-        let observed = trace(vec![carol]);
+        let observed = carol_trace(vec![convergence_decision(
+            "winner",
+            2,
+            "tip_committer",
+            false,
+            0,
+        )]);
 
-        let failures = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let failures = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("dave".into()),
                 selected_branch_id: None,
                 selected_tip_epoch: None,
                 decisive_rule: None,
                 witness_quorum_met: None,
                 min_app_witness_score: None,
-            }],
-            &observed,
+            },
         );
         assert_eq!(failures.len(), 1, "missing client must fail: {failures:#?}");
         assert_eq!(failures[0].kind, "missing_client_observation");
@@ -2508,38 +2376,34 @@ mod tests {
             error_kinds: Vec::new(),
         };
         let settled = convergence_decision("settled", 2, "tip_committer", false, 0);
-        let mut carol = observation("carol", 2, 4);
-        carol.convergence_decisions = vec![superseded, settled];
-        let observed = trace(vec![carol]);
+        let observed = carol_trace(vec![superseded, settled]);
 
-        let matched = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let matched = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("carol".into()),
                 selected_branch_id: Some("settled".into()),
                 selected_tip_epoch: Some(2),
                 decisive_rule: Some("tip_committer".into()),
                 witness_quorum_met: Some(false),
                 min_app_witness_score: None,
-            }],
-            &observed,
+            },
         );
         assert!(
             matched.is_empty(),
             "settled decision should match: {matched:#?}"
         );
 
-        let superseded_match = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let superseded_match = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("carol".into()),
                 selected_branch_id: Some("superseded".into()),
                 selected_tip_epoch: None,
                 decisive_rule: None,
                 witness_quorum_met: None,
                 min_app_witness_score: None,
-            }],
-            &observed,
+            },
         );
         assert_eq!(
             superseded_match.len(),
@@ -2564,21 +2428,18 @@ mod tests {
             candidate_count: 0,
             error_kinds: Vec::new(),
         };
-        let mut carol = observation("carol", 2, 4);
-        carol.convergence_decisions = vec![settled, trailing_empty];
-        let observed = trace(vec![carol]);
+        let observed = carol_trace(vec![settled, trailing_empty]);
 
-        let matched = compare_trace_expectations(
-            None,
-            &[TraceExpectation::ConvergenceDecision {
+        let matched = compare(
+            &observed,
+            TraceExpectation::ConvergenceDecision {
                 client: Some("carol".into()),
                 selected_branch_id: None,
                 selected_tip_epoch: None,
                 decisive_rule: Some("tip_committer".into()),
                 witness_quorum_met: None,
                 min_app_witness_score: None,
-            }],
-            &observed,
+            },
         );
         assert!(
             matched.is_empty(),
