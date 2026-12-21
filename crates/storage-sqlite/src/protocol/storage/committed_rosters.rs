@@ -210,31 +210,29 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let mut highest = revision(
+        let highest = revision(
             store
                 .put_committed_roster(&group.id, &members(&[0, 1]))
                 .unwrap(),
         );
+        let rejoin = |highest| {
+            store.put_group_with_roster(&group, &members(&[0])).unwrap();
+            let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
+            assert!(
+                rejoined.revision.0 > highest,
+                "{rejoined:?} after {highest}"
+            );
+            rejoined.revision.0
+        };
 
         assert!(store.forget_group_local(&group.id, Timestamp(10)).unwrap());
         assert_eq!(store.committed_roster(&group.id).unwrap(), None);
         store.complete_group_local_reset(&group.id).unwrap();
-        store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
-        assert!(
-            rejoined.revision.0 > highest,
-            "{rejoined:?} after {highest}"
-        );
-        highest = rejoined.revision.0;
+        let highest = rejoin(highest);
 
         store.delete_group(&group.id).unwrap();
         assert_eq!(store.committed_roster(&group.id).unwrap(), None);
-        store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
-        assert!(
-            rejoined.revision.0 > highest,
-            "{rejoined:?} after {highest}"
-        );
+        rejoin(highest);
     }
 
     /// Rolling a group back onto a snapshot restores its record and MLS

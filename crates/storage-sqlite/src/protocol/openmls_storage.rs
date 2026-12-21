@@ -210,11 +210,8 @@ impl SqliteOpenMlsStorage {
         }
         for raw_ref in raw_refs {
             for storage_key in [
-                labels::build_key(labels::WELCOME_WRAP_KEY_LABEL.as_bytes(), raw_ref.to_vec()),
-                labels::build_key_legacy(
-                    labels::WELCOME_WRAP_KEY_LABEL.as_bytes(),
-                    raw_ref.to_vec(),
-                ),
+                labels::build_key(labels::WELCOME_WRAP_KEY_LABEL.as_bytes(), raw_ref),
+                labels::build_key_legacy(labels::WELCOME_WRAP_KEY_LABEL.as_bytes(), raw_ref),
             ] {
                 conn.execute_cached(
                     "DELETE FROM openmls_values WHERE provider_version = ?1 AND storage_key = ?2",

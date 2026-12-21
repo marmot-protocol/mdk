@@ -8,24 +8,48 @@ use cgka_traits::transport::Timestamp;
 use cgka_traits::types::{EpochId, GroupId};
 use rusqlite::params;
 
-fn count(store: &SqliteAccountStorage, sql: &str) -> i64 {
+fn scalar(store: &SqliteAccountStorage, sql: &str, params: impl rusqlite::Params) -> i64 {
     store
         .lock()
         .unwrap()
-        .query_row(sql, [], |row| row.get(0))
+        .query_row(sql, params, |row| row.get(0))
         .unwrap()
 }
 
+fn count(store: &SqliteAccountStorage, sql: &str) -> i64 {
+    scalar(store, sql, [])
+}
+
 fn count_for_group(store: &SqliteAccountStorage, table: &str, group: &str) -> i64 {
-    store
-        .lock()
-        .unwrap()
-        .query_row(
-            &format!("SELECT count(*) FROM {table} WHERE group_id_hex = ?1"),
-            [group],
-            |row| row.get(0),
-        )
-        .unwrap()
+    scalar(
+        store,
+        &format!("SELECT count(*) FROM {table} WHERE group_id_hex = ?1"),
+        [group],
+    )
+}
+
+fn intent_count(store: &SqliteAccountStorage, scope: &str) -> i64 {
+    scalar(
+        store,
+        "SELECT count(*) FROM secure_delete_checkpoint_intents WHERE scope = ?1",
+        [scope],
+    )
+}
+
+fn pending_wipe(deleted_rows: usize) -> DeleteLocalGroupDataResult {
+    DeleteLocalGroupDataResult {
+        deleted_rows,
+        completed_pending_checkpoint: false,
+        erasure_pending: true,
+    }
+}
+
+fn completed_wipe(deleted_rows: usize) -> DeleteLocalGroupDataResult {
+    DeleteLocalGroupDataResult {
+        deleted_rows,
+        completed_pending_checkpoint: true,
+        erasure_pending: false,
+    }
 }
 
 pub(super) fn received_chat(
@@ -71,11 +95,7 @@ fn a_failed_checkpoint_finish_reports_the_committed_wipe_and_keeps_its_intent() 
 
     assert_eq!(
         store.delete_local_group_data("aa").unwrap(),
-        DeleteLocalGroupDataResult {
-            deleted_rows: 1,
-            completed_pending_checkpoint: false,
-            erasure_pending: true,
-        }
+        pending_wipe(1)
     );
     assert_eq!(count(&store, "SELECT count(*) FROM account_groups"), 0);
     assert_eq!(
@@ -93,11 +113,7 @@ fn a_failed_checkpoint_finish_reports_the_committed_wipe_and_keeps_its_intent() 
         .unwrap();
     assert_eq!(
         store.delete_local_group_data("aa").unwrap(),
-        DeleteLocalGroupDataResult {
-            deleted_rows: 1,
-            completed_pending_checkpoint: true,
-            erasure_pending: false,
-        }
+        completed_wipe(1)
     );
     assert_eq!(
         count(
@@ -429,24 +445,24 @@ fn delete_local_group_data_wipes_persisted_mixed_case_rows_and_pre_upgrade_inten
         );
     }
 
+    let block_checkpoint = || {
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        crate::open_hardened_sqlcipher(&reader, &key, crate::SqlCipherHardening::cipher_only())
+            .unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
+            .unwrap();
+        reader
+    };
+
     // 2. Pre-upgrade pending WAL checkpoint intent migrated from `'EEFF'` -> `'eeff'`:
     //    an empty retry while WAL checkpoint is blocked reports `erasure_pending = true`,
     //    and a retry after the reader releases consumes it and reports completion.
-    let reader = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&reader, &key, crate::SqlCipherHardening::cipher_only())
-        .unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
-        .unwrap();
-
+    let reader = block_checkpoint();
     let blocked_retry = store.delete_local_group_data("eeff").unwrap();
     assert_eq!(
         blocked_retry,
-        DeleteLocalGroupDataResult {
-            deleted_rows: 4,
-            completed_pending_checkpoint: false,
-            erasure_pending: true,
-        },
+        pending_wipe(4),
         "empty retry must preserve migrated pending checkpoint intent while reader blocks WAL truncate"
     );
 
@@ -456,78 +472,29 @@ fn delete_local_group_data_wipes_persisted_mixed_case_rows_and_pre_upgrade_inten
     let completed_retry = store.delete_local_group_data("EEFF").unwrap();
     assert_eq!(
         completed_retry,
-        DeleteLocalGroupDataResult {
-            deleted_rows: 4,
-            completed_pending_checkpoint: true,
-            erasure_pending: false,
-        },
+        completed_wipe(4),
         "empty retry after reader releases must consume migrated pending intent"
     );
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM secure_delete_checkpoint_intents WHERE scope = 'eeff'"
-        ),
-        0
-    );
+    assert_eq!(intent_count(&store, "eeff"), 0);
 
     // 3. Merging a new deletion onto a migrated intent (`'DD01'` -> `'dd01'`)
     //    accumulates the deleted row count under canonical lowercase scope.
-    let reader = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&reader, &key, crate::SqlCipherHardening::cipher_only())
-        .unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
-        .unwrap();
-
+    let reader = block_checkpoint();
     let merged_blocked = store.delete_local_group_data("dd01").unwrap();
-    assert_eq!(
-        merged_blocked,
-        DeleteLocalGroupDataResult {
-            deleted_rows: 4,
-            completed_pending_checkpoint: false,
-            erasure_pending: true,
-        }
-    );
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM secure_delete_checkpoint_intents WHERE scope = 'dd01'"
-        ),
-        1
-    );
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM secure_delete_checkpoint_intents WHERE scope = 'DD01'"
-        ),
-        0
-    );
+    assert_eq!(merged_blocked, pending_wipe(4));
+    assert_eq!(intent_count(&store, "dd01"), 1);
+    assert_eq!(intent_count(&store, "DD01"), 0);
     reader.execute_batch("COMMIT;").unwrap();
     drop(reader);
 
     let merged_done = store.delete_local_group_data("DD01").unwrap();
-    assert_eq!(
-        merged_done,
-        DeleteLocalGroupDataResult {
-            deleted_rows: 4,
-            completed_pending_checkpoint: true,
-            erasure_pending: false,
-        }
-    );
+    assert_eq!(merged_done, completed_wipe(4));
 
     // 4. Colliding pre-upgrade uppercase (`'FF01'`, 2) and lowercase (`'ff01'`, 5)
     //    intents were folded by migration 0228 into a single lowercase row (7)
     //    that completes atomically on retry.
     let combined_done = store.delete_local_group_data("ff01").unwrap();
-    assert_eq!(
-        combined_done,
-        DeleteLocalGroupDataResult {
-            deleted_rows: 7,
-            completed_pending_checkpoint: true,
-            erasure_pending: false,
-        }
-    );
+    assert_eq!(combined_done, completed_wipe(7));
     assert_eq!(
         count(
             &store,
@@ -537,6 +504,15 @@ fn delete_local_group_data_wipes_persisted_mixed_case_rows_and_pre_upgrade_inten
     );
 }
 
+fn upgrade_mixed_case_fixture(sql: &str) -> SqliteAccountStorage {
+    let mut raw = rusqlite::Connection::open_in_memory().unwrap();
+    raw.pragma_update(None, "foreign_keys", true).unwrap();
+    crate::base::migrations::run_through(&mut raw, 227).unwrap();
+    raw.execute_batch(sql).unwrap();
+    SqliteAccountStorage::from_connection_with_options(raw, crate::SqliteStorageOptions::default())
+        .unwrap()
+}
+
 /// Regression for #3798 / PR #3818 review: wiping an uppercase or mixed-case
 /// group must leave a canonical retirement barrier that fences subsequent
 /// `remember_encrypted_media_epoch_secret`, `encrypted_media_epoch_secret`, and
@@ -544,21 +520,11 @@ fn delete_local_group_data_wipes_persisted_mixed_case_rows_and_pre_upgrade_inten
 /// and migration 0228 canonicalizes pre-existing non-lowercase watermarks.
 #[test]
 fn uppercase_wipe_retirement_watermark_fences_uppercase_secret_restoration() {
-    let mut raw = rusqlite::Connection::open_in_memory().unwrap();
-    raw.pragma_update(None, "foreign_keys", true).unwrap();
-    crate::base::migrations::run_through(&mut raw, 227).unwrap();
-    raw.execute(
+    let store = upgrade_mixed_case_fixture(
         "INSERT INTO encrypted_media_epoch_secret_retirement_watermarks(
              group_id_hex, retired_through_epoch, retired_at_unix_seconds
          ) VALUES('EE01', 10, 1), ('EeFf', 10, 1)",
-        [],
-    )
-    .unwrap();
-    let store = SqliteAccountStorage::from_connection_with_options(
-        raw,
-        crate::SqliteStorageOptions::default(),
-    )
-    .unwrap();
+    );
     let app = store.app_storage();
 
     app.remember_encrypted_media_epoch_secret("AABB", 1, 5, b"original-secret")
@@ -625,10 +591,7 @@ fn uppercase_wipe_retirement_watermark_fences_uppercase_secret_restoration() {
 /// fenced by `delete_local_group_data`.
 #[test]
 fn wipe_discovers_and_fences_mixed_case_secrets_and_events_without_projection_rows() {
-    let mut raw = rusqlite::Connection::open_in_memory().unwrap();
-    raw.pragma_update(None, "foreign_keys", true).unwrap();
-    crate::base::migrations::run_through(&mut raw, 227).unwrap();
-    raw.execute_batch(
+    let store = upgrade_mixed_case_fixture(
         "INSERT INTO encrypted_media_epoch_secrets(
              group_id_hex, component_id, source_epoch, secret, created_at_unix_seconds
          ) VALUES('CcDd', 1, 7, x'9988', 1);
@@ -636,13 +599,7 @@ fn wipe_discovers_and_fences_mixed_case_secrets_and_events_without_projection_ro
              group_id_hex, message_id_hex, direction, sender, plaintext, kind,
              tags_json, recorded_at, received_at
          ) VALUES('CcDd', 'm-mixed', 'received', 'alice', 'secret plaintext', 9, '[]', 1, 1);",
-    )
-    .unwrap();
-    let store = SqliteAccountStorage::from_connection_with_options(
-        raw,
-        crate::SqliteStorageOptions::default(),
-    )
-    .unwrap();
+    );
     let app = store.app_storage();
 
     // 1. Mixed-case secret persisted via the public API with no projection row.
@@ -1108,28 +1065,26 @@ const ROUTE_RECOVERY_TABLES: &[&str] = &[
     "account_recovery_copy_units",
 ];
 
-fn recovery_relay_count(store: &SqliteAccountStorage, relay: &str) -> i64 {
-    store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
-            [relay],
-            |row| row.get(0),
-        )
-        .unwrap()
+fn count_for_route(store: &SqliteAccountStorage, table: &str, route_id: &[u8; 32]) -> i64 {
+    scalar(
+        store,
+        &format!("SELECT count(*) FROM {table} WHERE route_kind = 1 AND route_id = ?1"),
+        [route_id.as_slice()],
+    )
 }
 
-fn count_for_route(store: &SqliteAccountStorage, table: &str, route_id: &[u8; 32]) -> i64 {
-    store
-        .lock()
-        .unwrap()
-        .query_row(
-            &format!("SELECT count(*) FROM {table} WHERE route_kind = 1 AND route_id = ?1"),
-            params![route_id.as_slice()],
-            |row| row.get(0),
-        )
-        .unwrap()
+fn recovery_relay_count(store: &SqliteAccountStorage, relay: &str) -> i64 {
+    scalar(
+        store,
+        "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+        [relay],
+    )
+}
+
+fn insert_route_groups(conn: &rusqlite::Connection, groups: [&GroupId; 2]) {
+    for group in groups {
+        insert_group(conn, group, 1);
+    }
 }
 
 /// Forgetting a group locally must erase every route-keyed recovery table row
@@ -1145,18 +1100,12 @@ fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
     let route_forgotten = [0xA1; 32];
     let route_survivor = [0xB2; 32];
 
-    {
-        let conn = store.lock().unwrap();
-        for group in [&forgotten, &survivor] {
-            insert_group(&conn, group, 1);
-        }
+    insert_route_groups(&store.lock().unwrap(), [&forgotten, &survivor]);
+    for (route, group) in [(&route_forgotten, &forgotten), (&route_survivor, &survivor)] {
+        store
+            .put_transport_group_route(route, group, EpochId(1))
+            .unwrap();
     }
-    store
-        .put_transport_group_route(&route_forgotten, &forgotten, EpochId(1))
-        .unwrap();
-    store
-        .put_transport_group_route(&route_survivor, &survivor, EpochId(1))
-        .unwrap();
 
     let exclusive = "wss://forgotten-only.example";
     let shared = "wss://shared.example";
@@ -1210,15 +1159,11 @@ fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
         );
     }
     assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM account_recovery_copies WHERE group_id = ?1",
-                params![forgotten.as_slice()],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+        scalar(
+            &store,
+            "SELECT count(*) FROM account_recovery_copies WHERE group_id = ?1",
+            [forgotten.as_slice()]
+        ),
         0
     );
     assert_eq!(
@@ -1277,9 +1222,7 @@ fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
 
     {
         let conn = store.lock().unwrap();
-        for group in [&terminal_group, &active_group] {
-            insert_group(&conn, group, 1);
-        }
+        insert_route_groups(&conn, [&terminal_group, &active_group]);
         conn.execute(
             "INSERT INTO cgka_disband_tombstones(group_id, record) VALUES (?1, x'00')",
             params![terminal_group.as_slice()],
@@ -1299,30 +1242,13 @@ fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
     let relay_terminal = "wss://terminal-only.example";
     let relay_old = "wss://old-route-only.example";
     let relay_current = "wss://current-route.example";
-    seed_route_recovery_state(
-        &store,
-        terminal_group.as_slice(),
-        route_terminal,
-        &[relay_terminal],
-        now,
-        0x30,
-    );
-    seed_route_recovery_state(
-        &store,
-        active_group.as_slice(),
-        route_old,
-        &[relay_old],
-        now,
-        0x40,
-    );
-    seed_route_recovery_state(
-        &store,
-        active_group.as_slice(),
-        route_current,
-        &[relay_current],
-        now,
-        0x50,
-    );
+    for (group, route, relay, tag) in [
+        (&terminal_group, route_terminal, relay_terminal, 0x30),
+        (&active_group, route_old, relay_old, 0x40),
+        (&active_group, route_current, relay_current, 0x50),
+    ] {
+        seed_route_recovery_state(&store, group.as_slice(), route, &[relay], now, tag);
+    }
 
     // 1. Terminal delete_local_group_data wipes route recovery state before
     //    `DELETE FROM cgka_groups` cascades `cgka_transport_group_routes`.
@@ -1391,6 +1317,18 @@ fn forget_and_terminal_delete_wipe_durable_invite_plans() {
         }],
     };
 
+    let assert_plan_removed = |id: &str| {
+        assert!(app.get_invite_plan(id).unwrap().is_none());
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT count(*) FROM app_invite_plan_members WHERE plan_id = ?1",
+                [id]
+            ),
+            0
+        );
+    };
+
     // 1. Terminal delete_local_group_data wipes plans and cascades member rows.
     store
         .lock()
@@ -1403,14 +1341,7 @@ fn forget_and_terminal_delete_wipe_durable_invite_plans() {
     app.create_invite_plan(&make_plan("plan-terminal", "AABB"))
         .unwrap();
     store.delete_local_group_data("AABB").unwrap();
-    assert!(app.get_invite_plan("plan-terminal").unwrap().is_none());
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM app_invite_plan_members WHERE plan_id = 'plan-terminal'"
-        ),
-        0
-    );
+    assert_plan_removed("plan-terminal");
 
     // 2. forget_group_local_data wipes plans and cascades member rows.
     store
@@ -1425,14 +1356,7 @@ fn forget_and_terminal_delete_wipe_durable_invite_plans() {
             .forget_group_local_data("CCDD", Timestamp(10))
             .unwrap()
     );
-    assert!(app.get_invite_plan("plan-forget").unwrap().is_none());
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM app_invite_plan_members WHERE plan_id = 'plan-forget'"
-        ),
-        0
-    );
+    assert_plan_removed("plan-forget");
 }
 
 pub(super) fn gid16(byte: u8) -> GroupId {
@@ -1494,16 +1418,27 @@ pub(super) fn continuity_count(store: &SqliteAccountStorage) -> i64 {
     count(store, "SELECT count(*) FROM app_group_reinit_continuity")
 }
 
-pub(super) fn read_class(store: &SqliteAccountStorage, group: &str) -> i64 {
+pub(super) fn read_class(store: &SqliteAccountStorage, head: &str) -> i64 {
+    scalar(
+        store,
+        "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
+        [head],
+    )
+}
+
+pub(super) fn stitch(
+    store: &SqliteAccountStorage,
+    at: i64,
+) -> Vec<super::reinit_lineage::StitchedReInitEdge> {
     store
-        .lock()
+        .stitch_all_pending_reinit_continuity(at, "", &|_, _| false)
         .unwrap()
-        .query_row(
-            "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
-            [group],
-            |row| row.get(0),
-        )
-        .unwrap()
+}
+
+fn group_with_hex(byte: u8) -> (GroupId, String) {
+    let group = gid16(byte);
+    let hex = hex::encode(group.as_slice());
+    (group, hex)
 }
 
 #[test]
@@ -1598,9 +1533,7 @@ fn stitched_reinit_head_wipe_clears_predecessor_and_retains_lineage_guard() {
         ))
         .unwrap();
     let edge = record_edge(&store, g1, g2, 4, 0x0021, 300);
-    store
-        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-        .unwrap();
+    stitch(&store, 400);
 
     assert!(store.delete_local_group_data(&g2_hex).unwrap().did_delete());
     assert_eq!(count(&store, "SELECT count(*) FROM account_groups"), 0);
@@ -1661,9 +1594,7 @@ fn stitched_reinit_predecessor_wipe_detaches_prefix_and_reanchors_surviving_head
         .unwrap();
     record_edge(&store, g1, g2.clone(), 4, 0x0021, 200);
     record_edge(&store, g2, g3, 2, 0x0022, 300);
-    store
-        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-        .unwrap();
+    stitch(&store, 400);
 
     // Case A: wiping G1 detaches G1 -> G2 while [G2, G3] survives and shifts G3 read order class 9 -> 5.
     assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
@@ -1710,9 +1641,7 @@ fn stitched_reinit_predecessor_forget_clears_edge_forgets_pred_and_reanchors_hea
         ))
         .unwrap();
     record_edge(&store, g1.clone(), g2.clone(), 4, 0x0021, 300);
-    store
-        .stitch_all_pending_reinit_continuity(350, "", &|_, _| false)
-        .unwrap();
+    stitch(&store, 350);
 
     assert!(
         store
@@ -1736,13 +1665,7 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
     let (g1, g1_hex) = seed_projected_group(&store, 0x71, 4, 100);
     let (g2, g2_hex) = seed_projected_group(&store, 0x72, 1, 200);
     let edge = record_edge(&store, g1, g2, 4, 0x0021, 300);
-    assert_eq!(
-        store
-            .stitch_all_pending_reinit_continuity(350, "", &|_, _| false)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(stitch(&store, 350).len(), 1);
 
     // Local wipe on stitched predecessor G1 detaches G1 from app continuity while retaining the
     // durable cgka_group_reinit_lineage anti-rollback guard.
@@ -1762,10 +1685,7 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
         1
     );
     assert!(
-        store
-            .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-            .unwrap()
-            .is_empty(),
+        stitch(&store, 400).is_empty(),
         "detached predecessor must not re-stitch while durable lineage guard persists"
     );
 
@@ -1862,10 +1782,8 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
     for use_forget in [false, true] {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
-        let g1 = gid16(0x71);
-        let g2 = gid16(0x72);
-        let g1_hex = hex::encode(g1.as_slice());
-        let g2_hex = hex::encode(g2.as_slice());
+        let (g1, g1_hex) = group_with_hex(0x71);
+        let (g2, g2_hex) = group_with_hex(0x72);
         store.put_group(&sample_group(g1.clone(), 4, 1)).unwrap();
         store.put_group(&sample_group(g2.clone(), 1, 1)).unwrap();
         app.save_account_projection_state(
@@ -1879,9 +1797,7 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
         )
         .unwrap();
         record_edge(&store, g1, g2, 4, 0x0021, 100);
-        store
-            .stitch_all_pending_reinit_continuity(120, "", &|_, _| false)
-            .unwrap();
+        stitch(&store, 120);
 
         initialize_read_state(&store, &g2_hex);
         app.record_app_event(&mk_msg(
@@ -1951,12 +1867,9 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
     // from [5, 9] down to [1, 5], and keeps surviving G2/G3 messages intact.
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let g1 = gid16(0x81);
-    let g2 = gid16(0x82);
-    let g3 = gid16(0x83);
-    let g1_hex = hex::encode(g1.as_slice());
-    let g2_hex = hex::encode(g2.as_slice());
-    let g3_hex = hex::encode(g3.as_slice());
+    let (g1, g1_hex) = group_with_hex(0x81);
+    let (g2, g2_hex) = group_with_hex(0x82);
+    let (g3, g3_hex) = group_with_hex(0x83);
     store.put_group(&sample_group(g1.clone(), 4, 1)).unwrap();
     store.put_group(&sample_group(g2.clone(), 2, 1)).unwrap();
     store.put_group(&sample_group(g3.clone(), 1, 1)).unwrap();
@@ -1972,9 +1885,7 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
     .unwrap();
     record_edge(&store, g1, g2.clone(), 4, 0x0021, 100);
     record_edge(&store, g2, g3, 2, 0x0022, 200);
-    store
-        .stitch_all_pending_reinit_continuity(250, "", &|_, _| false)
-        .unwrap();
+    stitch(&store, 250);
     initialize_read_state(&store, &g3_hex);
     app.record_app_event(&mk_msg(
         &g1_hex,
@@ -2060,18 +1971,13 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
     record_edge(&store, first_id, middle_id.clone(), 4, 0x0021, 300);
     record_edge(&store, middle_id, last_id, 5, 0x0021, 300);
 
-    let first = store
-        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-        .unwrap();
-    assert_eq!(
-        first
-            .iter()
-            .map(|e| (
-                e.predecessor_group_id_hex.as_str(),
-                e.successor_group_id_hex.as_str()
-            ))
-            .collect::<Vec<_>>(),
-        vec![(g1.as_str(), g2.as_str())],
+    let stitched_pairs = |edges: &[super::reinit_lineage::StitchedReInitEdge],
+                          pred: &str,
+                          succ: &str| {
+        matches!(edges, [edge] if edge.predecessor_group_id_hex == pred && edge.successor_group_id_hex == succ)
+    };
+    assert!(
+        stitched_pairs(&stitch(&store, 400), &g1, &g2),
         "the committed hop must be handed back, not dropped with the error"
     );
 
@@ -2080,18 +1986,8 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
         .unwrap()
         .execute_batch("DROP TRIGGER fail_second_hop;")
         .unwrap();
-    let retried = store
-        .stitch_all_pending_reinit_continuity(401, "", &|_, _| false)
-        .unwrap();
-    assert_eq!(
-        retried
-            .iter()
-            .map(|e| (
-                e.predecessor_group_id_hex.as_str(),
-                e.successor_group_id_hex.as_str()
-            ))
-            .collect::<Vec<_>>(),
-        vec![(g2.as_str(), g3.as_str())],
+    assert!(
+        stitched_pairs(&stitch(&store, 401), &g2, &g3),
         "the interrupted hop stays pending for the next pass"
     );
 }
@@ -2105,19 +2001,13 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
 #[test]
 fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachment_removals() {
     let store = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let cursor_at_zero = store
-        .app_storage()
-        .attachment_removals(None, 64)
-        .unwrap()
-        .next_cursor;
-    let g_pred = gid16(0x61);
-    let g_forget = gid16(0x62);
-    let g_keep = gid16(0x63);
-    let g_local_del = gid16(0x64);
-    let g_pred_hex = hex::encode(g_pred.as_slice());
-    let g_forget_hex = hex::encode(g_forget.as_slice());
-    let g_keep_hex = hex::encode(g_keep.as_slice());
-    let g_local_del_hex = hex::encode(g_local_del.as_slice());
+    let removals =
+        |cursor: Option<&str>| store.app_storage().attachment_removals(cursor, 64).unwrap();
+    let cursor_at_zero = removals(None).next_cursor;
+    let (g_pred, g_pred_hex) = group_with_hex(0x61);
+    let (g_forget, g_forget_hex) = group_with_hex(0x62);
+    let (g_keep, g_keep_hex) = group_with_hex(0x63);
+    let (g_local_del, g_local_del_hex) = group_with_hex(0x64);
 
     // Stitch g_pred -> g_forget before seeding live attachment_acquisition rows
     // so stitch's timeline rebuild does not prune the synthetic non-imeta rows
@@ -2190,9 +2080,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
 
     // Stitch g_pred -> g_forget so forget_group_local_data walks both hops.
     record_edge(&store, g_pred, g_forget, 2, 0x0021, 150);
-    store
-        .stitch_all_pending_reinit_continuity(160, "", &|_, _| false)
-        .unwrap();
+    stitch(&store, 160);
 
     // Seed retained attachments after stitching so deleting `app_events` fires
     // the `attachment_body_acquisition_removed` BEFORE DELETE trigger during
@@ -2237,11 +2125,12 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
             .unwrap()
             .did_delete()
     );
-    for table in [
+    let tables = [
         "small_state_items",
         "invitation_decisions",
         "attachment_body_removals",
-    ] {
+    ];
+    for table in tables {
         assert!(
             count_for_group(&store, table, &g_local_del_hex) > 0,
             "{table} must survive non-forget delete_local_group_data"
@@ -2249,11 +2138,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
     }
 
     // Capture a cursor after seeding + local delete, before forgetting g_forget.
-    let cursor_before_forget = store
-        .app_storage()
-        .attachment_removals(None, 64)
-        .unwrap()
-        .next_cursor;
+    let cursor_before_forget = removals(None).next_cursor;
     let high_water = || {
         count(
             &store,
@@ -2274,11 +2159,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
         "forgetting retained attachments must advance high_water ({hw_before} -> {hw_after})"
     );
     for hex_id in [&g_forget_hex, &g_pred_hex] {
-        for table in [
-            "small_state_items",
-            "invitation_decisions",
-            "attachment_body_removals",
-        ] {
+        for table in tables {
             assert_eq!(
                 count_for_group(&store, table, hex_id),
                 0,
@@ -2307,10 +2188,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
     // trigger-emitted high_water bump) receive reset_required=true without
     // leaking forgotten group IDs.
     for stale_cursor in [&cursor_at_zero, &cursor_before_forget] {
-        let reset = store
-            .app_storage()
-            .attachment_removals(Some(stale_cursor), 64)
-            .unwrap();
+        let reset = removals(Some(stale_cursor));
         assert!(
             reset.reset_required,
             "pre-forget cursor {stale_cursor} must trigger derivative-cache reconciliation (got next_cursor={})",
@@ -2321,11 +2199,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
 
     // Reconciling from the fresh reset cursor resumes normal incremental reads
     // for surviving groups.
-    let reset_cursor = store
-        .app_storage()
-        .attachment_removals(Some(&cursor_before_forget), 64)
-        .unwrap()
-        .next_cursor;
+    let reset_cursor = removals(Some(&cursor_before_forget)).next_cursor;
     store
         .lock()
         .unwrap()
@@ -2343,17 +2217,11 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
     // Even with a new surviving-group row appended after the forget, the
     // pre-forget cursor must still request a reset so forgotten thumbnails
     // cannot be missed.
-    let still_stale = store
-        .app_storage()
-        .attachment_removals(Some(&cursor_before_forget), 64)
-        .unwrap();
+    let still_stale = removals(Some(&cursor_before_forget));
     assert!(still_stale.reset_required);
     assert!(still_stale.removals.is_empty());
 
-    let live_feed = store
-        .app_storage()
-        .attachment_removals(Some(&reset_cursor), 64)
-        .unwrap();
+    let live_feed = removals(Some(&reset_cursor));
     assert!(!live_feed.reset_required);
     assert_eq!(live_feed.removals.len(), 1);
     assert_eq!(live_feed.removals[0].group_id_hex, g_keep_hex);
@@ -2361,8 +2229,7 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
 
     // Forgetting an unrelated group that has NO attachment_body_removals rows
     // leaves surviving groups' journal rows untouched.
-    let g_empty = gid16(0x99);
-    let g_empty_hex = hex::encode(g_empty.as_slice());
+    let (g_empty, g_empty_hex) = group_with_hex(0x99);
     {
         let conn = store.lock().unwrap();
         insert_group(&conn, &g_empty, 1);

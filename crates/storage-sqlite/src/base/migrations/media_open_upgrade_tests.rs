@@ -1,4 +1,5 @@
 //! Populated encrypted upgrades must not duplicate payload pages during account open.
+use super::test_support::scalar_i64;
 use super::*;
 use crate::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
@@ -22,6 +23,22 @@ fn pages(connection: &Connection) -> i64 {
     connection
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .unwrap()
+}
+
+fn retained_usage(conn: &Connection) -> i64 {
+    scalar_i64(conn, "SELECT byte_count FROM attachment_retention_usage")
+}
+
+fn foreign_keys(conn: &Connection) -> bool {
+    conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap()
+}
+
+fn assert_no_fk_violations(conn: &Connection) {
+    assert_eq!(
+        scalar_i64(conn, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0
+    );
 }
 
 /// Measure native SQLite allocation in a dedicated child so concurrent tests cannot affect its global counter.
@@ -113,26 +130,12 @@ fn retained_mutations_do_not_materialize_old_payloads() {
             tracing::info!(target: "storage_sqlite::base::migrations::media_open_upgrade_tests", method = "retained_delete",
                 mib, declared, cascade, extra_bytes = peak, "synthetic deletion allocation bound verified");
             transaction.rollback().unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT byte_count FROM attachment_retention_usage",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                body_len
+            assert_eq!(retained_usage(&connection), body_len);
+            let length = scalar_i64(
+                &connection,
+                "SELECT length(bytes) FROM retained_attachment_bytes",
             );
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT length(bytes) FROM retained_attachment_bytes",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                body_len
-            );
+            assert_eq!(length, body_len);
             if !cascade {
                 let transaction = connection.transaction().unwrap();
                 let peak = native_sqlite_allocation_peak(|| {
@@ -149,38 +152,12 @@ fn retained_mutations_do_not_materialize_old_payloads() {
                 );
                 tracing::info!(target: "storage_sqlite::base::migrations::media_open_upgrade_tests", method = "retained_replace",
                     mib, declared, extra_bytes = peak, "synthetic replacement allocation bound verified");
-                assert_eq!(
-                    transaction
-                        .query_row(
-                            "SELECT byte_count FROM attachment_retention_usage",
-                            [],
-                            |r| r.get::<_, i64>(0)
-                        )
-                        .unwrap(),
-                    3
-                );
+                assert_eq!(retained_usage(&transaction), 3);
                 transaction.rollback().unwrap();
             }
             connection.execute(delete, []).unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT byte_count FROM attachment_retention_usage",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .unwrap(),
-                0
-            );
-            assert_eq!(
-                connection
-                    .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                        .get::<_, i64>(
-                        0
-                    ))
-                    .unwrap(),
-                0
-            );
+            assert_eq!(retained_usage(&connection), 0);
+            assert_no_fk_violations(&connection);
         }
     }
 }
@@ -238,16 +215,28 @@ fn retained_upgrade_preserves_payload_pages_and_rollback() {
     connection
         .execute("DELETE FROM attachment_acquisition", [])
         .unwrap();
+    assert_eq!(retained_usage(&connection), 0);
+}
+
+const PARTIAL_REBUILD: Migration = Migration {
+    version: 105,
+    name: "0105_file_attachment_partials",
+    suspend_foreign_keys: migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
+    apply: migration_0105_file_attachment_partials::apply,
+};
+
+fn assert_rebuild_not_recorded(conn: &Connection) {
     assert_eq!(
-        connection
-            .query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+        scalar_i64(
+            conn,
+            "SELECT count(*) FROM cgka_schema_migrations WHERE version=105"
+        ),
         0
     );
+}
+
+fn chunk_count(conn: &Connection) -> i64 {
+    scalar_i64(conn, "SELECT count(*) FROM attachment_partial_chunk")
 }
 
 #[test]
@@ -261,64 +250,29 @@ fn partial_upgrade_preserves_chunk_pages_and_restores_foreign_keys() {
     }
     transaction.commit().unwrap();
     let before = pages(&connection);
-    let migration = Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0105_file_attachment_partials::apply,
-    };
-    apply_migration(&mut connection, &migration, None).unwrap();
+    apply_migration(&mut connection, &PARTIAL_REBUILD, None).unwrap();
     assert!(
         pages(&connection) <= before + 16,
         "account open duplicated partial ciphertext pages"
     );
-    assert!(
-        connection
-            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
-            .unwrap()
+    assert!(foreign_keys(&connection));
+    let length = scalar_i64(
+        &connection,
+        "SELECT sum(length(bytes)) FROM attachment_partial_chunk",
     );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT sum(length(bytes)) FROM attachment_partial_chunk",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        4194304
-    );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    assert_eq!(length, 4194304);
+    assert_no_fk_violations(&connection);
     connection
         .execute("DELETE FROM attachment_acquisition", [])
         .unwrap();
     assert_eq!(
-        connection
-            .query_row(
-                "SELECT reserved_bytes FROM attachment_partial_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+        scalar_i64(
+            &connection,
+            "SELECT reserved_bytes FROM attachment_partial_usage"
+        ),
         0
     );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM attachment_partial_chunk", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    assert_eq!(chunk_count(&connection), 0);
 }
 
 #[test]
@@ -335,23 +289,16 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
         .unwrap();
     transaction.commit().unwrap();
     let migration = Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
         apply: |tx| {
             migration_0105_file_attachment_partials::apply(tx)?;
             Err(StorageError::Backend(
                 "synthetic post-rebuild failure".into(),
             ))
         },
+        ..PARTIAL_REBUILD
     };
     assert!(apply_migration(&mut connection, &migration, None).is_err());
-    assert!(
-        connection
-            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
-            .unwrap()
-    );
+    assert!(foreign_keys(&connection));
     assert_eq!(
         connection
             .query_row("SELECT bytes FROM attachment_partial_chunk", [], |r| r
@@ -359,16 +306,7 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
             .unwrap(),
         vec![1, 2, 3]
     );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM cgka_schema_migrations WHERE version=105",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
+    assert_rebuild_not_recorded(&connection);
     connection
         .execute("INSERT INTO attachment_acquisition VALUES(x'02',1,0,0)", [])
         .unwrap();
@@ -377,15 +315,7 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
     connection
         .execute("DELETE FROM attachment_acquisition", [])
         .unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM attachment_partial_chunk", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    assert_eq!(chunk_count(&connection), 0);
 }
 
 #[test]
@@ -465,37 +395,39 @@ fn media_layout_fixture(
     connection
         .execute_batch(include_str!("../../../fixtures/account-v0.10.4.sql"))
         .unwrap();
-    let prior: Vec<_> = MIGRATIONS
-        .iter()
-        .map(|m| Migration {
-            version: m.version,
-            name: m.name,
-            suspend_foreign_keys: m.suspend_foreign_keys,
-            apply: if published {
-                match m.version {
+    if published {
+        let prior: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| Migration {
+                apply: match m.version {
                     104 => prior::retained,
                     105 => prior::partial,
                     _ => m.apply,
-                }
-            } else {
-                m.apply
-            },
-        })
-        .collect();
-    run_with_summary(&mut connection, &prior).unwrap();
+                },
+                ..*m
+            })
+            .collect();
+        run_with_summary(&mut connection, &prior).unwrap();
+    } else {
+        run_with_summary(&mut connection, MIGRATIONS).unwrap();
+    }
     (root, path, key, connection)
 }
 
-#[test]
-fn published_media_schema_reopens_without_rewriting_or_reapplying() {
-    let (_root, path, key, connection) = media_layout_fixture(true);
-    let (group, message): (String, String) = connection
+fn event_ids(connection: &Connection) -> (String, String) {
+    connection
         .query_row(
             "SELECT group_id_hex,message_id_hex FROM app_events LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn published_media_schema_reopens_without_rewriting_or_reapplying() {
+    let (_root, path, key, connection) = media_layout_fixture(true);
+    let (group, message) = event_ids(&connection);
     connection.execute("INSERT INTO attachment_acquisition(token,group_id_hex,message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,plaintext_digest,state,due) VALUES(zeroblob(16),?1,?2,0,?2,1,'{}',zeroblob(32),3,NULL)",params![group,message]).unwrap();
     connection.execute("INSERT INTO retained_attachment_bytes(token,byte_len,bytes) VALUES(zeroblob(16),3,x'010203')",[]).unwrap();
     drop(connection);
@@ -512,25 +444,8 @@ fn published_media_schema_reopens_without_rewriting_or_reapplying() {
             .unwrap(),
         vec![1, 2, 3]
     );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        3
-    );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        0
-    );
+    assert_eq!(retained_usage(&connection), 3);
+    assert_no_fk_violations(&connection);
 }
 
 /// Legacy promotion uses the public byte-array ceiling on both layouts, before allocating a BLOB.
@@ -538,13 +453,7 @@ fn published_media_schema_reopens_without_rewriting_or_reapplying() {
 fn physical_media_layouts_share_legacy_staging_ceiling() {
     for published in [false, true] {
         let (_root, _path, _key, connection) = media_layout_fixture(published);
-        let (group, message): (String, String) = connection
-            .query_row(
-                "SELECT group_id_hex,message_id_hex FROM app_events LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (group, message) = event_ids(&connection);
         let staged = [2u8; 16];
         let retained = [3u8; 16];
         connection.execute("INSERT INTO outgoing_attachment_uploads(token,group_id_hex,source_epoch,plaintext_digest,bytes,expires_at) VALUES(?1,?2,1,zeroblob(32),x'010203',1000)", params![staged,group]).unwrap();
@@ -580,36 +489,36 @@ fn physical_media_layouts_share_legacy_staging_ceiling() {
                 .unwrap(),
             vec![1, 2, 3]
         );
-        assert_eq!(
-            connection
-                .query_row(
-                    "SELECT byte_count FROM attachment_retention_usage WHERE id=1",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-            6
+        let usage = scalar_i64(
+            &connection,
+            "SELECT byte_count FROM attachment_retention_usage WHERE id=1",
         );
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-            0
-        );
+        assert_eq!(usage, 6);
+        assert_no_fk_violations(&connection);
     }
+}
+
+fn parent_child_fixture(enabled: bool) -> Connection {
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+         INSERT INTO parent VALUES(1);
+         INSERT INTO child VALUES(1);",
+        )
+        .unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", enabled)
+        .unwrap();
+    connection
 }
 
 /// An arbitrary migration version/table name can request FK-safe rebuilding while preserving the prior setting.
 #[test]
 fn declared_foreign_key_scope_preserves_children_and_original_mode() {
     for enabled in [false, true] {
-        let mut connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER REFERENCES parent(id) ON DELETE CASCADE); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1);").unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", enabled)
-            .unwrap();
+        let mut connection = parent_child_fixture(enabled);
         let migration = Migration {
             version: 1,
             name: "synthetic_parent_rebuild",
@@ -619,26 +528,9 @@ fn declared_foreign_key_scope_preserves_children_and_original_mode() {
             },
         };
         assert_eq!(run_with_summary(&mut connection, &[migration]).unwrap(), 1);
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM child", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
-                .unwrap(),
-            enabled
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-            0
-        );
+        assert_eq!(scalar_i64(&connection, "SELECT count(*) FROM child"), 1);
+        assert_eq!(foreign_keys(&connection), enabled);
+        assert_no_fk_violations(&connection);
     }
 }
 
@@ -646,11 +538,7 @@ fn declared_foreign_key_scope_preserves_children_and_original_mode() {
 #[test]
 fn declared_foreign_key_scope_rejects_orphans_and_restores_mode() {
     for enabled in [false, true] {
-        let mut connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER REFERENCES parent(id) ON DELETE CASCADE); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1);").unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", enabled)
-            .unwrap();
+        let mut connection = parent_child_fixture(enabled);
         let migration = Migration {
             version: 1,
             name: "synthetic_invalid_rebuild",
@@ -658,32 +546,13 @@ fn declared_foreign_key_scope_rejects_orphans_and_restores_mode() {
             apply: |tx| tx.execute_batch("DELETE FROM parent;").storage(),
         };
         assert!(run_with_summary(&mut connection, &[migration]).is_err());
+        assert_eq!(scalar_i64(&connection, "SELECT count(*) FROM parent"), 1);
+        assert_eq!(scalar_i64(&connection, "SELECT count(*) FROM child"), 1);
         assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM parent", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM child", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM cgka_schema_migrations", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
+            scalar_i64(&connection, "SELECT count(*) FROM cgka_schema_migrations"),
             0
         );
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
-                .unwrap(),
-            enabled
-        );
+        assert_eq!(foreign_keys(&connection), enabled);
     }
 }
 
@@ -702,38 +571,10 @@ fn rebuild_rejects_invalid_references_before_committing_a_ledger_row() {
             [],
         )
         .unwrap();
-    let migration = Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0105_file_attachment_partials::apply,
-    };
-    assert!(apply_migration(&mut connection, &migration, None).is_err());
-    assert!(
-        !connection
-            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
-            .unwrap()
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM cgka_schema_migrations WHERE version=105",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        connection
-            .query_row("SELECT count(*) FROM attachment_partial_chunk", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        1
-    );
+    assert!(apply_migration(&mut connection, &PARTIAL_REBUILD, None).is_err());
+    assert!(!foreign_keys(&connection));
+    assert_rebuild_not_recorded(&connection);
+    assert_eq!(chunk_count(&connection), 1);
 }
 
 #[test]
@@ -743,14 +584,11 @@ fn unwinding_rebuild_restores_enforcement_and_rolls_back_metadata() {
     migration_0085_attachment_partials::apply(&transaction).unwrap();
     transaction.commit().unwrap();
     let migration = Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
         apply: |tx| {
             migration_0105_file_attachment_partials::apply(tx)?;
             panic!("synthetic migration unwind");
         },
+        ..PARTIAL_REBUILD
     };
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_migration(
@@ -760,21 +598,8 @@ fn unwinding_rebuild_restores_enforcement_and_rolls_back_metadata() {
         )))
         .is_err()
     );
-    assert!(
-        connection
-            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
-            .unwrap()
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM cgka_schema_migrations WHERE version=105",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
+    assert!(foreign_keys(&connection));
+    assert_rebuild_not_recorded(&connection);
     assert!(
         !connection
             .table_exists(None, "attachment_partial_next")

@@ -146,12 +146,17 @@ mod tests {
         .unwrap()
     }
 
-    fn accept(store: &SqliteAccountStorage, id: u8, at_ms: u64) -> PublicationObservation {
+    fn accepted_fanout(store: &SqliteAccountStorage, id: u8) -> OutboundFanout {
         let mut outgoing = fanout(id);
         store.put_outbound_fanout(&outgoing).unwrap();
         outgoing.mark_attempt_started_at(0, 5).unwrap();
         store.put_outbound_fanout(&outgoing).unwrap();
         outgoing.mark_target_accepted(0).unwrap();
+        outgoing
+    }
+
+    fn accept(store: &SqliteAccountStorage, id: u8, at_ms: u64) -> PublicationObservation {
+        let mut outgoing = accepted_fanout(store, id);
         store
             .put_observed_outbound_fanout(&mut outgoing, at_ms)
             .unwrap();
@@ -179,39 +184,28 @@ mod tests {
             )
             .unwrap()
         };
+        let due = |incarnation| {
+            app.sibling_welcome_resend_is_due(b"welcome", incarnation)
+                .unwrap()
+        };
         assert!(prepare(b"first", 1));
         app.track_device_activity(&[(slot_hex.clone(), 7)], 900)
             .unwrap();
-        assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
-            "no actual accepted publication"
-        );
+        assert!(!due(7), "no actual accepted publication");
         app.record_sibling_welcome_publication(b"welcome", b"first", accept(&store, 1, 1000))
             .unwrap();
-        assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
-            "first sighting never counts as a heartbeat"
-        );
+        assert!(!due(7), "first sighting never counts as a heartbeat");
         app.note_device_active(&slot_hex, 7, 600, 900).unwrap();
-        assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
-            "599 seconds is not enough"
-        );
+        assert!(!due(7), "599 seconds is not enough");
         app.note_device_active(&slot_hex, 7, 601, 900).unwrap();
+        assert!(due(7), "exactly 600 seconds qualifies");
         assert!(
-            app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
-            "exactly 600 seconds qualifies"
-        );
-        assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 8).unwrap(),
+            !due(8),
             "a relink cannot inherit its predecessor's heartbeat"
         );
         assert!(!prepare(b"first", 1), "published identity cannot be reused");
         assert!(prepare(b"second", 2));
-        assert!(
-            app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
-            "unaccepted preparation preserves prior repair debt"
-        );
+        assert!(due(7), "unaccepted preparation preserves prior repair debt");
         assert_eq!(
             app.sibling_welcome_carrier_reservation(b"welcome").unwrap(),
             Some((b"second".to_vec(), 2))
@@ -219,32 +213,28 @@ mod tests {
         app.record_sibling_welcome_publication(b"welcome", b"second", accept(&store, 2, 2001))
             .unwrap();
         assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
+            !due(7),
             "latest successful carrier resets the heartbeat threshold"
         );
-        app.record_sibling_welcome_publication(
-            b"welcome",
-            b"first",
-            PublicationObservation { at_ms: 0 },
-        )
-        .unwrap();
-        app.record_sibling_welcome_publication(
-            b"welcome",
-            b"second",
-            PublicationObservation { at_ms: 0 },
-        )
-        .unwrap();
+        for carrier in [b"first".as_slice(), b"second"] {
+            app.record_sibling_welcome_publication(
+                b"welcome",
+                carrier,
+                PublicationObservation { at_ms: 0 },
+            )
+            .unwrap();
+        }
         assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
+            !due(7),
             "late old and duplicate callbacks cannot retime the generation"
         );
         app.note_device_active(&slot_hex, 7, 602, 900).unwrap();
         assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap(),
+            !due(7),
             "fractional publication time cannot round the wait down"
         );
         app.note_device_active(&slot_hex, 7, 603, 900).unwrap();
-        assert!(app.sibling_welcome_resend_is_due(b"welcome", 7).unwrap());
+        assert!(due(7));
         store.put_processed_transport_id(&gid(1), &mid(9)).unwrap();
         store
             .create_group_snapshot(&gid(1), "before-heartbeat")
@@ -255,7 +245,7 @@ mod tests {
             .rollback_group_to_snapshot(&gid(1), "before-heartbeat")
             .unwrap();
         assert!(
-            !app.sibling_welcome_resend_is_due(b"welcome", 8).unwrap(),
+            !due(8),
             "snapshot rollback does not fabricate an incarnation heartbeat"
         );
         app.note_device_active(&slot_hex, 8, 603, 900).unwrap();
@@ -295,11 +285,7 @@ mod tests {
     fn first_publication_time_commits_with_receipt_and_legacy_acceptance_stays_unknown() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
-        let mut outgoing = fanout(1);
-        store.put_outbound_fanout(&outgoing).unwrap();
-        outgoing.mark_attempt_started_at(0, 5).unwrap();
-        store.put_outbound_fanout(&outgoing).unwrap();
-        outgoing.mark_target_accepted(0).unwrap();
+        let mut outgoing = accepted_fanout(&store, 1);
         store.lock().unwrap().execute_batch("CREATE TRIGGER fail_receipt BEFORE UPDATE ON cgka_outbound_fanout BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END;").unwrap();
         assert!(
             matches!(store.put_observed_outbound_fanout(&mut outgoing,1000),Err(StorageError::Backend(message)) if message.contains("injected receipt failure"))
@@ -318,12 +304,11 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fail_receipt")
             .unwrap();
-        store
-            .put_observed_outbound_fanout(&mut outgoing, 1001)
-            .unwrap();
-        store
-            .put_observed_outbound_fanout(&mut outgoing, 2000)
-            .unwrap();
+        for at_ms in [1001, 2000] {
+            store
+                .put_observed_outbound_fanout(&mut outgoing, at_ms)
+                .unwrap();
+        }
         assert_eq!(
             outgoing.first_acceptance_observation(),
             Some(PublicationObservation { at_ms: 1001 })

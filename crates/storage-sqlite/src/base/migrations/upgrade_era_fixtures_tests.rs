@@ -7,6 +7,7 @@ use cgka_traits::storage::{GroupStorage as _, StorageError};
 use cgka_traits::types::GroupId;
 use rusqlite::Connection;
 
+use super::test_support::{assert_integrity, scalar_i64};
 use super::{MIGRATIONS, run};
 use crate::base::connection::strict_storage_test_enabled;
 use crate::{
@@ -69,8 +70,20 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
     .unwrap()
 }
 
-fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
-    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+fn historical_fixture(sql: &str, version: i64) -> Connection {
+    let plain = hydrate_plaintext_in_memory(sql);
+    assert_eq!(
+        scalar_i64(&plain, "SELECT max(version) FROM cgka_schema_migrations"),
+        version
+    );
+    plain
+}
+
+fn assert_inline_draft(app: &crate::SqliteAppStorage, group: &str, content: &str) {
+    let draft = app.selected_message_draft(group).unwrap().draft.unwrap();
+    assert_eq!(draft.content, content);
+    assert_eq!(draft.media_attachments.len(), 1);
+    assert!(!draft.media_attachments[0].file_backed);
 }
 
 fn expected_migrations_after(tag_version: i64) -> usize {
@@ -102,10 +115,7 @@ fn assert_common_post_upgrade_invariants(
 
     {
         let mut conn = store.lock().unwrap();
-        let integrity: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok");
+        assert_integrity(&conn);
 
         let fk_violations = {
             let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
@@ -165,11 +175,7 @@ fn assert_common_post_upgrade_invariants(
 
 #[test]
 fn v0_14_0_media_and_recovery_account_upgrades_to_head() {
-    let plain = hydrate_plaintext_in_memory(FIXTURE_V0_14_0);
-    assert_eq!(
-        scalar_i64(&plain, "SELECT max(version) FROM cgka_schema_migrations"),
-        116
-    );
+    let plain = historical_fixture(FIXTURE_V0_14_0, 116);
     let (_dir, db_path, key) = export_encrypted_fixture(&plain, 0x14);
     drop(plain);
 
@@ -188,14 +194,7 @@ fn v0_14_0_media_and_recovery_account_upgrades_to_head() {
         AttachmentKeepMedia::OneYear
     );
     assert!(app.avatar_reference(&"22".repeat(32)).unwrap().is_some());
-    let draft = app
-        .selected_message_draft(&group_hex)
-        .unwrap()
-        .draft
-        .unwrap();
-    assert_eq!(draft.content, "draft from v0.14.0");
-    assert_eq!(draft.media_attachments.len(), 1);
-    assert!(!draft.media_attachments[0].file_backed);
+    assert_inline_draft(&app, &group_hex, "draft from v0.14.0");
     let sub = app
         .local_submission(&group_hex, "token-v014-1")
         .unwrap()
@@ -221,20 +220,17 @@ fn v0_14_0_media_and_recovery_account_upgrades_to_head() {
 
 #[test]
 fn v0_17_0_device_groups_backups_small_state_and_nip22_account_upgrades_to_head() {
-    let plain = hydrate_plaintext_in_memory(FIXTURE_V0_17_0);
-    assert_eq!(
-        scalar_i64(&plain, "SELECT max(version) FROM cgka_schema_migrations"),
-        207
-    );
+    let plain = historical_fixture(FIXTURE_V0_17_0, 207);
     // Confirm the kind-1111 NIP-22 comment row starts with NULL parent before migration 0208.
-    let pre_reply: Option<String> = plain
-        .query_row(
+    let reply_parent = |conn: &Connection| -> Option<String> {
+        conn.query_row(
             "SELECT reply_to_message_id_hex FROM message_timeline WHERE kind = 1111",
             [],
             |row| row.get(0),
         )
-        .unwrap();
-    assert_eq!(pre_reply, None);
+        .unwrap()
+    };
+    assert_eq!(reply_parent(&plain), None);
 
     let (_dir, db_path, key) = export_encrypted_fixture(&plain, 0x17);
     drop(plain);
@@ -250,17 +246,10 @@ fn v0_17_0_device_groups_backups_small_state_and_nip22_account_upgrades_to_head(
     );
 
     // Migration 0208 must repair the NIP-22 kind-1111 parent link.
-    {
-        let conn = store.lock().unwrap();
-        let repaired_reply: Option<String> = conn
-            .query_row(
-                "SELECT reply_to_message_id_hex FROM message_timeline WHERE kind = 1111",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(repaired_reply.as_deref(), Some("b7".repeat(32).as_str()));
-    }
+    assert_eq!(
+        reply_parent(&store.lock().unwrap()).as_deref(),
+        Some("b7".repeat(32).as_str())
+    );
 
     let dev_groups = app.device_groups().unwrap();
     assert_eq!(dev_groups.len(), 1);
@@ -269,16 +258,13 @@ fn v0_17_0_device_groups_backups_small_state_and_nip22_account_upgrades_to_head(
 
     assert!(app.small_state_started().unwrap());
     let items = app.small_state_items().unwrap();
-    assert!(
-        items
-            .iter()
-            .any(|item| item.group_id_hex == group_hex && item.name() == SmallStateItemName::Pin)
-    );
-    assert!(
-        items
-            .iter()
-            .any(|item| item.group_id_hex == group_hex && item.name() == SmallStateItemName::Mute)
-    );
+    for name in [SmallStateItemName::Pin, SmallStateItemName::Mute] {
+        assert!(
+            items
+                .iter()
+                .any(|item| item.group_id_hex == group_hex && item.name() == name)
+        );
+    }
 
     assert_eq!(app.kept_recovery_key().unwrap(), Some(vec![0xB7; 32]));
     assert_eq!(app.backup_schedule().unwrap().next_pass_at, 1_770_005_000);
@@ -296,14 +282,7 @@ fn v0_17_0_device_groups_backups_small_state_and_nip22_account_upgrades_to_head(
         1
     );
 
-    let draft = app
-        .selected_message_draft(&group_hex)
-        .unwrap()
-        .draft
-        .unwrap();
-    assert_eq!(draft.content, "inline draft from v0.17.0");
-    assert_eq!(draft.media_attachments.len(), 1);
-    assert!(!draft.media_attachments[0].file_backed);
+    assert_inline_draft(&app, &group_hex, "inline draft from v0.17.0");
     assert_eq!(
         app.attachment_keep_media().unwrap(),
         AttachmentKeepMedia::SixMonths
@@ -314,30 +293,15 @@ fn v0_17_0_device_groups_backups_small_state_and_nip22_account_upgrades_to_head(
 
 #[test]
 fn v0_19_0_gen3_epoch_gap_and_gen2_drop_upgrades_to_head() {
-    let plain = hydrate_plaintext_in_memory(FIXTURE_V0_19_0);
-    assert_eq!(
-        scalar_i64(&plain, "SELECT max(version) FROM cgka_schema_migrations"),
-        218
-    );
-    assert_eq!(
-        scalar_i64(
-            &plain,
-            "SELECT count(*) FROM account_recovery_epoch_gap_retries"
-        ),
-        1
-    );
-    assert_eq!(
-        scalar_i64(&plain, "SELECT count(*) FROM app_epoch_stall_evidence"),
-        1
-    );
-    assert_eq!(
-        scalar_i64(&plain, "SELECT count(*) FROM account_recovery_coverage"),
-        3
-    );
-    assert_eq!(
-        scalar_i64(&plain, "SELECT count(*) FROM account_recovery_units"),
-        3
-    );
+    let plain = historical_fixture(FIXTURE_V0_19_0, 218);
+    let recovery_tables = ["account_recovery_coverage", "account_recovery_units"];
+    let count =
+        |conn: &Connection, table: &str| scalar_i64(conn, &format!("SELECT count(*) FROM {table}"));
+    assert_eq!(count(&plain, "account_recovery_epoch_gap_retries"), 1);
+    assert_eq!(count(&plain, "app_epoch_stall_evidence"), 1);
+    for table in recovery_tables {
+        assert_eq!(count(&plain, table), 3, "{table}");
+    }
 
     let (_dir, db_path, key) = export_encrypted_fixture(&plain, 0x19);
     drop(plain);
@@ -397,35 +361,16 @@ fn v0_19_0_gen3_epoch_gap_and_gen2_drop_upgrades_to_head() {
             ),
             1
         );
-        assert_eq!(
-            scalar_i64(&conn, "SELECT count(*) FROM account_recovery_coverage"),
-            2
-        );
-        assert_eq!(
-            scalar_i64(&conn, "SELECT count(*) FROM account_recovery_units"),
-            2
-        );
+        for table in recovery_tables {
+            assert_eq!(count(&conn, table), 2, "{table}");
+        }
         let leaked_route_hex = "49".repeat(32);
-        assert_eq!(
-            scalar_i64(
-                &conn,
-                &format!(
-                    "SELECT count(*) FROM account_recovery_coverage
-                     WHERE route_kind = 1 AND route_id = x'{leaked_route_hex}'"
-                )
-            ),
-            0
-        );
-        assert_eq!(
-            scalar_i64(
-                &conn,
-                &format!(
-                    "SELECT count(*) FROM account_recovery_units
-                     WHERE route_kind = 1 AND route_id = x'{leaked_route_hex}'"
-                )
-            ),
-            0
-        );
+        for table in recovery_tables {
+            let sql = format!(
+                "SELECT count(*) FROM {table} WHERE route_kind = 1 AND route_id = x'{leaked_route_hex}'"
+            );
+            assert_eq!(scalar_i64(&conn, &sql), 0, "{table}");
+        }
     }
 
     assert_common_post_upgrade_invariants(&store, &db_path, &key, 218, true);
@@ -450,13 +395,7 @@ fn historical_era_fixtures_upgrade_on_plaintext_in_memory_and_encrypted_open_ref
             expected_migrations_after(tag_version)
         );
         assert_eq!(store.was_created_empty().unwrap(), expected_created_empty);
-        {
-            let guard = store.lock().unwrap();
-            let integrity: String = guard
-                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(integrity, "ok");
-        }
+        assert_integrity(&store.lock().unwrap());
         store.close().unwrap();
     }
 
