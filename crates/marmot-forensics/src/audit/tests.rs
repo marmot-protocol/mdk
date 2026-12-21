@@ -349,17 +349,23 @@ fn jsonl_recorder_rejects_invalid_account_ref() {
     let dir = TempDir::new().unwrap();
     let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
 
-    let err = match JsonlRecorder::open_v5_with_account_ref(
-        &path,
-        TEST_ENGINE_ID.to_string(),
-        Some("account-abc".to_string()),
-        v5_test_producer(),
-    ) {
-        Ok(_) => panic!("invalid account_ref should be rejected"),
-        Err(err) => err,
-    };
-
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    for account_ref in [
+        "a".repeat(31),
+        "b".repeat(33),
+        format!("{}g", "c".repeat(31)),
+    ] {
+        let err = match JsonlRecorder::open_v5_with_account_ref(
+            &path,
+            TEST_ENGINE_ID.to_string(),
+            Some(account_ref),
+            v5_test_producer(),
+        ) {
+            Ok(_) => panic!("invalid account_ref should be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "account_ref must be a 16-byte hex string");
+    }
 }
 
 fn subscription_rebuild(since_secs: u64) -> AuditEventKind {
@@ -514,14 +520,14 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
         AuditEventKind::HumanAction {
             action: "update_group_profile".into(),
             origin: "local_user".into(),
-            phase: "succeeded".into(),
+            phase: "failed".into(),
             fields: vec!["name".into(), "description".into()],
             component_ids: vec![0x8001],
-            target_count: None,
+            target_count: Some(1),
             message_ids: vec!["ab".repeat(32)],
             from_epoch: Some(1),
             to_epoch: Some(2),
-            error_kind: None,
+            error_kind: Some("storage".into()),
             detail: None,
         },
         AuditEventKind::TransportReceived {
@@ -628,7 +634,7 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
             msg_id: "ab".repeat(32),
             artifact_kind: Some(MessageArtifactKind::Commit),
             target_kind: "group".into(),
-            relay_url: None,
+            relay_url: Some("wss://relay.example".into()),
             relay_urls: vec!["wss://relay.example".into()],
             required_acks: 1,
             transport: Some(AuditTransportWire {
@@ -647,12 +653,15 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
             artifact_kind: Some(MessageArtifactKind::Welcome),
             stage: "required_acks".into(),
             target_kind: "group".into(),
-            relay_url: None,
+            relay_url: Some("wss://bad.example".into()),
             relay_urls: vec!["wss://bad.example".into()],
             required_acks: Some(1),
             reason: "insufficient publish acknowledgements".into(),
             detail: None,
-            transport: None,
+            transport: Some(AuditTransportWire {
+                transport: Some("nostr".into()),
+                ..Default::default()
+            }),
         },
         AuditEventKind::EpochConfirmed {
             from_epoch: 0,
@@ -681,7 +690,7 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
             subject_member_ref: Some("b".repeat(32)),
             origin_commit_id: Some("ab".repeat(32)),
             fields: vec!["members".into()],
-            component_ids: Vec::new(),
+            component_ids: vec![0x8001],
             value: Some(GroupStateValue {
                 digest: Some("c".repeat(64)),
                 len: Some(4),
@@ -719,11 +728,11 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
             invalidated_msg_id: Some("ab".repeat(32)),
         },
         AuditEventKind::ConvergenceRunState {
-            phase: ConvergencePhase::Evaluating,
+            phase: ConvergencePhase::Failed,
             current_tip_epoch: Some(3),
             retained_anchor_horizon: Some(1),
             reason: Some("input_window_open".into()),
-            error_kind: None,
+            error_kind: Some("storage".into()),
         },
         AuditEventKind::ConvergenceDecision {
             current_tip_epoch: 3,
@@ -765,7 +774,7 @@ fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
         },
         AuditEventKind::PeelerOutcome {
             msg_id: "ab".repeat(32),
-            artifact_kind: None,
+            artifact_kind: Some(MessageArtifactKind::Commit),
             outcome: PeelerOutcomeKind::DecryptFailed,
             fallback_snapshot_used: true,
             fallback_snapshot_name: Some("fork-anchor-1".into()),
@@ -1271,6 +1280,16 @@ fn oversized_pre_existing_audit_file_is_rolled_aside_on_open() {
     let active = fs::read_to_string(&path).unwrap();
     assert_eq!(active.lines().count(), 3);
     assert!(active.len() < 4096);
+    drop(recorder);
+
+    let recent =
+        active.repeat(usize::try_from(AUDIT_LOG_SEGMENT_MAX_BYTES).unwrap() / active.len() + 1);
+    fs::write(&path, &recent).unwrap();
+    drop(open_test_recorder(&path));
+    let segments = segment_paths(&path);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(fs::read_to_string(&segments[1]).unwrap(), recent);
+    assert_eq!(recorded_events(&path).len(), 2);
 }
 
 #[test]
@@ -1660,6 +1679,10 @@ fn assert_jsonl_matches_v5_schema(path: &Path) {
 
 #[test]
 fn member_ref_hex_uses_fixed_domain_and_truncation() {
+    assert_eq!(
+        member_ref_hex(&(0u8..32).collect::<Vec<_>>()),
+        "8e66aded45480108db05bdf8af61c8d8"
+    );
     let digest = member_ref_hex(b"example-member-identity");
     assert_eq!(digest.len(), 32);
     assert!(
@@ -1982,10 +2005,28 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
     )
     .unwrap();
     let source_kinds = sample_audit_event_kinds();
-    let expected = source_kinds
-        .iter()
-        .map(AuditEventKind::type_tag)
-        .collect::<std::collections::BTreeSet<_>>();
+    let expected: Vec<_> = ["recording_session_started", "recorder_started"]
+        .into_iter()
+        .chain(source_kinds.iter().map(AuditEventKind::type_tag))
+        .collect();
+    let defs = V5_SCHEMA["$defs"].as_object().unwrap();
+    let mut uncovered = std::collections::BTreeMap::new();
+    for (name, def) in defs {
+        if name.starts_with("OperationalEvent_") {
+            let properties = def["properties"].as_object().unwrap();
+            let tag = properties["type"]["const"].as_str().unwrap();
+            let fields = properties
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert!(uncovered.insert(tag, fields).is_none());
+        }
+    }
+    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 56);
+    uncovered
+        .get_mut("ingest_entry")
+        .unwrap()
+        .remove("transport");
     for kind in source_kinds {
         let tag = kind.type_tag();
         let op = v5::Event::Operational(Box::new(v5::OperationalEvent::from_audit(
@@ -2004,8 +2045,8 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
     }
     let validator = &*V5_VALIDATOR;
     let body = std::fs::read_to_string(&path).unwrap();
-    let mut actual = std::collections::BTreeSet::new();
-    for line in body.lines() {
+    assert_eq!(body.lines().count(), expected.len());
+    for (index, (line, tag)) in body.lines().zip(expected).enumerate() {
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         assert!(
             validator.is_valid(&value),
@@ -2014,19 +2055,23 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
             validator.iter_errors(&value).collect::<Vec<_>>()
         );
         v5::Record::from_json(line.as_bytes()).unwrap();
-        actual.insert(value["event"]["type"].as_str().unwrap().to_owned());
+        let event = &value["event"];
+        assert_eq!(event["type"], tag);
+        if index >= 2 {
+            let fields = uncovered.get_mut(tag).unwrap();
+            for field in event.as_object().unwrap().keys() {
+                fields.remove(field.as_str());
+            }
+        }
         assert_eq!(value["producer"]["mdk_revision"], serde_json::Value::Null);
         assert!(value["seq"].as_str().unwrap().parse::<u64>().unwrap() > 0);
         assert!(!line.contains("wss://"));
         assert!(!line.contains("unknown group"));
     }
-    let operational = actual
-        .into_iter()
-        .filter(|kind| !kind.starts_with("recording_"))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        operational,
-        expected.into_iter().map(str::to_owned).collect()
+    uncovered.retain(|_, fields| !fields.is_empty());
+    assert!(
+        uncovered.is_empty(),
+        "missing operational sample fields: {uncovered:?}"
     );
 }
 
@@ -2426,12 +2471,15 @@ fn publish_outcome(failed_relays: Vec<PublishRelayFailure>) -> AuditEventKind {
         msg_id: "ab".repeat(32),
         artifact_kind: Some(MessageArtifactKind::Commit),
         target_kind: "group".into(),
-        relay_url: None,
+        relay_url: Some("wss://relay.example".into()),
         accepted_relay_urls: vec!["wss://relay.example".into()],
         failed_relays,
         required_acks: 1,
         met_required_acks: true,
-        transport: None,
+        transport: Some(AuditTransportWire {
+            transport: Some("nostr".into()),
+            ..Default::default()
+        }),
         event_age_secs: Some(5_700),
     }
 }
