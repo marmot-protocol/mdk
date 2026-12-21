@@ -762,20 +762,10 @@ impl AccountReplayCoverage {
             self.retained_since = Some(self.retained_since.map_or(since, |floor| floor.min(since)));
             let group = self.groups.entry(group_id.clone()).or_default();
             let claimed = group.live.insert(id);
-            match group.events.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().retained = true;
-                    entry.get_mut().owners += usize::from(claimed);
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    self.buffered_items += 1;
-                    self.buffered_bytes += delivery.message.payload.len();
-                    entry.insert(BufferedReplay {
-                        delivery,
-                        owners: 1,
-                        retained: true,
-                    });
-                }
+            let bytes = delivery.message.payload.len();
+            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Retained) {
+                self.buffered_items += 1;
+                self.buffered_bytes += bytes;
             }
             self.discharge_replayed(&id);
         }
@@ -986,43 +976,60 @@ mod tests {
         }
     }
 
-    fn coverage(
-        state: &AdapterState,
-        shared: Arc<ReplayIngressState>,
-    ) -> (AccountReplayCoverage, String) {
-        let account = MemberId::new(vec![0xA1; 32]);
-        let source = NostrSubscription::Group {
+    fn source(account: &MemberId, route: u8, attempt: SubscriptionAttempt) -> NostrSubscription {
+        NostrSubscription::Group {
             account_id: account.clone(),
             group_id: GroupId::new(vec![0; 16]),
-            transport_group_id: vec![0; 32],
+            transport_group_id: vec![route; 32],
             endpoints: vec![TransportEndpoint("wss://native.example".into())],
             since: None,
-            attempt: SubscriptionAttempt::INITIAL,
-        };
+            attempt,
+        }
+    }
+
+    fn add_source(coverage: &mut AccountReplayCoverage, source: NostrSubscription) -> String {
         let id = source.subscription_id();
-        let mut coverage = AccountReplayCoverage::new(
-            account,
-            state.replay_losses.clone(),
-            state.source_clock.clone(),
-        );
-        coverage.attach_ingress(shared);
         coverage.add_subscription(
             id.clone(),
             &source,
             HashMap::from([(RelayIndex(0), RelayReplay::Awaiting)]),
             &HashMap::new(),
         );
+        id
+    }
+
+    fn coverage(
+        state: &AdapterState,
+        shared: Arc<ReplayIngressState>,
+    ) -> (AccountReplayCoverage, String) {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let source = source(&account, 0, SubscriptionAttempt::INITIAL);
+        let mut coverage = AccountReplayCoverage::new(
+            account,
+            state.replay_losses.clone(),
+            state.source_clock.clone(),
+        );
+        coverage.attach_ingress(shared);
+        let id = add_source(&mut coverage, source);
         (coverage, id)
     }
 
-    fn ingress_fixture(
-        prepare: impl FnOnce(&mut AccountReplayCoverage, &ReplayIngressState, &str),
-    ) -> (Arc<RwLock<AdapterState>>, ReplayIngress, String) {
-        let mut state = AdapterState::default();
-        let shared = Arc::new(ReplayIngressState::default());
-        shared.queue.lock().unwrap().consumer = Some(1);
-        let (mut coverage, id) = coverage(&state, shared.clone());
-        prepare(&mut coverage, &shared, &id);
+    fn history(
+        coverage: &mut AccountReplayCoverage,
+        id: &str,
+        events: &[u8],
+        tx: &mpsc::Sender<TransportDelivery>,
+    ) {
+        for &at in events {
+            coverage.stage_history(RelayIndex(0), delivery(at, id), tx);
+        }
+    }
+
+    fn install(
+        mut state: AdapterState,
+        shared: Arc<ReplayIngressState>,
+        coverage: AccountReplayCoverage,
+    ) -> (Arc<RwLock<AdapterState>>, ReplayIngress) {
         let account = MemberId::new(vec![0xA1; 32]);
         state
             .account_replay_coverage
@@ -1040,53 +1047,22 @@ mod tests {
             state: Arc::downgrade(&state),
             account,
         };
-        (state, ingress, id)
-    }
-
-    fn stage_history(coverage: &mut AccountReplayCoverage, id: &str, raw: &[u8]) {
-        let (tx, _rx) = mpsc::channel(1);
-        for &at in raw {
-            coverage.record_stored_event(id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
-        coverage.record_eose(id, RelayIndex(0));
+        (state, ingress)
     }
 
     fn fixture(raw: &[u8]) -> (Arc<RwLock<AdapterState>>, ReplayIngress, String) {
-        ingress_fixture(|coverage, shared, id| {
-            shared.retain(delivery(20, id));
-            shared.retain(delivery(10, id));
-            coverage.admit_retained();
-            stage_history(coverage, id, raw);
-        })
-    }
-
-    async fn acknowledge_retained_without_loss(
-        state: &RwLock<AdapterState>,
-        ingress: &mut ReplayIngress,
-    ) {
-        let mut batch = ready(ingress).await;
-        for at in [10, 20] {
-            assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(at));
-            batch.acknowledge().await;
-        }
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        let state = AdapterState::default();
+        let shared = Arc::new(ReplayIngressState::default());
+        shared.queue.lock().unwrap().consumer = Some(1);
+        let (mut coverage, id) = coverage(&state, shared.clone());
+        shared.retain(delivery(20, &id));
+        shared.retain(delivery(10, &id));
+        coverage.admit_retained();
+        let (tx, _rx) = mpsc::channel(1);
+        history(&mut coverage, &id, raw, &tx);
+        coverage.record_eose(&id, RelayIndex(0));
+        let (state, ingress) = install(state, shared, coverage);
+        (state, ingress, id)
     }
 
     async fn ready(ingress: &mut ReplayIngress) -> ReplayBatch {
@@ -1094,6 +1070,71 @@ mod tests {
             ReplayBatchTake::Ready(batch) => batch,
             _ => panic!("complete native range expected"),
         }
+    }
+
+    async fn no_loss(state: &RwLock<AdapterState>) -> bool {
+        state
+            .read()
+            .await
+            .replay_losses
+            .pending
+            .lock()
+            .unwrap()
+            .is_empty()
+    }
+
+    async fn eose(state: &RwLock<AdapterState>, ingress: &ReplayIngress, id: &str) {
+        let mut state = state.write().await;
+        let coverage = state
+            .account_replay_coverage
+            .get_mut(&ingress.account)
+            .unwrap();
+        coverage.record_eose(id, RelayIndex(0));
+    }
+
+    async fn assert_pending(ingress: &mut ReplayIngress) {
+        let group = GroupId::new(vec![0; 16]);
+        assert!(matches!(
+            ingress.take_batch(Some(&group)).await,
+            ReplayBatchTake::Pending
+        ));
+    }
+
+    async fn acknowledge(batch: &mut ReplayBatch, times: &[u64]) {
+        for &at in times {
+            assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(at));
+            batch.acknowledge().await;
+        }
+    }
+
+    async fn admit_retained(state: &RwLock<AdapterState>, ingress: &ReplayIngress) {
+        let mut state = state.write().await;
+        let coverage = state
+            .account_replay_coverage
+            .get_mut(&ingress.account)
+            .unwrap();
+        coverage.admit_retained();
+        coverage.queue_owner_batches();
+    }
+
+    async fn stage_untracked(
+        state: &RwLock<AdapterState>,
+        ingress: &ReplayIngress,
+        frame: TransportDelivery,
+    ) {
+        let (tx, mut rx) = mpsc::channel(1);
+        state
+            .write()
+            .await
+            .account_replay_coverage
+            .get_mut(&ingress.account)
+            .unwrap()
+            .stage_delivery(frame, None, ReplayInput::Untracked, &tx)
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -1183,19 +1224,7 @@ mod tests {
         drop(first);
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(10));
-        let (tx, mut rx) = mpsc::channel(1);
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .stage_delivery(delivery(30, &id), None, ReplayInput::Untracked, &tx)
-            .unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        stage_untracked(&state, &ingress, delivery(30, &id)).await;
 
         let guard = state.write().await;
         {
@@ -1206,18 +1235,10 @@ mod tests {
         drop(batch);
         drop(guard);
 
-        let mut retry = ready(&mut ingress).await;
-        assert_eq!(retry.delivery().unwrap().message.timestamp, Timestamp(10));
-        retry.acknowledge().await;
-        drop(retry);
-        let mut suffix = ready(&mut ingress).await;
-        assert_eq!(suffix.delivery().unwrap().message.timestamp, Timestamp(20));
-        suffix.acknowledge().await;
-        drop(suffix);
-        let mut later = ready(&mut ingress).await;
-        assert_eq!(later.delivery().unwrap().message.timestamp, Timestamp(30));
-        later.acknowledge().await;
-        drop(later);
+        for at in [10, 20, 30] {
+            let mut batch = ready(&mut ingress).await;
+            acknowledge(&mut batch, &[at]).await;
+        }
         let state = state.read().await;
         assert!(!state.account_replay_coverage[&ingress.account].admission_pending());
         assert!(state.replay_losses.pending.lock().unwrap().is_empty());
@@ -1239,17 +1260,7 @@ mod tests {
             let (mut coverage, id) = coverage(&state, ingress.shared.clone());
             coverage.admit_retained();
             let (tx, _rx) = mpsc::channel(1);
-            for at in [5, 15] {
-                coverage.record_stored_event(&id, RelayIndex(0), u64::from(at));
-                coverage
-                    .stage_delivery(
-                        delivery(at, &id),
-                        Some(RelayIndex(0)),
-                        ReplayInput::History,
-                        &tx,
-                    )
-                    .unwrap();
-            }
+            history(&mut coverage, &id, &[5, 15], &tx);
             state
                 .account_replay_coverage
                 .insert(ingress.account.clone(), coverage);
@@ -1262,29 +1273,11 @@ mod tests {
             ),
             "local spill waits for the recovered range"
         );
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
+        eose(&state, &ingress, &id).await;
         let mut merged = ready(&mut ingress).await;
-        for at in [5, 10, 15, 20] {
-            assert_eq!(merged.delivery().unwrap().message.timestamp, Timestamp(at));
-            merged.acknowledge().await;
-        }
+        acknowledge(&mut merged, &[5, 10, 15, 20]).await;
         assert!(merged.delivery().is_none());
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(no_loss(&state).await);
     }
 
     #[tokio::test]
@@ -1338,15 +1331,7 @@ mod tests {
             transport_group_id: vec![1; 32],
         };
         ingress.shared.retain(other);
-        {
-            let mut state = state.write().await;
-            let coverage = state
-                .account_replay_coverage
-                .get_mut(&ingress.account)
-                .unwrap();
-            coverage.admit_retained();
-            coverage.queue_owner_batches();
-        }
+        admit_retained(&state, &ingress).await;
         drop(first);
         let mut other = ready(&mut ingress).await;
         assert_eq!(
@@ -1374,17 +1359,7 @@ mod tests {
             .restart_request(id, RelayIndex(0), ReplayStart::Connection)
             .unwrap();
         let (tx, _rx) = mpsc::channel(1);
-        for &at in events {
-            coverage.record_stored_event(id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
+        history(coverage, id, events, &tx);
     }
 
     #[tokio::test]
@@ -1394,29 +1369,9 @@ mod tests {
         old.acknowledge().await;
         old.acknowledge().await;
         ingress.shared.retain(delivery(30, &id));
-        {
-            let mut state = state.write().await;
-            let coverage = state
-                .account_replay_coverage
-                .get_mut(&ingress.account)
-                .unwrap();
-            coverage.admit_retained();
-            coverage.queue_owner_batches();
-        }
+        admit_retained(&state, &ingress).await;
         drop(old);
-        let (tx, mut rx) = mpsc::channel(1);
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .stage_delivery(delivery(240, &id), None, ReplayInput::Untracked, &tx)
-            .unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        stage_untracked(&state, &ingress, delivery(240, &id)).await;
         let mut next = ready(&mut ingress).await;
         assert_eq!(next.delivery().unwrap().message.timestamp, Timestamp(30));
         next.acknowledge().await;
@@ -1430,35 +1385,13 @@ mod tests {
         let (state, mut ingress, id) = fixture(&[]);
         drop(ready(&mut ingress).await);
         reopen_history(&state, &ingress, &id, &[5, 15, 10]).await;
-        let group = GroupId::new(vec![0; 16]);
-        assert!(matches!(
-            ingress.take_batch(Some(&group)).await,
-            ReplayBatchTake::Pending
-        ));
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
+        assert_pending(&mut ingress).await;
+        eose(&state, &ingress, &id).await;
         let mut merged = ready(&mut ingress).await;
         assert_eq!(ingress.shared.held(), (4, 4));
-        for at in [5, 10, 15, 20] {
-            assert_eq!(merged.delivery().unwrap().message.timestamp, Timestamp(at));
-            merged.acknowledge().await;
-        }
+        acknowledge(&mut merged, &[5, 10, 15, 20]).await;
         assert_eq!(ingress.shared.held(), (0, 0));
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(no_loss(&state).await);
     }
 
     #[tokio::test]
@@ -1471,68 +1404,35 @@ mod tests {
             "known older history revokes the outstanding loan"
         );
         drop(old);
-        let group = GroupId::new(vec![0; 16]);
-        assert!(matches!(
-            ingress.take_batch(Some(&group)).await,
-            ReplayBatchTake::Pending
-        ));
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
+        assert_pending(&mut ingress).await;
+        eose(&state, &ingress, &id).await;
         let mut merged = ready(&mut ingress).await;
-        for at in [5, 10, 20] {
-            assert_eq!(merged.delivery().unwrap().message.timestamp, Timestamp(at));
-            merged.acknowledge().await;
-        }
+        acknowledge(&mut merged, &[5, 10, 20]).await;
     }
 
     #[tokio::test]
     async fn new_source_revokes_loan() {
         let (state, mut ingress, _) = fixture(&[]);
         let old = ready(&mut ingress).await;
-        let group = GroupId::new(vec![0; 16]);
-        let source = NostrSubscription::Group {
-            account_id: ingress.account.clone(),
-            group_id: group.clone(),
-            transport_group_id: vec![1; 32],
-            endpoints: vec![TransportEndpoint("wss://native.example".into())],
-            since: None,
-            attempt: SubscriptionAttempt::INITIAL,
+        let source = source(&ingress.account, 1, SubscriptionAttempt::INITIAL);
+        let id = {
+            let mut state = state.write().await;
+            let coverage = state
+                .account_replay_coverage
+                .get_mut(&ingress.account)
+                .unwrap();
+            add_source(coverage, source)
         };
-        let id = source.subscription_id();
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .add_subscription(
-                id.clone(),
-                &source,
-                HashMap::from([(RelayIndex(0), RelayReplay::Awaiting)]),
-                &HashMap::new(),
-            );
         assert!(
             old.delivery().is_none(),
             "new route metadata must revoke the old frontier before any payload"
         );
         drop(old);
-        assert!(matches!(
-            ingress.take_batch(Some(&group)).await,
-            ReplayBatchTake::Pending
-        ));
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
-        acknowledge_retained_without_loss(&state, &mut ingress).await;
+        assert_pending(&mut ingress).await;
+        eose(&state, &ingress, &id).await;
+        let mut batch = ready(&mut ingress).await;
+        acknowledge(&mut batch, &[10, 20]).await;
+        assert!(no_loss(&state).await);
     }
 
     #[tokio::test]
@@ -1545,34 +1445,12 @@ mod tests {
             "a pending source fences an unstarted loan before its first payload"
         );
         drop(old);
-        let group = GroupId::new(vec![0; 16]);
-        assert!(matches!(
-            ingress.take_batch(Some(&group)).await,
-            ReplayBatchTake::Pending
-        ));
+        assert_pending(&mut ingress).await;
         reopen_history(&state, &ingress, &id, &[5]).await;
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
+        eose(&state, &ingress, &id).await;
         let mut merged = ready(&mut ingress).await;
-        for at in [5, 10, 20] {
-            assert_eq!(merged.delivery().unwrap().message.timestamp, Timestamp(at));
-            merged.acknowledge().await;
-        }
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        acknowledge(&mut merged, &[5, 10, 20]).await;
+        assert!(no_loss(&state).await);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1582,17 +1460,7 @@ mod tests {
         coverage.ingress = None;
         let account = delivery(10, &id).account_id;
         let (tx, mut rx) = mpsc::channel(1);
-        for at in [30, 20, 10] {
-            coverage.record_stored_event(&id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
+        history(&mut coverage, &id, &[30, 20, 10], &tx);
         coverage.record_eose(&id, RelayIndex(0));
         coverage.flushing = true;
         let cancellation = coverage.cancellation.clone();
@@ -1627,15 +1495,7 @@ mod tests {
                 .expect("the first handoff preceded the restart");
             assert_eq!(first.message.timestamp, Timestamp(10));
             coverage.ack_placement(&first.message.id);
-            coverage.record_stored_event(&id, RelayIndex(0), 5);
-            coverage
-                .stage_delivery(
-                    delivery(5, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
+            coverage.stage_history(RelayIndex(0), delivery(5, &id), &tx);
         }
         task.await.unwrap();
         assert!(
@@ -1674,11 +1534,7 @@ mod tests {
         let (state, mut ingress, id) = fixture(&[]);
         drop(ready(&mut ingress).await);
         reopen_history(&state, &ingress, &id, &[]).await;
-        let group = GroupId::new(vec![0; 16]);
-        assert!(matches!(
-            ingress.take_batch(Some(&group)).await,
-            ReplayBatchTake::Pending
-        ));
+        assert_pending(&mut ingress).await;
         tokio::time::advance(REPLAY_WAIT_LIMIT).await;
         {
             let mut state = state.write().await;
@@ -1692,7 +1548,9 @@ mod tests {
                 "expiry is not history certification"
             );
         }
-        acknowledge_retained_without_loss(&state, &mut ingress).await;
+        let mut batch = ready(&mut ingress).await;
+        acknowledge(&mut batch, &[10, 20]).await;
+        assert!(no_loss(&state).await);
     }
 
     #[tokio::test]
@@ -1706,13 +1564,7 @@ mod tests {
         assert!(batch.delivery().is_none());
         batch.acknowledge().await;
         drop(batch);
-        let mut guard = state.write().await;
-        let coverage = guard
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap();
-        coverage.record_eose(&id, RelayIndex(0));
-        drop(guard);
+        eose(&state, &ingress, &id).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(20));
         batch.acknowledge().await;
@@ -1740,14 +1592,7 @@ mod tests {
             "closed accounts retain no native payload pool"
         );
         assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty(),
+            no_loss(&state).await,
             "durable supplement copies were not lost"
         );
     }
@@ -1788,13 +1633,7 @@ mod tests {
         reopen_history(&state, &ingress, &id, &[]).await;
         assert!(batch.delivery().is_none());
         drop(batch);
-        state
-            .write()
-            .await
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap()
-            .record_eose(&id, RelayIndex(0));
+        eose(&state, &ingress, &id).await;
         let batch = ready(&mut ingress).await;
         assert_eq!(
             batch.delivery().unwrap().message.timestamp,
@@ -1802,16 +1641,7 @@ mod tests {
             "same-account source replacement preserves the remote live prefix"
         );
         assert_eq!(ingress.shared.held(), (2, 2));
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(no_loss(&state).await);
         drop(batch);
         state
             .write()
@@ -1867,17 +1697,7 @@ mod tests {
             );
             batch.acknowledge().await;
         }
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty(),
-            "retained spill was not lost"
-        );
+        assert!(no_loss(&state).await, "retained spill was not lost");
     }
 
     /// A history copy a replaced coverage owes its fresh REQ is no longer
@@ -1892,15 +1712,7 @@ mod tests {
             let shared = Arc::new(ReplayIngressState::default());
             let (mut coverage, id) = coverage(&state, shared.clone());
             let (tx, _rx) = mpsc::channel(1);
-            coverage.record_stored_event(&id, RelayIndex(0), 30);
-            coverage
-                .stage_delivery(
-                    delivery(30, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
+            coverage.stage_history(RelayIndex(0), delivery(30, &id), &tx);
             let account = MemberId::new(vec![0xA1; 32]);
             state
                 .replay_ingresses
@@ -1914,14 +1726,7 @@ mod tests {
                     .index_for(&TransportEndpoint("wss://native.example".into())),
                 RelayIndex(0)
             );
-            let mut fresh = NostrSubscription::Group {
-                account_id: account.clone(),
-                group_id: GroupId::new(vec![0; 16]),
-                transport_group_id: vec![0; 32],
-                endpoints: vec![TransportEndpoint("wss://native.example".into())],
-                since: None,
-                attempt: SubscriptionAttempt::INITIAL.next(),
-            };
+            let mut fresh = source(&account, 0, SubscriptionAttempt::INITIAL.next());
             state.record_account_replay_start(&account, std::slice::from_ref(&fresh));
             let pending = |state: &AdapterState| {
                 state
@@ -1961,22 +1766,14 @@ mod tests {
     /// source stays unadmitted for the recovery runner.
     #[tokio::test]
     async fn executor_failure_keeps_retained_input() {
-        let mut state = AdapterState::default();
+        let state = AdapterState::default();
         let shared = Arc::new(ReplayIngressState::default());
         shared.queue.lock().unwrap().consumer = Some(1);
         let (mut coverage, id) = coverage(&state, shared.clone());
         shared.retain(delivery(10, &id));
         coverage.admit_retained();
         let (tx, _rx) = mpsc::channel(1);
-        coverage.record_stored_event(&id, RelayIndex(0), 15);
-        coverage
-            .stage_delivery(
-                delivery(15, &id),
-                Some(RelayIndex(0)),
-                ReplayInput::History,
-                &tx,
-            )
-            .unwrap();
+        coverage.stage_history(RelayIndex(0), delivery(15, &id), &tx);
         coverage.fail_execution();
         let account = MemberId::new(vec![0xA1; 32]);
         assert_eq!(
@@ -1985,22 +1782,7 @@ mod tests {
             "the discarded remote body is owed from the issued floor, which this REQ lacks"
         );
         assert!(!coverage.request_admitted(&id, Some(RelayIndex(0))));
-        state
-            .account_replay_coverage
-            .insert(account.clone(), coverage);
-        state
-            .replay_ingresses
-            .insert(account.clone(), shared.clone());
-        let state = Arc::new(RwLock::new(state));
-        let mut ingress = ReplayIngress {
-            consumer: Arc::new(ReplayConsumer {
-                shared: Arc::downgrade(&shared),
-                serial: 1,
-            }),
-            shared,
-            state: Arc::downgrade(&state),
-            account,
-        };
+        let (_state, mut ingress) = install(state, shared, coverage);
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(10));
         batch.acknowledge().await;
@@ -2033,11 +1815,7 @@ mod tests {
         );
     }
 
-    async fn set_fence(
-        state: &RwLock<AdapterState>,
-        account: &MemberId,
-        release_before: Option<u64>,
-    ) {
+    async fn fence(state: &RwLock<AdapterState>, account: &MemberId, release_before: Option<u64>) {
         let mut state = state.write().await;
         let coverage = state.account_replay_coverage.get_mut(account).unwrap();
         let plan = ReplayFencePlan {
@@ -2058,18 +1836,23 @@ mod tests {
     /// group is not offered again until the fence moves.
     #[tokio::test]
     async fn a_fence_releases_native_input_up_to_its_point() {
-        let (state, mut ingress, _) = ingress_fixture(|coverage, _, id| {
-            coverage.fencing = true;
-            stage_history(coverage, id, &[30, 40]);
-            let group = GroupId::new(vec![0; 16]);
-            assert!(!coverage.owner_flushable(&group, &coverage.groups[&group]));
-        });
-        let account = ingress.account.clone();
+        let state = AdapterState::default();
+        let shared = Arc::new(ReplayIngressState::default());
+        shared.queue.lock().unwrap().consumer = Some(1);
+        let (mut coverage, id) = coverage(&state, shared.clone());
+        coverage.fencing = true;
+        let (tx, _rx) = mpsc::channel(1);
+        history(&mut coverage, &id, &[30, 40], &tx);
+        coverage.record_eose(&id, RelayIndex(0));
+        let group = GroupId::new(vec![0; 16]);
+        assert!(!coverage.owner_flushable(&group, &coverage.groups[&group]));
+        let account = MemberId::new(vec![0xA1; 32]);
+        let (state, mut ingress) = install(state, shared, coverage);
         assert!(matches!(
             ingress.take_batch(None).await,
             ReplayBatchTake::Empty
         ));
-        set_fence(&state, &account, Some(35)).await;
+        fence(&state, &account, Some(35)).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(30));
         batch.acknowledge().await;
@@ -2079,7 +1862,7 @@ mod tests {
             ingress.take_batch(None).await,
             ReplayBatchTake::Empty
         ));
-        set_fence(&state, &account, None).await;
+        fence(&state, &account, None).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(40));
         batch.acknowledge().await;
@@ -2093,17 +1876,22 @@ mod tests {
     /// goes on whole as late input, and the fence holds nothing of it.
     #[tokio::test]
     async fn a_fence_leaves_a_batch_native_ingress_already_holds() {
+        let state = AdapterState::default();
+        let shared = Arc::new(ReplayIngressState::default());
+        shared.queue.lock().unwrap().consumer = Some(1);
+        let (mut coverage, id) = coverage(&state, shared.clone());
+        let (tx, _rx) = mpsc::channel(1);
+        history(&mut coverage, &id, &[30, 40], &tx);
+        coverage.record_eose(&id, RelayIndex(0));
+        coverage.queue_owner_batches();
         let group = GroupId::new(vec![0; 16]);
-        let (state, mut ingress, _) = ingress_fixture(|coverage, shared, id| {
-            stage_history(coverage, id, &[30, 40]);
-            coverage.queue_owner_batches();
-            assert!(shared.queued(&group), "the batch left the buffer");
-        });
-        let account = ingress.account.clone();
-        set_fence(&state, &account, Some(35)).await;
+        assert!(shared.queued(&group), "the batch left the buffer");
+        let account = MemberId::new(vec![0xA1; 32]);
+        let (state, mut ingress) = install(state, shared, coverage);
+        fence(&state, &account, Some(35)).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(30));
-        set_fence(&state, &account, Some(25)).await;
+        fence(&state, &account, Some(25)).await;
         batch.acknowledge().await;
         assert_eq!(
             batch.delivery().unwrap().message.timestamp,
