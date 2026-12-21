@@ -408,19 +408,32 @@ fn historical_era_fixtures_upgrade_on_plaintext_in_memory_and_encrypted_open_ref
     let err = SqliteAccountStorage::open_encrypted(&plaintext_path, &SqlCipherKey::raw([0x19; 32]))
         .err()
         .expect("open_encrypted must refuse plaintext fixture file");
-    assert!(!matches!(
-        err,
-        StorageError::UnsupportedSchemaVersion { .. }
-    ));
+    assert!(
+        matches!(&err, StorageError::Backend(detail) if detail.contains("file is not a database")),
+        "{err:?}"
+    );
 
     let plain = hydrate_plaintext_in_memory(FIXTURE_V0_19_0);
-    let (_enc_dir, enc_path, _right_key) = export_encrypted_fixture(&plain, 0x19);
+    let (_enc_dir, enc_path, right_key) = export_encrypted_fixture(&plain, 0x19);
     let wrong_key = SqlCipherKey::raw([0x99; 32]);
     let wrong_err = SqliteAccountStorage::open_encrypted(&enc_path, &wrong_key)
         .err()
         .expect("open_encrypted must fail closed on wrong key");
-    assert!(!matches!(
-        wrong_err,
-        StorageError::UnsupportedSchemaVersion { .. }
-    ));
+    assert!(
+        matches!(&wrong_err, StorageError::Backend(detail) if detail.contains("file is not a database")),
+        "{wrong_err:?}"
+    );
+
+    let reopened = SqliteAccountStorage::open_encrypted(&enc_path, &right_key).unwrap();
+    assert_eq!(
+        reopened.migration_summary().0,
+        expected_migrations_after(218)
+    );
+    assert_eq!(
+        reopened
+            .get_group(&GroupId::new(vec![0x19; 16]))
+            .unwrap()
+            .name,
+        "v0.19.0 Fixture Chat"
+    );
 }

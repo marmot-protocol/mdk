@@ -2544,12 +2544,19 @@ mod tests {
         }
         let stitched = stitch(&store, 200);
         assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].predecessor_group_id_hex, g1_hex);
+        assert_eq!(stitched[0].successor_group_id_hex, g2_hex);
 
         // Device group exclusion
         let dg1 = gid(20);
         let dg2 = gid(21);
         let dg1_hex = hex::encode(dg1.as_slice());
-        record_edge(&store, dg1, dg2.clone(), 1, 0x0021, 300);
+        let dg2_hex = hex::encode(dg2.as_slice());
+        record_edge(&store, dg1, dg2, 1, 0x0021, 300);
+        store.lock().unwrap().execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES (?1, '', 0), (?2, '', 0)",
+            params![dg1_hex, dg2_hex],
+        ).unwrap();
         store
             .lock()
             .unwrap()
@@ -2571,13 +2578,13 @@ mod tests {
         assert!(matches!(
             store.ensure_hidden_reinit_predecessor_for_import(
                 &dg1_hex,
-                &hex::encode(dg2.as_slice()),
+                &dg2_hex,
                 1,
                 0x0021,
                 400,
                 ("", &|_, _| false),
             ),
-            Err(StorageError::Backend(_))
+            Err(StorageError::Backend(detail)) if detail == "reinit continuity excludes device groups"
         ));
     }
 

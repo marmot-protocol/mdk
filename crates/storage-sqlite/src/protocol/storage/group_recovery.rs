@@ -596,13 +596,23 @@ mod tests {
             updated.phase = GroupRecoveryPhase::AwaitWelcome;
             updated.outbound = None;
             storage.put_group_recovery(&updated)?;
-            storage.put_group_recovery(&record(1, 1, GroupRecoveryRole::Coordinator))?;
+            let coordinator = record(1, 1, GroupRecoveryRole::Coordinator);
+            storage.put_group_recovery(&coordinator)?;
+            assert_eq!(storage.list_group_recoveries()?, vec![updated, coordinator]);
             storage.delete_group(&gid(1))?;
+            assert!(matches!(
+                storage.get_group(&gid(1)),
+                Err(StorageError::NotFound)
+            ));
+            assert!(storage.list_group_recoveries()?.is_empty());
             Err(StorageError::Backend(
                 "intentional transaction abort".into(),
             ))
         });
-        assert!(result.is_err());
+        assert!(
+            matches!(&result, Err(StorageError::Backend(detail)) if detail == "intentional transaction abort"),
+            "{result:?}"
+        );
         assert_eq!(store.get_group(&gid(1)).unwrap().epoch, EpochId(0));
         assert_eq!(store.list_group_recoveries().unwrap(), vec![initial]);
     }
