@@ -556,19 +556,41 @@ mod post_quantum {
         phone.step(&relay).await;
         assert!(active_with_syncing_off(&phone, &group, &laptop_slot));
 
-        passes(&relay, &mut [&mut phone], 1).await;
-        assert!(
-            phone.client.account_pq_seed.next_due().is_some(),
-            "the seed went out with a repeat due"
-        );
+        laptop.step(&relay).await;
+        assert!(active_with_syncing_off(&laptop, &group, &laptop_slot));
+        let earliest_repeat = unix_now_seconds() + 3600;
+        let before = relay.published_events.lock().unwrap().len();
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        let due = phone
+            .client
+            .account_pq_seed
+            .next_due()
+            .expect("first seed sent");
+        assert!((earliest_repeat..=unix_now_seconds() + 3600).contains(&due));
+        laptop.cursor = relay.published_events.lock().unwrap().len();
+        assert!(laptop.cursor > before);
+        assert_ne!(own_pq_key(&laptop, PQ_SUITE), account_key);
+        let alice = phone.account_id();
+        let mut phone = boxed(|| reopen_with(phone, &relay, &alice, BOTH)).await;
+        assert!(phone.client.account_pq_seed.next_due().is_none());
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert!(relay.published_events.lock().unwrap().len() > laptop.cursor);
+        let repeat_due = phone
+            .client
+            .account_pq_seed
+            .next_due()
+            .expect("restart resent the missed seed");
         passes(&relay, &mut [&mut laptop, &mut phone], 1).await;
-        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+        assert!(
+            own_pq_key(&laptop, PQ_SUITE) == account_key,
+            "laptop did not adopt the repeated seed"
+        );
         for device in [&phone, &laptop] {
             assert!(active_with_syncing_off(device, &group, &laptop_slot));
         }
         // Until the laptop's leaf carries the account's key, the phone keeps
         // the repeat; the leaf refresh is a jittered self-update.
-        assert!(phone.client.account_pq_seed.next_due().is_some());
+        assert_eq!(phone.client.account_pq_seed.next_due(), Some(repeat_due));
     }
 
     /// A linked device refuses a seed for any key but its linker's leaf key,

@@ -1455,6 +1455,14 @@ async fn maintenance_pass_yields_after_batch_attempt_budget_on_failing_singleton
     let done = alice.invite_plan(&p2.plan_id).unwrap().unwrap();
     assert_eq!(done.status, AppInvitePlanStatus::Failed);
     assert!(done.pending_batches.is_empty());
+    assert_eq!(done.members.len(), tiny_refs.len());
+    assert_eq!(
+        done.members
+            .iter()
+            .map(|member| member.account_id_hex.as_str())
+            .collect::<BTreeSet<_>>(),
+        tiny_refs.into_iter().collect()
+    );
     assert!(done.members.iter().all(|member| matches!(
         member.status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::EventTooLarge { .. })
@@ -1475,10 +1483,11 @@ async fn unstarted_caller_turn_non_typed_error_marks_members_stage_failed() {
     let group = create_solo_group(&mut alice, "unstarted-non-typed").await;
 
     alice.test_fail_invite_plan_pre_batch_at_confirmed = Some(0);
+    let requested = member_refs([&bob, &carol, &dave, &erin]);
     let err = alice
         .invite_members_with_plan(
             &group,
-            &member_refs([&bob, &carol, &dave, &erin]),
+            &requested,
             &[],
             crate::MemberResolutionPolicy::Partial,
         )
@@ -1495,6 +1504,15 @@ async fn unstarted_caller_turn_non_typed_error_marks_members_stage_failed() {
     assert_eq!(failed.status, AppInvitePlanStatus::Failed);
     assert!(failed.pending_batches.is_empty());
     assert_eq!(failed.terminal_failure_kind.as_deref(), Some("publish"));
+    assert_eq!(failed.members.len(), requested.len());
+    assert_eq!(
+        failed
+            .members
+            .iter()
+            .map(|member| member.account_id_hex.as_str())
+            .collect::<BTreeSet<_>>(),
+        requested.into_iter().collect()
+    );
     assert!(failed.members.iter().all(|member| {
         member.status == AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::StageFailed)
     }));

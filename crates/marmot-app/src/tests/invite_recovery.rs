@@ -74,6 +74,46 @@ fn signed_deletion(
     NostrTransportEvent::from_nostr_event(&event).unwrap()
 }
 
+fn assert_discovery_proofs(
+    fetcher: &MemberResolutionDirectoryFetcher,
+    accounts: &[AccountSummary],
+) {
+    let requests = std::mem::take(&mut *fetcher.requests.lock().unwrap());
+    let mut proven = std::collections::BTreeSet::new();
+    for request in &requests {
+        assert!(!request.queries.is_empty());
+        if !request.queries.iter().all(|q| q.kind == 5) {
+            continue;
+        }
+        for endpoint in [OUTBOX, DISCOVERY] {
+            assert!(request.endpoints.iter().any(|e| e.0 == endpoint));
+        }
+        assert_eq!(request.queries.len(), 2);
+        let author = &request.queries[0].authors[0];
+        let account = accounts
+            .iter()
+            .find(|a| a.account_id_hex == *author)
+            .unwrap();
+        let published = package(fetcher, account);
+        let coordinate = format!("30443:{author}:{}", published.tag_value("d").unwrap());
+        for reference in [('e', published.id), ('a', coordinate)] {
+            assert!(request.queries.iter().any(|q| q.limit == 1
+                && q.authors == std::slice::from_ref(author)
+                && q.reference.as_ref() == Some(&reference)));
+        }
+        proven.insert(author);
+    }
+    for account in accounts {
+        assert!(proven.contains(&account.account_id_hex));
+        assert!(requests.iter().any(|request| {
+            matches!(request.endpoints.as_slice(), [endpoint] if endpoint.0 == DISCOVERY)
+                && request.queries.iter().any(|q| {
+                    q.kind == KIND_MARMOT_KEY_PACKAGE && q.authors.contains(&account.account_id_hex)
+                })
+        }));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_recovery_supports_prewarm_and_multi_member_lookup() {
     let (_directory, app, accounts, fetcher) = discovery_fixture(2).await;
@@ -81,34 +121,27 @@ async fn invite_recovery_supports_prewarm_and_multi_member_lookup() {
         .iter()
         .map(|account| account.account_id_hex.as_str())
         .collect::<Vec<_>>();
-    app.directory()
+    let prewarm = app
+        .directory()
         .prewarm_group_member_key_packages(&refs)
         .await
         .unwrap();
+    assert_eq!(prewarm.requested_members, 2);
+    assert_eq!(prewarm.unique_members, 2);
+    assert_eq!(prewarm.network_resolved_members, 2);
+    assert_eq!(prewarm.reused_members, 0);
+    assert_discovery_proofs(&fetcher, &accounts);
     let packages = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
         .await
         .unwrap();
     assert_eq!(packages.len(), 2);
-    let requests = fetcher.requests.lock().unwrap();
-    assert!(requests.iter().any(|request| {
-        request.endpoints == vec![TransportEndpoint(DISCOVERY.into())]
-            && request
-                .queries
-                .iter()
-                .any(|query| query.kind == KIND_MARMOT_KEY_PACKAGE)
-    }));
-    // Deletion proofs read only deletions; KeyPackage reads carry their own.
-    assert!(
-        requests
-            .iter()
-            .filter(|request| request.queries.iter().all(|query| query.kind == 5))
-            .all(|request| request
-                .endpoints
-                .contains(&TransportEndpoint(OUTBOX.into()))
-                && request
-                    .endpoints
-                    .contains(&TransportEndpoint(DISCOVERY.into())))
-    );
+    for account in &accounts {
+        let published = package(&fetcher, account);
+        assert!(packages.iter().any(|kp| hex::encode(
+            kp.source.as_ref().unwrap().event_id.as_slice()
+        ) == published.id));
+    }
+    assert_discovery_proofs(&fetcher, &accounts);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -333,7 +366,8 @@ async fn invite_recovery_direct_lookup_uses_explicit_bootstrap_discovery() {
 async fn invite_recovery_ignores_many_unrelated_deletions() {
     let (_directory, app, accounts, fetcher) = discovery_fixture(1).await;
     let account = &accounts[0];
-    let created_at = package(&fetcher, account).created_at;
+    let published = package(&fetcher, account);
+    let created_at = published.created_at;
     let deletions = (0..64)
         .map(|index| signed_deletion(&app, account, "e", format!("{index:064x}"), created_at))
         .collect::<Vec<_>>();
@@ -344,24 +378,18 @@ async fn invite_recovery_ignores_many_unrelated_deletions() {
         .get_mut(OUTBOX)
         .unwrap()
         .extend(deletions);
-    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account.account_id_hex])
-        .await
-        .unwrap();
-    assert!(
-        fetcher
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            // KeyPackage reads carry their own deletion query; the proofs
-            // are the requests that read only deletions.
-            .filter(|request| request.queries.iter().all(|q| q.kind == 5))
-            .all(|request| request.queries.len() == 2
-                && request
-                    .queries
-                    .iter()
-                    .all(|q| q.reference.is_some() && q.limit == 1))
+    let packages = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[&account.account_id_hex],
+    )
+    .await
+    .unwrap();
+    assert_eq!(packages.len(), 1);
+    assert_eq!(
+        hex::encode(packages[0].source.as_ref().unwrap().event_id.as_slice()),
+        published.id
     );
+    assert_discovery_proofs(&fetcher, &accounts);
 }
 
 /// A deletion request read with the KeyPackages counts even when the scoped
@@ -460,7 +488,7 @@ async fn invite_recovery_proves_every_device_found_only_in_discovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_recovery_ignores_wrong_author_and_unsigned_deletions() {
-    let (_directory, app, accounts, fetcher) = discovery_fixture(2).await;
+    let (_directory, mut app, accounts, fetcher) = discovery_fixture(2).await;
     let account = &accounts[0];
     let published = package(&fetcher, account);
     let wrong_author = signed_deletion(
@@ -477,16 +505,73 @@ async fn invite_recovery_ignores_wrong_author_and_unsigned_deletions() {
         String::new(),
         published.created_at,
     );
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .extend([wrong_author, unsigned]);
-    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account.account_id_hex])
+    struct UnfilteredProofs {
+        directory: Arc<MemberResolutionDirectoryFetcher>,
+        pending: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    }
+
+    #[async_trait]
+    impl transport_nostr::DirectoryRelayFetcher for UnfilteredProofs {
+        async fn fetch_directory_events(
+            &self,
+            request: transport_nostr::DirectoryFetchRequest,
+        ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+            self.directory.fetch_directory_events(request).await
+        }
+
+        async fn fetch_directory_events_with_completion(
+            &self,
+            request: transport_nostr::DirectoryFetchRequest,
+        ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+            let proof = request
+                .queries
+                .iter()
+                .any(|q| matches!(q.reference, Some(('e', _))) && q.kind == 5);
+            let mut outcome = self
+                .directory
+                .fetch_directory_events_with_completion(request)
+                .await?;
+            if proof {
+                outcome
+                    .records
+                    .extend(self.pending.lock().unwrap().drain(..).map(|event| {
+                        transport_nostr::DirectoryRelayEventRecord {
+                            endpoints: vec![TransportEndpoint(OUTBOX.into())],
+                            event,
+                        }
+                    }));
+            }
+            Ok(outcome)
+        }
+    }
+
+    let proofs = Arc::new(UnfilteredProofs {
+        directory: fetcher,
+        pending: std::sync::Mutex::new(vec![wrong_author, unsigned]),
+    });
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        Some(Duration::from_secs(120)),
+        Arc::new(ScriptedPushRelayClient::default()),
+        proofs.clone(),
+        false,
+    );
+    let ids = [account.account_id_hex.as_str()];
+    let packages = crate::tests::test_resolve_member_key_packages(&app.directory(), &ids)
         .await
         .unwrap();
+    assert!(proofs.pending.lock().unwrap().is_empty());
+    assert_eq!(packages.len(), 1);
+    assert_eq!(
+        hex::encode(packages[0].source.as_ref().unwrap().event_id.as_slice()),
+        published.id
+    );
+    let valid = signed_deletion(&app, account, "e", published.id, published.created_at);
+    proofs.pending.lock().unwrap().push(valid);
+    assert!(matches!(
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &ids).await,
+        Err(DirectoryError::MissingKeyPackage { .. })
+    ));
+    assert!(proofs.pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

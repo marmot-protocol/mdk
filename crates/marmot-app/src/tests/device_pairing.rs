@@ -4270,6 +4270,10 @@ async fn send_pq_pairing_request_and_assert_refusal(
                 .await
                 .unwrap()
         {
+            assert!(
+                !matches!(&inbound.message, marmot_pairing::PairingMessage::Answer(answer) if answer.session_id == *new_pairing.session_id()),
+                "refused pairing sent an answer"
+            );
             if let marmot_pairing::PairingMessage::Cancel(ref cancel) = inbound.message
                 && cancel.session_id == *new_pairing.session_id()
             {
