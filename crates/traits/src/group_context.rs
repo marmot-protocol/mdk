@@ -157,8 +157,10 @@ mod tests {
 
         let rendered = format!("{snapshot:?}");
 
-        assert!(!rendered.contains("super secret bytes"));
-        assert!(rendered.contains("exporter_secret_count"));
+        assert_eq!(
+            rendered,
+            "GroupContextSnapshot { epoch: EpochId(7), exporter_secret_count: 1, transport_group_id: None }"
+        );
     }
 
     #[test]

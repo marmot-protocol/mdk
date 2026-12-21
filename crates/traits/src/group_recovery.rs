@@ -319,8 +319,12 @@ mod tests {
         assert_invalid_json(&value, |v| v["body"]["leaf_index"] = serde_json::json!(3));
         assert_invalid_hash(&value, "/body", "device_key_hash");
         assert_invalid_json(&value, |v| v["request_id"] = serde_json::json!([1, 2]));
+        let mut padded = message.encode().unwrap();
+        padded.resize(MAX_GROUP_RECOVERY_BODY_BYTES, b' ');
+        assert_eq!(GroupRecoveryMessage::decode(&padded).unwrap(), message);
+        padded.push(b' ');
         assert!(
-            GroupRecoveryMessage::decode(&vec![b' '; MAX_GROUP_RECOVERY_BODY_BYTES + 1]).is_err()
+            matches!(GroupRecoveryMessage::decode(&padded), Err(PeelerError::Malformed(reason)) if reason == "recovery body exceeds limit")
         );
         let duplicate = String::from_utf8(message.encode().unwrap())
             .unwrap()

@@ -730,13 +730,14 @@ mod tests {
         let actor = MemberId::new(vec![0xaa; 32]);
         let epoch = 3;
 
-        let cases: [(&str, GroupStateChange, Option<&MemberId>); 8] = [
+        let cases = [
             (
                 "member_added",
                 GroupStateChange::MemberAdded {
                     member: member.clone(),
                 },
                 Some(&actor),
+                "71b369c949fcb272ef975b2969b2efb426143bc70fe8e1c9c56f6c7f6cde4495",
             ),
             (
                 "member_removed",
@@ -744,6 +745,7 @@ mod tests {
                     member: member.clone(),
                 },
                 Some(&actor),
+                "ec9c74bcfc1d543c9498c385c102dea2ebe55c7eaa6fc00f7f3ba6e97324b8eb",
             ),
             (
                 "member_left",
@@ -751,6 +753,7 @@ mod tests {
                     member: member.clone(),
                 },
                 Some(&member),
+                "dcc38e2561ad0a495aa40e9486d2babe7db08d1aa7d4dd45a2ffc9d9dfef6cd6",
             ),
             (
                 "admin_added",
@@ -758,6 +761,7 @@ mod tests {
                     member: member.clone(),
                 },
                 Some(&actor),
+                "54cb4ff424fea5a914d07ad0df99493709cb384834631f5f0c61cf047fddf306",
             ),
             (
                 "admin_removed",
@@ -765,6 +769,7 @@ mod tests {
                     member: member.clone(),
                 },
                 Some(&actor),
+                "5ce9dbac3ea01eeefd8d735ac691595f8f772e9f882fb9857c3fa28f296b2c5b",
             ),
             (
                 "group_renamed",
@@ -773,11 +778,13 @@ mod tests {
                     previous_name: None,
                 },
                 Some(&actor),
+                "f6015ee8d6088f23d679bbc3e85ce02d43af85fed350cecca3d11adf5077b883",
             ),
             (
                 "group_avatar_changed",
                 GroupStateChange::GroupAvatarChanged,
                 Some(&actor),
+                "db1158ef961902a3f979dc2d8cdf2aba51b1d2568b83e12820490b853188dc40",
             ),
             (
                 "disappearing_timer_changed",
@@ -786,48 +793,26 @@ mod tests {
                     new_seconds: 60,
                 },
                 Some(&actor),
-            ),
-        ];
-
-        let expected = [
-            (
-                "member_added",
-                "71b369c949fcb272ef975b2969b2efb426143bc70fe8e1c9c56f6c7f6cde4495",
-            ),
-            (
-                "member_removed",
-                "ec9c74bcfc1d543c9498c385c102dea2ebe55c7eaa6fc00f7f3ba6e97324b8eb",
-            ),
-            (
-                "member_left",
-                "dcc38e2561ad0a495aa40e9486d2babe7db08d1aa7d4dd45a2ffc9d9dfef6cd6",
-            ),
-            (
-                "admin_added",
-                "54cb4ff424fea5a914d07ad0df99493709cb384834631f5f0c61cf047fddf306",
-            ),
-            (
-                "admin_removed",
-                "5ce9dbac3ea01eeefd8d735ac691595f8f772e9f882fb9857c3fa28f296b2c5b",
-            ),
-            (
-                "group_renamed",
-                "f6015ee8d6088f23d679bbc3e85ce02d43af85fed350cecca3d11adf5077b883",
-            ),
-            (
-                "group_avatar_changed",
-                "db1158ef961902a3f979dc2d8cdf2aba51b1d2568b83e12820490b853188dc40",
-            ),
-            (
-                "disappearing_timer_changed",
                 "94c4a1dfc205b1cb52ec17e29d5a33a007a0769046356aaab47edc49bb909b66",
             ),
+            (
+                "group_disbanded",
+                GroupStateChange::GroupDisbanded,
+                Some(&actor),
+                "ada300a6031c33b9f250dbdef615ffca8c945ab798b009bca434f05b639d3ffc",
+            ),
+            (
+                "group_reinitialized",
+                GroupStateChange::GroupReinitialized {
+                    new_group_id: GroupId::new(vec![0x44; 16]),
+                    new_ciphersuite: 0x0020,
+                },
+                Some(&actor),
+                "310379263b396d26bac877c548b5a1017021efae25e8ba24e6a1fcc7dc4fa212",
+            ),
         ];
 
-        for ((label, change, actor), (expected_label, expected_id)) in
-            cases.iter().zip(expected.iter())
-        {
-            assert_eq!(label, expected_label);
+        for (label, change, actor, expected_id) in &cases {
             let id = group_system_canonical_id(&group_id, epoch, *actor, change).unwrap();
             assert_eq!(id, *expected_id, "{label}: pinned canonical id drifted");
             assert_eq!(

@@ -1129,13 +1129,18 @@ mod tests {
 
     #[test]
     fn an_update_is_sorted_with_one_operation_per_entry() {
-        assert!(DeviceRosterUpdateV1::new(vec![]).is_err());
-        assert!(
+        let order_error = "device roster update operations must be sorted with one per entry";
+        assert_eq!(
+            DeviceRosterUpdateV1::new(vec![]).unwrap_err(),
+            "device roster update has no operations"
+        );
+        assert_eq!(
             DeviceRosterUpdateV1::new(vec![
                 DeviceRosterOperationV1::SetDevice(slot(1), device("A")),
                 DeviceRosterOperationV1::RemoveDevice(slot(1)),
             ])
-            .is_err()
+            .unwrap_err(),
+            order_error
         );
         // A device and a rejected slot with the same slot are different
         // entries. Kinds sort devices, rejected slots, then the account
@@ -1160,7 +1165,7 @@ mod tests {
         assert_eq!(decode_device_roster_update_v1(&bytes).unwrap(), update);
 
         // Out of order on the wire.
-        let in_order = encode_device_roster_update_v1(
+        let mut in_order = encode_device_roster_update_v1(
             &DeviceRosterUpdateV1::new(vec![
                 DeviceRosterOperationV1::RemoveDevice(slot(1)),
                 DeviceRosterOperationV1::RemoveDevice(slot(2)),
@@ -1168,17 +1173,25 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut reversed = vec![in_order[0]];
-        reversed.extend_from_slice(&in_order[34..]);
-        reversed.extend_from_slice(&in_order[1..34]);
-        assert!(decode_device_roster_update_v1(&reversed).is_err());
+        assert_eq!(&in_order[..2], &[0x40, 0x42]);
+        let mut reversed = in_order.clone();
+        reversed[2..].rotate_left(33);
+        assert_eq!(
+            decode_device_roster_update_v1(&reversed).unwrap_err(),
+            order_error
+        );
         // 4 and 5 were the removed rejected-KeyPackage operations.
         for op_type in [4, 5, 7] {
-            let mut unknown_op = in_order.clone();
-            unknown_op[1] = op_type;
-            assert!(decode_device_roster_update_v1(&unknown_op).is_err());
+            in_order[2] = op_type;
+            assert_eq!(
+                decode_device_roster_update_v1(&in_order).unwrap_err(),
+                "device roster update has an unknown operation type"
+            );
         }
-        assert!(decode_device_roster_update_v1(&[0]).is_err());
+        assert_eq!(
+            decode_device_roster_update_v1(&[0]).unwrap_err(),
+            "device roster update has no operations"
+        );
     }
 
     #[test]

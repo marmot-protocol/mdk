@@ -144,14 +144,21 @@ fn nostr_routing_rejects_oversized_relay_vector_before_reading_body() {
 
 #[test]
 fn group_profile_golden_distinguishes_absent_from_present_empty() {
-    let absent: Option<GroupProfileV1> = None;
+    let absent = AppComponentSet::from(decode_components_list(&[2, 0x80, 0x02]).unwrap());
+    let present =
+        AppComponentSet::from(decode_components_list(&[4, 0x80, 0x01, 0x80, 0x02]).unwrap());
     let present_empty = GroupProfileV1 {
         name: String::new(),
         description: String::new(),
     };
     let encoded = encode_group_profile_v1(&present_empty).unwrap();
 
-    assert!(absent.is_none());
+    assert!(!absent.contains(GROUP_PROFILE_COMPONENT_ID));
+    assert!(present.contains(GROUP_PROFILE_COMPONENT_ID));
+    assert_eq!(
+        decode_group_profile_v1(&[]).unwrap_err(),
+        "group profile name length decode failed: missing QUIC varint"
+    );
     assert_eq!(encoded, vec![0x00, 0x00]);
     assert_eq!(decode_group_profile_v1(&encoded).unwrap(), present_empty);
 }
@@ -277,8 +284,8 @@ fn blossom_image_debug_redacts_cryptographic_fields() {
 fn encrypted_media_policy_round_trips_ordered_endpoints() {
     let policy = EncryptedMediaPolicyV1::blossom_default(
         vec![
-            "https://blossom-a.example/upload-root/".to_owned(),
-            "https://blossom-b.example".to_owned(),
+            "https://blossom-b.example/upload-root/".to_owned(),
+            "https://blossom-a.example".to_owned(),
         ],
         false,
     )
@@ -296,11 +303,11 @@ fn encrypted_media_policy_round_trips_ordered_endpoints() {
         vec![
             BlobStoreEndpointV1 {
                 locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-                base_url: "https://blossom-a.example/upload-root/".to_owned(),
+                base_url: "https://blossom-b.example/upload-root/".to_owned(),
             },
             BlobStoreEndpointV1 {
                 locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-                base_url: "https://blossom-b.example/".to_owned(),
+                base_url: "https://blossom-a.example/".to_owned(),
             },
         ]
     );
@@ -811,11 +818,19 @@ fn group_avatar_url_rejects_credentials_and_fragment() {
 
 #[test]
 fn group_avatar_url_enforces_max_length() {
-    let long = format!(
-        "https://cdn.example.com/{}",
-        "a".repeat(GROUP_AVATAR_URL_MAX_LEN)
-    );
-    assert!(validate_and_normalize_group_avatar_url(&long).is_err());
+    let prefix = "https://cdn.example.com/";
+    let path = "a".repeat(2048 - prefix.len());
+    let url = format!("{prefix}{path}");
+    assert_eq!(validate_and_normalize_group_avatar_url(&url).unwrap(), url);
+    let too_long = "group avatar URL exceeds 2048 bytes";
+    let raw_over = format!("https://cdn.example.com:443/{}", &path[3..]);
+    let normalized_over = format!("{prefix}é{}", &path[5..]);
+    for invalid in [format!("{url}a"), raw_over, normalized_over] {
+        assert_eq!(
+            validate_and_normalize_group_avatar_url(&invalid).unwrap_err(),
+            too_long
+        );
+    }
 }
 
 #[test]
@@ -873,6 +888,8 @@ fn group_avatar_url_codec_preserves_opaque_hint_bytes() {
     let decoded = decode_group_avatar_url_v1(&bytes)
         .expect("non-UTF-8 opaque hints must not invalidate the avatar component");
     assert_eq!(decoded.url, url);
+    assert_eq!(decoded.dim, [0xff, 0xfe]);
+    assert_eq!(decoded.thumbhash, [0x80, 0x81, 0x82]);
     assert_eq!(
         encode_group_avatar_url_v1(&decoded).unwrap(),
         bytes,
