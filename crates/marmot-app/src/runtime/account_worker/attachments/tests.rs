@@ -528,6 +528,17 @@ fn one_blocking_thread_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+async fn hold_blocking_thread() -> std::sync::mpsc::Sender<()> {
+    let (entered, ready) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || {
+        entered.send(()).unwrap();
+        let _ = released.recv();
+    });
+    ready.await.unwrap();
+    release
+}
+
 /// Reserve an outgoing upload in [`GROUP`] and stage its body as a media file.
 fn stage_upload(app: &SqliteAppStorage, media: &AccountMediaStore) -> Vec<u8> {
     let body = b"retained worker bytes";
@@ -2632,38 +2643,39 @@ async fn a_failed_sweep_row_is_revisited_by_the_hourly_rescan_not_every_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starting_a_sweep_never_waits_for_the_store_sweep_lock() {
     let (_dir, client, storage, _) = offline_fixture().await;
-    let telemetry = marmot_observability::PerformanceRecorder::default();
-    let app_storage = storage.app_storage();
-    let media = client.app.account_media_store("alice", &storage).unwrap();
+    let sweep = Sweep::new(&client, &storage);
+    let (release, released) = std::sync::mpsc::channel();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let holder = {
-        let media = media.clone();
+        let media = sweep.media.clone();
         std::thread::spawn(move || {
             let _hold = media.hold_sweep_for_test();
             held_tx.send(()).unwrap();
-            // Released after 3 s, so a call that blocks shows as slow
-            // instead of hanging the test.
-            std::thread::sleep(Duration::from_secs(3));
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the worker must return before the sweep lock is released");
         })
     };
     held_rx.recv().unwrap();
     let mut admission = Admission::default();
-    let started = std::time::Instant::now();
-    // An ownership sweep restarts the cursor from the start.
     spawn_media_sweep(
         &mut admission,
-        &app_storage,
-        media.clone(),
+        &sweep.storage,
+        sweep.media.clone(),
         true,
-        &telemetry,
+        &sweep.telemetry,
     );
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "starting the sweep waited for the held lock: {:?}",
-        started.elapsed()
+        admission
+            .media_sweep
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     );
+    assert_eq!(sweep.completed(), 0);
+    release.send(()).unwrap();
     holder.join().unwrap();
     finish_media_sweep(&mut admission).await;
+    assert_eq!(sweep.completed(), 1);
 }
 
 /// A file a failed best-effort unlink leaves behind may lie behind the
@@ -4279,36 +4291,45 @@ async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender
 /// async future of `set_automatic_fetch_policy`, `begin_network_class_update`,
 /// or `set_trusted_fetch_sender` once the blocking mutation has started must
 /// still broadcast the revocation wake on `attachment_cancellations`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_policy_mutation_still_broadcasts_revocation_wake() {
-    use crate::AutomaticFetchPolicy;
-    use std::task::Context;
+#[test]
+fn cancelled_policy_mutation_still_broadcasts_revocation_wake() {
+    one_blocking_thread_runtime().block_on(async {
+        use crate::AutomaticFetchPolicy;
 
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let runtime = app.runtime();
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let runtime = app.runtime();
 
-    let mut cancel_rx = runtime.shared.attachment_cancellations.subscribe();
-    let mut fut = Box::pin(runtime.set_automatic_fetch_policy(
-        "alice",
-        AutomaticFetchPolicy {
-            images: crate::AutoFetchNetworkRule::Never,
-            ..AutomaticFetchPolicy::default()
-        },
-    ));
-    let waker = futures::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    let _ = fut.as_mut().poll(&mut cx);
-    // Cancel the caller's outer async future immediately after spawning the blocking task.
-    drop(fut);
-    tokio::time::timeout(Duration::from_secs(5), cancel_rx.changed())
-        .await
-        .expect("revocation wake must still fire even when caller future is cancelled")
-        .unwrap();
-    runtime.shutdown_and_close().await.unwrap();
+        let release = hold_blocking_thread().await;
+        let mut cancel_rx = runtime.shared.attachment_cancellations.subscribe();
+        let mut fut = Box::pin(runtime.set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                images: crate::AutoFetchNetworkRule::Never,
+                ..AutomaticFetchPolicy::default()
+            },
+        ));
+        assert!(futures::poll!(&mut fut).is_pending());
+        drop(fut);
+        assert!(!cancel_rx.has_changed().unwrap());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cancel_rx.changed())
+            .await
+            .expect("revocation wake must still fire even when caller future is cancelled")
+            .unwrap();
+        assert_eq!(
+            runtime
+                .automatic_fetch_policy("alice")
+                .await
+                .unwrap()
+                .images,
+            crate::AutoFetchNetworkRule::Never
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    });
 }
 
 /// Regression for mdk#4661: automatic size-cap blocks (`policy.transfer_limit`,

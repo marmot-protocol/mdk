@@ -1553,14 +1553,51 @@ mod tests {
     fn a_unit_past_its_budget_is_counted_over_budget() {
         let telemetry = PerformanceRecorder::default();
         let gauge = WorkerUnitGauge::recording(telemetry.clone());
-        for (kind, elapsed, over) in [
-            (UnitKind::Send, 250, false),
-            (UnitKind::Send, 251, true),
-            (UnitKind::InviteOrCreate, 251, true),
-            (UnitKind::CatchUp, 500, false),
-            (UnitKind::Delivery, 501, true),
+        use RuntimeOp as Op;
+        for (kind, elapsed, over, series, over_budget) in [
+            (
+                UnitKind::Send,
+                250,
+                false,
+                Op::WorkerUnitSend,
+                Op::WorkerUnitSendOverBudget,
+            ),
+            (
+                UnitKind::Send,
+                251,
+                true,
+                Op::WorkerUnitSend,
+                Op::WorkerUnitSendOverBudget,
+            ),
+            (
+                UnitKind::InviteOrCreate,
+                251,
+                true,
+                Op::WorkerUnitInviteOrCreate,
+                Op::WorkerUnitInviteOrCreateOverBudget,
+            ),
+            (
+                UnitKind::CatchUp,
+                500,
+                false,
+                Op::WorkerUnitCatchUp,
+                Op::WorkerUnitCatchUpOverBudget,
+            ),
+            (
+                UnitKind::CatchUp,
+                501,
+                true,
+                Op::WorkerUnitCatchUp,
+                Op::WorkerUnitCatchUpOverBudget,
+            ),
+            (
+                UnitKind::Delivery,
+                501,
+                true,
+                Op::WorkerUnitDelivery,
+                Op::WorkerUnitDeliveryOverBudget,
+            ),
         ] {
-            let (series, over_budget) = kind.operations();
             let before = (sample(&telemetry, series), sample(&telemetry, over_budget));
             let mut timing = gauge.time(kind).expect("a recording gauge times units");
             assert_eq!(sample(&telemetry, series).in_flight, before.0.in_flight + 1);
