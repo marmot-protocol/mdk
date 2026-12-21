@@ -94,8 +94,8 @@ https://github.com/marmot-protocol/mdk/releases/download/marmotkit-snapshot-<sha
 https://github.com/marmot-protocol/mdk/releases/download/marmotkit-snapshot-<sha>/PrivacyInfo-ios-snapshot-<sha>.xcprivacy.sha256
 ```
 
-A nightly `<X.Y.Z>-nightly.<YYYYMMDD>` uses the same names under the `marmotkit-v<X.Y.Z>-nightly.<YYYYMMDD>` tag; see
-[Nightlies](#nightlies).
+A daily release candidate `<X.Y.Z>-rc.<N>` uses the same names under the `marmotkit-v<X.Y.Z>-rc.<N>` tag; see
+[Daily release candidates (RCs)](#daily-release-candidates-rcs).
 
 These URLs always contain an exact tag or snapshot identifier. Do not use a `latest` URL for SwiftPM artifacts.
 

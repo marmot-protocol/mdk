@@ -12,7 +12,9 @@ Read the documentation at the tag matching your binaries; `master` can describe 
 - [Integration guide and API reference](#integration-guide-and-api-reference): documentation map, ownership, API
   selection, lifecycle, snapshots, diagnostics and compatibility
 - Runtime setup: [runtime options and client label](#runtime-options-and-client-label),
-  [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [device groups](#device-groups), [linked devices](#linked-devices),
+  [unrecognized sign-ins](#unrecognized-sign-ins), [compromise warning](#compromise-warning),
+  [linking a new device](#linking-a-new-device), [peer key alerts](#peer-key-alerts),
   [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [exclusive root ownership](#exclusive-root-ownership), [threading model](#threading-model),
   [service endpoint defaults](#service-endpoint-defaults)
@@ -35,6 +37,7 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [group-system previews](#group-system-previews),
   [device-local membership events](#device-local-membership-events), [members are accounts](#members-are-accounts),
   [a group change still being sent](#a-group-change-still-being-sent),
+  [queued sends the group refuses](#queued-sends-the-group-refuses),
   [group changes that were not applied](#group-changes-that-were-not-applied),
   [discarding a failed send](#discarding-a-failed-send), [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
   [turning on account devices](#turning-on-account-devices),
@@ -1865,7 +1868,7 @@ the stored snapshot.
 ## Device groups
 
 Every constructor opens with device groups on: device linking, the device roster, linked devices, backups and admin
-step-down on Leave. `Marmot.newWithExperimentalDeviceGroups` is now the same open as `newWithConfiguration`, kept so
+step-down on Leave. `Marmot.newWithExperimentalDeviceGroups` is an alias for `newWithConfiguration`, kept so
 existing hosts keep compiling; new code can use `newWithConfiguration`. Production settlement, retry and recovery
 timing remains unchanged; never enable `test-policy-overrides` in a host artifact.
 
@@ -2749,11 +2752,10 @@ run `gh workflow run bindings-profile.yml --ref <branch>` to validate a branch's
 Candidate builds use no Cargo cache, so
 every run compiles from a clean target directory.
 The workflow has no schedule of its own. The
-[nightly release](../../release.md#nightly-builds) builds and validates the
-same Android and Apple packages from `master`, but only on nights it does not
-skip: it skips when master has no new green commit or is not on an
-`X.Y.Z-dev` version, and when releases or snapshots keep the macOS runners busy
-for three hours. It does not run `test-native-archive.py`; `bindings-profile.yml` runs do.
+[daily release candidate](../../release.md#daily-release-candidates) workflow builds and validates the
+same Android and Apple packages from verified `origin/canary` when `origin/canary` advances past the previous published
+RC, and skips if releases or snapshots occupy the macOS runners for three hours. It does not run
+`test-native-archive.py`; `bindings-profile.yml` runs do.
 
 Local release-profile checks:
 

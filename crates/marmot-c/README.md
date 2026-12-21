@@ -19,7 +19,9 @@ per feature.
 - [Account relay health](#account-relay-health)
 - [NIP-46 accounts](#nip-46-accounts)
 - Feature notes: [runtime construction](#runtime-construction),
-  [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [device groups](#device-groups), [linked devices](#linked-devices),
+  [unrecognized sign-ins](#unrecognized-sign-ins), [compromise warning](#compromise-warning),
+  [linking a new device](#linking-a-new-device), [peer key alerts](#peer-key-alerts),
   [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [discarding a failed send](#discarding-a-failed-send), [local sends](#local-sends),
   [attachment handoff leases](#attachment-handoff-leases), [attachment storage](#attachment-storage),
@@ -343,7 +345,7 @@ link-local endpoints.
 ## Device groups
 
 Every constructor opens with device groups on; see the [shared guidance](../marmot-uniffi/README.md#device-groups).
-`marmot_client_new_with_experimental_device_groups` is now the same open as `marmot_client_new_with_configuration`,
+`marmot_client_new_with_experimental_device_groups` is an alias for `marmot_client_new_with_configuration`,
 kept so existing hosts keep linking. Every process that opens the root, a push extension or background worker
 included, must use this version or newer; see the [shared guidance](../marmot-uniffi/README.md#device-groups). The ordinary `./crates/marmot-c/c-bindings.sh` build serves every constructor;
 there is no separate device-group artifact.

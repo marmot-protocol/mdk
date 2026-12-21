@@ -149,7 +149,7 @@ wn accounts list
 wn accounts status [npub-or-hex]
 wn accounts relay-lists [npub-or-hex] --bootstrap-relays <relay-url>
 printf '%s\n' "$BUNKER_URI" | wn accounts nip46 login --bunker-stdin --approve-permissions [--default-relays <urls>] [--bootstrap-relays <urls>]
-wn accounts nip46 login --nostrconnect --signer-relays <relay-url> [--approve-permissions]
+wn accounts nip46 login --nostrconnect --signer-relays <relay-url> [--client-name <name>] [--approve-permissions]
 printf '%s\n' "$BUNKER_URI" | wn accounts nip46 register [npub-or-hex] --bunker-stdin --approve-permissions
 wn accounts nip46 status [npub-or-hex]
 wn accounts nip46 remove [npub-or-hex]
@@ -163,7 +163,8 @@ wn reset --confirm
   `external_signing` identity without storing the user's `nsec` on the machine. Pipe `bunker://` URIs via
   `--bunker-stdin` (passing `bunker://` or `nostrconnect://` as a CLI argument is rejected so query secrets never leak
   into argv or shell history). Reviewing and approving the exact NIP-46 permissions is required — confirm interactively
-  on a terminal or pass `--approve-permissions` for headless/scripted setups. NIP-46 login publishes missing relay lists
+  on a terminal or pass `--approve-permissions` for headless/scripted setups. `--client-name <name>` sets the client
+  display name sent to the remote signer during NIP-46 pairing. NIP-46 login publishes missing relay lists
   to `--default-relays` (or the daemon/global relay defaults). Communication keys and the external
   SQLCipher key respect `--home` and `--secret-store file|keychain`. On `wnd` startup and restart, persisted NIP-46
   sessions are automatically restored independently by `MarmotAppRuntime::start()` so an unreachable remote signer does
@@ -178,7 +179,8 @@ wn reset --confirm
   device, and for a local-signing account deletes the signing key too.
 - `export-nsec` exists for command-shape compatibility but returns `private_key_export_disabled`; this CLI never prints
   private keys.
-- `accounts create` is kept as a compatibility/repair surface; new setup flows should use `create-identity` or `login`.
+- `accounts create` is kept as a compatibility/repair surface (pass `--publish-missing-relay-lists` to publish missing
+  relay-list records during account creation); new setup flows should use `create-identity` or `login`.
 - `reset --confirm` deletes all local White Noise CLI data.
 
 ### KeyPackages
@@ -662,7 +664,7 @@ wn --account <npub-or-hex> follows add <npub-or-hex>
 wn --account <npub-or-hex> follows remove <npub-or-hex>
 wn --account <npub-or-hex> follows check <npub-or-hex>
 wn --account <npub-or-hex> profile show
-wn --account <npub-or-hex> profile update --name <name> --about <text>
+wn --account <npub-or-hex> profile update [--name <name>] [--display-name <name>] [--about <text>] [--picture <url>] [--nip05 <id>] [--lud16 <addr>]
 wn --account <npub-or-hex> relays list --type nip65
 wn --account <npub-or-hex> relays add <relay-url> --type inbox
 wn --account <npub-or-hex> relays remove <relay-url> --type inbox

@@ -608,8 +608,9 @@ A successful binary link alone is insufficient.
 
 App repos should pin an exact formal MarmotKit tag or SHA-addressed snapshot, verify its published checksums, and stage
 the generated source and native libraries into ignored build inputs or another repository-approved generated-artifact
-location. Never mix generated source and native libraries from different release identifiers. A [nightly](#nightly-builds)
-is fine for test builds, but it is deleted after 30 days, so never ship one.
+location. Never mix generated source and native libraries from different release identifiers. A
+[daily release candidate](#daily-release-candidates) is fine for staging and test builds, but it is deleted after 30
+days, so never ship one.
 
 Apple SwiftPM consumers can retain the remote binary target and stage the matching generated Swift and privacy file
 in its existing wrapper target. Rename the privacy asset to `PrivacyInfo.xcprivacy`, declare
