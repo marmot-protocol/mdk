@@ -157,19 +157,27 @@ impl AppClient {
     /// Evaluate KeyPackage catch-up readiness and its earliest timed deadline
     /// from one snapshot and wall-clock sample, gated on
     /// [`super::MaintenancePasses::Run`] (mdk#2923, mdk#3265).
-    pub(crate) fn key_package_catch_up_plan(&self) -> Result<(bool, Option<u64>), super::AppError> {
-        if self.maintenance_passes()? != super::MaintenancePasses::Run {
-            return Ok((false, None));
+    ///
+    /// Transient onboarding-state storage/I/O errors propagate as `Err` rather
+    /// than collapsing to a disarmed plan so the worker preserves any
+    /// already-armed catch-up deadline while maintenance stays blocked;
+    /// permanent onboarding and host-recovery holds return a disarmed plan.
+    pub(crate) fn key_package_catch_up_plan(
+        &self,
+    ) -> Result<marmot_session::KeyPackageCatchUpPlan, super::AppError> {
+        if self.try_maintenance_passes()? != super::MaintenancePasses::Run {
+            return Ok(marmot_session::KeyPackageCatchUpPlan::default());
         }
-        let (owed, next) = self.runtime.key_package_maintenance_catch_up_plan()?;
-        Ok((owed, next.map(|at| at.0)))
+        Ok(self.runtime.key_package_maintenance_catch_up_plan()?)
     }
 
     /// What the KeyPackage catch-up's schedule reads: whether a catch-up is
-    /// due now, and when it next comes due by time alone (gated on
-    /// `MaintenancePasses::Run`). `None` when a read fails, which counts as a
-    /// change.
-    pub(crate) fn key_package_catch_up_state(&self) -> Option<(bool, Option<u64>)> {
+    /// due now, when it next comes due by time alone, and whether a secondary
+    /// suite read was incomplete (gated on `MaintenancePasses::Run`). `None`
+    /// when a read fails, which counts as a change.
+    pub(crate) fn key_package_catch_up_state(
+        &self,
+    ) -> Option<marmot_session::KeyPackageCatchUpPlan> {
         self.key_package_catch_up_plan().ok()
     }
 
@@ -315,8 +323,9 @@ impl AppClient {
         if let Some(expiry) = self.runtime.private_key_packages_next_expiry()? {
             at(expiry);
         }
-        if !self.runtime.maintenance_is_paused()
-            && self.maintenance_passes()? == super::MaintenancePasses::Run
+        let maintenance_passes_run = !self.runtime.maintenance_is_paused()
+            && self.try_maintenance_passes()? == super::MaintenancePasses::Run;
+        if maintenance_passes_run
             && let Some(next) = self.app.relay_list_replication_due_at(&self.state.label)?
         {
             at(next);
@@ -341,12 +350,9 @@ impl AppClient {
         // Automatic rejoin retries only run when maintenance passes are active,
         // and only act on offers for removed/unrecoverable groups (never manual
         // rejoin offers awaiting user confirmation on healthy live groups).
-        let rejoin_retry_owed = !self.runtime.maintenance_is_paused()
-            && self.maintenance_passes()? == super::MaintenancePasses::Run
-            && self.runtime.has_retryable_rejoin_offers()?;
-        let invite_plan_owed = if !self.runtime.maintenance_is_paused()
-            && self.maintenance_passes()? == super::MaintenancePasses::Run
-        {
+        let rejoin_retry_owed =
+            maintenance_passes_run && self.runtime.has_retryable_rejoin_offers()?;
+        let invite_plan_owed = if maintenance_passes_run {
             let now_ms = super::recovery::wall_now_ms()?;
             let mut owed = false;
             for schedule in self.due_invite_plan_schedules()? {
@@ -415,7 +421,7 @@ impl AppClient {
         // none of it holds the 15 s retry.
         if !self.app.device_groups_enabled()
             || self.runtime.maintenance_is_paused()
-            || self.maintenance_passes()? != super::MaintenancePasses::Run
+            || self.try_maintenance_passes()? != super::MaintenancePasses::Run
         {
             return Ok(due);
         }

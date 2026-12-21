@@ -2378,6 +2378,11 @@ async fn run_app_runtime_account_worker(
                     );
                     maintenance_planned_wall = plan.planned_wall;
                     schedule.reschedule(schedule::Job::SessionMaintenance, plan.at, plan.wall);
+                    #[cfg(test)]
+                    record_session_maintenance_planned_wall(
+                        &account_id_hex,
+                        maintenance_planned_wall,
+                    );
                 }
                 Err(_) => {
                     step.finish(TelemetryOutcome::Failure);
@@ -2459,6 +2464,7 @@ async fn run_app_runtime_account_worker(
                 && !client.post_join_wake_owed
                 && client.recovery_seam_owed.is_none()
                 && !client.key_package_lifecycle_changed
+                && !client.device_roster_changed_for_key_package
                 && !client.maintenance_due_dirty_from_client,
             "pre-select schedule signals must be adopted before entering select!"
         );
@@ -2609,7 +2615,7 @@ async fn run_app_runtime_account_worker(
                             crate::client::worker_due::DeviceGroupWake::MaintenanceStateChanged(
                                 target,
                             ),
-                        ) if target == account_label || target == account_id_hex => {
+                        ) if target == account_id_hex => {
                             maintenance_due_dirty = true;
                             schedule.wake(schedule::Job::KeyPackageCatchUp);
                         }
@@ -4170,10 +4176,6 @@ async fn run_app_runtime_account_worker(
                 publish_next_local_submission(&mut client, &app, &shared, &unit, publish)
             })
             .await;
-            // Sending an application message can leave a relay fanout retry
-            // backoff or hydrate a seeded group that `maintenance_due` tracks
-            // (matching the media-upload send path, mdk#3265).
-            maintenance_due_dirty = true;
             if local_submission_service_owed {
                 commands.took_submission_turn();
             }
@@ -4363,8 +4365,18 @@ async fn run_app_runtime_account_worker(
                 );
             }
             if schedule.due(schedule::Job::KeyPackageCatchUp, now, now_wall) {
+                let prev_deadline = schedule.monotonic_deadline(schedule::Job::KeyPackageCatchUp);
+                let mut pre_next_at = schedule.wall_deadline(schedule::Job::KeyPackageCatchUp);
+                let mut ran_catch_up = false;
                 let plan_after = match client.key_package_catch_up_plan() {
-                    Ok((true, _)) => {
+                    Ok(plan) if plan.owed => {
+                        ran_catch_up = true;
+                        let next_wall = plan.next_due.map(|at| at.0);
+                        pre_next_at = if plan.incomplete {
+                            key_package_catch_up_merge_wall(pre_next_at, next_wall, now_wall)
+                        } else {
+                            next_wall
+                        };
                         // The catch-up syncs inbound state and can consume
                         // or replace the KeyPackage (mdk#3265).
                         frozen_startup_drain = None;
@@ -4387,35 +4399,59 @@ async fn run_app_runtime_account_worker(
                     }
                     other => other,
                 };
-                match plan_after {
-                    Ok((true, next_at)) => {
-                        let deadline = key_package_catch_up_retry_deadline(
-                            next_at,
-                            crate::unix_now_seconds(),
-                            TokioInstant::now(),
-                            retry(),
-                        );
-                        schedule.arm(schedule::Job::KeyPackageCatchUp, deadline);
-                    }
-                    Err(_) => {
-                        schedule.arm(schedule::Job::KeyPackageCatchUp, retry());
-                    }
-                    Ok((false, next_at)) => {
-                        let now_wall = crate::unix_now_seconds();
-                        if next_at.is_some_and(|at| at <= now_wall) {
-                            // The deadline crossed while arming; keep a
-                            // bounded retry instead of disarming (mdk#3265).
-                            schedule.arm(schedule::Job::KeyPackageCatchUp, retry());
-                        } else {
-                            schedule.arm_wall(
-                                schedule::Job::KeyPackageCatchUp,
-                                next_at,
-                                now_wall,
-                                TokioInstant::now(),
-                            );
-                        }
-                    }
-                }
+                client.last_key_package_catch_up_state = plan_after.as_ref().ok().copied();
+                // The post-run plan read (or error retry) already accounts for
+                // any lifecycle or roster changes observed during this turn;
+                // consume both flags so `adopt_schedule_signals` does not
+                // bypass the 15 s retry pacing (mdk#3265).
+                client.key_package_lifecycle_changed = false;
+                client.device_roster_changed_for_key_package = false;
+                let arm_wall = crate::unix_now_seconds();
+                let arm_now = TokioInstant::now();
+                let preserved_mono = (!ran_catch_up).then_some(prev_deadline).flatten();
+                // Keep the earlier of the paced retry and any strictly future
+                // suite deadline when catch-up remains owed, a secondary leaf
+                // read was incomplete, or the plan read fails (preserving an
+                // earlier already-armed monotonic timer only on an initial
+                // incomplete/failed read, not after catch-up already ran);
+                // `arm_timed` converts already-elapsed wall deadlines into the
+                // 15 s retry instead of disarming (mdk#3265).
+                let (retry_at, wall_at) = match plan_after {
+                    Ok(plan) if plan.owed && plan.incomplete => (
+                        retry(),
+                        key_package_catch_up_merge_wall(
+                            pre_next_at,
+                            plan.next_due.map(|at| at.0),
+                            arm_wall,
+                        ),
+                    ),
+                    Ok(plan) if plan.owed => (retry(), plan.next_due.map(|at| at.0)),
+                    Ok(plan) if plan.incomplete => (
+                        key_package_catch_up_error_retry(preserved_mono, retry(), arm_now),
+                        key_package_catch_up_merge_wall(
+                            pre_next_at,
+                            plan.next_due.map(|at| at.0),
+                            arm_wall,
+                        ),
+                    ),
+                    Ok(plan) => (None, plan.next_due.map(|at| at.0)),
+                    Err(_) => (
+                        key_package_catch_up_error_retry(preserved_mono, retry(), arm_now),
+                        pre_next_at,
+                    ),
+                };
+                schedule.arm_timed(
+                    schedule::Job::KeyPackageCatchUp,
+                    retry_at,
+                    wall_at,
+                    arm_wall,
+                    arm_now,
+                );
+                #[cfg(test)]
+                record_key_package_catch_up_arm(
+                    &account_id_hex,
+                    schedule.wall_deadline(schedule::Job::KeyPackageCatchUp),
+                );
             }
             if schedule.due(schedule::Job::Push, now, now_wall) {
                 // A join window ends once T has been counted since its
@@ -4445,7 +4481,6 @@ async fn run_app_runtime_account_worker(
             if schedule.due(schedule::Job::HistoryDispatch, now, now_wall) {
                 let step = telemetry.observe(RuntimeOp::WorkerMaintenanceHistoryDispatch);
                 dispatch_history_blobs(&mut client, &media_http);
-                maintenance_due_dirty = true;
                 step.finish(TelemetryOutcome::Success);
                 schedule.arm_wall(
                     schedule::Job::HistoryDispatch,
@@ -4904,23 +4939,6 @@ fn maintenance_plan(
     }
 }
 
-/// Deadline for `Job::KeyPackageCatchUp` when one suite is already owed and
-/// another eligible suite may have an upcoming timed deadline: keep the
-/// earlier of the paced retry and any strictly future timed deadline so an
-/// owed suite never sleeps past another suite's earlier expiry or dwell end
-/// (mdk#3265).
-fn key_package_catch_up_retry_deadline(
-    next_at: Option<u64>,
-    now_wall: u64,
-    now: TokioInstant,
-    retry_at: Option<TokioInstant>,
-) -> Option<TokioInstant> {
-    let wall_at = next_at
-        .filter(|&at| at > now_wall)
-        .map(|at| schedule::wall_deadline(at, now_wall, now));
-    [retry_at, wall_at].into_iter().flatten().min()
-}
-
 /// Effective monotonic instant at which `plan` will fire, combining any
 /// monotonic retry deadline and wall deadline under `(now, now_wall)`.
 fn maintenance_plan_effective_at(
@@ -5046,9 +5064,8 @@ mod maintenance_change_tests {
 #[cfg(test)]
 mod maintenance_plan_tests {
     use super::{
-        MaintenanceRun, key_package_catch_up_retry_deadline, maintenance_plan,
-        maintenance_plan_effective_at, schedule, session_maintenance_late,
-        should_keep_earlier_maintenance_plan,
+        MaintenanceRun, maintenance_plan, maintenance_plan_effective_at, schedule,
+        session_maintenance_late, should_keep_earlier_maintenance_plan,
     };
     use cgka_traits::Timestamp;
     use marmot_session::MaintenanceDue;
@@ -5181,8 +5198,6 @@ mod maintenance_plan_tests {
             None,
             1_000
         ));
-        // Sampling `watchdog_wall` before `try_maintenance_due` ensures a due
-        // time clamped to `watchdog_wall` is not treated as strictly past due.
         assert!(!session_maintenance_late(
             due(Some(1_000), false),
             Some(900),
@@ -5240,28 +5255,144 @@ mod maintenance_plan_tests {
 
     /// When one KeyPackage suite is already owed (`owed == true`) and another
     /// suite has an earlier future deadline (e.g., expiry or dwell end within
-    /// the 15 s retry window), arm the earlier deadline while keeping the 15 s
-    /// paced retry for distant, absent, or already-past deadlines (mdk#3265).
+    /// the 15 s retry window), `Schedule::arm_timed` keeps the earlier
+    /// deadline while falling back to the 15 s paced retry for distant,
+    /// absent, or already-past deadlines (mdk#3265).
     #[test]
-    fn key_package_catch_up_retry_keeps_earlier_future_deadline() {
+    fn key_package_catch_up_arm_timed_keeps_earlier_future_deadline() {
         let now = Instant::now();
         let retry_at = Some(now + Duration::from_secs(15));
+        let mut sched = schedule::Schedule::opened();
+
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            retry_at,
+            Some(1_005),
+            1_000,
+            now,
+        );
         assert_eq!(
-            key_package_catch_up_retry_deadline(Some(1_005), 1_000, now, retry_at),
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
             Some(now + Duration::from_secs(5)),
             "earlier future deadline must not be masked by the 15 s retry"
         );
-        assert_eq!(
-            key_package_catch_up_retry_deadline(Some(1_060), 1_000, now, retry_at),
-            retry_at
+
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            retry_at,
+            Some(1_060),
+            1_000,
+            now,
         );
         assert_eq!(
-            key_package_catch_up_retry_deadline(Some(1_000), 1_000, now, retry_at),
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
             retry_at
         );
+
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            None,
+            Some(1_000),
+            1_000,
+            now,
+        );
         assert_eq!(
-            key_package_catch_up_retry_deadline(None, 1_000, now, retry_at),
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
+            retry_at,
+            "already-elapsed wall deadline arms 15 s retry instead of disarming"
+        );
+
+        sched.arm_timed(schedule::Job::KeyPackageCatchUp, retry_at, None, 1_000, now);
+        assert_eq!(
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
             retry_at
+        );
+
+        // Initial plan read failure preserves an earlier already-armed wall or
+        // monotonic deadline instead of pushing it out to 15 s (mdk#3265).
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            None,
+            Some(1_005),
+            1_000,
+            now,
+        );
+        sched.wake(schedule::Job::KeyPackageCatchUp);
+        let prev_wall = sched.wall_deadline(schedule::Job::KeyPackageCatchUp);
+        let prev_mono = sched.monotonic_deadline(schedule::Job::KeyPackageCatchUp);
+        let fallback = super::key_package_catch_up_error_retry(prev_mono, retry_at, now);
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            fallback,
+            prev_wall,
+            1_000,
+            now,
+        );
+        assert_eq!(
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
+            Some(now + Duration::from_secs(5)),
+            "failed initial plan read must preserve an earlier armed wall deadline"
+        );
+
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            Some(now + Duration::from_secs(4)),
+            None,
+            1_000,
+            now,
+        );
+        sched.wake(schedule::Job::KeyPackageCatchUp);
+        let prev_wall = sched.wall_deadline(schedule::Job::KeyPackageCatchUp);
+        let prev_mono = sched.monotonic_deadline(schedule::Job::KeyPackageCatchUp);
+        let fallback = super::key_package_catch_up_error_retry(prev_mono, retry_at, now);
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            fallback,
+            prev_wall,
+            1_000,
+            now,
+        );
+        assert_eq!(
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
+            Some(now + Duration::from_secs(4)),
+            "failed initial plan read must preserve an earlier armed monotonic deadline"
+        );
+
+        // Post-run plan read failure (after catch-up already ran on a wake)
+        // drops the pre-run monotonic timer and arms the full 15 s retry so a
+        // nearly-expired pre-run timer does not re-fire immediately (mdk#3265).
+        let post_run_fallback = super::key_package_catch_up_error_retry(None, retry_at, now);
+        sched.arm_timed(
+            schedule::Job::KeyPackageCatchUp,
+            post_run_fallback,
+            None,
+            1_000,
+            now,
+        );
+        assert_eq!(
+            sched.next_for_job_at(schedule::Job::KeyPackageCatchUp, now, 1_000),
+            retry_at,
+            "failed post-run plan read must arm the full 15 s retry"
+        );
+
+        // Incomplete plan (e.g. unreadable secondary device-group leaf) keeps
+        // an earlier already-armed future wall deadline (t+3) ahead of a later
+        // readable primary deadline (t+10), while ignoring an elapsed prior
+        // wall deadline (t-1) so a near-term primary deadline (t+5) still wins.
+        assert_eq!(
+            super::key_package_catch_up_merge_wall(Some(1_003), Some(1_010), 1_000),
+            Some(1_003),
+            "incomplete plan must preserve an earlier armed future wall deadline"
+        );
+        assert_eq!(
+            super::key_package_catch_up_merge_wall(Some(999), Some(1_005), 1_000),
+            Some(1_005),
+            "elapsed prior wall deadline must not mask a near-term primary deadline"
+        );
+        assert_eq!(
+            super::key_package_catch_up_merge_wall(Some(1_004), Some(1_000), 1_000),
+            Some(1_004),
+            "elapsed readable primary deadline must not mask a still-future armed secondary deadline"
         );
     }
 
@@ -5271,7 +5402,7 @@ mod maintenance_plan_tests {
     /// even when an earlier step in the same turn already set
     /// `post_join_advanced` — and clears every flag so none leak past
     /// `select!` (mdk#2923, mdk#3265).
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn adopt_schedule_signals_wakes_post_join_and_clears_all_flags() {
         let dir = tempfile::tempdir().expect("tempdir");
         let relay = std::sync::Arc::new(crate::tests::ScriptedPushRelayClient::default());
@@ -5294,6 +5425,7 @@ mod maintenance_plan_tests {
         client.post_join_wake_owed = true;
         client.recovery_seam_owed = Some(true);
         client.key_package_lifecycle_changed = true;
+        client.device_roster_changed_for_key_package = true;
         client.maintenance_due_dirty_from_client = true;
 
         super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
@@ -5306,7 +5438,22 @@ mod maintenance_plan_tests {
         assert!(!client.post_join_wake_owed);
         assert!(client.recovery_seam_owed.is_none());
         assert!(!client.key_package_lifecycle_changed);
+        assert!(!client.device_roster_changed_for_key_package);
         assert!(!client.maintenance_due_dirty_from_client);
+
+        // Coalesced roster changes whose catch-up state matches the worker's
+        // last observed snapshot must not wake KeyPackageCatchUp and bypass
+        // 15 s retry pacing.
+        sched.ran(schedule::Job::KeyPackageCatchUp, true, now);
+        client.last_key_package_catch_up_state = client.key_package_catch_up_state();
+        assert!(client.last_key_package_catch_up_state.is_some());
+        client.device_roster_changed_for_key_package = true;
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(!client.device_roster_changed_for_key_package);
+        assert!(
+            !sched.woken(schedule::Job::KeyPackageCatchUp),
+            "unchanged catch-up state on coalesced roster update must keep 15 s retry pacing"
+        );
     }
 }
 
@@ -6845,6 +6992,7 @@ fn dispatch_history_blobs(client: &mut AppClient, media_http: &MediaHttpContext)
     {
         match client.prepare_history_upload() {
             Ok(Some(upload)) => {
+                client.maintenance_due_dirty_from_client = true;
                 media_http
                     .history_blobs
                     .upload
@@ -6868,6 +7016,7 @@ fn dispatch_history_blobs(client: &mut AppClient, media_http: &MediaHttpContext)
     {
         match client.prepare_history_fetch() {
             Ok(Some(fetch)) => {
+                client.maintenance_due_dirty_from_client = true;
                 media_http
                     .history_blobs
                     .fetch
@@ -7052,6 +7201,7 @@ fn dispatch_backup_pass(client: &mut AppClient, media_http: &MediaHttpContext) {
     if !backup_running && let Some(permit) = permit() {
         match client.prepare_backup_pass() {
             Ok(Some(pass)) => {
+                client.maintenance_due_dirty_from_client = true;
                 *media_http.history_blobs.backup.lock().unwrap() = Some(watch::channel(false).0);
                 spawn_media_http(
                     media_http,
@@ -7083,6 +7233,7 @@ fn dispatch_backup_restore(client: &mut AppClient, media_http: &MediaHttpContext
     };
     match client.prepare_backup_restore() {
         Ok(Some(work)) => {
+            client.maintenance_due_dirty_from_client = true;
             media_http
                 .history_blobs
                 .restore
@@ -8206,6 +8357,14 @@ impl<'a> WorkerEvents<'a> {
             account_id_hex,
             account_label,
         } = self;
+        if !summary.joined_groups.is_empty() {
+            // Immediate command joins, maintenance-driven sibling Welcomes,
+            // automatic rejoins, explicit repairs (`summary_with_audit`), and
+            // retained projection retries publish `GroupJoined` here; wake
+            // `PostJoin` so history collection starts on the next turn unless
+            // the caller advances inline (mdk#3265).
+            client.post_join_wake_owed = true;
+        }
         publish_app_runtime_summary_with_v5_at(
             None,
             client,
@@ -8277,14 +8436,6 @@ impl<'a> WorkerEvents<'a> {
             account_label,
         } = self;
         let summary = client.take_pending_applied_sync_summary();
-        if !summary.joined_groups.is_empty() {
-            // Immediate command joins, maintenance-driven sibling Welcomes,
-            // automatic rejoins, and retained projection retries drain through
-            // `applied_summary` without calling `advance_visible_join`. Wake
-            // `PostJoin` so history collection starts on the next turn after
-            // `GroupJoined` is visible (mdk#3265).
-            client.post_join_wake_owed = true;
-        }
         self.summary(client, &summary);
         // Startup and reconnect reconcile device-group trust before reaching
         // here, and no account-level seam follows them until the next command.
@@ -10737,6 +10888,11 @@ async fn publish_next_local_submission(
         })
         .await;
     client.send_telemetry = None;
+    // Only mark session maintenance dirty when this worker actually attempted
+    // a submission row (leaving a relay fanout retry or hydrating a seeded
+    // group), avoiding redundant scans on idle accounts and trailing empty
+    // drains (mdk#3265).
+    client.maintenance_due_dirty_from_client = true;
     execution.finish_app(&result);
     shared.observer.performance().record(
         AppPerformanceOperation::OutboundMessageSend,
@@ -10927,8 +11083,42 @@ impl RetryWork {
     }
 }
 
-/// Reconcile every client-side schedule signal into `schedule` right before
-/// computing sleep deadlines and entering `select!` (mdk#2923, mdk#3265).
+/// On a failed or incomplete `KeyPackageCatchUp` plan read, keep any earlier
+/// still-future monotonic deadline instead of pushing it out to the 15 s retry
+/// fallback (mdk#3265).
+fn key_package_catch_up_error_retry(
+    prev_deadline: Option<TokioInstant>,
+    retry_at: Option<TokioInstant>,
+    arm_now: TokioInstant,
+) -> Option<TokioInstant> {
+    retry_at.map(|retry| {
+        prev_deadline
+            .filter(|&prev| prev > arm_now)
+            .map_or(retry, |prev| prev.min(retry))
+    })
+}
+
+/// On an incomplete `KeyPackageCatchUp` plan (where at least one secondary
+/// suite's device-group leaf could not be read), keep the earlier of any
+/// still-future previously armed wall deadline and any still-future readable
+/// `next_wall` deadline so an early wake during a transient leaf error never
+/// pushes out an earlier dwell deadline and an already-elapsed deadline on
+/// either side never collapses `arm_timed` to the 15 s retry over a nearer
+/// future deadline (mdk#3265).
+fn key_package_catch_up_merge_wall(
+    pre_next_at: Option<u64>,
+    next_wall: Option<u64>,
+    arm_wall: u64,
+) -> Option<u64> {
+    match (
+        pre_next_at.filter(|&at| at > arm_wall),
+        next_wall.filter(|&at| at > arm_wall),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn adopt_schedule_signals(
     schedule: &mut schedule::Schedule,
     client: &mut AppClient,
@@ -10947,8 +11137,18 @@ fn adopt_schedule_signals(
     if std::mem::take(&mut client.post_join_wake_owed) {
         schedule.wake(schedule::Job::PostJoin);
     }
-    // Wake the jobs whose work arrives without time passing.
-    if std::mem::take(&mut client.key_package_lifecycle_changed) {
+    // Wake the jobs whose work arrives without time passing. Coalesced
+    // device-group roster changes compare `key_package_catch_up_state()` once
+    // per turn against `last_key_package_catch_up_state` so event bursts
+    // neither reload OpenMLS state per event nor bypass 15 s retry pacing.
+    let lifecycle_changed = std::mem::take(&mut client.key_package_lifecycle_changed);
+    let roster_changed = std::mem::take(&mut client.device_roster_changed_for_key_package);
+    if lifecycle_changed
+        || (roster_changed
+            && client
+                .key_package_catch_up_state()
+                .is_none_or(|state| Some(state) != client.last_key_package_catch_up_state))
+    {
         schedule.wake(schedule::Job::KeyPackageCatchUp);
     }
     if client
@@ -11163,6 +11363,48 @@ fn record_housekeeping_run(account_id_hex: &str, run: String) {
         .entry(account_id_hex.to_owned())
         .or_default()
         .push(run);
+}
+
+#[cfg(test)]
+static KEY_PACKAGE_CATCH_UP_ARMED_WALL: std::sync::LazyLock<Mutex<HashMap<String, Option<u64>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn record_key_package_catch_up_arm(account_id_hex: &str, wall: Option<u64>) {
+    KEY_PACKAGE_CATCH_UP_ARMED_WALL
+        .lock()
+        .unwrap()
+        .insert(account_id_hex.to_owned(), wall);
+}
+
+#[cfg(test)]
+pub(crate) fn key_package_catch_up_armed_wall(account_id_hex: &str) -> Option<Option<u64>> {
+    KEY_PACKAGE_CATCH_UP_ARMED_WALL
+        .lock()
+        .unwrap()
+        .get(account_id_hex)
+        .copied()
+}
+
+#[cfg(test)]
+static SESSION_MAINTENANCE_PLANNED_WALL: std::sync::LazyLock<Mutex<HashMap<String, Option<u64>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn record_session_maintenance_planned_wall(account_id_hex: &str, wall: Option<u64>) {
+    SESSION_MAINTENANCE_PLANNED_WALL
+        .lock()
+        .unwrap()
+        .insert(account_id_hex.to_owned(), wall);
+}
+
+#[cfg(test)]
+pub(crate) fn session_maintenance_planned_wall(account_id_hex: &str) -> Option<Option<u64>> {
+    SESSION_MAINTENANCE_PLANNED_WALL
+        .lock()
+        .unwrap()
+        .get(account_id_hex)
+        .copied()
 }
 
 #[cfg(test)]

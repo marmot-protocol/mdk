@@ -3125,6 +3125,8 @@ impl MarmotApp {
             post_join_advanced: false,
             post_join_wake_owed: false,
             key_package_lifecycle_changed: false,
+            device_roster_changed_for_key_package: false,
+            last_key_package_catch_up_state: None,
             maintenance_due_dirty_from_client: false,
             history_dispatch_changed: Default::default(),
             ratchet_tree_fetch_changed: Default::default(),
@@ -3234,11 +3236,14 @@ impl MarmotApp {
                 // without authoring a new device-group announcement commit or
                 // staging fresh private material while maintenance is paused.
                 match client.runtime.publish_prepared_key_package().await {
-                    Ok(Some(_)) => tracing::info!(
-                        target: "marmot_app::key_packages",
-                        method = "finish_client_open_network_maintenance",
-                        "retried prepared key package replacement after strict cutover while paused"
-                    ),
+                    Ok(Some(_)) => {
+                        client.key_package_lifecycle_changed = true;
+                        tracing::info!(
+                            target: "marmot_app::key_packages",
+                            method = "finish_client_open_network_maintenance",
+                            "retried prepared key package replacement after strict cutover while paused"
+                        );
+                    }
                     Ok(None) => {
                         deferred = true;
                     }
@@ -3251,6 +3256,7 @@ impl MarmotApp {
                         );
                     }
                     Err(error) => {
+                        client.key_package_lifecycle_changed = true;
                         let error = AppError::from(error);
                         tracing::warn!(
                             target: "marmot_app::key_packages",
@@ -3326,6 +3332,22 @@ impl MarmotApp {
                 .await;
         }
         client.open_network_maintenance_deferred = deferred;
+    }
+
+    /// Clear the account's durable setup journal and always wake its live
+    /// worker to re-read maintenance due times and KeyPackage catch-up, even
+    /// when secondary context-file cleanup fails after the primary setup-state
+    /// file was already removed (mdk#3265).
+    pub(crate) fn complete_account_setup_and_wake(
+        &self,
+        account_ref: &str,
+        account_id_hex: &str,
+    ) -> Result<(), AppError> {
+        let result = self.account_home().complete_account_setup(account_ref);
+        self.inner
+            .device_group_wakes
+            .maintenance_state_changed(account_id_hex);
+        Ok(result?)
     }
 
     pub fn status(&self, label: &str) -> Result<AppStatus, AppError> {

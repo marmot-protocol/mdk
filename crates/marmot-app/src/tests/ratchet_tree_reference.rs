@@ -3374,3 +3374,197 @@ async fn blocking_inviter_during_in_flight_consent_fetch_aborts_join_without_con
     );
     assert!(bob.pending_external_tree_invites().unwrap().is_empty());
 }
+
+/// Accepting a cached external-tree invite completes on the inline
+/// `AcceptExternalTreeInviteStep::Immediate` command arm (0 HTTP reads) and
+/// publishes the join via `publish.pending(client)` -> `WorkerEvents::summary`
+/// without calling `start_post_join_history_after_visibility` or returning
+/// `MediaHttpSettled::ratchet_tree_joined`. `WorkerEvents::summary` must set
+/// `post_join_wake_owed` so `Job::PostJoin` runs immediately before the 15 s
+/// watchdog tick fires, with zero `WatchdogMissedWakePostJoin` (mdk#2923,
+/// mdk#3265).
+// Uses paused tokio clock to step across the 15 s watchdog interval, which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn cached_external_tree_invite_immediate_join_wakes_post_join_before_watchdog() {
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let alice_app = app_at_loopback(&alice_dir, relay.clone(), &[&inviters_host]);
+    // Bob's deployment does NOT include `inviters_host`.
+    let bob_app = app_at_loopback(&bob_dir, relay.clone(), &[]);
+    for target in [&alice_app, &bob_app] {
+        remember_test_member_inbox(target, &alice_acc.account_id_hex, RELAY);
+        remember_test_member_inbox(target, &bob_acc.account_id_hex, RELAY);
+    }
+
+    let mut bob_client = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    let bob_kp = insert_non_last_resort_kp(&bob_app, "bob", &mut bob_client, &relay).await;
+    drop(bob_client);
+
+    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    let group_id = create_solo_group(&mut alice, "runtime-immediate-post-join").await;
+    drop(alice);
+
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &alice_app.account_storage("alice").unwrap(),
+        &group_id,
+        &bob_kp,
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let welcome_event = artifacts
+        .seal(&alice_app, "alice", &bob_acc, &bob_kp, now)
+        .await;
+
+    let runtime = bob_app.runtime();
+    let mut events = start_bob_inbox(&runtime, &relay, &bob_acc.account_id_hex).await;
+
+    use crate::RuntimePerformanceOperation as RuntimeOp;
+    let count = |op: RuntimeOp| {
+        runtime
+            .app_performance_snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|snapshot| snapshot.operation == op)
+            .expect("every runtime operation is exported")
+            .completed
+    };
+    let advance_held_clock = |by: Duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob startup maintenance finished");
+    let mut settled = count(RuntimeOp::WorkerMaintenanceNextDue);
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        let current = count(RuntimeOp::WorkerMaintenanceNextDue);
+        if current == settled {
+            quiet = true;
+            break;
+        }
+        settled = current;
+    }
+    assert!(quiet, "bob WorkerMaintenanceNextDue settled");
+
+    // Deliver the external-host Welcome over the live relay plane; Bob holds it
+    // pending consent without contacting `inviters_host`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let received = runtime
+                .shared_services()
+                .relay_plane()
+                .handle_relay_event_for_test(NostrRelayEvent {
+                    endpoint: TransportEndpoint(RELAY.into()),
+                    subscription_id: None,
+                    event: welcome_event.clone(),
+                })
+                .await;
+            if received.unwrap() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("welcome delivered to runtime");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(MarmotAppEvent::PendingExternalTreeInvitesChanged { .. }) =
+                events.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("PendingExternalTreeInvitesChanged emitted");
+    assert_eq!(inviters_host.total_reads(), 0);
+
+    // Pre-cache the encrypted ratchet-tree blob so `accept_external_tree_invite`
+    // takes `AcceptExternalTreeInviteStep::Immediate` inline on the command arm.
+    bob_app
+        .account_storage("bob")
+        .unwrap()
+        .app_storage()
+        .put_ratchet_tree_blob(
+            &hex::encode(artifacts.blob_sha256),
+            &artifacts.blob,
+            unix_now_seconds(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+    let post_join_before = count(RuntimeOp::WorkerMaintenancePostJoin);
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+
+    let outcome = runtime
+        .accept_external_tree_invite("bob", &welcome_event.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        crate::ExternalTreeInviteAcceptOutcome::Joined {
+            group_id_hex: hex::encode(group_id.as_slice()),
+        }
+    );
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "cached blob must complete on AcceptExternalTreeInviteStep::Immediate without HTTP fetch"
+    );
+
+    // `WorkerEvents::summary` sets `post_join_wake_owed`, which must run
+    // `Job::PostJoin` immediately before the 15 s watchdog tick fires.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count(RuntimeOp::WorkerMaintenancePostJoin) == post_join_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("immediate external-tree invite join ran Job::PostJoin immediately before watchdog");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "Job::PostJoin ran via post_join_wake_owed, not the 15 s watchdog"
+    );
+
+    advance_held_clock(Duration::from_secs(16)).await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakePostJoin),
+        0,
+        "immediate external-tree invite join must not trip WatchdogMissedWakePostJoin"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "immediate external-tree invite join must not trip WatchdogMissedWakeSessionMaintenance"
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+}

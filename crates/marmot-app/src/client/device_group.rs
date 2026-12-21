@@ -957,7 +957,11 @@ impl AppClient {
 
     async fn announce_and_publish_fresh_key_package(&mut self) -> Result<KeyPackage, AppError> {
         self.announce_key_package(true).await?;
-        Ok(self.runtime.publish_fresh_key_package().await?)
+        let result = self.runtime.publish_fresh_key_package().await;
+        // Publication may persist a lifecycle promotion or staged replacement
+        // even when relay fanout fails; re-arm `KeyPackageCatchUp` (mdk#3265).
+        self.key_package_lifecycle_changed = true;
+        Ok(result?)
     }
 
     /// [`Self::publish_fresh_key_package_announced`] for a republication of
@@ -974,7 +978,9 @@ impl AppClient {
             return self.announce_and_publish_fresh_key_package().await;
         }
         self.announce_key_package(false).await?;
-        Ok(self.runtime.republish_key_package().await?)
+        let result = self.runtime.republish_key_package().await;
+        self.key_package_lifecycle_changed = true;
+        Ok(result?)
     }
 
     /// Announce the KeyPackage about to go out: a fresh one, staged now if
@@ -1265,9 +1271,11 @@ impl AppClient {
         self.device_pairing.roster_changed = true;
         self.linked_devices_changed = true;
         self.unrecognized_sign_ins_changed = true;
-        // A roster or device-tag transition can make an existing unconsumed
-        // KeyPackage stale and eligible for catch-up (mdk#3265).
-        self.key_package_lifecycle_changed = true;
+        // Coalesce the KeyPackage plan comparison once per worker turn in
+        // `adopt_schedule_signals` so projected device-group event bursts
+        // neither reload OpenMLS state per event nor bypass 15 s retry pacing
+        // while relays are refusing publishes (mdk#3265).
+        self.device_roster_changed_for_key_package = true;
         self.note_compromise_warning_due();
     }
 

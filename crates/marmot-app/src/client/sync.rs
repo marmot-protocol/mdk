@@ -2193,6 +2193,16 @@ impl AppClient {
         self.drain_pending_session_events_inner(true).await
     }
 
+    /// Drain queued session effects and retain their app projections without
+    /// resuming unrelated outbound fanouts, so a fanout-scan failure cannot
+    /// drop freshly committed inbound join effects before app retention
+    /// (mdk#3265).
+    pub(crate) async fn drain_pending_session_events_without_fanout_resume(
+        &mut self,
+    ) -> Result<SyncSummary, AppError> {
+        self.drain_pending_session_events_inner(false).await
+    }
+
     /// The main worker schedules retained fanouts per group after open.
     /// Frozen clients keep their existing drain of hydrated groups only.
     pub(crate) async fn drain_worker_open_events(&mut self) -> Result<SyncSummary, AppError> {

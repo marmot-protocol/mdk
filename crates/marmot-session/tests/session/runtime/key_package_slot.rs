@@ -2357,7 +2357,11 @@ async fn key_package_maintenance_catch_up_plan_includes_current_not_after() {
     account.wall.set(expiry.0 - 1);
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(expiry)),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(expiry),
+            incomplete: false,
+        },
         "current_not_after earlier than refresh_at must be reported as the timed catch-up deadline"
     );
     assert_eq!(
@@ -2371,14 +2375,49 @@ async fn key_package_maintenance_catch_up_plan_includes_current_not_after() {
     save_lifecycle(&runtime, &lifecycle);
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(expiry))
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(expiry),
+            incomplete: false,
+        }
     );
 
     account.wall.set(expiry.0);
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (true, None),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: false,
+        },
         "at current_not_after, catch-up is owed immediately"
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_next_due().unwrap(),
+        Some(expiry),
+        "legacy key_package_maintenance_next_due preserves elapsed expiry deadline"
+    );
+
+    // At the refresh_at boundary, catch-up plan reports owed immediately while
+    // `key_package_maintenance_next_due` still returns the overdue `refresh_at`.
+    let refresh_due = Timestamp(published_at + 3 * DAY);
+    lifecycle.refresh_at = Some(refresh_due);
+    lifecycle.current_not_after = Some(Timestamp(published_at + 30 * DAY));
+    save_lifecycle(&runtime, &lifecycle);
+    account.wall.set(refresh_due.0);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: false,
+        },
+        "at refresh_at, catch-up is owed immediately with no earlier future suite"
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_next_due().unwrap(),
+        Some(refresh_due),
+        "legacy key_package_maintenance_next_due preserves overdue refresh_at"
     );
 }
 
@@ -2452,10 +2491,6 @@ async fn key_package_maintenance_catch_up_plan_includes_secondary_dwell_end() {
         routing,
     );
     runtime.set_key_package_announcement_group(Some(device_group.clone()));
-    runtime
-        .set_device_tag_group(Some(device_group.clone()))
-        .unwrap();
-    runtime.set_device_tag_key_holding(&[]).await.unwrap();
 
     // First maintenance upgrades primary and SelfUpdates own device-group leaf
     // to advertise PQ_ID; secondary suite enters its 15-minute dwell.
@@ -2463,22 +2498,132 @@ async fn key_package_maintenance_catch_up_plan_includes_secondary_dwell_end() {
     let dwell_end = Timestamp(now + 15 * 60);
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(dwell_end)),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(dwell_end),
+            incomplete: false,
+        },
         "dwelling secondary suite must expose its dwell-end deadline"
     );
 
     wall.set(dwell_end.0 - 1);
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(dwell_end))
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(dwell_end),
+            incomplete: false,
+        }
     );
 
     wall.set(dwell_end.0);
-    let (owed, next) = runtime.key_package_maintenance_catch_up_plan().unwrap();
-    assert!(owed, "secondary suite becomes owed as soon as dwell expires");
+    let plan = runtime.key_package_maintenance_catch_up_plan().unwrap();
+    assert!(plan.owed, "secondary suite becomes owed as soon as dwell expires");
+    assert!(!plan.incomplete);
     assert!(
-        next.is_some_and(|at| at > dwell_end),
-        "remaining timed deadline belongs to primary refresh, not expired dwell: {next:?}"
+        plan.next_due.is_some_and(|at| at > dwell_end),
+        "remaining timed deadline belongs to primary refresh, not expired dwell: {:?}",
+        plan.next_due
+    );
+    drop(runtime);
+
+    // Reopen with deferred hydration so reading the secondary device-group leaf
+    // returns `GroupNotHydrated`. Verify:
+    // 1. A near-term primary refresh (5 s <= 15 s) is preserved instead of
+    //    being discarded for the 15 s error retry.
+    // 2. A distant primary refresh (60 s > 15 s) surfaces the error so the
+    //    worker retries the unread secondary suite in 15 s.
+    // 3. An already-owed primary refresh is never suppressed by the secondary
+    //    leaf read error.
+    let deferred_cfg = device_slot_config(
+        laptop_path.clone(),
+        duplicate_test_key(&key),
+        supported.clone(),
+    )
+    .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID])
+    .defer_group_hydration();
+    let deferred_session = AccountDeviceSession::open(deferred_cfg).unwrap();
+    let mut deferred_runtime = routed_slot_runtime(
+        deferred_session,
+        RecordingKeyPackages::default(),
+        wall.clone(),
+        0,
+        key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+            device_group.clone(),
+            device_group_route.to_vec(),
+            vec![TransportEndpoint(device_group_relay.into())],
+        ),
+    );
+    assert_eq!(
+        deferred_runtime.unhydrated_group_ids(),
+        vec![device_group.clone()],
+        "device_group must remain unhydrated to exercise secondary leaf read errors"
+    );
+    deferred_runtime.set_key_package_announcement_group(Some(device_group.clone()));
+    let check_now = wall.now().0;
+    let mut primary = slot_lifecycle_for(&deferred_runtime, DEFAULT_CIPHERSUITE_ID);
+
+    primary.refresh_at = Some(Timestamp(check_now + 5));
+    primary.current_not_after = Some(Timestamp(check_now + 30 * DAY));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(Timestamp(check_now + 5)),
+            incomplete: true,
+        },
+        "near-term primary refresh must be preserved alongside incomplete flag when secondary leaf read fails"
+    );
+
+    primary.refresh_at = Some(Timestamp(check_now + 60));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(Timestamp(check_now + 60)),
+            incomplete: true,
+        },
+        "distant primary refresh must still flag incomplete so worker retries secondary leaf read"
+    );
+    assert!(
+        !deferred_runtime
+            .key_package_maintenance_requires_catch_up()
+            .unwrap(),
+        "requires_catch_up preserves Ok(false) when secondary device group is unhydrated"
+    );
+    assert_eq!(
+        deferred_runtime.key_package_maintenance_next_due().unwrap(),
+        Some(Timestamp(check_now + 60)),
+        "next_due preserves readable primary deadline when secondary device group is unhydrated"
+    );
+
+    primary.refresh_at = Some(Timestamp(check_now));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: true,
+        },
+        "already-owed primary refresh must not be suppressed by secondary leaf read error"
     );
 }
 
@@ -2519,7 +2664,11 @@ async fn key_package_maintenance_catch_up_plan_ignores_consumed_or_pending_prima
         .unwrap();
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(secondary_due)),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(secondary_due),
+            incomplete: false,
+        },
         "consumed primary suite must not mask secondary suite's future refresh deadline"
     );
 
@@ -2540,7 +2689,11 @@ async fn key_package_maintenance_catch_up_plan_ignores_consumed_or_pending_prima
     );
     assert_eq!(
         runtime.key_package_maintenance_catch_up_plan().unwrap(),
-        (false, Some(secondary_due)),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(secondary_due),
+            incomplete: false,
+        },
         "pending-replacement primary suite must not mask secondary suite's future refresh deadline"
     );
 }

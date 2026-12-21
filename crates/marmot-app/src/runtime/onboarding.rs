@@ -1479,23 +1479,40 @@ fn decode_onboarding_checkpoint(
     Ok(checkpoint)
 }
 
+/// Whether onboarding or explicit onboarding recovery currently defers
+/// maintenance for `account_ref` (mdk#3265).
+///
+/// Permanent host-action holds (`AppError::OnboardingRequired` for incomplete
+/// onboarding, and `AppError::OnboardingActionUnavailable` for pending
+/// recovery records or corrupt/unknown-version checkpoints that require
+/// explicit host recovery via `onboarding_recovery_required`) return
+/// `Ok(true)` so scheduling stays quiet instead of spinning on a 15 s error
+/// retry. Storage/I/O errors from `account_home` propagate as `Err` so the
+/// worker keeps any already-armed deadline and retries.
+pub(crate) fn try_onboarding_defers_key_package_maintenance(
+    app: &MarmotApp,
+    account_ref: &str,
+) -> Result<bool, AppError> {
+    match SetupRecords::new(app).require_onboarding_complete(account_ref) {
+        Ok(()) => Ok(false),
+        Err(AppError::OnboardingRequired | AppError::OnboardingActionUnavailable) => Ok(true),
+        Err(error) => {
+            tracing::warn!(
+                target: "marmot_app::onboarding",
+                method = "try_onboarding_defers_key_package_maintenance",
+                error_kind = error.privacy_safe_kind(),
+                "deferring key package maintenance after onboarding state error"
+            );
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn onboarding_defers_key_package_maintenance(
     app: &MarmotApp,
     account_ref: &str,
 ) -> bool {
-    match SetupRecords::new(app).require_onboarding_complete(account_ref) {
-        Ok(()) => false,
-        Err(AppError::OnboardingRequired | AppError::OnboardingActionUnavailable) => true,
-        Err(error) => {
-            tracing::warn!(
-                target: "marmot_app::onboarding",
-                method = "onboarding_defers_key_package_maintenance",
-                error_kind = error.privacy_safe_kind(),
-                "deferring key package maintenance after onboarding state error"
-            );
-            true
-        }
-    }
+    try_onboarding_defers_key_package_maintenance(app, account_ref).unwrap_or(true)
 }
 
 impl<'a> SetupRecords<'a> {
@@ -1770,11 +1787,10 @@ impl AccountSetup<'_> {
             .account_setup_state(&checkpoint.snapshot.account_id_hex)?
             .is_none_or(|s| s.phase == AccountSetupPhase::KeyPackagePublicationConfirmed)
         {
-            home.complete_account_setup(&checkpoint.snapshot.account_id_hex)?;
-            self.app()
-                .inner
-                .device_group_wakes
-                .maintenance_state_changed(&checkpoint.snapshot.account_id_hex);
+            self.app().complete_account_setup_and_wake(
+                &checkpoint.snapshot.account_id_hex,
+                &checkpoint.snapshot.account_id_hex,
+            )?;
         }
         checkpoint.setup_cleanup_pending = false;
         self.save_onboarding_locked(checkpoint)

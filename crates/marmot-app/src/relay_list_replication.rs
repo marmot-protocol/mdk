@@ -322,9 +322,11 @@ impl MarmotApp {
         self.store_relay_list_replication(label, Some(&replication))?;
         state.backoff.remove(label);
         drop(state);
-        self.inner
-            .device_group_wakes
-            .maintenance_state_changed(label);
+        if let Ok(account) = self.account_home().account(label) {
+            self.inner
+                .device_group_wakes
+                .maintenance_state_changed(&account.account_id_hex);
+        }
         Ok(())
     }
 

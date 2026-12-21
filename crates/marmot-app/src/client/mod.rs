@@ -1705,6 +1705,15 @@ pub struct AppClient {
     /// capability or device-tag change), a sign-in check that found the
     /// slot superseded or emptied, or the slot's withdrawal (mdk#2923).
     pub(crate) key_package_lifecycle_changed: bool,
+    /// Set on device-group roster/announcement updates and coalesced once per
+    /// worker turn in `adopt_schedule_signals` so event bursts do not reload
+    /// OpenMLS state per projected event or bypass 15 s retry pacing (mdk#3265).
+    pub(crate) device_roster_changed_for_key_package: bool,
+    /// Last `key_package_catch_up_state()` observed by the worker's
+    /// `Job::KeyPackageCatchUp` arming pass, so coalesced roster-change
+    /// notifications only re-wake catch-up when the schedule state actually
+    /// changes (mdk#3265).
+    pub(crate) last_key_package_catch_up_state: Option<marmot_session::KeyPackageCatchUpPlan>,
     /// A client path that bypassed the worker's write-command dirty flag
     /// (for example retained-projection retry, seeded device-group hydration,
     /// or announcement-group synchronization) changed an input that
@@ -2116,7 +2125,11 @@ impl AppClient {
     }
 
     async fn publish_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
-        let primary = self.publish_primary_key_package_from_lifecycle().await?;
+        let primary = self.publish_primary_key_package_from_lifecycle().await;
+        // Primary publication promotes or mutates lifecycle state even when
+        // relay fanout partially fails; re-arm `KeyPackageCatchUp` (mdk#3265).
+        self.key_package_lifecycle_changed = true;
+        let primary = primary?;
         // Like the primary, a secondary KeyPackage already out is sent again,
         // to the current relays: after a relay change an inviter reading only
         // those finds every suite (#3973).
@@ -2190,30 +2203,41 @@ impl AppClient {
                     // `defer_unprepared_when_paused = false`.
                     if defer_unprepared_when_paused && self.runtime.maintenance_is_paused() {
                         match self.runtime.publish_prepared_key_package_for(suite).await {
-                            Ok(Some(_)) => Ok(()),
+                            Ok(Some(_)) => {
+                                self.key_package_lifecycle_changed = true;
+                                Ok(())
+                            }
                             Ok(None) => {
                                 deferred = true;
                                 continue;
                             }
                             Err(error) => {
+                                self.key_package_lifecycle_changed = true;
                                 deferred = true;
                                 Err(AppError::from(error))
                             }
                         }
                     } else {
-                        self.runtime
+                        let published = self
+                            .runtime
                             .publish_fresh_key_package_for(suite)
                             .await
                             .map(drop)
-                            .map_err(AppError::from)
+                            .map_err(AppError::from);
+                        self.key_package_lifecycle_changed = true;
+                        published
                     }
                 }
-                Ok(Some(true)) if republish_published => self
-                    .runtime
-                    .republish_key_package_for(suite)
-                    .await
-                    .map(drop)
-                    .map_err(AppError::from),
+                Ok(Some(true)) if republish_published => {
+                    let republished = self
+                        .runtime
+                        .republish_key_package_for(suite)
+                        .await
+                        .map(drop)
+                        .map_err(AppError::from);
+                    self.key_package_lifecycle_changed = true;
+                    republished
+                }
                 Ok(_) => continue,
                 Err(error) => Err(error),
             };
@@ -2352,8 +2376,8 @@ impl AppClient {
     }
 
     /// Whether maintenance runs its passes here, or why not. The one place
-    /// that decides it: `run_due_maintenance`, the worker's invitation step
-    /// and `maintenance_due`'s device-group times all read it (mdk#3265).
+    /// that decides it: `run_due_maintenance` and the worker's invitation step
+    /// read it fail-closed (mdk#3265).
     pub(crate) fn maintenance_passes(&self) -> Result<MaintenancePasses, AppError> {
         Ok(if self.device_unlinked {
             MaintenancePasses::Unlinked
@@ -2365,6 +2389,31 @@ impl AppClient {
             &self.app,
             &self.state.label,
         ) {
+            MaintenancePasses::Onboarding
+        } else {
+            MaintenancePasses::Run
+        })
+    }
+
+    /// Same gate as [`Self::maintenance_passes`], but propagates transient
+    /// onboarding-state storage/I/O errors instead of collapsing them to
+    /// [`MaintenancePasses::Onboarding`] (permanent onboarding and recovery
+    /// holds still return [`MaintenancePasses::Onboarding`]). Scheduling reads
+    /// (`try_maintenance_due`, `device_group_due`, `key_package_catch_up_plan`)
+    /// use this so a transient storage failure falls into the worker's
+    /// deadline-preservation / retry path instead of looking like an active
+    /// onboarding hold (mdk#3265).
+    pub(crate) fn try_maintenance_passes(&self) -> Result<MaintenancePasses, AppError> {
+        Ok(if self.device_unlinked {
+            MaintenancePasses::Unlinked
+        } else if self.hold_removed_sign_out_publishing()? {
+            MaintenancePasses::SignOutHeld
+        } else if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            MaintenancePasses::Frozen
+        } else if crate::runtime::try_onboarding_defers_key_package_maintenance(
+            &self.app,
+            &self.state.label,
+        )? {
             MaintenancePasses::Onboarding
         } else {
             MaintenancePasses::Run
@@ -2724,9 +2773,6 @@ impl AppClient {
                     // publisher imports only the legacy JSON `d` slot, then performs the
                     // recorded upgrade replacement under that same slot.
                     let primary = self.publish_fresh_key_package_announced().await?;
-                    // Rotation establishes a fresh `refresh_at` / lifecycle
-                    // state; re-arm `KeyPackageCatchUp`'s schedule (mdk#3265).
-                    self.key_package_lifecycle_changed = true;
                     // Inviters consume the strongest suite's KeyPackage, so a
                     // rotation replaces each secondary one already out too.
                     self.rotate_published_secondary_key_packages().await;

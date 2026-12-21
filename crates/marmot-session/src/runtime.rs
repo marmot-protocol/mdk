@@ -227,6 +227,33 @@ const PENDING_COMMIT_READ_BACK_AFTER_MS: u64 = 10 * 60 * 1_000;
 /// (mdk#2332).
 const PENDING_COMMIT_REACHABILITY_READ_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 
+/// Result of evaluating KeyPackage catch-up readiness and its earliest future
+/// timed deadline across all supported ciphersuites from a single wall-clock
+/// sample and lifecycle snapshot (mdk#2923, mdk#3265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyPackageCatchUpPlan {
+    /// Whether at least one active eligible suite owes a catch-up sync now.
+    pub owed: bool,
+    /// Earliest strictly future time at which an eligible suite will next
+    /// become due by time alone (`refresh_at`, publication + 7 days,
+    /// `current_not_after`, or a dwelling secondary suite's dwell end).
+    pub next_due: Option<Timestamp>,
+    /// `true` when at least one secondary suite's device-group leaf could not
+    /// be read (for example an unhydrated device group), so callers must keep
+    /// any earlier already-armed deadline and arm a bounded retry alongside
+    /// `next_due`.
+    pub incomplete: bool,
+}
+
+/// Single-snapshot result of evaluating KeyPackage catch-up readiness and
+/// timed deadlines across all supported ciphersuites (mdk#2923, mdk#3265).
+struct KeyPackageCatchUpPlanSnapshot {
+    owed: bool,
+    earliest_future: Option<Timestamp>,
+    earliest_any: Option<Timestamp>,
+    incomplete: bool,
+}
+
 /// Local scheduling windows for own-leaf maintenance rotations.
 ///
 /// These are anti-contention and catch-up delays, not protocol policy. A
@@ -3995,32 +4022,68 @@ where
     /// - `secondary_advertisement_dwell_ends` for secondary suites whose
     ///   primary already advertises them and whose first-publication dwell is
     ///   still elapsing.
-    pub fn key_package_maintenance_catch_up_plan(
+    pub fn key_package_maintenance_catch_up_plan(&self) -> AccountResult<KeyPackageCatchUpPlan> {
+        let plan = self.key_package_maintenance_catch_up_plan_inner()?;
+        Ok(KeyPackageCatchUpPlan {
+            owed: plan.owed,
+            next_due: plan.earliest_future,
+            incomplete: plan.incomplete,
+        })
+    }
+
+    fn key_package_maintenance_catch_up_plan_inner(
         &self,
-    ) -> AccountResult<(bool, Option<Timestamp>)> {
+    ) -> AccountResult<KeyPackageCatchUpPlanSnapshot> {
         let now = self.wall_clock.now();
         let lifecycles = self.session.key_package_lifecycles()?;
         let primary = lifecycles.get(&DEFAULT_CIPHERSUITE_ID);
         let mut owed = false;
-        let mut earliest = None::<Timestamp>;
+        let mut earliest_future = None::<Timestamp>;
+        let mut earliest_any = None::<Timestamp>;
+        let mut incomplete = false;
         for ciphersuite in self.session.supported_ciphersuite_ids() {
             let lifecycle = lifecycles.get(&ciphersuite);
+            // Exclude suites with a pending replacement, suites whose current
+            // KeyPackage is already consumed (handled by normal maintenance
+            // jitter), and slot-only records with no published package
+            // (`None == None`, so newly created relayless accounts do not loop
+            // catch-up syncs) before adding any dwell deadline (mdk#3265).
+            if let Some(lifecycle) = lifecycle
+                && (lifecycle.pending_replacement.is_some()
+                    || lifecycle.last_consumed_key_package_ref == lifecycle.current_key_package_ref)
+            {
+                continue;
+            }
             if ciphersuite != DEFAULT_CIPHERSUITE_ID {
                 if !self.primary_lifecycle_advertises_ciphersuite(primary, ciphersuite) {
                     continue;
                 }
                 if let Some(group_id) = self.key_package_announcement_group.as_ref() {
-                    let (advertised, dwell_ends) = self.secondary_advertisement_dwell_status(
+                    let (advertised, dwell_ends) = match self.secondary_advertisement_dwell_status(
                         group_id,
                         ciphersuite,
                         lifecycle,
                         now,
-                    );
+                    ) {
+                        Ok(status) => status,
+                        Err(_) => {
+                            // Do not let a secondary device-group leaf read error
+                            // hide catch-up already owed by the primary suite or
+                            // overwrite an earlier already-armed deadline; report
+                            // the scan as incomplete so the worker keeps earlier
+                            // deadlines and arms a bounded retry (mdk#3265).
+                            incomplete = true;
+                            continue;
+                        }
+                    };
                     if !advertised {
                         continue;
                     }
                     if let Some(dwell_ends) = dwell_ends {
-                        earliest = Some(earliest.map_or(dwell_ends, |prev| prev.min(dwell_ends)));
+                        earliest_future =
+                            Some(earliest_future.map_or(dwell_ends, |prev| prev.min(dwell_ends)));
+                        earliest_any =
+                            Some(earliest_any.map_or(dwell_ends, |prev| prev.min(dwell_ends)));
                         continue;
                     }
                 }
@@ -4028,47 +4091,46 @@ where
             match lifecycle {
                 None => owed = true,
                 Some(lifecycle) => {
-                    // Exclude suites with a pending replacement, suites whose
-                    // current KeyPackage is already consumed (handled by
-                    // normal maintenance jitter), and slot-only records with
-                    // no published package (`None == None`, so newly created
-                    // relayless accounts do not loop catch-up syncs).
-                    if lifecycle.pending_replacement.is_some()
-                        || lifecycle.last_consumed_key_package_ref
-                            == lifecycle.current_key_package_ref
-                    {
-                        continue;
-                    }
-                    if self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now) {
-                        owed = true;
-                    } else if let Some(at) = [
+                    let suite_due = [
                         key_package_refresh_next_due(lifecycle),
                         lifecycle.current_not_after,
                     ]
                     .into_iter()
                     .flatten()
-                    .min_by_key(|at| at.0)
-                    {
-                        earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
+                    .min_by_key(|at| at.0);
+                    if let Some(at) = suite_due {
+                        earliest_any = Some(earliest_any.map_or(at, |prev| prev.min(at)));
+                    }
+                    if self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now) {
+                        owed = true;
+                    } else if let Some(at) = suite_due {
+                        earliest_future = Some(earliest_future.map_or(at, |prev| prev.min(at)));
                     }
                 }
             }
         }
-        Ok((owed, earliest))
+        Ok(KeyPackageCatchUpPlanSnapshot {
+            owed,
+            earliest_future,
+            earliest_any,
+            incomplete,
+        })
     }
 
     pub fn key_package_maintenance_requires_catch_up(&self) -> AccountResult<bool> {
-        Ok(self.key_package_maintenance_catch_up_plan()?.0)
+        Ok(self.key_package_maintenance_catch_up_plan_inner()?.owed)
     }
 
     /// When the current KeyPackage's refresh or secondary-suite dwell next
     /// comes due by time alone: `refresh_at`, a week after its publication,
     /// `current_not_after`, or a dwelling secondary suite's dwell end,
-    /// earliest across active eligible suites (excluding consumed or
-    /// pending-replacement suites). `None` with no timed catch-up work
-    /// (mdk#2923, mdk#3265).
+    /// earliest across active eligible suites (including already-elapsed
+    /// refresh/expiry deadlines, excluding consumed or pending-replacement
+    /// suites). `None` with no timed catch-up work (mdk#2923, mdk#3265).
     pub fn key_package_maintenance_next_due(&self) -> AccountResult<Option<Timestamp>> {
-        Ok(self.key_package_maintenance_catch_up_plan()?.1)
+        Ok(self
+            .key_package_maintenance_catch_up_plan_inner()?
+            .earliest_any)
     }
 
     /// Delete expired private init-key material across all persisted suites

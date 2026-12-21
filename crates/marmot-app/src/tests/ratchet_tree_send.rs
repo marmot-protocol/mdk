@@ -4448,3 +4448,120 @@ async fn sync_account_surfaces_sync_failure_when_ratchet_tree_fetch_settlement_f
         failure.source
     );
 }
+
+/// When a settled external ratchet-tree Welcome fails app projection after the
+/// MLS join commits, `finish_ratchet_tree_fetch` must still delete the settled
+/// held-Welcome row, arm `post_join_wake_owed`, surface the error, and leave
+/// the retained projection replayable once persistence recovers (mdk#3265).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_ratchet_tree_welcome_cleans_held_row_and_marks_post_join_when_projection_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let blossom = SendBlossomServer::start();
+    let deployment = MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.base_url.clone()],
+        ..MarmotDeployment::neutral()
+    };
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        MarmotAppConfig::default()
+            .with_deployment(deployment)
+            .with_allow_loopback_relay_endpoints(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_dev_settlement_quiescence_ms(0),
+    );
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, &url);
+
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    drop(bob);
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group(
+            "blossom-held-cleanup-on-projection-error",
+            &[&bob_acc.account_id_hex],
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    drop(alice);
+    assert_eq!(blossom.put_count(), 1);
+
+    // Sync holds the external ratchet-tree Welcome without fetching yet.
+    let mut bob = app.client("bob").await.unwrap();
+    bob.sync().await.unwrap();
+    assert_eq!(
+        app.account_storage("bob")
+            .unwrap()
+            .app_storage()
+            .list_held_ratchet_tree_welcomes()
+            .unwrap()
+            .len(),
+        1,
+        "external ratchet-tree Welcome must be held before settlement"
+    );
+
+    // Inject a projection failure so `observe_drained_session_events` returns
+    // `Err` during settlement; held-row deletion and `post_join_wake_owed` must
+    // still run before the error surfaces (mdk#3265).
+    bob.post_join_wake_owed = false;
+    app.account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test(
+            "CREATE TRIGGER fail_group_projection_cleanup_test \
+             BEFORE INSERT ON account_groups \
+             BEGIN SELECT RAISE(ABORT, 'injected_projection_failure'); END;",
+        )
+        .unwrap();
+
+    let fetch = bob
+        .prepare_ratchet_tree_fetch()
+        .unwrap()
+        .expect("held ratchet-tree fetch ready");
+    let outcome = fetch.run().await;
+    let joined = bob.finish_ratchet_tree_fetch(outcome).await;
+    assert!(
+        !joined,
+        "projection error must still be surfaced by finish_ratchet_tree_fetch"
+    );
+    assert!(
+        bob.post_join_wake_owed,
+        "committed join must still arm post_join_wake_owed"
+    );
+    let remaining_held = app
+        .account_storage("bob")
+        .unwrap()
+        .app_storage()
+        .list_held_ratchet_tree_welcomes()
+        .unwrap();
+    assert!(
+        remaining_held.is_empty(),
+        "settled held ratchet-tree Welcome row must be deleted even when projection/drain errors: {remaining_held:?}"
+    );
+
+    // Once persistence recovers, replaying the retained projection adds the
+    // committed group without needing the deleted held row.
+    app.account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test("DROP TRIGGER fail_group_projection_cleanup_test;")
+        .unwrap();
+    bob.retry_pending_runtime_group_subscription_refresh()
+        .await
+        .unwrap();
+    let expected_group_hex = hex::encode(group_id.as_slice());
+    assert!(
+        app.groups("bob")
+            .unwrap()
+            .iter()
+            .any(|g| g.group_id_hex == expected_group_hex),
+        "retained projection must restore the committed group after held-row deletion"
+    );
+}

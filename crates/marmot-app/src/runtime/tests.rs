@@ -6996,7 +6996,15 @@ async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog()
     }
     assert!(quiet, "alice WorkerMaintenanceNextDue settled before send");
 
-    relay.fail_publishes_as_unavailable();
+    let alice_account_id = alice_app
+        .account_home()
+        .account("alice")
+        .expect("alice account")
+        .account_id_hex;
+    // Fail the publish as possibly exposed (`pre_send: false`) so
+    // `publish_next_local_submission` attempts the row, commits the send, and
+    // marks `maintenance_due_dirty_from_client` for an immediate due re-read.
+    relay.fail_publishes_as_possibly_exposed();
     let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     alice_runtime
         .submit_text(
@@ -7021,6 +7029,16 @@ async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog()
         watchdog_before,
         "re-read happened via local submission, not the 15 s watchdog"
     );
+    assert!(
+        super::account_worker::session_maintenance_planned_wall(&alice_account_id)
+            .flatten()
+            .is_some(),
+        "re-read must leave SessionMaintenance armed with a valid planned deadline"
+    );
+
+    // Step across a full 15 s watchdog interval to confirm no missed wake is
+    // recorded after the local-submission re-read.
+    advance_held_clock(Duration::from_secs(16)).await;
     assert_eq!(
         count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
         0,
@@ -7142,20 +7160,6 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
     .expect(
         "onboarding completion wake triggered both WorkerMaintenanceNextDue and WorkerMaintenanceKeyPackageCatchUp",
     );
-    let after_onboarding = reads();
-
-    // Matching by account label also triggers a due re-read before the watchdog.
-    app.inner
-        .device_group_wakes
-        .maintenance_state_changed(&alice.label);
-    advance_held_clock(Duration::from_secs(2)).await;
-    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while reads() == after_onboarding {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("label wake triggered WorkerMaintenanceNextDue");
 
     assert_eq!(
         count(RuntimeOp::WatchdogMaintenanceNextDue),
@@ -7164,6 +7168,192 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
     );
     assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
     assert_eq!(count(RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp), 0);
+
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// `begin_relay_list_replication` resolves a caller-chosen non-hex account
+/// label to `account_id_hex` before broadcasting `MaintenanceStateChanged`,
+/// and the worker matches `account_id_hex` only so namespaces never collide
+/// (mdk#2923, mdk#3265).
+// Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let app = MarmotApp::with_relays_and_config(dir.path(), vec![], config);
+    let alice = app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    assert_ne!(
+        alice.label, alice.account_id_hex,
+        "test requires distinct non-hex label and account_id_hex"
+    );
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice startup finished");
+
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("alice startup maintenance finished");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "WorkerMaintenanceNextDue settled");
+
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    // Raw label does not match the `account_id_hex`-only wake filter.
+    app.inner
+        .device_group_wakes
+        .maintenance_state_changed("alice");
+    advance_held_clock(Duration::from_secs(2)).await;
+    assert_eq!(
+        reads(),
+        settled,
+        "raw account label must not match account_id_hex wake filter"
+    );
+
+    // `begin_relay_list_replication` accepts the label, resolves it to
+    // `account_id_hex`, and wakes alice's worker before the 15 s watchdog.
+    app.begin_relay_list_replication("alice", Vec::new(), &[], &[])
+        .expect("begin relay list replication");
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("begin_relay_list_replication triggered WorkerMaintenanceNextDue via account_id_hex");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "relay-list replication wake ran before the 15 s watchdog"
+    );
+    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
+
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Promoting a staged `pending_replacement` via `PublishKeyPackage` sets
+/// `key_package_lifecycle_changed` so `Job::KeyPackageCatchUp` re-arms from
+/// the disarmed `(false, None)` state for the newly published package's
+/// `refresh_at` (mdk#2923, mdk#3265).
+// Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn publish_key_package_after_pending_replacement_marks_lifecycle_and_rearms_catch_up() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::MarmotAppConfig::default()
+        .with_device_groups(false)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    let alice = app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let plane = runtime.shared_services().relay_plane().clone();
+    let mut client = app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    client.sync().await.expect("initial key package publish");
+
+    // Fail KeyPackage (kind 30443) publishes while keeping relay-list checks
+    // succeeding so `rotate_key_package` reaches `publish_fresh_key_package_announced`,
+    // stages `pending_replacement`, and leaves `key_package_catch_up_plan()`
+    // disarmed as `(false, None)`.
+    relay.fail_publishes_of_kind(30443);
+    client.key_package_lifecycle_changed = false;
+    assert!(client.rotate_key_package().await.is_err());
+    assert!(
+        client.key_package_lifecycle_changed,
+        "failed rotate_key_package must still mark key_package_lifecycle_changed"
+    );
+    assert_eq!(
+        client.key_package_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan::default(),
+        "single suite with pending_replacement disarms catch-up"
+    );
+    drop(client);
+
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice startup finished");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0
+            || super::account_worker::key_package_catch_up_armed_wall(&alice.account_id_hex)
+                .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup maintenance finished");
+    assert_eq!(
+        super::account_worker::key_package_catch_up_armed_wall(&alice.account_id_hex),
+        Some(None),
+        "worker must disarm Job::KeyPackageCatchUp when pending_replacement yields (false, None)"
+    );
+
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    // Re-allow publishes and promote the pending replacement via the host
+    // `PublishKeyPackage` command (`publish_key_package_from_lifecycle`).
+    relay.allow_all_publish_kinds();
+    runtime
+        .publish_key_package("alice")
+        .await
+        .expect("publish_key_package promotes pending replacement");
+
+    // `publish_key_package_from_lifecycle` sets `key_package_lifecycle_changed`,
+    // waking `Job::KeyPackageCatchUp` to re-arm its wall-clock deadline for the
+    // newly promoted KeyPackage immediately before the 15 s watchdog tick.
+    let rearmed_wall = timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            if let Some(Some(wall)) =
+                super::account_worker::key_package_catch_up_armed_wall(&alice.account_id_hex)
+            {
+                break wall;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("publish_key_package must re-arm Job::KeyPackageCatchUp from the disarmed state");
+    assert!(
+        rearmed_wall > crate::unix_now_seconds(),
+        "re-armed KeyPackageCatchUp deadline must point to the promoted package's future refresh_at"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "KeyPackageCatchUp re-armed via key_package_lifecycle_changed, not the 15 s watchdog"
+    );
+
+    advance_held_clock(Duration::from_secs(16)).await;
+    assert_eq!(count(RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp), 0);
+    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
 
     runtime.shutdown_and_close().await.unwrap();
 }

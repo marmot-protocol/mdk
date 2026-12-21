@@ -248,6 +248,16 @@ impl Schedule {
         state.woken || state.deadline.is_some()
     }
 
+    /// The monotonic deadline currently armed for `job`, if any.
+    pub(super) fn monotonic_deadline(&self, job: Job) -> Option<Instant> {
+        self.get(job).deadline
+    }
+
+    /// The wall-clock unix second currently armed for `job`, if any.
+    pub(super) fn wall_deadline(&self, job: Job) -> Option<u64> {
+        self.get(job).wall
+    }
+
     /// Move `job`'s monotonic deadline no later than `at` without clearing a
     /// pending wake or moving an existing earlier deadline later.
     pub(super) fn arm_earlier(&mut self, job: Job, at: Instant) {

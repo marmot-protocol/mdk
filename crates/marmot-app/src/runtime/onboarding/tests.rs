@@ -14039,3 +14039,34 @@ async fn cached_inbox_connectivity_loss_with_incomplete_discovery_offers_retry_o
     assert!(inbox_step.actions.contains(&OnboardingAction::Retry));
     runtime.shutdown_and_close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_onboarding_checkpoint_defers_maintenance_without_error_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let manager = runtime(dir.path(), network);
+    let app = &manager.accounts.app;
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_bech32().unwrap();
+    let account = app
+        .account_home()
+        .import_nostr_account_idempotent(&secret)
+        .unwrap()
+        .account()
+        .clone();
+    assert!(!try_onboarding_defers_key_package_maintenance(app, &account.label).unwrap());
+    // Corrupt checkpoint JSON requires explicit host recovery (not automatic
+    // 15 s retries), so scheduling reads treat it as a quiet onboarding hold.
+    app.account_home()
+        .set_account_onboarding(&account.label, b"{not valid json")
+        .unwrap();
+    assert!(
+        try_onboarding_defers_key_package_maintenance(app, &account.label).unwrap(),
+        "corrupt onboarding checkpoint must defer quietly without surfacing a retryable read error"
+    );
+    assert!(onboarding_defers_key_package_maintenance(
+        app,
+        &account.label
+    ));
+    manager.shutdown_and_close().await.unwrap();
+}

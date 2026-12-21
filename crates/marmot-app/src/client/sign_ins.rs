@@ -896,10 +896,11 @@ impl AppClient {
                 let outcome = self
                     .runtime
                     .replace_foreign_slot_publications_for(cs, &foreign)
-                    .await?;
-                if outcome.replacing {
+                    .await;
+                if outcome.is_err() || outcome.as_ref().is_ok_and(|o| o.replacing) {
                     self.key_package_lifecycle_changed = true;
                 }
+                let outcome = outcome?;
                 report.foreign.replacing |= outcome.replacing;
                 report.foreign.beyond_skew += outcome.beyond_skew;
                 report.foreign.deleted += outcome.deleted;
@@ -918,10 +919,11 @@ impl AppClient {
             }
         }
 
-        let refilled_suites = self.refill_own_slots(&own, &read, roster.as_ref())?;
-        if !refilled_suites.is_empty() {
+        let refilled = self.refill_own_slots(&own, &read, roster.as_ref());
+        if refilled.is_err() || refilled.as_ref().is_ok_and(|suites| !suites.is_empty()) {
             self.key_package_lifecycle_changed = true;
         }
+        let refilled_suites = refilled?;
         report.refilling = !refilled_suites.is_empty();
         let mut replaying = false;
         if let Some(primary_slot_hex) = own.slot.as_deref()
