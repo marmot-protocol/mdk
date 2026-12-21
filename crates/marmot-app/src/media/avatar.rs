@@ -273,15 +273,46 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!retryable(&error));
-        assert!(matches!(error, AppError::UnsafeMediaFetch(_)));
-        assert!(storage_sqlite::url_matches_trusted_origins(
-            "https://trusted.example/a.png",
-            &["https://trusted.example".into()]
-        ));
-        assert!(!storage_sqlite::url_matches_trusted_origins(
-            "https://attacker.example/a.png",
-            &["https://trusted.example".into()]
-        ));
+        assert!(matches!(error, AppError::UnsafeMediaFetch(detail)
+            if detail == "avatar URL is outside trusted deployment origins"));
+
+        use crate::media::{
+            blossom,
+            tests::{http_redirect_response, spawn_http_response},
+        };
+        let origins = ["https://trusted.example".to_owned()];
+        let start = url::Url::parse("https://trusted.example/a.png").unwrap();
+        let validate = |current: &url::Url, location: &str| {
+            blossom::validate_profile_image_redirect_with_origins(current, location, Some(&origins))
+        };
+        assert_eq!(
+            validate(&start, "/next.png").unwrap().as_str(),
+            "https://trusted.example/next.png"
+        );
+        let server = spawn_http_response(http_redirect_response("https://attacker.example/a.png"));
+        let transport = BlossomHttpTransport::new(true);
+        let error = blossom::fetch_http_with_bounded_redirects(
+            url::Url::parse(&server).unwrap(),
+            MAX_AVATAR_BYTES as u64,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            None,
+            None,
+            |url| {
+                assert_eq!(
+                    url.origin().ascii_serialization(),
+                    server,
+                    "must not dial the redirect"
+                );
+                let transport = &transport;
+                async move { transport.client_for_url(&url).await }
+            },
+            validate,
+        )
+        .await
+        .unwrap_err();
+        assert!(!retryable(&error));
+        assert!(matches!(error, AppError::UnsafeMediaFetch(detail)
+            if detail == "avatar redirect target is outside trusted deployment origins"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

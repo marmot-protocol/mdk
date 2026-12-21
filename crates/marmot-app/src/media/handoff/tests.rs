@@ -47,30 +47,22 @@ fn the_wipe_removes_what_no_live_lease_holds() {
 #[cfg(unix)]
 #[test]
 fn a_failed_release_stays_leased_for_a_retry() {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let lease = "33".repeat(16);
     let copy = directory.path().join(&lease);
     std::fs::create_dir_all(&copy).unwrap();
     std::fs::write(copy.join("held.bin"), b"plaintext").unwrap();
     lock_leases().insert(lease.clone(), copy.clone());
-    let set_mode = |mode| {
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    // A read-only lease directory cannot have its file removed (unless this
-    // test runs as root, which ignores permissions).
-    set_mode(0o500);
-    let enforced = std::fs::remove_file(copy.join("probe")).is_err()
-        && std::fs::File::create(copy.join("probe")).is_err();
-    if enforced {
-        assert!(
-            matches!(release(&lease), Err(AppError::Io(_))),
-            "a failed deletion is retryable I/O, not bad input"
-        );
-        assert!(copy.join("held.bin").exists());
-        assert_eq!(live_leases_under(directory.path()), 1, "still leased");
-    }
-    set_mode(0o700);
+    let held = directory.path().join("held");
+    std::fs::rename(&copy, &held).unwrap();
+    std::fs::write(&copy, b"not a directory").unwrap();
+    assert!(
+        matches!(release(&lease), Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory)
+    );
+    assert_eq!(std::fs::read(held.join("held.bin")).unwrap(), b"plaintext");
+    assert_eq!(live_leases_under(directory.path()), 1, "still leased");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::rename(&held, &copy).unwrap();
     release(&lease).unwrap();
     assert!(!copy.exists());
     assert_eq!(live_leases_under(directory.path()), 0);

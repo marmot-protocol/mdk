@@ -331,8 +331,11 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
     assert!(contains_subslice(&cleaned, &srgb));
     assert!(!contains_subslice(&cleaned, b"tIME"));
 
-    let canonical_exif = minimal_png_exif_chunk(6);
-    assert_eq!(&cleaned[33..33 + canonical_exif.len()], &canonical_exif[..]);
+    let canonical_exif = &cleaned[33..71];
+    assert_eq!(
+        &canonical_exif[..34],
+        b"\0\0\0\x1aeXIfMM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+    );
     let mut crc_hasher = crc32fast::Hasher::new();
     crc_hasher.update(b"eXIf");
     crc_hasher.update(&canonical_exif[8..34]);
@@ -344,6 +347,12 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
 
     // Second pass is zero-copy Unchanged.
     assert_unchanged(&cleaned);
+
+    let animation = include_bytes!("../../../tests/fixtures/images/apng.png");
+    let mut tagged = animation[..33].to_vec();
+    tagged.extend(png_chunk(b"tEXt", b"Author\0Secret"));
+    tagged.extend_from_slice(&animation[33..]);
+    assert_eq!(sanitize_image_bytes(&tagged).unwrap().as_ref(), animation);
 }
 
 #[test]
@@ -404,8 +413,9 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
     assert!(contains_subslice(&cleaned2, iccp_data));
     // VP8X flags should now be ICCP (0x20) | EXIF (0x08) = 0x28, XMP cleared.
     assert_eq!(cleaned2[20], 0x28);
-    let canonical_webp_exif = minimal_webp_exif_chunk(8);
-    assert!(cleaned2.ends_with(&canonical_webp_exif));
+    assert!(cleaned2.ends_with(
+        b"EXIF\x1a\0\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0"
+    ));
     assert_2x1(&cleaned2, "image/webp");
     assert_unchanged(&cleaned2);
 

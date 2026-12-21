@@ -516,36 +516,32 @@ async fn a_cancelled_upload_or_a_lost_staged_file_never_dials() {
     let directory = tempfile::tempdir().unwrap();
     let (_store_dir, catalog, media) = store();
     let (path, _) = generated_source(directory.path(), 2048);
-    let (server, mut requests) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let servers = [format!("http://{}", listener.local_addr().unwrap())];
     let control = Arc::new(MediaFileTransferControl::default());
     control.cancel();
+    let cancelled = upload_with(
+        &media,
+        &servers,
+        vec![stage_generated(&catalog, &media, &path, 0)],
+        control,
+    )
+    .await;
     assert!(
-        upload_with(
-            &media,
-            std::slice::from_ref(&server),
-            vec![stage_generated(&catalog, &media, &path, 0)],
-            control,
-        )
-        .await
-        .is_err()
+        matches!(cancelled, Err(AppError::InvalidEncryptedMedia(reason)) if reason == "media transfer cancelled")
     );
     let lost = stage_generated(&catalog, &media, &path, 1);
     std::fs::remove_file(media.path(&lost.file)).unwrap();
     let file = lost.file;
+    let missing = upload_with(&media, &servers, vec![lost], Arc::default()).await;
     assert!(
-        upload_with(
-            &media,
-            std::slice::from_ref(&server),
-            vec![lost],
-            Arc::default()
-        )
-        .await
-        .is_err()
+        matches!(missing, Err(AppError::InvalidEncryptedMedia(reason)) if reason == "staged media unavailable")
     );
     assert_eq!(media.file_state(&file).unwrap(), Some(FileState::Lost));
-    assert!(
-        requests.try_recv().is_err(),
-        "no request reached the server"
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }
 
