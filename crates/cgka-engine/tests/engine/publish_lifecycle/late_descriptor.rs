@@ -1,15 +1,10 @@
 //! Failed preparation must not retain an unowned sent Commit (#3170).
 
 use super::*;
+use crate::fault_storage::{open_observer, query_rows};
 use rusqlite::{Connection, types::Value};
 use std::collections::BTreeMap;
-use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
-
-fn observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
-    let connection = Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
-    connection
-}
+use storage_sqlite::SqlCipherKey;
 
 fn rows(connection: &Connection, table: &str) -> Vec<Vec<Value>> {
     let columns = connection
@@ -20,16 +15,10 @@ fn rows(connection: &Connection, table: &str) -> Vec<Vec<Value>> {
         .map(|column| column.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let mut query = connection
-        .prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))
-        .unwrap();
-    query
-        .query_map([], |row| {
-            (0..columns).map(|column| row.get(column)).collect()
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    query_rows(
+        connection,
+        &format!("SELECT * FROM {table} ORDER BY {order}"),
+    )
 }
 
 fn protocol_state(connection: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
@@ -88,7 +77,7 @@ fn assert_failed_descriptor_retry(disband: bool) {
     }
     alice.drain_events();
     alice.drain_pending_convergence_groups();
-    let reader = observer(&path, &key);
+    let reader = open_observer(&path, &key);
     let before = protocol_state(&reader);
     let before_group = storage.get_group(&group_id).unwrap();
     let before_epoch = alice.epoch(&group_id).unwrap();

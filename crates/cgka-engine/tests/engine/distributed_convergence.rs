@@ -5,13 +5,16 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{
+    EpochGatePeeler, MockPeeler, app_content, app_payload_for, evolution, hash_id, pad32, route,
+    selfremove_registry, send_invite, welcome_for,
+};
 use cgka_engine::canonicalization::{
     CanonicalizationError, CanonicalizationPolicy, ConvergenceStatus, DeferredMessageReason,
     DroppedMessageReason, InvalidatedAppMessageReason, MessageKind, V1_MAX_CONVERGENCE_PASS_MS,
     V1_SETTLEMENT_QUIESCENCE_MS,
 };
 use cgka_engine::convergence::{ConvergencePolicy, ConvergencePolicyError};
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::{OpenMlsProjectionError, project_mls_message};
 use cgka_engine::provider::EngineOpenMlsProvider;
 use cgka_engine::{
@@ -19,25 +22,20 @@ use cgka_engine::{
 };
 use cgka_traits::app_components::{AppComponentId, GROUP_ADMIN_POLICY_COMPONENT_ID};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::engine::{
     AppMessageInvalidationReason, CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage,
     OutboundWelcome, SendIntent, SendResult, SupersededIntentKind, SupersededIntentOutcome,
 };
 use cgka_traits::engine_state::PendingStateRef;
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{DeferralLineage, IngestOutcome, PeeledContent, PeeledMessage};
+
+use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     AccountDeviceSignerStorage, ConvergencePassStorage, ConvergencePolicyStorage, GroupStorage,
     MessageStorage, OutboundIntentStorage, QueuedOutboundIntent, StorageProvider,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use marmot_forensics::{AuditEventKind, JsonlRecorder};
 use openmls::component::ComponentData;
@@ -72,29 +70,50 @@ use crate::support;
 use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, raw_unseal, seal_and_bind};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
+fn load_group_and_signer(
+    storage: &SqliteAccountStorage,
+    sender: &MemberId,
+    group_id: &GroupId,
+) -> (MlsGroup, SignatureKeyPair) {
+    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+    let mls_group = MlsGroup::load(storage.mls_storage(), &mls_gid)
+        .expect("load sender MLS group")
+        .expect("sender joined group");
+    let binding = storage
+        .account_device_signer(sender)
+        .expect("load signer binding")
+        .expect("signer binding exists");
+    let signer = SignatureKeyPair::read(
+        storage.mls_storage(),
+        &binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .expect("MLS signer exists");
+    (mls_group, signer)
 }
 
-struct MockPeeler;
-struct EpochGatePeeler;
+fn removal_indices(
+    mls_group: &MlsGroup,
+    targets: &[MemberId],
+) -> Vec<openmls::prelude::LeafNodeIndex> {
+    let mut leaf_indices = Vec::new();
+    for member in mls_group.members() {
+        let credential =
+            BasicCredential::try_from(member.credential).expect("member uses BasicCredential");
+        if targets
+            .iter()
+            .any(|target| target.as_slice() == credential.identity())
+        {
+            leaf_indices.push(member.index);
+        }
+    }
+    assert_eq!(
+        leaf_indices.len(),
+        targets.len(),
+        "raw test commit must find every removal target"
+    );
+    leaf_indices
+}
 
 fn commit_tiebreak_winner_index(first: &MemberId, second: &MemberId) -> usize {
     if first.as_slice() < second.as_slice() {
@@ -106,15 +125,6 @@ fn commit_tiebreak_winner_index(first: &MemberId, second: &MemberId) -> usize {
 
 fn committer_wins(challenger: &MemberId, incumbent: &MemberId) -> bool {
     challenger.as_slice() < incumbent.as_slice()
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
 }
 
 fn encode_admin_policy_for_test(admins: &[MemberId]) -> Vec<u8> {
@@ -133,78 +143,6 @@ fn encode_admin_policy_for_test(admins: &[MemberId]) -> Vec<u8> {
     cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-impl TransportPeeler for EpochGatePeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        if let Ok(projection) = project_mls_message(&msg.message.payload)
-            && let Some(source_epoch) = projection.source_epoch
-            && ctx.epoch().0 < source_epoch
-        {
-            return Err(PeelerError::DecryptFailed);
-        }
-        MockPeeler.peel_group_message(msg, ctx)
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
-    }
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
 }
 
 fn client_builder(id: &[u8], storage: SqliteAccountStorage) -> EngineBuilder<SqliteAccountStorage> {
@@ -242,7 +180,7 @@ fn build_client_with_storage(
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
     client_builder(id, storage)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -253,7 +191,7 @@ fn build_client_with_storage_and_recorder(
     recorder: JsonlRecorder,
 ) -> Engine<SqliteAccountStorage> {
     client_builder(id, storage)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .recorder(Box::new(recorder))
         .build()
         .unwrap()
@@ -265,7 +203,7 @@ fn build_client_with_storage_and_clock(
     clock: ManualConvergenceClock,
 ) -> Engine<SqliteAccountStorage> {
     client_builder(id, storage)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock))
         .build()
         .unwrap()
@@ -278,7 +216,7 @@ fn build_client_with_max_past_epochs(
     max_past_epochs: usize,
 ) -> Engine<SqliteAccountStorage> {
     client_builder(id, storage)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .max_past_epochs(max_past_epochs)
         .build()
         .unwrap()
@@ -375,26 +313,12 @@ fn group_with_bob_offline(
     group_id
 }
 
-fn invite(
-    sender: &mut Engine<SqliteAccountStorage>,
-    group_id: &GroupId,
-    package: KeyPackage,
-) -> SendResult {
-    sender
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![package],
-            initial_admins: vec![],
-        })
-        .unwrap()
-}
-
 fn stage_invite(
     sender: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     package: KeyPackage,
 ) -> (TransportMessage, PendingStateRef) {
-    let (commit, pending) = evolution(invite(sender, group_id, package));
+    let (commit, pending) = evolution(send_invite(sender, group_id, package));
     (route(commit, group_id), pending)
 }
 
@@ -413,7 +337,7 @@ fn invite_and_bind(
     group_id: &GroupId,
     package: KeyPackage,
 ) -> (TransportMessage, Vec<TransportMessage>) {
-    let result = invite(sender, group_id, package);
+    let result = send_invite(sender, group_id, package);
     let SendResult::GroupEvolution {
         msg,
         pending,
@@ -455,37 +379,9 @@ fn raw_remove_members_commit(
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load sender MLS group")
-        .expect("sender joined group");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
 
-    let mut leaf_indices = Vec::new();
-    for member in mls_group.members() {
-        let credential =
-            BasicCredential::try_from(member.credential).expect("member uses BasicCredential");
-        if targets
-            .iter()
-            .any(|target| target.as_slice() == credential.identity())
-        {
-            leaf_indices.push(member.index);
-        }
-    }
-    assert_eq!(
-        leaf_indices.len(),
-        targets.len(),
-        "raw test commit must find every removal target"
-    );
+    let leaf_indices = removal_indices(&mls_group, targets);
 
     let (commit, _welcome, _group_info) = mls_group
         .remove_members(&provider, &signer, &leaf_indices)
@@ -518,20 +414,7 @@ fn raw_app_message_with_payload(
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load sender MLS group")
-        .expect("sender joined group");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
     let msg = mls_group
         .create_message(&provider, &signer, payload)
         .expect("raw OpenMLS application message");
@@ -567,37 +450,9 @@ fn assert_openmls_rejects_remove_members_commit_dropping_app_data_dictionary(
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load sender MLS group")
-        .expect("sender joined group");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
 
-    let mut leaf_indices = Vec::new();
-    for member in mls_group.members() {
-        let credential =
-            BasicCredential::try_from(member.credential).expect("member uses BasicCredential");
-        if targets
-            .iter()
-            .any(|target| target.as_slice() == credential.identity())
-        {
-            leaf_indices.push(member.index);
-        }
-    }
-    assert_eq!(
-        leaf_indices.len(),
-        targets.len(),
-        "raw test commit must find every removal target"
-    );
+    let leaf_indices = removal_indices(&mls_group, targets);
 
     let mut stripped_extensions = mls_group.extensions().clone();
     stripped_extensions.remove(openmls::extensions::ExtensionType::AppDataDictionary);
@@ -631,37 +486,9 @@ fn raw_remove_members_commit_with_admin_policy(
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load sender MLS group")
-        .expect("sender joined group");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
 
-    let mut leaf_indices = Vec::new();
-    for member in mls_group.members() {
-        let credential =
-            BasicCredential::try_from(member.credential).expect("member uses BasicCredential");
-        if targets
-            .iter()
-            .any(|target| target.as_slice() == credential.identity())
-        {
-            leaf_indices.push(member.index);
-        }
-    }
-    assert_eq!(
-        leaf_indices.len(),
-        targets.len(),
-        "raw test commit must find every removal target"
-    );
+    let leaf_indices = removal_indices(&mls_group, targets);
 
     let admin_update = Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
         GROUP_ADMIN_POLICY_COMPONENT_ID,
@@ -727,20 +554,7 @@ fn assert_openmls_rejects_group_context_extensions_tamper(
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load sender MLS group")
-        .expect("sender joined group");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
 
     let mut new_extensions: Vec<Extension> = mls_group
         .extensions()
@@ -4763,7 +4577,7 @@ fn future_app_without_reachable_commit_is_retained_without_gating_sends() {
         &mut [&mut carol],
     );
 
-    let (_withheld_commit, pending) = evolution(invite(
+    let (_withheld_commit, pending) = evolution(send_invite(
         &mut alice,
         &group_id,
         david.fresh_key_package().unwrap(),
@@ -6092,7 +5906,7 @@ fn far_future_app_is_not_admitted_to_an_active_pass() {
         .unwrap();
 
     let first_commit = confirmed_invite(&mut alice, &group_id, &mut david);
-    let (_withheld_second_commit, pending) = evolution(invite(
+    let (_withheld_second_commit, pending) = evolution(send_invite(
         &mut alice,
         &group_id,
         eve.fresh_key_package().unwrap(),
@@ -6675,7 +6489,7 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
     // frames an application message at epoch 3 — source_epoch 3, beyond Carol's
     // ceiling of 2.
     for invitee in [&mut david, &mut eve] {
-        let (_commit, pending) = evolution(invite(
+        let (_commit, pending) = evolution(send_invite(
             &mut alice,
             &group_id,
             invitee.fresh_key_package().unwrap(),
@@ -7157,7 +6971,7 @@ fn engine_queues_group_evolution_until_convergence_is_settled() {
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
 
-    let queued = invite(&mut carol, &group_id, eve.fresh_key_package().unwrap());
+    let queued = send_invite(&mut carol, &group_id, eve.fresh_key_package().unwrap());
 
     assert!(matches!(queued, SendResult::Queued { .. }));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -7554,13 +7368,6 @@ fn queued_outbound_intent_survives_engine_rebuild() {
     );
 }
 
-fn evolution(result: SendResult) -> (TransportMessage, PendingStateRef) {
-    match result {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    }
-}
-
 fn proposal(result: SendResult) -> TransportMessage {
     match result {
         SendResult::Proposal { msg } => msg,
@@ -7578,10 +7385,6 @@ fn welcome_index(welcomes: &[TransportMessage], recipient: &MemberId) -> usize {
             )
         })
         .expect("welcome exists")
-}
-
-fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
-    welcomes[welcome_index(welcomes, &MemberId::new(pad32(name)))].clone()
 }
 
 fn app_message(group_id: GroupId, payload: Vec<u8>) -> SendIntent {
@@ -7609,7 +7412,7 @@ fn assert_removed_send_rejected(
 fn send_app(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
-    payload: impl Into<Vec<u8>>,
+    payload: impl AsRef<[u8]>,
 ) -> TransportMessage {
     send_payload(engine, group_id, app_payload_for(engine, payload))
 }
@@ -7625,38 +7428,6 @@ fn send_payload(
     match result {
         SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
         other => panic!("expected app message, got {other:?}"),
-    }
-}
-
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl Into<Vec<u8>>) -> Vec<u8> {
-    let content = String::from_utf8(payload.into()).expect("test app payload is utf8");
-    MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("test app event encodes")
-}
-
-fn app_content(payload: &[u8]) -> Vec<u8> {
-    MarmotAppEvent::decode(payload)
-        .expect("test app event decodes")
-        .content
-        .into_bytes()
-}
-
-fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    match msg.envelope {
-        TransportEnvelope::Welcome { .. } => msg,
-        TransportEnvelope::GroupMessage { .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
     }
 }
 

@@ -5,7 +5,7 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::message::StoredMessagePayload;
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use sha2::{Digest, Sha256};
-use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+use storage_sqlite::SqlCipherKey;
 
 fn recording_client(
     id: &[u8],
@@ -29,7 +29,7 @@ fn recording_client(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(RECORD_PEELER))
         .recorder(Box::new(recorder))
         .build()
         .unwrap()
@@ -118,12 +118,6 @@ fn application(
         },
         payload,
     )
-}
-
-fn open_observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
-    let connection = Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
-    connection
 }
 
 fn mls_rows(connection: &Connection, group_id: &GroupId) -> Vec<Vec<Value>> {

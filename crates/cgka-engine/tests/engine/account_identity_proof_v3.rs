@@ -26,10 +26,8 @@
     reason = "tests inspect persisted records and raw OpenMLS state to verify 0x8011 invariants"
 )]
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
+use crate::support;
+use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::ReInitAccountProofTransition;
 use cgka_engine::account_identity_proof::account_identity_proof_component;
 use cgka_engine::account_identity_proof::{
@@ -61,23 +59,17 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{
-    IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage, ProposalRejectionCategory,
-};
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, ProposalRejectionCategory};
 use cgka_traits::maintenance::SystemWallClock;
 use cgka_traits::maintenance::WallClock;
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::storage::{
     AccountDeviceSignerStorage, MemberValidationCacheStorage, OutboundIntentStorage,
     StorageProvider,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId};
 use openmls::component::ComponentData;
 use openmls::extensions::{
@@ -99,79 +91,24 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::signatures::Signer as _;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_sqlite::SqliteAccountStorage;
-use tls_codec::{Deserialize as _, Serialize as _};
-
-use crate::support;
 use support::raw_inbox::{join_raw, seal_and_bind};
 use support::{proof_signer, v3_proof_signer};
+use tls_codec::{Deserialize as _, Serialize as _};
 
 const TEST_EPOCH_REUSE_BASE: u64 = 1_796_000_000;
 const PQ_SUITE_U16: u16 = 0x0020;
 const OPTIONAL_TEST_COMPONENT: AppComponentId = 0x8004;
-
 use crate::multi_suite::PQ_SUITE;
 use crate::multi_suite::{
     found_and_join, group_request, load_mls_group, parse_mls_key_package, publish_self_update,
-    reinit_components, routed_group, sha256_id, valid_identity,
+    reinit_components, routed_group,
 };
 
-#[derive(Clone)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(secs: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(secs)))
-    }
-}
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::Relaxed))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed).saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        prepared: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        let msg = prepared.message;
-        Ok(PeeledMessage {
-            id: msg.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.payload.clone(),
-            },
-            origin: msg.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
 
 fn base_registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
@@ -226,12 +163,12 @@ fn proof_builder(
     clock: FixedClock,
 ) -> EngineBuilder<SqliteAccountStorage> {
     let mut builder = EngineBuilder::new(storage)
-        .identity(valid_identity(seed))
+        .identity(pad32(seed))
         .protocol_profile(ProtocolProfile::Current)
         .feature_registry(registry)
         .supported_app_components(components)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler));
+        .peeler(Box::new(PEELER));
     match mode {
         ProofMode::V2Only => {
             builder = builder.account_identity_proof_signer(proof_signer(seed));
@@ -276,13 +213,13 @@ fn build_legacy_engine_with_v3(
 ) -> Engine<SqliteAccountStorage> {
     EngineBuilder::new(storage)
         .legacy_compatibility_profile()
-        .identity(valid_identity(seed))
+        .identity(pad32(seed))
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(v3_proof_signer(seed))
         .feature_registry(base_registry())
         .supported_app_components(components)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap()
 }
@@ -1734,7 +1671,7 @@ fn anti_downgrade_and_invalid_locations() {
             .unwrap();
 
         let sa_app_payload = MarmotAppEvent::new(
-            hex::encode(valid_identity(b"sa-alice")),
+            hex::encode(pad32(b"sa-alice")),
             TEST_EPOCH_REUSE_BASE,
             cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
@@ -2038,12 +1975,12 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
 
     let open = |signer: Arc<dyn AccountIdentityProofV3Signer>| {
         EngineBuilder::new(storage.clone())
-            .identity(valid_identity(seed))
+            .identity(pad32(seed))
             .protocol_profile(ProtocolProfile::Current)
             .account_identity_proof_signer(proof_signer(seed))
             .account_identity_proof_v3_signer(signer)
             .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap()
     };
@@ -2633,7 +2570,7 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
 
     // Bob now mints a valid v3-equipped 0x0020 ReInit offer and broadcasts it via kind 462 -> 463.
     // Advance clock by 1s so the v3 offer deterministically outranks the earlier stale v2 offer in `offer_sort_key`.
-    clock.0.store(now_secs + 1, Ordering::Relaxed);
+    clock.set(now_secs + 1);
     exchange_offer(&mut alice, &mut bob, &old_gid, now_secs + 1, "b".repeat(64));
     // Retains separate slots per carried AccountProofSet (V2-only + V3-carrying).
     assert_eq!(
@@ -2648,7 +2585,7 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Even if Bob later sends an even newer V2-only offer sorting higher at `now_secs + 2`,
     // `record_valid_reinit_offer_in_group` replaces only the V2-only slot and preserves the V3 slot
     // so `RequireV3Only` still falls back to and succeeds with the V3 offer.
-    clock.0.store(now_secs + 2, Ordering::Relaxed);
+    clock.set(now_secs + 2);
     send_offer(
         &mut alice,
         &mut bob,

@@ -1,20 +1,21 @@
 //! Ingest tests for stale classifications and application-message round trips.
 
-use cgka_engine::feature_registry::FeatureRegistry;
+use crate::support::{
+    MockPeeler, app_content, app_payload_for, hash_id, pad32, selfremove_registry,
+};
+
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::OutboundWelcome;
 use cgka_traits::app_components::{
     AppComponentData, GROUP_MESSAGE_RETENTION_COMPONENT_ID, default_group_components,
 };
-use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+
+use crate::support;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent, SendResult};
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{
-    IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage, StaleReason,
-};
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledMessage, StaleReason};
 use cgka_traits::message::MessageState;
 use cgka_traits::peeler::{GroupMessageMetadata, TransportPeeler};
 use cgka_traits::storage::{MessageStorage, StorageError};
@@ -25,34 +26,9 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
-
-use crate::support;
 use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, raw_seal, raw_unseal, seal_and_bind};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
 struct RecordingPeeler {
     seen_metadata: Arc<Mutex<Vec<GroupMessageMetadata>>>,
 }
@@ -106,53 +82,10 @@ impl FailOncePeeler {
     }
 }
 
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
 fn content_id(msg: &TransportMessage) -> MessageId {
     use sha2::{Digest, Sha256};
 
     MessageId::new(Sha256::digest(&msg.payload).to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
 }
 
 impl TransportPeeler for RecordingPeeler {
@@ -161,7 +94,7 @@ impl TransportPeeler for RecordingPeeler {
         msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
         ctx: &GroupContextSnapshot,
     ) -> Result<PeeledMessage, PeelerError> {
-        MockPeeler.peel_group_message(msg, ctx)
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
@@ -169,7 +102,7 @@ impl TransportPeeler for RecordingPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 
     fn wrap_group_message_with_metadata(
@@ -179,7 +112,7 @@ impl TransportPeeler for RecordingPeeler {
         metadata: &GroupMessageMetadata,
     ) -> Result<TransportMessage, PeelerError> {
         self.seen_metadata.lock().unwrap().push(*metadata);
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -196,7 +129,7 @@ impl TransportPeeler for FailOncePeeler {
         if should_fail {
             return Err(PeelerError::DecryptFailed);
         }
-        MockPeeler.peel_group_message(msg, ctx)
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
@@ -204,7 +137,7 @@ impl TransportPeeler for FailOncePeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -219,7 +152,7 @@ impl TransportPeeler for MalformedShortPayloadPeeler {
                 "content too short for nonce-prefixed ciphertext".into(),
             ));
         }
-        MockPeeler.peel_group_message(msg, ctx)
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
@@ -227,7 +160,7 @@ impl TransportPeeler for MalformedShortPayloadPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -238,7 +171,7 @@ impl TransportPeeler for BoundaryRejectionPeeler {
         ctx: &GroupContextSnapshot,
     ) -> Result<PeeledMessage, PeelerError> {
         if msg.message.payload != BOUNDARY_REJECTION_PAYLOAD {
-            return MockPeeler.peel_group_message(msg, ctx);
+            return MockPeeler::DEFAULT.peel_group_message(msg, ctx);
         }
 
         match self.path {
@@ -262,7 +195,7 @@ impl TransportPeeler for BoundaryRejectionPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -297,7 +230,7 @@ impl TransportPeeler for SnapshotFallbackMalformedPeeler {
                 Err(PeelerError::DecryptFailed)
             };
         }
-        MockPeeler.peel_group_message(msg, ctx)
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
@@ -305,7 +238,7 @@ impl TransportPeeler for SnapshotFallbackMalformedPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -323,7 +256,7 @@ impl TransportPeeler for CountingPeeler {
         ctx: &GroupContextSnapshot,
     ) -> Result<PeeledMessage, PeelerError> {
         *self.peels.lock().unwrap() += 1;
-        MockPeeler.peel_group_message(msg, ctx)
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
@@ -331,25 +264,12 @@ impl TransportPeeler for CountingPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
 fn build_client(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    build_client_with_peeler(id, Box::new(MockPeeler))
+    build_client_with_peeler(id, Box::new(MockPeeler::DEFAULT))
 }
 
 fn build_client_with_peeler(
@@ -367,7 +287,7 @@ fn build_client_with_storage(
     storage: SqliteAccountStorage,
     id: &[u8],
 ) -> Engine<SqliteAccountStorage> {
-    build_client_with_storage_and_peeler(storage, id, Box::new(MockPeeler))
+    build_client_with_storage_and_peeler(storage, id, Box::new(MockPeeler::DEFAULT))
 }
 
 fn build_client_with_storage_and_peeler(
@@ -483,18 +403,6 @@ fn join_with_retained_anchor(
     group_id
 }
 
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, content: &str) -> Vec<u8> {
-    MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("test app event encodes")
-}
-
 fn send_app(
     sender: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
@@ -551,13 +459,6 @@ fn drain_app_contents(engine: &mut Engine<SqliteAccountStorage>) -> Vec<Vec<u8>>
             _ => None,
         })
         .collect()
-}
-
-fn app_content(payload: &[u8]) -> Vec<u8> {
-    MarmotAppEvent::decode(payload)
-        .expect("test app event decodes")
-        .content
-        .into_bytes()
 }
 
 #[test]

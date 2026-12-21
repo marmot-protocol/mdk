@@ -17,6 +17,7 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{app_payload_for, selfremove_registry};
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 #[cfg(feature = "test-policy-overrides")]
 use cgka_engine::convergence::ConvergencePolicy;
@@ -56,10 +57,60 @@ mod change_not_delivered;
 #[path = "publish_lifecycle/late_descriptor.rs"]
 mod late_descriptor;
 
+use crate::fault_storage::FailNext;
 use crate::support;
 use support::committed_roster::checked_committed_roster;
 use support::raw_inbox::{ingest_raw, join_raw, raw_unseal, seal_and_bind};
 use support::{MockPeeler, pad32, signed_builder};
+
+fn stage_group_with_bob(
+    alice: &mut Engine<impl StorageProvider + 'static>,
+    bob: &mut Engine<SqliteAccountStorage>,
+) -> (
+    GroupId,
+    cgka_traits::PendingStateRef,
+    Vec<cgka_traits::engine::OutboundWelcome>,
+) {
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let (gid, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "g".into(),
+            description: "".into(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    match create {
+        SendResult::GroupCreated { pending, welcomes } => (gid, pending, welcomes),
+        _ => unreachable!(),
+    }
+}
+
+fn buffer_bob_self_update(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) {
+    let SendResult::GroupEvolution {
+        msg,
+        pending: bob_pending,
+        ..
+    } = bob
+        .send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected a staged self-update")
+    };
+    bob.confirm_published(bob_pending).unwrap();
+    assert!(matches!(
+        alice.ingest(msg).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+}
 
 fn stored_mls_group(
     storage: &SqliteAccountStorage,
@@ -89,7 +140,7 @@ fn current_client(
     clock: &ManualConvergenceClock,
 ) -> cgka_engine::Engine<SqliteAccountStorage> {
     signed_builder(storage, id)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .unwrap()
@@ -901,7 +952,7 @@ struct FailFirstGroupWrapPeeler {
 impl FailFirstGroupWrapPeeler {
     fn new() -> Self {
         Self {
-            inner: MockPeeler,
+            inner: MockPeeler::DEFAULT,
             remaining_failures: AtomicUsize::new(1),
         }
     }
@@ -944,15 +995,7 @@ impl TransportPeeler for FailFirstGroupWrapPeeler {
 }
 
 fn registry_with_reactions() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
+    let mut r = selfremove_registry();
     r.register(
         Feature("reactions"),
         CapabilityRequirement {
@@ -965,14 +1008,14 @@ fn registry_with_reactions() -> FeatureRegistry {
 }
 
 fn build(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    build_with_peeler(id, Box::new(MockPeeler))
+    build_with_peeler(id, Box::new(MockPeeler::DEFAULT))
 }
 
 fn build_with_clock(id: &[u8], clock: ManualConvergenceClock) -> Engine<SqliteAccountStorage> {
     signed_builder(SqliteAccountStorage::in_memory_for_test().unwrap(), id)
         .legacy_compatibility_profile()
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock))
         .build()
         .unwrap()
@@ -991,7 +1034,7 @@ fn build_engine_with_storage<S: StorageProvider + 'static>(id: &[u8], storage: S
     signed_builder(storage, id)
         .legacy_compatibility_profile()
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -1079,7 +1122,7 @@ fn send_gate_filters_stored_rows() {
     let message_rows = faults.message_rows.clone();
     let mut alice = signed_builder(faults, b"alice")
         .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     let (group_id, created) = alice
@@ -1156,7 +1199,7 @@ fn current_group_creation_persists_automatic_maintenance_enrollment() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = signed_builder(storage.clone(), b"current-alice")
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
 
@@ -1232,21 +1275,7 @@ fn invite_publish_failed_rolls_back_projected_member_set() {
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     // The staged create projects bob into the record; the committed roster
     // holds alice alone until the create's commit merges.
     let solo = checked_committed_roster(&alice, &storage, &gid);
@@ -1447,21 +1476,7 @@ fn invite_wrap_failure_clears_staged_pending_commit_before_retry() {
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 1);
     assert_eq!(alice.members(&gid).unwrap().len(), 2);
@@ -1526,21 +1541,7 @@ fn confirmed_commits_prune_retained_anchor_snapshots_to_rewind_horizon() {
     let mut alice = build_engine_with_storage(b"alice", storage.clone());
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
 
     let policy = CanonicalizationPolicy {
@@ -1592,21 +1593,7 @@ fn upgrade_publish_failed_rolls_back_required_capabilities() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
 
     // Reactions is upgradeable (both members support it; not required).
@@ -1658,21 +1645,7 @@ fn create_publish_failed_drops_invitee_and_keeps_solo_alice() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     assert_eq!(alice.members(&gid).unwrap().len(), 2, "projected alice+bob");
 
     alice.publish_failed(pending).unwrap();
@@ -1708,21 +1681,7 @@ fn double_confirm_and_confirm_after_fail_both_error_unknown_pending() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
 
     // First confirm: ok.
     alice.confirm_published(pending).unwrap();
@@ -1762,21 +1721,7 @@ fn welcome_wrapped_pre_merge_lands_recipient_at_post_stage_epoch() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        _ => unreachable!(),
-    };
+    let (gid, pending, welcomes) = stage_group_with_bob(&mut alice, &mut bob);
 
     // Bob joins via the welcome BEFORE alice confirms.
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
@@ -1802,38 +1747,16 @@ fn welcome_wrapped_pre_merge_lands_recipient_at_post_stage_epoch() {
 // lock there advanced the epoch durably yet made a retry fail with
 // `UnknownPending` — a half-applied, unrecoverable confirm.
 
-/// Shared, arm-able fault switch: while armed, the next write that marks a
-/// message `Processed` (`update_message_state`, or the `put_message` the
-/// confirm path uses to stamp own-commit convergence metadata in the same
-/// write) returns `StorageError::Busy` once, then disarms.
-#[derive(Clone, Default)]
-struct ProcessedFault(Arc<AtomicUsize>);
-
 /// Fail anchor persistence or the first membership read after that anchor,
 /// specifically at the newly merged epoch rather than its source snapshot.
 #[derive(Clone, Default)]
 struct ConfirmationFault {
     epoch: Arc<AtomicUsize>,
-    anchor: ProcessedFault,
-    membership: ProcessedFault,
+    anchor: FailNext,
+    membership: FailNext,
     after_anchor: Arc<AtomicUsize>,
-    replay: ProcessedFault,
-    replay_delay: ProcessedFault,
-}
-
-impl ProcessedFault {
-    fn arm(&self, times: usize) {
-        self.0.store(times, Ordering::SeqCst);
-    }
-
-    /// True (consuming one armed count) if this call should fail.
-    fn should_fail(&self) -> bool {
-        self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-    }
+    replay: FailNext,
+    replay_delay: FailNext,
 }
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on the
@@ -1841,10 +1764,10 @@ impl ProcessedFault {
 struct FaultStorage {
     inner: SqliteAccountStorage,
     message_rows: Arc<AtomicUsize>,
-    fault: ProcessedFault,
-    lifecycle_fault: ProcessedFault,
-    disband_request_fault: ProcessedFault,
-    queued_intent_list_fault: ProcessedFault,
+    fault: FailNext,
+    lifecycle_fault: FailNext,
+    disband_request_fault: FailNext,
+    queued_intent_list_fault: FailNext,
     confirmation_fault: ConfirmationFault,
 }
 
@@ -1853,10 +1776,10 @@ impl FaultStorage {
         Self {
             inner,
             message_rows: Arc::default(),
-            fault: ProcessedFault::default(),
-            lifecycle_fault: ProcessedFault::default(),
-            disband_request_fault: ProcessedFault::default(),
-            queued_intent_list_fault: ProcessedFault::default(),
+            fault: FailNext::default(),
+            lifecycle_fault: FailNext::default(),
+            disband_request_fault: FailNext::default(),
+            queued_intent_list_fault: FailNext::default(),
             confirmation_fault: ConfirmationFault::default(),
         }
     }
@@ -2137,7 +2060,7 @@ fn disband_publish_failure_reconciliation_is_atomic_and_retryable() {
     let mut alice = signed_builder(faults, b"alice-disband-rollback")
         .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     let (group_id, created) = alice
@@ -2296,7 +2219,7 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
     let lifecycle_fault = faults.lifecycle_fault.clone();
     let mut engine = signed_builder(faults, b"alice-maintenance")
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     let mut state = KeyPackageLifecycleState {
@@ -2396,21 +2319,7 @@ fn confirm_published_recovers_from_transient_lock_on_processed_write() {
     let mut carol = build(b"carol");
 
     // Bootstrap a 2-member group (fault disarmed).
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 1);
 
@@ -2515,13 +2424,13 @@ fn confirmation_anchor_and_membership_failures_preserve_author_effects() {
             let fault = faults.confirmation_fault.clone();
             let mut alice = signed_builder(faults, b"confirmation-alice")
                 .protocol_profile(ProtocolProfile::Current)
-                .peeler(Box::new(MockPeeler))
+                .peeler(Box::new(MockPeeler::DEFAULT))
                 .build()
                 .unwrap();
             let peer = |seed: &[u8]| {
                 signed_builder(SqliteAccountStorage::in_memory_for_test().unwrap(), seed)
                     .protocol_profile(ProtocolProfile::Current)
-                    .peeler(Box::new(MockPeeler))
+                    .peeler(Box::new(MockPeeler::DEFAULT))
                     .build()
                     .unwrap()
             };
@@ -2722,7 +2631,7 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
         let mut alice = signed_builder(faults, b"replay-alice")
             .legacy_compatibility_profile()
             .feature_registry(registry_with_reactions())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler::DEFAULT))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
             .unwrap();
@@ -2770,7 +2679,7 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
                 .send(SendIntent::AppMessage {
                     group_id: group_id.clone(),
                     payload: {
-                        let payload = app_payload_for(&bob, &format!("retained message {index}"));
+                        let payload = app_payload_for(&bob, format!("retained message {index}"));
                         expected_apps.push(
                             cgka_traits::app_event::MarmotAppEvent::decode(&payload).unwrap(),
                         );
@@ -3236,19 +3145,6 @@ fn rejoin_retries_failed_replay() {
         alice.advance_convergence(&group_id).unwrap();
         assert!(alice.drain_events().is_empty());
     }
-}
-
-/// A chat payload the engine's app-payload validation accepts from `engine`.
-fn app_payload_for(engine: &impl CgkaEngine, body: &str) -> Vec<u8> {
-    cgka_traits::app_event::MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        body.to_string(),
-    )
-    .encode()
-    .expect("test app event encodes")
 }
 
 fn group_with_bob(
@@ -3779,7 +3675,7 @@ fn an_unreadable_intent_queue_at_pass_close_still_rearms_and_drains() {
     let mut alice = signed_builder(faults, b"alice-pass-close")
         .legacy_compatibility_profile()
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .unwrap();
@@ -3874,7 +3770,7 @@ fn queued_outbound_intents_are_capped_per_group_while_a_publish_stays_unresolved
 
     // Up to the cap, every send is accepted and retained.
     for i in 0..MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP {
-        let payload = app_payload_for(&alice, &format!("retained {i}"));
+        let payload = app_payload_for(&alice, format!("retained {i}"));
         let queued = alice
             .send(SendIntent::AppMessage {
                 group_id: group_id.clone(),
@@ -4185,39 +4081,14 @@ fn a_queued_message_is_in_flight_while_its_drain_or_stored_fanout_holds_it() {
 #[test]
 fn a_publication_is_never_staged_while_a_convergence_input_is_unresolved() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
-    let mut alice = signed_builder(
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        b"alice",
-    )
-    .legacy_compatibility_profile()
-    .feature_registry(registry_with_reactions())
-    .peeler(Box::new(MockPeeler))
-    .convergence_clock(Arc::new(clock))
-    .build()
-    .unwrap();
+    let mut alice = build_with_clock(b"alice", clock);
     let mut bob = build(b"bob");
     let group_id = group_with_bob(&mut alice, &mut bob);
     let stable_epoch = alice.epoch(&group_id).unwrap();
 
     // Bob commits and Alice buffers it while she is still `Stable`, so it
     // becomes a live convergence input rather than retained transport bytes.
-    let SendResult::GroupEvolution {
-        msg,
-        pending: bob_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected a staged self-update")
-    };
-    bob.confirm_published(bob_pending).unwrap();
-    assert!(matches!(
-        alice.ingest(msg).unwrap(),
-        IngestOutcome::Buffered { .. }
-    ));
+    buffer_bob_self_update(&mut alice, &mut bob, &group_id);
 
     let sent = alice
         .send(SendIntent::SelfUpdate {
@@ -4270,23 +4141,7 @@ fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
             .is_resolving_local_publish()
     );
 
-    let SendResult::GroupEvolution {
-        msg,
-        pending: bob_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected a staged self-update")
-    };
-    bob.confirm_published(bob_pending).unwrap();
-    assert!(matches!(
-        alice.ingest(msg).unwrap(),
-        IngestOutcome::Buffered { .. }
-    ));
+    buffer_bob_self_update(&mut alice, &mut bob, &group_id);
 
     // The ungated public entry point, run at the worst possible moment.
     let result = alice

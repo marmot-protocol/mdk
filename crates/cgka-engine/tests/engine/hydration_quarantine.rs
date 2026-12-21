@@ -3,6 +3,7 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{evolution, route, welcome_for};
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
 use cgka_traits::capabilities::{Feature, GroupCapabilities};
 use cgka_traits::engine::{
@@ -41,6 +42,74 @@ use crate::support;
 use support::raw_inbox::{join_raw, seal_and_bind};
 use support::{MockPeeler, pad32, proof_signer, signed_builder};
 
+fn assert_missing_group_isolated(
+    reopened: &mut Engine<SqliteAccountStorage>,
+    healthy_group: &GroupId,
+    healthy_epoch: EpochId,
+    broken_group: &GroupId,
+) {
+    assert_eq!(reopened.epoch(healthy_group).unwrap(), healthy_epoch);
+    assert!(matches!(
+        reopened.epoch(broken_group),
+        Err(EngineError::UnknownGroup(id)) if &id == broken_group
+    ));
+
+    let events = reopened.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::GroupHydrationQuarantined {
+                group_id,
+                reason: GroupHydrationQuarantineReason::OpenMlsGroupMissing,
+            } if group_id == broken_group
+        )),
+        "quarantine event missing: {events:?}"
+    );
+}
+
+fn create_rejoin_group(bob: &mut Engine<SqliteAccountStorage>, name: &str) -> GroupId {
+    let (group_id, send_result) = bob
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .expect("bob creates group");
+    let SendResult::GroupCreated { pending, .. } = send_result else {
+        panic!("expected group-created send result");
+    };
+    bob.confirm_published(pending).expect("bob confirms");
+    group_id
+}
+
+fn invite_quarantined_alice(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    identity: &[u8],
+) -> TransportMessage {
+    let alice_kp = alice.fresh_key_package().expect("alice key package");
+    let invite = bob
+        .send(cgka_traits::engine::SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![alice_kp],
+            initial_admins: vec![],
+        })
+        .expect("bob invites alice");
+    let SendResult::GroupEvolution {
+        pending, welcomes, ..
+    } = invite
+    else {
+        panic!("expected group evolution with welcomes");
+    };
+    let welcomes = seal_and_bind(bob, &welcomes);
+    bob.confirm_published(pending).expect("bob confirms");
+    welcome_for(&welcomes, identity)
+}
+
 fn group_digest(group_id: &GroupId) -> String {
     use sha2::{Digest, Sha256};
 
@@ -50,15 +119,15 @@ fn group_digest(group_id: &GroupId) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn build_engine(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
+fn build_engine<S: StorageProvider + 'static>(storage: S) -> Engine<S> {
     signed_builder(storage, b"alice-hydration")
         .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .expect("build engine")
 }
 
-fn create_confirmed_group(engine: &mut Engine<SqliteAccountStorage>) -> GroupId {
+fn create_confirmed_group(engine: &mut Engine<impl StorageProvider + 'static>) -> GroupId {
     let (group_id, send_result) = engine
         .create_group(CreateGroupRequest {
             name: "healthy".into(),
@@ -409,9 +478,11 @@ fn hydration_quarantines_bad_group_and_keeps_healthy_groups_available() {
     let dir = tempfile::TempDir::new().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let recorder = crate::support::open_test_audit_recorder(&audit_path, "hydration-test-engine");
-    let mut reopened = signed_builder(storage.clone(), b"alice-hydration")
+    let mut reopened = EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
+        .identity(pad32(b"alice-hydration"))
+        .account_identity_proof_signer(proof_signer(b"alice-hydration"))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .recorder(Box::new(recorder))
         .build()
         .expect("build reopened engine");
@@ -420,23 +491,7 @@ fn hydration_quarantines_bad_group_and_keeps_healthy_groups_available() {
         .hydrate_all_stored_groups()
         .expect("hydration skips bad group instead of aborting account open");
 
-    assert_eq!(reopened.epoch(&healthy_group).unwrap(), healthy_epoch);
-    assert!(matches!(
-        reopened.epoch(&broken_group),
-        Err(EngineError::UnknownGroup(id)) if id == broken_group
-    ));
-
-    let events = reopened.drain_events();
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            GroupEvent::GroupHydrationQuarantined {
-                group_id,
-                reason: GroupHydrationQuarantineReason::OpenMlsGroupMissing,
-            } if group_id == &broken_group
-        )),
-        "quarantine event missing: {events:?}"
-    );
+    assert_missing_group_isolated(&mut reopened, &healthy_group, healthy_epoch, &broken_group);
     drop(reopened);
 
     let audit_events = crate::support::read_operational_audit_rows(&audit_path);
@@ -508,23 +563,7 @@ fn hydration_quarantines_first_bad_group_and_continues_to_later_healthy_group() 
         .hydrate_all_stored_groups()
         .expect("hydration skips the first bad group and continues");
 
-    assert_eq!(reopened.epoch(&healthy_group).unwrap(), healthy_epoch);
-    assert!(matches!(
-        reopened.epoch(&broken_group),
-        Err(EngineError::UnknownGroup(id)) if id == broken_group
-    ));
-
-    let events = reopened.drain_events();
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            GroupEvent::GroupHydrationQuarantined {
-                group_id,
-                reason: GroupHydrationQuarantineReason::OpenMlsGroupMissing,
-            } if group_id == &broken_group
-        )),
-        "quarantine event missing: {events:?}"
-    );
+    assert_missing_group_isolated(&mut reopened, &healthy_group, healthy_epoch, &broken_group);
 }
 
 // ── Re-hydration retry (mdk#426) ─────────────────────────────────────
@@ -987,14 +1026,6 @@ impl StorageProvider for FlakyGroupRecordStorage {
     }
 }
 
-fn build_flaky_engine(storage: FlakyGroupRecordStorage) -> Engine<FlakyGroupRecordStorage> {
-    signed_builder(storage, b"alice-hydration")
-        .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build flaky engine")
-}
-
 fn disband_replays(engine: &mut Engine<FlakyGroupRecordStorage>) -> usize {
     engine
         .drain_events()
@@ -1116,7 +1147,7 @@ fn assert_reader_recovers_after_refusal(operation: SnapshotOperation) {
 
     let flaky = FlakyGroupRecordStorage::new(storage.clone());
     flaky.refuse_snapshot(operation, refused_name);
-    let mut reopened = build_flaky_engine(flaky.clone());
+    let mut reopened = build_engine(flaky.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("account hydration quarantines only the refused group");
@@ -1185,7 +1216,7 @@ fn assert_reader_recovers_after_refusal(operation: SnapshotOperation) {
 fn build_current_engine<S: StorageProvider + 'static>(storage: S, name: &[u8]) -> Engine<S> {
     signed_builder(storage, name)
         .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .expect("build current-profile engine")
 }
@@ -1338,36 +1369,18 @@ fn welcome_delivery_accessors_hide_quarantined_groups() {
     assert!(index.tracked_ids.is_empty());
 }
 
-fn create_confirmed_group_flaky(engine: &mut Engine<FlakyGroupRecordStorage>) -> GroupId {
-    let (group_id, send_result) = engine
-        .create_group(CreateGroupRequest {
-            name: "healthy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .expect("create group");
-    let SendResult::GroupCreated { pending, .. } = send_result else {
-        panic!("expected group-created send result");
-    };
-    engine.confirm_published(pending).expect("confirm");
-    group_id
-}
-
 #[test]
 fn retry_recovers_a_transiently_quarantined_group() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     let group_epoch = initial.group_record(&group_id).unwrap().epoch;
     drop(initial);
 
     // Reopen with the Marmot record transiently unreadable: the group is
     // quarantined (GroupRecordLoadFailed) instead of aborting account open.
     storage.set_fail_get_group(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group, does not abort");
@@ -1413,12 +1426,12 @@ fn retry_recovers_a_transiently_quarantined_group() {
 #[test]
 fn tombstone_read_failure_quarantines_instead_of_hydrating_live_state() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     drop(initial);
 
     storage.set_fail_disband_tombstone(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("per-group tombstone failure is quarantined");
@@ -1448,8 +1461,8 @@ fn tombstone_read_failure_quarantines_instead_of_hydrating_live_state() {
 #[test]
 fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     let epoch = initial.group_record(&group_id).unwrap().epoch;
     // The durable terminal guard a settled disband commits, born unannounced.
     storage
@@ -1470,7 +1483,7 @@ fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
 
     storage.set_fail_mark_disband_tombstone_announced(true);
     for open in 1..=2 {
-        let mut reopened = build_flaky_engine(storage.clone());
+        let mut reopened = build_engine(storage.clone());
         reopened
             .hydrate_all_stored_groups()
             .expect("an unmarkable guard must not fail account open");
@@ -1486,12 +1499,12 @@ fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
     }
 
     storage.set_fail_mark_disband_tombstone_announced(false);
-    let mut recovering = build_flaky_engine(storage.clone());
+    let mut recovering = build_engine(storage.clone());
     recovering.hydrate_all_stored_groups().expect("open");
     assert_eq!(disband_replays(&mut recovering), 1);
     drop(recovering);
 
-    let mut settled = build_flaky_engine(storage.clone());
+    let mut settled = build_engine(storage.clone());
     settled.hydrate_all_stored_groups().expect("open");
     assert_eq!(
         disband_replays(&mut settled),
@@ -1513,8 +1526,8 @@ fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
 #[test]
 fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     let mut record = initial.group_record(&group_id).unwrap();
     let guard = cgka_traits::DisbandTombstone {
         epoch: record.epoch,
@@ -1540,7 +1553,7 @@ fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror()
     for _ in 0..2 {
         // A transiently unreadable record quarantines the group at open.
         storage.set_fail_get_group(true);
-        let mut engine = build_flaky_engine(storage.clone());
+        let mut engine = build_engine(storage.clone());
         engine.hydrate_all_stored_groups().expect("open");
         assert_eq!(
             engine.quarantined_groups(),
@@ -1577,8 +1590,8 @@ fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror()
 #[test]
 fn pending_fanout_is_not_exposed_until_hydration_fully_succeeds() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     let baseline_epoch = initial.epoch(&group_id).unwrap();
     let staged = initial
         .send(SendIntent::UpdateGroupData {
@@ -1619,7 +1632,7 @@ fn pending_fanout_is_not_exposed_until_hydration_fully_succeeds() {
     // Fail after the durable pending candidate has been fully validated. The
     // group is quarantined, but no pending lifecycle may escape into memory.
     storage.set_fail_list_queued_outbound_intents(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("per-group failure is quarantined");
@@ -1710,12 +1723,12 @@ fn pending_fanout_is_not_exposed_until_hydration_fully_succeeds() {
 #[test]
 fn retry_keeps_group_quarantined_when_still_unhealthy() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     drop(initial);
 
     storage.set_fail_get_group(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group");
@@ -1750,12 +1763,12 @@ fn retry_keeps_group_quarantined_when_still_unhealthy() {
 #[test]
 fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     drop(initial);
 
     storage.set_fail_get_group(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group");
@@ -1783,8 +1796,8 @@ fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
 #[test]
 fn a_failed_retry_republishes_a_restored_evolution_exactly_once() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     // Stage a self-update and lose the process before resolving it: the
     // durable evolution stays `Prepared` with its exact signed commit row and
     // the OpenMLS pending commit survives, so hydration restores it.
@@ -1800,7 +1813,7 @@ fn a_failed_retry_republishes_a_restored_evolution_exactly_once() {
     drop(initial);
 
     storage.set_fail_get_group(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group");
@@ -1870,8 +1883,8 @@ fn a_failed_retry_republishes_a_restored_evolution_exactly_once() {
 #[test]
 fn a_discarded_hydration_drops_the_queued_intent_link_it_restored() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut initial = build_flaky_engine(storage.clone());
-    let group_id = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial);
     let (message, pending) = match initial
         .send(SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
@@ -1928,7 +1941,7 @@ fn a_discarded_hydration_drops_the_queued_intent_link_it_restored() {
     // Hydration restores the pending commit and its link, then fails on the
     // last read.
     storage.set_fail_disband_request(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("a late per-group failure is quarantined");
@@ -1948,7 +1961,7 @@ fn a_discarded_hydration_drops_the_queued_intent_link_it_restored() {
 #[test]
 fn retry_for_unknown_group_errors() {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut engine = build_flaky_engine(storage);
+    let mut engine = build_engine(storage);
     let unknown = GroupId::new(b"never-quarantined".to_vec());
     assert!(matches!(
         engine.retry_hydrate_quarantined_group(&unknown),
@@ -1962,40 +1975,10 @@ fn build_named_client(name: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccou
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let engine = signed_builder(storage.clone(), name)
         .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .expect("build client");
     (engine, storage)
-}
-
-fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    match msg.envelope {
-        TransportEnvelope::Welcome { .. } => msg,
-        TransportEnvelope::GroupMessage { .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-    }
-}
-
-fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
-    let recipient = MemberId::new(pad32(name));
-    welcomes
-        .iter()
-        .find(|welcome| {
-            matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient: r } if *r == recipient)
-        })
-        .cloned()
-        .expect("welcome for recipient")
-}
-
-fn evolution(result: SendResult) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
-    match result {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected group evolution, got {other:?}"),
-    }
 }
 
 /// Shared setup: alice (flaky storage) creates a group with bob as
@@ -2011,7 +1994,7 @@ fn quarantined_alice_with_live_bob() -> (
     GroupId,
 ) {
     let storage = FlakyGroupRecordStorage::in_memory();
-    let mut alice = build_flaky_engine(storage.clone());
+    let mut alice = build_engine(storage.clone());
     let (mut bob, _bob_storage) = build_named_client(b"bob-quarantine");
 
     let bob_kp = bob.fresh_key_package().expect("bob key package");
@@ -2035,7 +2018,7 @@ fn quarantined_alice_with_live_bob() -> (
     drop(alice);
 
     storage.set_fail_get_group(true);
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group");
@@ -2333,27 +2316,8 @@ fn rejoin_welcome_clears_quarantine() {
     // Bob owns the real group; alice has a corrupted partial copy (Marmot
     // record without OpenMLS state) that quarantines as OpenMlsGroupMissing.
     let (mut bob, _bob_storage) = build_named_client(b"bob-rejoin");
-    let (group_id, send_result) = bob
-        .create_group(CreateGroupRequest {
-            name: "rejoin-clears-quarantine".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .expect("bob creates group");
-    let SendResult::GroupCreated { pending, .. } = send_result else {
-        panic!("expected group-created send result");
-    };
-    bob.confirm_published(pending).expect("bob confirms");
-
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let mut alice = signed_builder(alice_storage.clone(), b"alice-rejoin")
-        .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build alice");
+    let group_id = create_rejoin_group(&mut bob, "rejoin-clears-quarantine");
+    let (mut alice, alice_storage) = build_named_client(b"alice-rejoin");
     insert_marmot_group_without_openmls_state(&alice_storage, &group_id, "corrupted-copy", 1);
     alice
         .hydrate_all_stored_groups()
@@ -2368,24 +2332,9 @@ fn rejoin_welcome_clears_quarantine() {
     alice.drain_events();
 
     // Bob invites alice into the real group; the welcome carries the same id.
-    let alice_kp = alice.fresh_key_package().expect("alice key package");
-    let invite = bob
-        .send(cgka_traits::engine::SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![alice_kp],
-            initial_admins: vec![],
-        })
-        .expect("bob invites alice");
-    let SendResult::GroupEvolution {
-        pending, welcomes, ..
-    } = invite
-    else {
-        panic!("expected group evolution with welcomes");
-    };
-    let welcomes = seal_and_bind(&mut bob, &welcomes);
-    bob.confirm_published(pending).expect("bob confirms");
-    let joined = join_raw(&mut alice, welcome_for(&welcomes, b"alice-rejoin"))
-        .expect("authenticated re-join succeeds for a quarantined id");
+    let welcome = invite_quarantined_alice(&mut alice, &mut bob, &group_id, b"alice-rejoin");
+    let joined =
+        join_raw(&mut alice, welcome).expect("authenticated re-join succeeds for a quarantined id");
     assert_eq!(joined, group_id);
 
     assert!(alice.quarantined_groups().is_empty());
@@ -2410,27 +2359,8 @@ fn rejoin_welcome_replays_and_retires_quarantine_retained_input() {
     // Bob owns the real group; alice has a corrupted partial copy that
     // quarantines as OpenMlsGroupMissing.
     let (mut bob, _bob_storage) = build_named_client(b"bob-replay");
-    let (group_id, send_result) = bob
-        .create_group(CreateGroupRequest {
-            name: "rejoin-replays-retained".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .expect("bob creates group");
-    let SendResult::GroupCreated { pending, .. } = send_result else {
-        panic!("expected group-created send result");
-    };
-    bob.confirm_published(pending).expect("bob confirms");
-
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let mut alice = signed_builder(alice_storage.clone(), b"alice-replay")
-        .legacy_compatibility_profile()
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build alice");
+    let group_id = create_rejoin_group(&mut bob, "rejoin-replays-retained");
+    let (mut alice, alice_storage) = build_named_client(b"alice-replay");
     insert_marmot_group_without_openmls_state(&alice_storage, &group_id, "corrupted-copy", 1);
     alice
         .hydrate_all_stored_groups()
@@ -2463,23 +2393,8 @@ fn rejoin_welcome_replays_and_retires_quarantine_retained_input() {
 
     // Bob re-invites alice; the authenticated welcome clears the quarantine
     // and do_join_welcome replays the retained input.
-    let alice_kp = alice.fresh_key_package().expect("alice key package");
-    let invite = bob
-        .send(cgka_traits::engine::SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![alice_kp],
-            initial_admins: vec![],
-        })
-        .expect("bob invites alice");
-    let SendResult::GroupEvolution {
-        pending, welcomes, ..
-    } = invite
-    else {
-        panic!("expected group evolution with welcomes");
-    };
-    let welcomes = seal_and_bind(&mut bob, &welcomes);
-    bob.confirm_published(pending).expect("bob confirms");
-    join_raw(&mut alice, welcome_for(&welcomes, b"alice-replay")).expect("re-join succeeds");
+    let welcome = invite_quarantined_alice(&mut alice, &mut bob, &group_id, b"alice-replay");
+    join_raw(&mut alice, welcome).expect("re-join succeeds");
 
     assert!(alice.quarantined_groups().is_empty());
     let deferred_after = alice_storage
@@ -3031,8 +2946,8 @@ fn stale_validation_marker_forces_revalidation_and_refresh() {
 #[test]
 fn self_update_reopens_exactly() {
     let storage = FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory().unwrap());
-    let mut initial = build_flaky_engine(storage.clone());
-    let group = create_confirmed_group_flaky(&mut initial);
+    let mut initial = build_engine(storage.clone());
+    let group = create_confirmed_group(&mut initial);
     let before = initial.epoch(&group).unwrap();
     let SendResult::GroupEvolution { msg, .. } = initial
         .send(SendIntent::SelfUpdate {
@@ -3047,7 +2962,7 @@ fn self_update_reopens_exactly() {
     // Only frozen Welcome discovery fails; the original commit and the
     // compatibility recovery inputs remain readable.
     storage.fail_next_welcome_read();
-    let mut reopened = build_flaky_engine(storage.clone());
+    let mut reopened = build_engine(storage.clone());
     reopened.hydrate_all_stored_groups().unwrap();
     let retained = reopened.drain_auto_publish().into_iter().find(|work| work.msg == msg)
         .expect("ordinary restart must retain its exact publication rather than discard it for an unrelated Welcome read");
@@ -3074,7 +2989,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     use cgka_traits::storage::{ConvergencePassStorage, ConvergencePolicyStorage};
 
     let storage = FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory().unwrap());
-    let mut initial = build_flaky_engine(storage.clone());
+    let mut initial = build_engine(storage.clone());
     let sender_hex = hex::encode(initial.self_id().as_slice());
     let app_payload = |text: &str| {
         MarmotAppEvent::new(
@@ -3087,7 +3002,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
         .encode()
         .unwrap()
     };
-    let group = create_confirmed_group_flaky(&mut initial);
+    let group = create_confirmed_group(&mut initial);
     // Produce a real OpenMlsWire application message at epoch 1 (will fall below anchor).
     let SendResult::ApplicationMessage {
         msg: mut below_anchor_app_wire,
@@ -3166,7 +3081,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     let build_sqlite_engine = || {
         signed_builder(storage.inner.clone(), b"alice-hydration")
             .legacy_compatibility_profile()
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler::DEFAULT))
             .build()
             .expect("build sqlite engine")
     };
@@ -3253,8 +3168,8 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     let epoch_zero_storage = FlakyGroupRecordStorage::new(
         SqliteAccountStorage::in_memory_for_test().expect("epoch-0 storage"),
     );
-    let mut epoch_zero_engine = build_flaky_engine(epoch_zero_storage.clone());
-    let epoch_zero_group = create_confirmed_group_flaky(&mut epoch_zero_engine);
+    let mut epoch_zero_engine = build_engine(epoch_zero_storage.clone());
+    let epoch_zero_group = create_confirmed_group(&mut epoch_zero_engine);
     assert_eq!(
         epoch_zero_engine.epoch(&epoch_zero_group).unwrap(),
         EpochId(0)
@@ -3263,7 +3178,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     epoch_zero_storage
         .list_messages_calls
         .store(0, Ordering::SeqCst);
-    let mut reopened_epoch_zero = build_flaky_engine(epoch_zero_storage.clone());
+    let mut reopened_epoch_zero = build_engine(epoch_zero_storage.clone());
     reopened_epoch_zero.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         epoch_zero_storage
@@ -3280,7 +3195,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     drop(reopened_epoch_zero);
 
     storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default = build_flaky_engine(storage.clone());
+    let mut reopened_default = build_engine(storage.clone());
     reopened_default.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         storage.list_messages_calls.load(Ordering::SeqCst),
@@ -3313,7 +3228,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
         })
         .unwrap();
     storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default_app = build_flaky_engine(storage.clone());
+    let mut reopened_default_app = build_engine(storage.clone());
     reopened_default_app.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         storage.list_messages_calls.load(Ordering::SeqCst),
@@ -3366,7 +3281,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     };
     storage.put_message(&deferred_peel).unwrap();
     storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default_peel = build_flaky_engine(storage.clone());
+    let mut reopened_default_peel = build_engine(storage.clone());
     reopened_default_peel.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         storage.list_messages_calls.load(Ordering::SeqCst),

@@ -13,6 +13,9 @@
 //!   and a peer accepts the refreshed leaf.
 //! - A leaf is reported stale only while a self-update would change it.
 
+use super::fixtures::{builder, found_group, group_request, publish};
+use crate::support::raw_inbox::join_raw;
+use crate::support::{MockPeeler, pad32, selfremove_registry, sha256_id};
 use cgka_engine::Engine;
 use cgka_traits::app_components::{
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, GROUP_AVATAR_URL_COMPONENT_ID,
@@ -20,22 +23,17 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::types::{GroupId, MemberId, MessageId};
-use sha2::{Digest, Sha256};
+use cgka_traits::types::{GroupId, MemberId};
 use storage_sqlite::SqliteAccountStorage;
 
-use super::fixtures::{
-    MockPeeler, builder, found_group, group_request, pad32, publish, self_remove_registry,
-};
-use crate::support::raw_inbox::join_raw;
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
 
 fn leaf_builder(
     id: &[u8],
     storage: SqliteAccountStorage,
     supported: Vec<AppComponentId>,
 ) -> cgka_engine::EngineBuilder<SqliteAccountStorage> {
-    let peeler = MockPeeler(|bytes: &[u8]| MessageId::new(Sha256::digest(bytes).to_vec()));
-    builder(id, storage, self_remove_registry(), Box::new(peeler))
+    builder(id, storage, selfremove_registry(), Box::new(PEELER))
         .supported_app_components(supported)
 }
 

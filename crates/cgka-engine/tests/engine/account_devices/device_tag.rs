@@ -924,7 +924,7 @@ fn device_group_proposal_profile_read_failure_keeps_native_receive_retryable() {
         .unwrap();
     let mut proposal = group_transport(proposal, &gid, "proposal-source-failure");
     proposal.id = MessageId::new(vec![0xdd; 32]);
-    let content_id = hash_id(&proposal.payload);
+    let content_id = sha256_id(&proposal.payload);
     let observer = rusqlite::Connection::open(&path).unwrap();
     open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
     let group_row = || {

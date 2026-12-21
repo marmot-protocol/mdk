@@ -10,8 +10,11 @@
     reason = "integration tests inspect persisted OpenMLS MlsGroup state directly"
 )]
 
-use std::sync::Arc;
-
+use crate::capabilities::fixtures::{
+    builder, create_legacy_group, found_group, group_request, memory, publish, read_signer,
+};
+use crate::support::raw_inbox::{join_raw, raw_welcome_message, seal_and_bind};
+use crate::support::{FixedClock, MockPeeler, sha256_id};
 use cgka_engine::canonicalization::ConvergenceStatus;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::key_package::key_package_metadata;
@@ -29,22 +32,18 @@ use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, Requ
 use cgka_traits::engine::{
     CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
 };
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage, ProposalRejectionCategory};
-use cgka_traits::maintenance::{OsEntropy, WallClock};
-use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+use cgka_traits::maintenance::OsEntropy;
 use cgka_traits::push_notifications::{
     PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
     PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE, PUSH_PLATFORM_FCM_BYTE,
     PushSignedRecordV2Payload,
 };
 use cgka_traits::storage::StorageProvider as _;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{EpochId, GroupId, MessageId};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+use cgka_traits::types::{EpochId, GroupId};
 use openmls::extensions::{
     AppDataDictionaryExtension, Extension, ExtensionType, RequiredCapabilitiesExtension,
 };
@@ -52,54 +51,13 @@ use openmls::group::MlsGroup;
 use openmls::prelude::{
     KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn, ProtocolVersion,
 };
-use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
-use crate::capabilities::fixtures::{
-    builder, create_legacy_group, found_group, group_request, memory, peel, publish, read_signer,
-};
-use crate::support::raw_inbox::{join_raw, raw_welcome_message, seal_and_bind};
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
-
-struct FixedClock(u64);
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0)
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(peel(msg.message))
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(push_message(
-            payload.ciphertext.clone(),
-            ctx.transport_group_id().unwrap_or_default().to_vec(),
-            "push-v2-mock",
-        ))
-    }
-}
+const PEELER: MockPeeler = MockPeeler::with_source("push-v2-mock")
+    .routed()
+    .with_id(sha256_id);
 
 fn push_message(payload: Vec<u8>, transport_group_id: Vec<u8>, source: &str) -> TransportMessage {
     TransportMessage {
@@ -151,9 +109,9 @@ fn components_without_push_v2() -> Vec<AppComponentId> {
 }
 
 fn push_builder(storage: SqliteAccountStorage, seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
-    builder(seed, storage, push_v2_registry(), Box::new(MockPeeler))
+    builder(seed, storage, push_v2_registry(), Box::new(PEELER))
         .supported_app_components(components_with_push_v2())
-        .maintenance_sources(Arc::new(FixedClock(1_700_000_000)), Arc::new(OsEntropy))
+        .maintenance_sources(Arc::new(FixedClock::at(1_700_000_000)), Arc::new(OsEntropy))
 }
 
 fn open(builder: EngineBuilder<SqliteAccountStorage>) -> Engine<SqliteAccountStorage> {
@@ -319,10 +277,10 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
             b"carol-push-v2",
             carol_storage.clone(),
             pre_push_registry(),
-            Box::new(MockPeeler),
+            Box::new(PEELER),
         )
         .supported_app_components(components_without_push_v2())
-        .maintenance_sources(Arc::new(FixedClock(1_700_000_000)), Arc::new(OsEntropy))
+        .maintenance_sources(Arc::new(FixedClock::at(1_700_000_000)), Arc::new(OsEntropy))
         .protocol_profile(ProtocolProfile::Current),
     );
 

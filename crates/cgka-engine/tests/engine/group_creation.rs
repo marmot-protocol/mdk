@@ -10,6 +10,8 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support;
+use crate::support::{MockPeeler, app_payload_for, hash_id, pad32, selfremove_registry};
 use cgka_engine::account_identity_proof::{
     ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE, account_identity_proof_component,
     account_identity_proof_extension,
@@ -26,7 +28,6 @@ use cgka_traits::app_components::{
     default_group_components, encode_components_list, encode_encrypted_media_policy_v2,
     encode_nostr_routing_v1,
 };
-use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
@@ -35,15 +36,11 @@ use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::message::{MessageState, StoredMessagePayload};
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     ConvergencePassStorage, GroupStorage, KeyPackageBundleStorage, MessageStorage, StorageProvider,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::{EventSizeClass, WelcomeSizeCheck};
 use openmls::component::ComponentType;
@@ -59,13 +56,13 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::types::Ciphersuite;
 use std::sync::Arc;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
-use tls_codec::{Deserialize as _, Serialize as _};
-
-use crate::support;
 use support::proof_signer;
 use support::raw_inbox::{
     ingest_raw, join_raw, raw_seal, raw_unseal, raw_welcome_message, seal_and_bind,
 };
+use tls_codec::{Deserialize as _, Serialize as _};
+
+const PEELER: MockPeeler = MockPeeler::DEFAULT.routed();
 
 /// Build a wire KeyPackage carrying a `BasicCredential` whose identity is the
 /// raw `identity` bytes, bypassing the engine's identity validation. Used to
@@ -428,75 +425,6 @@ fn legacy_last_resort_key_package(identity_seed: &[u8]) -> cgka_traits::engine::
     cgka_traits::engine::KeyPackage::new(mls_msg.tls_serialize_detached().unwrap())
 }
 
-/// Mock peeler: wraps `EncryptedPayload` bytes verbatim into a
-/// `TransportMessage` with a hash-derived id. No real crypto. Peel paths
-/// unwrap the payload back out.
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
-
 fn client_builder(
     identity: &[u8],
     storage: SqliteAccountStorage,
@@ -504,7 +432,7 @@ fn client_builder(
     EngineBuilder::new(storage)
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
 }
 
 fn build_client_with_components(
@@ -519,19 +447,6 @@ fn build_client_with_components(
     .supported_app_components(components)
     .build()
     .expect("build engine")
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10), // MIP-03 SelfRemove
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
 }
 
 fn build_client(identity: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountStorage> {
@@ -583,19 +498,6 @@ fn build_client_on_storage(
         .feature_registry(registry)
         .build()
         .expect("build engine")
-}
-
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u8]>) -> Vec<u8> {
-    let content = String::from_utf8(payload.as_ref().to_vec()).expect("test app payload is utf8");
-    MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("test app event encodes")
 }
 
 pub(super) fn group_request(
@@ -2759,7 +2661,7 @@ fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam(
     let current = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .identity(pad32(b"default-current"))
         .account_identity_proof_signer(proof_signer(b"default-current"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("default engine builds");
     assert_eq!(current.new_protocol_profile(), ProtocolProfile::Current);
@@ -2768,7 +2670,7 @@ fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam(
         .identity(pad32(b"implicit-legacy"))
         .account_identity_proof_signer(proof_signer(b"implicit-legacy"))
         .protocol_profile(ProtocolProfile::Legacy)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build();
     let legacy_error = match legacy_result {
         Ok(_) => panic!("ordinary builder must refuse the legacy profile"),
@@ -4463,7 +4365,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
         let mut engine = EngineBuilder::new(storage.clone())
             .identity(pad32(seed))
             .account_identity_proof_signer(signer.clone())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         let proof = proof_from_key_package(&engine.fresh_key_package().unwrap());
@@ -4483,7 +4385,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
     let mut engine = EngineBuilder::new(storage.clone())
         .identity(pad32(seed))
         .account_identity_proof_signer(signer.clone())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let fresh = engine.fresh_key_package().unwrap();

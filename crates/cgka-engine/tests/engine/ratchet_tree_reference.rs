@@ -10,11 +10,9 @@
     reason = "integration tests inspect stored records and OpenMLS state directly"
 )]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-
+use crate::support;
+use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
+use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::RatchetTreeFetchInspection;
 use cgka_engine::engine::{Engine, EngineBuilder};
@@ -33,10 +31,8 @@ use cgka_traits::engine::{
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage};
-use cgka_traits::maintenance::{KeyPackageLifecycleState, OsEntropy, WallClock};
-use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+use cgka_traits::maintenance::{KeyPackageLifecycleState, OsEntropy};
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RATCHET_TREE_AEAD_AAD,
     RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
@@ -48,9 +44,7 @@ use cgka_traits::storage::{
     AccountDeviceSignerStorage as _, DeviceGroupWelcomeStorage as _, DisbandTombstoneStorage as _,
     GroupStorage as _, KeyPackageBundleStorage as _, MessageStorage as _, StorageProvider as _,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -66,93 +60,15 @@ use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use openmls_traits::types::Ciphersuite;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::Serialize as _;
 
-use crate::support;
-use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
+const PEELER: MockPeeler = MockPeeler::DEFAULT.routed().with_id(sha256_id);
 
 const APP_TIME: u64 = 1_700_000_000;
 const SLOT: DeviceSlotId = [0x42; 32];
 const OTHER_SLOT: DeviceSlotId = [0x43; 32];
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
-
-#[derive(Clone, Default)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(ts)))
-    }
-}
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::SeqCst))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, cgka_traits::error::PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, cgka_traits::error::PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
 
 fn client_builder(
     seed: &[u8],
@@ -164,7 +80,7 @@ fn client_builder(
         .account_identity_proof_signer(support::proof_signer(seed))
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
 }
 
 fn build_client_with_suite(
@@ -2021,7 +1937,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     else {
         panic!("expected AppMessage");
     };
-    clock.0.store(APP_TIME + 20, Ordering::SeqCst);
+    clock.set(APP_TIME + 20);
     alice.ingest(carol_app).unwrap();
 
     let carol_custody = alice
@@ -2054,7 +1970,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     assert_eq!(pre_summary.invites_expired, 0);
 
     // Past available_until: delivery is PastDeadline, blob condemns, Dave becomes Expired (Carol stays Joined!).
-    clock.0.store(APP_TIME + 61, Ordering::SeqCst);
+    clock.set(APP_TIME + 61);
     assert_eq!(
         alice
             .outbound_welcome_status(&dave_welcome_id, Timestamp(APP_TIME + 61))

@@ -6,6 +6,7 @@
 //! - `(leaf_index, incarnation_start_epoch)` tracking, offer eviction, removal erasure,
 //!   `WelcomeRoute` isolation, and abandonment deadline / explicit dismissal cleanup.
 
+use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -66,30 +67,34 @@ use crate::support;
 use support::raw_inbox::{join_raw, seal_and_bind};
 
 use super::{
-    FixedWallClock, MockPeeler, PQ_SUITE, deliver_and_settle_commit, device_group,
-    external_welcome, found_and_join, group_request, key_package_ref_of, load_mls_group,
-    publish_self_update, reinit_components, routed_group, set_device, sha256_id,
-    single_device_roster, store_reinit_candidate, stored_private_packages, valid_identity,
+    PQ_SUITE, deliver_and_settle_commit, device_group, external_welcome, found_and_join,
+    group_request, key_package_ref_of, load_mls_group, publish_self_update, reinit_components,
+    routed_group, set_device, single_device_roster, store_reinit_candidate,
+    stored_private_packages,
 };
+
+const PEELER: MockPeeler = MockPeeler::with_source("reinit-mock")
+    .routed()
+    .with_id(sha256_id);
 
 fn reinit_client_builder(
     seed: &[u8],
     storage: &SqliteAccountStorage,
-    clock: FixedWallClock,
+    clock: FixedClock,
 ) -> EngineBuilder<SqliteAccountStorage> {
     EngineBuilder::new(storage.clone())
-        .identity(valid_identity(seed))
+        .identity(pad32(seed))
         .account_identity_proof_signer(support::proof_signer(seed))
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler("reinit-mock")))
+        .peeler(Box::new(PEELER))
 }
 
 fn build_client_with_registry(
     seed: &[u8],
     supported_components: BTreeSet<u16>,
     registry: FeatureRegistry,
-    clock: FixedWallClock,
+    clock: FixedClock,
 ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let engine = reinit_client_builder(seed, &storage, clock)
@@ -102,7 +107,7 @@ fn build_client_with_registry(
 
 fn build_client(
     seed: &[u8],
-    clock: FixedWallClock,
+    clock: FixedClock,
 ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     build_client_with_registry(seed, reinit_components(), FeatureRegistry::new(), clock)
 }
@@ -201,13 +206,13 @@ fn create_two_member_non_device_group(
         b"reinit-alice",
         reinit_components(),
         registry.clone(),
-        FixedWallClock::at(now_secs),
+        FixedClock::at(now_secs),
     );
     let (mut bob, bob_storage) = build_client_with_registry(
         b"reinit-bob",
         reinit_components(),
         registry,
-        FixedWallClock::at(now_secs),
+        FixedClock::at(now_secs),
     );
     let bob_kp = bob.fresh_key_package().unwrap();
 
@@ -299,7 +304,7 @@ fn reinit_with_dictionary(
 #[test]
 fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
     let now_secs = SystemWallClock.now().0;
-    let clock = FixedWallClock::at(now_secs);
+    let clock = FixedClock::at(now_secs);
     let (mut alice, alice_storage) = build_client_with_registry(
         b"device-alice",
         device_group_components(),
@@ -906,7 +911,7 @@ fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
     let now_secs = SystemWallClock.now().0;
     let build_pq_capable = |seed: &[u8]| {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let engine = reinit_client_builder(seed, &storage, FixedWallClock::at(now_secs))
+        let engine = reinit_client_builder(seed, &storage, FixedClock::at(now_secs))
             .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
             .supported_app_components(reinit_components())
             .build()
@@ -1130,7 +1135,7 @@ fn reinit_carrier_hygiene_rejects_safe_aad_group_info_ordinary_kp_and_app_epheme
     let provider: EngineOpenMlsProvider<'_, SqliteAccountStorage> =
         EngineOpenMlsProvider::new(&kp_crypto, raw_kp_storage.mls_storage());
     let signer = SignatureKeyPair::new(DEFAULT_CIPHERSUITE.signature_algorithm()).unwrap();
-    let member_id = MemberId::new(valid_identity(b"craft-kp"));
+    let member_id = MemberId::new(pad32(b"craft-kp"));
     let proof_signer = support::proof_signer(b"craft-kp");
     let proof_component = account_identity_proof_component(
         member_id.as_slice(),
@@ -1302,7 +1307,7 @@ fn leaf_incarnations_initialize_persist_across_update_and_clear_offers_on_remova
     );
 
     // Re-add Carol into the freed slot 1: `leaf_incarnations[&1]` becomes `resulting_epoch == 4`.
-    let (mut carol, _carol_storage) = build_client(b"reinit-carol", FixedWallClock::at(now_secs));
+    let (mut carol, _carol_storage) = build_client(b"reinit-carol", FixedClock::at(now_secs));
     let carol_kp = carol.fresh_key_package().unwrap();
     let SendResult::GroupEvolution {
         welcomes: carol_welcomes,
@@ -1364,7 +1369,7 @@ fn settled_tombstone(
 #[test]
 fn abandonment_sweep_dismissal_and_welcome_route_separation() {
     let now_secs = SystemWallClock.now().0;
-    let clock = FixedWallClock::at(now_secs);
+    let clock = FixedClock::at(now_secs);
     let (mut bob, bob_storage) = build_client(b"abandon-bob", clock.clone());
 
     let old_gid = GroupId::new(vec![0x61; 16]);
@@ -1472,9 +1477,8 @@ fn abandonment_sweep_dismissal_and_welcome_route_separation() {
 
     // Strict WelcomeRoute separation: ordinary `e`-tag Welcome cannot consume a `ReInitOffer` key_package_ref,
     // and `i`-tag `ReInitOffer` Welcome cannot consume a regular KeyPackage.
-    let (mut alice, _alice_storage) = build_client(b"route-alice", FixedWallClock::at(now_secs));
-    let (mut charlie, charlie_storage) =
-        build_client(b"route-charlie", FixedWallClock::at(now_secs));
+    let (mut alice, _alice_storage) = build_client(b"route-alice", FixedClock::at(now_secs));
+    let (mut charlie, charlie_storage) = build_client(b"route-charlie", FixedClock::at(now_secs));
     let charlie_kp = charlie.fresh_key_package().unwrap();
     let charlie_kp_ref = key_package_ref_of(&charlie_kp);
     let route_welcome = |welcome: &cgka_traits::OutboundWelcome,
@@ -1576,13 +1580,13 @@ fn reinit_deferred_cap_no_eviction_and_hydrate_abandonment_sweep() {
     use std::collections::HashSet;
 
     let now_secs = SystemWallClock.now().0;
-    let clock = FixedWallClock::at(now_secs);
+    let clock = FixedClock::at(now_secs);
     let (mut alice, _alice_storage) = build_client(b"cap-alice", clock.clone());
 
     let dir = tempfile::tempdir().unwrap();
     let bob_db = dir.path().join("bob.sqlite");
     let db_key = storage_sqlite::SqlCipherKey::raw([0x42; 32]);
-    let open_bob = |path: &std::path::Path, clk: FixedWallClock| {
+    let open_bob = |path: &std::path::Path, clk: FixedClock| {
         let storage = SqliteAccountStorage::open_encrypted(path, &db_key).unwrap();
         let engine = reinit_client_builder(b"cap-bob", &storage, clk)
             .supported_app_components(reinit_components())
