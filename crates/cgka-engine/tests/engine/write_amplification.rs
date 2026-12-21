@@ -172,19 +172,21 @@ fn rival_updates(
     bob: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> (TransportMessage, TransportMessage) {
-    let (alice_commit, _) = evolution(
+    let (alice_commit, alice_pending) = evolution(
         alice
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
             .unwrap(),
     );
-    let (bob_commit, _) = evolution(
+    let (bob_commit, bob_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
         .unwrap(),
     );
+    alice.confirm_published(alice_pending).unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     (alice_commit, bob_commit)
 }
 
@@ -472,7 +474,14 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
             transport_group_id: group_id.as_slice().to_vec(),
         },
     };
-    let deferred_for_probe = deferred.clone();
+    let deferred_id = deferred.id.clone();
+    let (next_commit, _) = evolution(
+        alice
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .unwrap(),
+    );
     carol_storage
         .put_message(&cgka_traits::message::MessageRecord {
             id: deferred.id.clone(),
@@ -499,9 +508,6 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     );
     carol.hydrate_all_stored_groups().unwrap();
 
-    // First sweep normalizes the row's deferred metadata; second runs full
-    // branch-probe + past-peel derivation. Forbid ANY write to
-    // `cgka_group_snapshots` across both.
     let observer = open_observer(&carol_path, &key);
     observer
         .execute_batch(
@@ -567,10 +573,21 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
             "{probe} must not advance mls_group_write_generation"
         );
     };
-    let _ = replay_openmls_messages(
-        &carol_storage,
-        &group_id,
-        std::slice::from_ref(&deferred_for_probe),
+    use cgka_engine::openmls_projection::OpenMlsReplayObservation;
+    let replay =
+        replay_openmls_messages(&carol_storage, &group_id, &[route(next_commit, &group_id)])
+            .unwrap();
+    assert!(
+        matches!(
+            replay.as_slice(),
+            [OpenMlsReplayObservation::CommitStaged {
+                source_epoch: 2,
+                resulting_epoch: 3,
+                committer,
+                ..
+            }] if committer == alice.self_id().as_slice()
+        ),
+        "{replay:?}"
     );
     assert_read_only("contained replay probe");
 
@@ -596,12 +613,31 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     // 2. Full deferred-peel sweeps (branch-probe + past-peel derivation) must
     // also write zero `cgka_group_snapshots` rows (their only commits are
     // legitimate deferred-row metadata updates).
-    carol
-        .retry_deferred_peels(&group_id)
-        .expect("normalize deferred row without snapshot writes");
-    carol
-        .retry_deferred_peels(&group_id)
-        .expect("branch probe + past-peel sweep must perform zero cgka_group_snapshots writes");
+    let before = carol.engine_metrics();
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let attempted = carol_storage
+        .get_message(&deferred_id)
+        .unwrap()
+        .deferred_peel
+        .unwrap();
+    assert_eq!(attempted.distinct_context_attempts, 1);
+    assert!(attempted.last_context_fingerprint.is_some());
+    let after = carol.engine_metrics();
+    assert!(
+        after.deferred_peel_candidate_replay_probes > before.deferred_peel_candidate_replay_probes
+    );
+    assert!(after.deferred_peel_candidate_contexts > before.deferred_peel_candidate_contexts);
+    assert!(after.past_peel_context_derivations > before.past_peel_context_derivations);
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        carol_storage
+            .get_message(&deferred_id)
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
 
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert!(carol.quarantined_groups().is_empty());
@@ -828,6 +864,9 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
 
     // Alice and Bob each author a clean commit from epoch 1.
     let (alice_commit, bob_commit) = rival_updates(&mut alice, &mut bob, &group_id);
+    let incumbent = alice.epoch_pin(&group_id).unwrap();
+    let winner = bob.epoch_pin(&group_id).unwrap();
+    assert_ne!(incumbent, winner);
 
     // Carol applies Alice's clean commit (epoch 1 -> 2), leaving epoch 1 with
     // the ReInit offer on her group record.
@@ -838,6 +877,7 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    assert_eq!(carol.epoch_pin(&group_id).unwrap(), incumbent);
     assert_eq!(
         carol_storage.get_group(&group_id).unwrap().reinit_offers,
         vec![offer.clone()]
@@ -853,6 +893,7 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
         .converge_stored_openmls_messages_at(&group_id, 3_000_000)
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    assert_eq!(carol.epoch_pin(&group_id).unwrap(), winner);
     assert_eq!(
         carol_storage.get_group(&group_id).unwrap().reinit_offers,
         vec![offer],

@@ -838,9 +838,20 @@ fn sibling_welcome_v4_codec_prefetch_hold_and_join() {
     );
 
     // Invalid V4 variants rejected.
-    let mut confirmed_with_gen = sibling_v4_fwd.encode().unwrap();
-    confirmed_with_gen[1 + 32 + 32] = 1; // generation present while confirmed = 1
-    assert!(SiblingWelcome::decode(&confirmed_with_gen).is_err());
+    let mut unconfirmed = sibling_v4_fwd;
+    unconfirmed.invitation_generation = Some([0x22; 32]);
+    unconfirmed.forwarded.confirmed = false;
+    let mut confirmed_with_gen = unconfirmed.encode().unwrap();
+    assert_eq!(
+        SiblingWelcome::decode(&confirmed_with_gen).unwrap(),
+        unconfirmed
+    );
+    let confirmed_offset = 1 + 32 + 32 + (1 + 32) + (1 + 32);
+    assert_eq!(confirmed_with_gen[confirmed_offset], 0);
+    confirmed_with_gen[confirmed_offset] = 1;
+    assert!(
+        matches!(SiblingWelcome::decode(&confirmed_with_gen), Err(EngineError::Serialize(reason)) if reason == "invalid sibling Welcome")
+    );
     let mut bad_ver = wire.clone();
     bad_ver[0] = 5;
     assert!(SiblingWelcome::decode(&bad_ver).is_err());
@@ -1477,24 +1488,6 @@ fn rebuild_kp_without_0xf2e1(
     kp
 }
 
-fn legacy_kp_without_0xf2e1_or_components(
-    seed: &[u8],
-) -> (
-    Engine<SqliteAccountStorage>,
-    SqliteAccountStorage,
-    cgka_traits::engine::KeyPackage,
-) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = client_builder(seed, storage.clone(), FixedClock::at(APP_TIME))
-        .ciphersuite(DEFAULT_CIPHERSUITE)
-        .supported_ciphersuites([DEFAULT_CIPHERSUITE])
-        .supported_app_components([])
-        .build()
-        .unwrap();
-    let kp = rebuild_kp_without_0xf2e1(&mut engine, &storage);
-    (engine, storage, kp)
-}
-
 fn stage_invite(
     sender: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
@@ -1816,6 +1809,61 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
         condemned_founding.state,
         OutboundRatchetTreeBlobState::Condemned
     );
+
+    let prepared = alice
+        .prepare_founding_create_reference(
+            group_request(
+                "withdraw-shared",
+                vec![
+                    bob.fresh_key_package().unwrap(),
+                    carol.fresh_key_package().unwrap(),
+                ],
+            ),
+            DEFAULT_CIPHERSUITE,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let sha = *prepared.blob_sha256();
+    attach_locator(&mut alice, &sha);
+    let (_, SendResult::FoundingGroupCreated { welcomes }) = alice
+        .commit_prepared_founding_create(prepared, None, None)
+        .unwrap()
+    else {
+        panic!("expected founding Welcomes")
+    };
+    let sealed: Vec<_> = welcomes
+        .iter()
+        .map(|w| sealed_welcome(w, sha256_id(w.local_id.as_slice())))
+        .collect();
+    let [first, last] = sealed.as_slice() else {
+        panic!("expected two shared references")
+    };
+    alice
+        .bind_sealed_ratchet_tree_welcomes(&sealed, &[(sha, APP_TIME, APP_TIME + 60)], None)
+        .unwrap();
+    let blob = || alice.outbound_ratchet_tree_blob(&sha).unwrap().unwrap();
+    let released = blob();
+    assert_eq!(released.state, OutboundRatchetTreeBlobState::Released);
+    assert!(!released.ciphertext.is_empty());
+    assert_eq!(
+        alice.withdraw_sent_welcome(&first.message.id).unwrap(),
+        cgka_engine::engine::WelcomeWithdrawal::Withdrawn
+    );
+    assert_eq!(blob(), released);
+    assert_eq!(
+        alice.withdraw_sent_welcome(&last.message.id).unwrap(),
+        cgka_engine::engine::WelcomeWithdrawal::Withdrawn
+    );
+    let withdrawn = blob();
+    assert_eq!(withdrawn.state, OutboundRatchetTreeBlobState::Condemned);
+    assert_eq!(
+        withdrawn.condemn_reason.as_deref(),
+        Some("welcome_withdrawn")
+    );
+    assert!(withdrawn.ciphertext.is_empty());
+    assert_eq!(withdrawn.locators, released.locators);
+    assert_eq!(withdrawn.upload_secret_key, released.upload_secret_key);
 }
 
 #[test]
@@ -2042,27 +2090,60 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
 
 #[test]
 fn pr5_decision9_legacy_invitee_lacking_0x800d_refused_with_missing_required_capabilities() {
-    let clock = FixedClock::at(APP_TIME);
-    let (alice, _alice_storage) = build_client_with_clock(b"pr5-dec9-alice", clock.clone());
-    let (mut bob, _) = build_client_with_clock(b"pr5-dec9-bob", clock);
+    use cgka_traits::app_components::{ACCOUNT_DEVICES_COMPONENT_ID, default_group_components};
+    let client = |seed: &[u8], devices: bool| {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut components = default_group_components();
+        if devices {
+            components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        }
+        let engine = client_builder(seed, storage.clone(), FixedClock::at(APP_TIME))
+            .feature_registry(pr5_feature_registry())
+            .supported_app_components(components)
+            .build()
+            .unwrap();
+        (engine, storage)
+    };
+    let (alice, _) = client(b"pr5-dec9-alice", true);
+    let (mut bob, _) = client(b"pr5-dec9-bob", true);
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (_carol, _carol_storage, carol_legacy_kp) =
-        legacy_kp_without_0xf2e1_or_components(b"pr5-dec9-carol");
-
-    let req = group_request("dec9-group", vec![bob_kp.clone(), carol_legacy_kp.clone()]);
-    let err = alice
-        .validate_legacy_invitees_for_founded_group(
+    let validate = |devices| {
+        let (mut carol, storage) = client(b"pr5-dec9-carol", devices);
+        let legacy = rebuild_kp_without_0xf2e1(&mut carol, &storage);
+        assert!(
+            !alice
+                .key_package_supports_ratchet_tree_reference(&legacy)
+                .unwrap()
+        );
+        let req = group_request("dec9-group", vec![bob_kp.clone(), legacy.clone()]);
+        alice.validate_legacy_invitees_for_founded_group(
             &req,
             DEFAULT_CIPHERSUITE,
             &[],
-            &[bob_kp],
-            &[carol_legacy_kp],
+            std::slice::from_ref(&bob_kp),
+            &[legacy],
         )
-        .unwrap_err();
+    };
+    validate(true).unwrap();
+    let err = validate(false).unwrap_err();
+    let EngineError::MissingRequiredCapabilities { required, had } = err else {
+        panic!("unexpected error: {err:?}")
+    };
     assert!(
-        matches!(err, EngineError::MissingRequiredCapabilities { .. }),
-        "expected MissingRequiredCapabilities when legacy invitee lacks 0x800d required by founded group, got {err:?}"
+        required
+            .app_components
+            .contains(ACCOUNT_DEVICES_COMPONENT_ID)
     );
+    assert!(!had.app_components.contains(ACCOUNT_DEVICES_COMPONENT_ID));
+    assert!(
+        required
+            .app_components
+            .ids
+            .iter()
+            .all(|id| *id == ACCOUNT_DEVICES_COMPONENT_ID || had.app_components.contains(*id))
+    );
+    assert!(required.proposals.is_subset(&had.proposals));
+    assert!(required.extensions.is_subset(&had.extensions));
 }
 
 #[test]
@@ -2416,11 +2497,12 @@ fn restage_drained_queued_intent_rejects_after_fanout_persistence_and_restart() 
     alice_storage.put_outbound_fanout(&fanout).unwrap();
 
     // Immediate rejection before restart.
+    let fanout_reason = "cannot mutate a queued commit after an outbound fanout exists";
     let err = alice
         .restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference)
         .expect_err("restaging must reject once a matching OutboundFanout is persisted");
     assert!(
-        matches!(err, EngineError::InvalidTransition(_)),
+        matches!(err, EngineError::InvalidTransition(ref transition) if transition.reason == fanout_reason),
         "expected InvalidTransition, got {err:?}"
     );
     assert!(
@@ -2444,12 +2526,20 @@ fn restage_drained_queued_intent_rejects_after_fanout_persistence_and_restart() 
         Some(EpochState::PendingPublish(state)) => state.pending_ref(),
         other => panic!("expected restored PendingPublish after restart, got {other:?}"),
     };
+    assert_eq!(
+        reopened.drained_queued_intent_id(restored_pending),
+        Some(intent_id)
+    );
     let err_after_restart = reopened
         .restage_drained_queued_intent(restored_pending, OutboundRatchetTreeMode::ExternalReference)
         .expect_err("restaging must still reject after restart while matching fanout exists");
     assert!(
-        matches!(err_after_restart, EngineError::InvalidTransition(_)),
+        matches!(err_after_restart, EngineError::InvalidTransition(ref transition) if transition.reason == fanout_reason),
         "expected InvalidTransition after restart, got {err_after_restart:?}"
+    );
+    assert_eq!(
+        alice_storage.outbound_fanout(&commit_msg.id).unwrap(),
+        Some(fanout)
     );
     assert!(
         matches!(

@@ -1486,6 +1486,32 @@ struct ConcurrentInviteFork {
     loser_apply_snapshots: ApplySnapshotCounter,
     routed_winner: TransportMessage,
     group_id: GroupId,
+    incumbent: [MemberId; 3],
+    winner: [MemberId; 3],
+}
+
+fn assert_branch_roster(
+    engine: &cgka_engine::Engine<FaultStorage>,
+    record: &Group,
+    expected: &[MemberId; 3],
+) {
+    let membership = engine.canonical_group_membership(&record.id).unwrap();
+    assert_eq!(engine.members(&record.id).unwrap(), record.members);
+    assert_eq!(membership.member_leaves.len(), 3);
+    assert_eq!(record.members.len(), 3);
+    for id in expected {
+        assert!(
+            membership
+                .member_leaves
+                .iter()
+                .any(|leaf| &leaf.member == id),
+            "wrong MLS branch"
+        );
+        assert!(
+            record.members.iter().any(|member| &member.id == id),
+            "wrong durable branch"
+        );
+    }
 }
 
 fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
@@ -1517,6 +1543,8 @@ fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
     // are fault-injectable so the test never depends on which one that is.
     let bob_wins =
         invite_order(bob.self_id(), &bob_commit) < invite_order(alice.self_id(), &alice_commit);
+    let alice_branch = [alice.self_id(), bob.self_id(), david.self_id()];
+    let bob_branch = [alice.self_id(), bob.self_id(), eve.self_id()];
     let (loser, loser_handle, loser_fault, loser_apply_snapshots, winning_commit) = if bob_wins {
         (
             alice,
@@ -1533,6 +1561,16 @@ fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
     // The winning rival routes into distributed convergence like any other
     // same-epoch fork commit.
     let routed_winner = route_group_message(winning_commit, &group_id);
+    let (incumbent, winner) = if bob_wins {
+        (alice_branch, bob_branch)
+    } else {
+        (bob_branch, alice_branch)
+    };
+    assert_branch_roster(
+        &loser,
+        &loser_handle.get_group(&group_id).unwrap(),
+        &incumbent,
+    );
     ConcurrentInviteFork {
         loser,
         loser_handle,
@@ -1540,6 +1578,8 @@ fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
         loser_apply_snapshots,
         routed_winner,
         group_id,
+        incumbent,
+        winner,
     }
 }
 
@@ -1562,6 +1602,8 @@ fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
         loser_fault,
         routed_winner,
         group_id,
+        incumbent,
+        winner,
         ..
     } = concurrent_invite_fork("mirror");
     let ingested = loser.ingest(routed_winner.clone()).unwrap();
@@ -1592,14 +1634,8 @@ fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
         record.epoch,
         "the engine's epoch and the durable record must never split"
     );
-    assert_eq!(
-        loser
-            .members(&group_id)
-            .expect("group must stay live")
-            .len(),
-        record.members.len(),
-        "the engine's roster and the durable record must never split"
-    );
+    assert_eq!(record.epoch, EpochId(2));
+    assert_branch_roster(&loser, &record, &incumbent);
 
     // The fault is transient and one-shot: the retained winner must still
     // land on the next pass.
@@ -1620,12 +1656,7 @@ fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
     );
     let record = loser_handle.get_group(&group_id).unwrap();
     assert_eq!(record.epoch, EpochId(2));
-    assert_eq!(
-        loser.members(&group_id).expect("group stays live").len(),
-        3,
-        "the winner's invitee joins the roster"
-    );
-    assert_eq!(record.members.len(), 3);
+    assert_branch_roster(&loser, &record, &winner);
 
     // With the winner applied, redelivery is a plain duplicate — not a
     // `Buffered` promise of a replay that would never come.
@@ -1656,6 +1687,8 @@ fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_s
         loser_apply_snapshots,
         routed_winner,
         group_id,
+        incumbent,
+        winner,
     } = concurrent_invite_fork("savepoint");
     let ingested = loser.ingest(routed_winner.clone()).unwrap();
     assert!(
@@ -1699,11 +1732,7 @@ fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_s
         "the abandoned apply's disposition must not commit with the caller"
     );
     assert_eq!(loser.epoch(&group_id).unwrap(), record.epoch);
-    assert_eq!(
-        loser.members(&group_id).unwrap().len(),
-        record.members.len(),
-        "the engine must read the restored MLS state, not the abandoned apply's"
-    );
+    assert_branch_roster(&loser, &record, &incumbent);
 
     let recovered = loser
         .converge_stored_openmls_messages_at(&group_id, u64::MAX)
@@ -1715,7 +1744,7 @@ fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_s
         "convergence must accept the retained winning commit, got {:?}",
         recovered.accepted_commits
     );
-    assert_eq!(loser.members(&group_id).unwrap().len(), 3);
+    assert_branch_roster(&loser, &loser_handle.get_group(&group_id).unwrap(), &winner);
     assert_eq!(
         loser_apply_snapshots.count(),
         0,
