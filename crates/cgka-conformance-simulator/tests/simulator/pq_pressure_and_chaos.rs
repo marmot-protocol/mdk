@@ -86,7 +86,7 @@ fn assert_report_ok(report: &cgka_conformance_simulator::ScenarioReport) {
     );
 }
 
-fn assert_strict_report_passed(report: &cgka_conformance_simulator::ScenarioReport) {
+pub(super) fn assert_strict_report_passed(report: &cgka_conformance_simulator::ScenarioReport) {
     assert_report_ok(report);
     assert!(
         report.oracle.weak_oracle_warnings.is_empty(),
@@ -235,6 +235,22 @@ fn pq_v3_scenario_steps_require_v3_and_preflight_capabilities() {
         },
     ];
     for step in steps {
+        use SubjectCapability::{
+            CiphersuiteConfiguration, CrashReopen, GroupMutation, GroupReinit,
+        };
+        let required = match step {
+            ScenarioStep::ConfigureClientCapabilities { .. } => {
+                BTreeSet::from([CiphersuiteConfiguration, CrashReopen])
+            }
+            ScenarioStep::ExchangeReinitOffers { .. }
+            | ScenarioStep::PrepareReinitCommit { .. }
+            | ScenarioStep::CompleteReinit { .. } => BTreeSet::from([GroupReinit, GroupMutation]),
+            ScenarioStep::ObserveGroupCiphersuite { .. } => {
+                BTreeSet::from([CiphersuiteConfiguration])
+            }
+            ScenarioStep::ExpectInviteMembersError { .. } => BTreeSet::from([GroupMutation]),
+            _ => panic!("missing capability contract for {}", step.kind()),
+        };
         let mut spec = ScenarioSpec {
             name: format!("pq-ir-v3/{}", step.kind()),
             spec_version: "3".into(),
@@ -252,29 +268,19 @@ fn pq_v3_scenario_steps_require_v3_and_preflight_capabilities() {
         preflight_compiled_scenario(&compiled, &engine_subject.descriptor())
             .expect("engine subject advertises PQ/ReInit capabilities");
 
-        let mut stripped = engine_subject.descriptor();
-        stripped
-            .capabilities
-            .remove(&SubjectCapability::CiphersuiteConfiguration);
-        stripped
-            .capabilities
-            .remove(&SubjectCapability::GroupReinit);
-        if compiled.actions[0]
-            .schedule
-            .required_capabilities
-            .iter()
-            .any(|cap| {
-                matches!(
-                    cap,
-                    SubjectCapability::CiphersuiteConfiguration | SubjectCapability::GroupReinit
-                )
-            })
-        {
-            assert!(
-                preflight_compiled_scenario(&compiled, &stripped).is_err(),
-                "preflight must reject missing PQ/ReInit capability for {}",
-                spec.name
-            );
+        assert_eq!(
+            compiled.actions[0].schedule.required_capabilities, required,
+            "{}",
+            spec.name
+        );
+        for capability in required {
+            let mut stripped = engine_subject.descriptor();
+            assert!(stripped.capabilities.remove(&capability));
+            let err = preflight_compiled_scenario(&compiled, &stripped)
+                .expect_err("missing required capability");
+            assert_eq!(err.kind, "unsupported_subject_capability");
+            assert_eq!(err.step_index, Some(0));
+            assert!(err.message.contains(&capability.to_string()));
         }
 
         spec.spec_version = "2".into();

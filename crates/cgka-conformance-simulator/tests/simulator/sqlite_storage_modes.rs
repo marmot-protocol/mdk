@@ -1,10 +1,9 @@
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::cell::Cell;
 
 use cgka_conformance_simulator::{ClientBuilder, HarnessStorageMode, TransportBus};
 use cgka_traits::engine::GroupEvent;
-use cgka_traits::storage::{GroupStorage, StorageProvider};
+use cgka_traits::storage::GroupStorage;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use storage_sqlite::{
     SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, SqliteStorageOptions,
     open_hardened_sqlcipher,
@@ -37,7 +36,24 @@ async fn encrypted_file_restart_closes_reopens_and_hydrates_group_state() {
         .get_group(&group_id)
         .expect("group persisted before restart");
 
+    let original_writer = alice.storage().closer();
+    assert!(
+        !original_writer.is_released(),
+        "writer must be live before restart"
+    );
     alice.restart();
+    assert!(
+        original_writer.is_released(),
+        "restart must release the original writer"
+    );
+    alice
+        .storage()
+        .execute_batch_for_test(
+            "CREATE TEMP TABLE writer_mode (mode INTEGER NOT NULL CHECK (mode = 2));
+             INSERT INTO writer_mode VALUES ((SELECT synchronous FROM pragma_synchronous));
+             DROP TABLE writer_mode;",
+        )
+        .expect("reopened writer must use synchronous=FULL");
 
     assert_eq!(alice.member_id(), member_id);
     assert_eq!(alice.epoch(), before.epoch);
@@ -141,33 +157,36 @@ async fn encrypted_file_harness_write_retries_a_busy_writer() {
     let peer_key = SqlCipherKey::raw([0x63; 32]);
     let peer = SqliteAccountStorage::open_encrypted_with_options(&path, &peer_key, options)
         .expect("peer storage opens");
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let blocker = thread::spawn(move || {
-        peer.with_transaction(|_| -> Result<(), cgka_traits::StorageError> {
-            ready_tx.send(()).expect("signal writer lock");
-            release_rx.recv().expect("release writer lock");
-            Ok(())
-        })
-        .expect("blocking transaction");
-    });
-    ready_rx.recv().expect("writer lock acquired");
-
-    let releaser = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(120));
-        release_tx.send(()).expect("release blocker");
-    });
-    let started = Instant::now();
+    peer.execute_batch_for_test("BEGIN IMMEDIATE")
+        .expect("peer holds writer lock");
+    thread_local! {
+        static BLOCKER: Cell<Option<SqliteAccountStorage>> = const { Cell::new(None) };
+        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    }
+    ATTEMPTS.set(0);
+    BLOCKER.set(Some(peer));
+    alice
+        .storage()
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql == "BEGIN IMMEDIATE"
+                {
+                    ATTEMPTS.set(ATTEMPTS.get() + 1);
+                    if ATTEMPTS.get() == 2 {
+                        drop(BLOCKER.take());
+                    }
+                }
+            }),
+        )
+        .expect("observe retries on the harness writer");
     let key_package = alice.fresh_key_package().await;
-    let elapsed = started.elapsed();
-
-    releaser.join().expect("releaser exits");
-    blocker.join().expect("blocker exits");
-    assert!(!key_package.bytes().is_empty());
     assert!(
-        elapsed >= Duration::from_millis(50),
-        "operation must outlive the first busy timeout before retrying: {elapsed:?}"
+        ATTEMPTS.get() >= 2,
+        "writer must retry while peer holds the lock"
     );
+    assert!(!key_package.bytes().is_empty());
 }
 
 #[test]

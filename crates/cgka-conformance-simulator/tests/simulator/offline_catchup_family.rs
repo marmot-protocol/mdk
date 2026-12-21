@@ -299,18 +299,7 @@ async fn file_backed_report(
     .await
     .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
 
-    assert!(
-        report.expectation_failures.is_empty(),
-        "{} expectation failures: {:#?}",
-        case.scenario.name,
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "{} invariant failures: {:#?}",
-        case.scenario.name,
-        report.invariant_failures
-    );
+    super::pq_pressure_and_chaos::assert_strict_report_passed(&report);
     report
 }
 

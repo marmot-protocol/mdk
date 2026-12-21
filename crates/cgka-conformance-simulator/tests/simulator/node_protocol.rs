@@ -154,17 +154,49 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
 async fn node_errors_do_not_echo_controlled_identifiers() {
     let mut server = NodeServer::new();
     let marker = "sensitive-controlled-value";
-    let response = server
-        .handle(NodeRequestV1::new(
-            "before-init",
-            NodeCommandV1::SelectGroup {
-                group: marker.into(),
-                group_id_hex: marker.into(),
-            },
-        ))
-        .await;
-    let encoded = serde_json::to_string(&response).unwrap();
-    assert!(!encoded.contains(marker));
+    let invalid_group = || NodeCommandV1::SelectGroup {
+        group: marker.into(),
+        group_id_hex: marker.into(),
+    };
+    let assert_private_error = |response: NodeResponseV1, expected: &str| {
+        assert!(!serde_json::to_string(&response).unwrap().contains(marker));
+        let NodeResponseBodyV1::Error(error) = response.body else {
+            panic!("expected {expected}");
+        };
+        assert_eq!(error.code, expected);
+    };
+    assert_private_error(
+        server
+            .handle(NodeRequestV1::new("before-init", invalid_group()))
+            .await,
+        "not_initialized",
+    );
+
+    let relay = MockRelay::run().await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        request(
+            &mut server,
+            "initialize",
+            NodeCommandV1::Initialize {
+                participant: "alice".into(),
+                root: root.path().to_path_buf(),
+                relay_urls: vec![relay.url().await.to_string()],
+                blossom_endpoints: Vec::new(),
+                relay_max_event_bytes: None,
+                import_nsec: None,
+            }
+        )
+        .await,
+        NodeResponseBodyV1::Initialized { .. }
+    ));
+    assert_private_error(
+        server
+            .handle(NodeRequestV1::new("after-init", invalid_group()))
+            .await,
+        "invalid_group_id",
+    );
+    server.shutdown().await;
 }
 
 #[tokio::test]

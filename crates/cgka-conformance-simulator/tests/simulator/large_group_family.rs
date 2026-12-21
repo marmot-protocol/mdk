@@ -281,20 +281,11 @@ pub(super) fn assert_workload_provenance(case: GeneratedScenarioCase) {
     );
 }
 
-async fn assert_mid_size_canary(case: GeneratedScenarioCase, context: &str) {
+async fn assert_mid_size_canary(case: GeneratedScenarioCase) {
     let report = run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes)
         .await
-        .expect(context);
-    assert!(
-        report.expectation_failures.is_empty(),
-        "expectation failures: {:#?}",
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "invariant failures: {:#?}",
-        report.invariant_failures
-    );
+        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+    super::pq_pressure_and_chaos::assert_strict_report_passed(&report);
 }
 
 #[test]
@@ -307,7 +298,7 @@ fn workload_profile_survives_generated_input_replay_provenance() {
 async fn mid_size_application_heavy_canary_passes_strict_oracles() {
     let case = generate_large_group_pressure_case(2026, 0);
     assert_eq!(case.scenario.clients.len(), 10);
-    assert_mid_size_canary(case, "mid-size large-group canary executes").await;
+    assert_mid_size_canary(case).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -318,7 +309,7 @@ async fn mid_size_incremental_join_canary_passes_strict_oracles() {
         expectation,
         TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { .. }
     )));
-    assert_mid_size_canary(case, "mid-size incremental-join canary executes").await;
+    assert_mid_size_canary(case).await;
 }
 
 #[ignore = "six real-engine arms; run explicitly or in a scheduled lane"]
@@ -326,26 +317,6 @@ async fn mid_size_incremental_join_canary_passes_strict_oracles() {
 async fn mid_size_complete_arm_catalog_passes_strict_oracles() {
     for case_index in 0..6 {
         let case = generate_large_group_pressure_case(2026, case_index);
-        let report =
-            run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes)
-                .await
-                .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} failed steps: {:#?}; expectation failures: {:#?}",
-            case.scenario.name,
-            report
-                .step_log
-                .iter()
-                .filter(|entry| !entry.status.is_completed())
-                .collect::<Vec<_>>(),
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
+        assert_mid_size_canary(case).await;
     }
 }
