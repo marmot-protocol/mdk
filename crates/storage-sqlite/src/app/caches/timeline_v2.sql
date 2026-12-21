@@ -134,7 +134,14 @@ END;
 CREATE TRIGGER attachment_acquisition_source_INSERT AFTER INSERT ON message_timeline BEGIN
     DELETE FROM attachment_acquisition
     WHERE group_id_hex=NEW.group_id_hex AND message_id_hex=NEW.message_id_hex
-      AND NOT EXISTS(SELECT 1 FROM attachment_history_source s
+      AND NOT EXISTS(SELECT 1 FROM chat_attachment_history_source s
+        WHERE s.group_id_hex=attachment_acquisition.group_id_hex
+          AND s.message_id_hex=attachment_acquisition.message_id_hex
+          AND s.attachment_index=attachment_acquisition.attachment_index
+          AND s.source_message_id_hex=attachment_acquisition.source_message_id_hex
+          AND s.source_epoch=attachment_acquisition.source_epoch
+          AND s.slot_json=attachment_acquisition.slot_json)
+      AND NOT EXISTS(SELECT 1 FROM reaction_attachment_history_source s
         WHERE s.group_id_hex=attachment_acquisition.group_id_hex
           AND s.message_id_hex=attachment_acquisition.message_id_hex
           AND s.attachment_index=attachment_acquisition.attachment_index
@@ -145,7 +152,14 @@ END;
 CREATE TRIGGER attachment_acquisition_source_UPDATE AFTER UPDATE ON message_timeline BEGIN
     DELETE FROM attachment_acquisition
     WHERE group_id_hex=NEW.group_id_hex AND message_id_hex=NEW.message_id_hex
-      AND NOT EXISTS(SELECT 1 FROM attachment_history_source s
+      AND NOT EXISTS(SELECT 1 FROM chat_attachment_history_source s
+        WHERE s.group_id_hex=attachment_acquisition.group_id_hex
+          AND s.message_id_hex=attachment_acquisition.message_id_hex
+          AND s.attachment_index=attachment_acquisition.attachment_index
+          AND s.source_message_id_hex=attachment_acquisition.source_message_id_hex
+          AND s.source_epoch=attachment_acquisition.source_epoch
+          AND s.slot_json=attachment_acquisition.slot_json)
+      AND NOT EXISTS(SELECT 1 FROM reaction_attachment_history_source s
         WHERE s.group_id_hex=attachment_acquisition.group_id_hex
           AND s.message_id_hex=attachment_acquisition.message_id_hex
           AND s.attachment_index=attachment_acquisition.attachment_index

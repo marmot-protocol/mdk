@@ -1442,3 +1442,351 @@ fn reinit_multihop_timeline_and_conversation_window_query_work() {
         }
     }
 }
+
+/// Extracting the `DELETE FROM attachment_acquisition ...` body from each
+/// `attachment_acquisition_source_*` trigger lets `EXPLAIN QUERY PLAN` check
+/// the live schema's trigger SQL rather than a copy that could drift.
+fn explain_attachment_acquisition_trigger(
+    conn: &rusqlite::Connection,
+    trigger_name: &str,
+) -> Vec<(i64, i64, String)> {
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            [trigger_name],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (_, after_begin) = sql
+        .split_once("BEGIN")
+        .unwrap_or_else(|| panic!("trigger {trigger_name} missing BEGIN: {sql}"));
+    let (body, _) = after_begin
+        .rsplit_once("END")
+        .unwrap_or_else(|| panic!("trigger {trigger_name} missing END: {sql}"));
+    let statement_sql = body
+        .trim()
+        .trim_end_matches(';')
+        .replace("NEW.group_id_hex", "?1")
+        .replace("NEW.message_id_hex", "?2");
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {statement_sql}"))
+        .unwrap();
+    stmt.query_map(["aa", "media-msg"], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(3)?,
+        ))
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+/// `attachment_acquisition_source_INSERT` and `attachment_acquisition_source_UPDATE`
+/// must do O(1) indexed point lookups per touched `attachment_acquisition` row,
+/// never scanning `message_timeline` or `app_events` across the account (mdk#4623).
+#[test]
+fn attachment_acquisition_timeline_triggers_avoid_full_scans() {
+    use crate::app::caches::CacheRebuildContext;
+    use crate::app::timeline::rebuild_message_timeline_preserving_recovered_tags_tx;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let no_mentions = |_: &str, _: &[Vec<String>]| false;
+    let cache_context = CacheRebuildContext {
+        local_account_id_hex: "aa",
+        mention_classifier: &no_mentions,
+    };
+    let imeta_slot = r#"["imeta","url https://example.com/photo.bin","m image/png"]"#;
+    let media_json = format!(r#"{{"imeta":[{imeta_slot}]}}"#);
+    let tags_json = format!("[{imeta_slot}]");
+
+    {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.app_storage().install_caches(&cache_context).unwrap();
+        let conn = store.lock().unwrap();
+        for trigger in [
+            "attachment_acquisition_source_INSERT",
+            "attachment_acquisition_source_UPDATE",
+        ] {
+            let plan = explain_attachment_acquisition_trigger(&conn, trigger);
+            assert!(
+                plan.iter().all(|(_, _, detail)| {
+                    (!detail.starts_with("SCAN ") || detail.contains("VIRTUAL TABLE"))
+                        && !detail.contains("AUTOMATIC COVERING INDEX")
+                        && !detail.contains("CO-ROUTINE attachment_history_source")
+                }),
+                "{trigger} must not scan message_timeline/app_events or materialize attachment_history_source: {plan:#?}"
+            );
+            // Match each `NOT EXISTS` arm under its own top-level `CORRELATED SCALAR SUBQUERY`
+            // parent id so the reaction arm's `EXISTS (... FROM message_timeline t ...)` cannot
+            // satisfy the chat arm's primary-key seek assertion.
+            let top_subqueries: Vec<i64> = plan
+                .iter()
+                .filter(|(_, parent, detail)| {
+                    *parent == 0 && detail.starts_with("CORRELATED SCALAR SUBQUERY ")
+                })
+                .map(|(id, _, _)| *id)
+                .collect();
+            assert_eq!(
+                top_subqueries.len(),
+                2,
+                "{trigger} must compile into two separate top-level correlated subqueries (chat + reaction): {plan:#?}"
+            );
+            let chat_subquery_id = top_subqueries[0];
+            let reaction_subquery_id = top_subqueries[1];
+            assert!(
+                plan.iter().any(|(_, parent, detail)| {
+                    *parent == chat_subquery_id
+                        && detail.starts_with(
+                            "SEARCH t USING INDEX sqlite_autoindex_message_timeline_1 (group_id_hex=? AND message_id_hex=?)",
+                        )
+                }),
+                "{trigger} chat arm (parent={chat_subquery_id}) must seek message_timeline by full primary key (group_id_hex, message_id_hex): {plan:#?}"
+            );
+            assert!(
+                plan.iter().any(|(_, parent, detail)| {
+                    *parent == reaction_subquery_id
+                        && detail.starts_with(
+                            "SEARCH a USING INDEX sqlite_autoindex_app_events_1 (group_id_hex=? AND message_id_hex=?)",
+                        )
+                }),
+                "{trigger} reaction arm (parent={reaction_subquery_id}) must seek app_events by full primary key (group_id_hex, message_id_hex): {plan:#?}"
+            );
+            let timeline_pk_seeks = plan
+                .iter()
+                .filter(|(_, _, detail)| {
+                    (detail.starts_with("SEARCH t USING INDEX ")
+                        || detail.starts_with("SEARCH t EXISTS USING INDEX "))
+                        && detail.contains(
+                            "sqlite_autoindex_message_timeline_1 (group_id_hex=? AND message_id_hex=?)",
+                        )
+                })
+                .count();
+            assert_eq!(
+                timeline_pk_seeks, 2,
+                "{trigger} must seek message_timeline by full primary key in both chat and reaction arms: {plan:#?}"
+            );
+        }
+    }
+
+    let measure_case = |bb_count: i64, aa_extra_count: i64| -> (i64, i64, i64) {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.app_storage().install_caches(&cache_context).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, pending_confirmation)
+                 VALUES ('aa', 'fixture', 0, 0), ('bb', 'fixture', 0, 0);",
+            )
+            .unwrap();
+            // Seed an unrelated group (`bb`) with chat messages and kind-7 reactions
+            // so any account-wide scan scales with `bb_count`.
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+                 INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                 SELECT 'bb', printf('b%063x', x), printf('sb%062x', x), 1, 'received', 'bob',
+                     CASE WHEN x % 2 = 0 THEN ':wave:' ELSE 'hello' END,
+                     CASE WHEN x % 2 = 0 THEN 7 ELSE 9 END,
+                     CASE WHEN x % 2 = 0 THEN '[[\"e\",\"target\"],[\"emoji\",\"wave\",\"https://example.com/w.png\"]]' ELSE '[]' END,
+                     x, x
+                 FROM n",
+                [bb_count],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                     source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                     received_at, reactions_json)
+                 SELECT group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                     '{\"by_emoji\":{},\"user_reactions\":[]}'
+                 FROM app_events WHERE group_id_hex = 'bb' AND kind = 9",
+                [],
+            )
+            .unwrap();
+
+            if aa_extra_count > 0 {
+                conn.execute(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+                     INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                         source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                     SELECT 'aa', printf('a%063x', x), printf('sa%062x', x), 3, 'received', 'alice',
+                         CASE WHEN x % 2 = 0 THEN ':wave:' ELSE 'photo' END,
+                         CASE WHEN x % 2 = 0 THEN 7 ELSE 9 END,
+                         CASE WHEN x % 2 = 0 THEN '[[\"e\",\"media-msg\"],[\"emoji\",\"wave\",\"https://example.com/w.png\"]]' ELSE ?2 END,
+                         100 + x, 100 + x
+                     FROM n",
+                    rusqlite::params![aa_extra_count, &tags_json],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                         source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                         received_at, media_json, reactions_json)
+                     SELECT group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
+                         direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                         ?1, '{\"by_emoji\":{},\"user_reactions\":[]}'
+                     FROM app_events WHERE group_id_hex = 'aa' AND kind = 9",
+                    [&media_json],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                         attachment_index, source_message_id_hex, source_epoch, slot_json,
+                         plaintext_digest, state, due)
+                     SELECT CAST(printf('a%015x', rowid) AS BLOB), group_id_hex, message_id_hex, 0,
+                         source_message_id_hex, source_epoch, ?1, zeroblob(32), 0, 0
+                     FROM app_events WHERE group_id_hex = 'aa' AND kind = 9",
+                    [imeta_slot],
+                )
+                .unwrap();
+            }
+
+            // Target row (`media-msg`) in `aa` for single-message update and invalidation probes.
+            conn.execute(
+                "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                 VALUES ('aa', 'media-msg', 'src-media-msg', 3, 'received', 'alice', 'photo', 9, ?1, 10, 10)",
+                [&tags_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                     source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                     received_at, media_json, reactions_json)
+                 VALUES ('aa', 'media-msg', 'src-media-msg', 3, 'received', 'alice', 'photo', 9,
+                     ?1, 10, 10, ?2, '{\"by_emoji\":{},\"user_reactions\":[]}')",
+                [&tags_json, &media_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 VALUES (x'0102030405060708090a0b0c0d0e0f10', 'aa', 'media-msg', 0,
+                     'src-media-msg', 3, ?1, zeroblob(32), 0, 0)",
+                [imeta_slot],
+            )
+            .unwrap();
+        }
+
+        let expected_aa_acquisitions = (aa_extra_count + 1) / 2 + 1;
+
+        let (_, update_steps) = measure(&store, || {
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE message_timeline SET plaintext = 'photo-updated'
+                     WHERE group_id_hex = 'aa' AND message_id_hex = 'media-msg'",
+                    [],
+                )
+                .unwrap();
+        });
+        let (_, rebuild_steps) = measure(&store, || {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            rebuild_message_timeline_preserving_recovered_tags_tx(&tx, "aa").unwrap();
+            tx.commit().unwrap();
+        });
+
+        // Every matching acquisition row in `aa` must survive both the update and the rebuild.
+        let kept: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM attachment_acquisition WHERE group_id_hex = 'aa'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept, expected_aa_acquisitions,
+            "every matching acquisition row in group aa must be preserved"
+        );
+
+        // Also exercise the non-short-circuiting invalidation path (deleted = 1)
+        // so both `chat_attachment_history_source` and
+        // `reaction_attachment_history_source` execute at runtime.
+        let (_, invalidate_steps) = measure(&store, || {
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE message_timeline SET deleted = 1
+                     WHERE group_id_hex = 'aa' AND message_id_hex = 'media-msg'",
+                    [],
+                )
+                .unwrap();
+        });
+        let remaining: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM attachment_acquisition
+                 WHERE group_id_hex = 'aa' AND message_id_hex = 'media-msg'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "invalidated acquisition row must be deleted by trigger"
+        );
+
+        assert!(
+            update_steps < 2_000,
+            "timeline UPDATE trigger work must stay bounded (bb={bb_count}, aa_extra={aa_extra_count}, steps={update_steps})"
+        );
+        assert!(
+            invalidate_steps < 2_000,
+            "timeline invalidation trigger work must stay bounded (bb={bb_count}, aa_extra={aa_extra_count}, steps={invalidate_steps})"
+        );
+        (update_steps, rebuild_steps, invalidate_steps)
+    };
+
+    // 1. Keep `aa` fixed while unrelated group `bb` grows 16x: update, group-aa
+    //    rebuild, and invalidation work must all remain strictly identical.
+    let small_bb = measure_case(256, 0);
+    let large_bb = measure_case(4_096, 0);
+    assert!(
+        small_bb.1 < 5_000 && large_bb.1 < 5_000,
+        "fixed group-aa rebuild VM work must stay small as bb grows 16x: small={}, large={}",
+        small_bb.1,
+        large_bb.1
+    );
+    assert_eq!(
+        large_bb.0, small_bb.0,
+        "timeline UPDATE trigger VM work must stay constant as unrelated group bb grows 16x"
+    );
+    assert_eq!(
+        large_bb.1, small_bb.1,
+        "group aa rebuild VM work must not grow with unrelated group bb"
+    );
+    assert_eq!(
+        large_bb.2, small_bb.2,
+        "timeline invalidation trigger VM work must stay constant as unrelated group bb grows 16x"
+    );
+
+    // 2. Grow target group `aa` 16x (chat media rows + active acquisition jobs +
+    //    kind-7 reactions): single-row update/invalidation work must stay constant
+    //    and group-aa rebuild work must scale linearly O(M), not quadratically.
+    let small_aa = measure_case(256, 32);
+    let large_aa = measure_case(256, 512);
+    assert_eq!(
+        large_aa.0, small_aa.0,
+        "timeline UPDATE trigger VM work must stay constant as group aa grows 16x"
+    );
+    assert!(
+        large_aa.1 <= small_aa.1 * 20,
+        "group aa rebuild VM work must scale linearly O(M) with aa's 16x growth, not quadratically O(M*N): small={}, large={}",
+        small_aa.1,
+        large_aa.1
+    );
+    assert_eq!(
+        large_aa.2, small_aa.2,
+        "timeline invalidation trigger VM work must stay constant as group aa grows 16x"
+    );
+}

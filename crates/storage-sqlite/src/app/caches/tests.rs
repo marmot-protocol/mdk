@@ -2,7 +2,7 @@ use super::{CACHES, CHAT_LIST, CacheRebuildContext, CacheSchema, TIMELINE, insta
 use crate::app::timeline::StoredAppEvent;
 use crate::base::connection::strict_storage_test_enabled;
 use crate::base::table_owners::{TABLE_OWNERS, TableClass};
-use crate::{SqliteAccountStorage, SqliteStorageOptions};
+use crate::{SqliteAccountStorage, SqliteResultExt, SqliteStorageOptions};
 use cgka_traits::app_event::{
     EVENT_REF_TAG, MARMOT_APP_EVENT_KIND_CHAT as CHAT, MARMOT_APP_EVENT_KIND_DELETE as DELETE,
     MARMOT_APP_EVENT_KIND_REACTION as REACTION,
@@ -137,7 +137,11 @@ fn force_rebuild(store: &SqliteAccountStorage) {
         .unwrap()
         .execute("DELETE FROM cache_schema_versions", [])
         .unwrap();
-    store.app_storage().install_caches(&context()).unwrap();
+    let timeline_rebuilt = install(&store.app_storage(), CACHES, &context()).unwrap();
+    assert!(
+        timeline_rebuilt,
+        "deleting cache_schema_versions must trigger a full timeline rebuild rather than an in-place upgrade"
+    );
     for cache in CACHES {
         assert_eq!(installed_version(store, cache.name), Some(cache.version));
     }
@@ -210,14 +214,341 @@ fn every_cache_table_is_in_exactly_one_cache() {
     );
 }
 
-/// Each cache's DDL recreates exactly the shape the migrations leave, which a
-/// database adopts without a rebuild: compared before any install.
 #[test]
-fn a_forced_cache_rebuild_recreates_the_migrated_schema() {
+fn every_in_place_cache_upgrade_targets_the_current_version_step() {
+    for cache in CACHES {
+        if let Some(upgrade) = cache.in_place_upgrade {
+            assert_eq!(
+                upgrade.from_version,
+                cache.version - 1,
+                "cache {} in-place upgrade must step from version - 1",
+                cache.name
+            );
+            assert_eq!(
+                upgrade.to_version, cache.version,
+                "cache {} in-place upgrade must target its current registered version",
+                cache.name
+            );
+        }
+    }
+}
+
+#[test]
+fn in_place_cache_upgrade_is_skipped_when_cache_version_advances_past_to_version() {
     let store = SqliteAccountStorage::in_memory().unwrap();
-    let migrated = schema(&store);
+    assert_eq!(installed_version(&store, "timeline"), Some(1));
+    insert_unsourced_row(&store.lock().unwrap());
+
+    // Simulate a future version bump (v3) that forgot to remove the v1->v2
+    // `in_place_upgrade` entry: `install` must not take the stale in-place
+    // path and stamp v3 without rebuilding.
+    let bumped = CacheSchema {
+        version: TIMELINE.version + 1,
+        ..TIMELINE
+    };
+    let rebuilt = install(&store.app_storage(), &[bumped], &context()).unwrap();
+    assert!(
+        rebuilt,
+        "mismatched to_version must fall back to full rebuild"
+    );
+    assert_eq!(
+        installed_version(&store, "timeline"),
+        Some(TIMELINE.version + 1)
+    );
+    assert!(
+        !has_unsourced_row(&store),
+        "full rebuild must drop unsourced sentinel row when in-place target version does not match"
+    );
+}
+
+#[test]
+fn in_place_cache_upgrade_is_skipped_when_installed_version_is_missing_or_mismatched() {
+    for installed_state in [None, Some(TIMELINE.version + 1)] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            match installed_state {
+                None => {
+                    conn.execute(
+                        "DELETE FROM cache_schema_versions WHERE cache = ?1",
+                        [TIMELINE.name],
+                    )
+                    .unwrap();
+                }
+                Some(version) => {
+                    conn.execute(
+                        "UPDATE cache_schema_versions SET version = ?1 WHERE cache = ?2",
+                        rusqlite::params![version, TIMELINE.name],
+                    )
+                    .unwrap();
+                }
+            }
+            insert_unsourced_row(&conn);
+        }
+
+        let rebuilt = install(&store.app_storage(), &[TIMELINE], &context()).unwrap();
+        assert!(
+            rebuilt,
+            "installed={installed_state:?} must fall back to full timeline rebuild"
+        );
+        assert_eq!(
+            installed_version(&store, TIMELINE.name),
+            Some(TIMELINE.version)
+        );
+        assert!(
+            !has_unsourced_row(&store),
+            "full rebuild must drop unsourced sentinel row for installed={installed_state:?}"
+        );
+    }
+}
+
+/// Each cache's DDL recreates the schema a database holds after upgrading
+/// `TIMELINE` in place while keeping `chat_list` at its migrated shape:
+/// catches drift in either `timeline_v2.sql` or a migration touching `chat_list`.
+#[test]
+fn a_forced_cache_rebuild_recreates_the_installed_schema() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    install(&store.app_storage(), &[TIMELINE], &context()).unwrap();
+    let before = schema(&store);
     force_rebuild(&store);
-    assert_eq!(schema(&store), migrated);
+    assert_eq!(schema(&store), before);
+}
+
+#[test]
+fn timeline_v1_to_v2_replaces_attachment_acquisition_triggers_in_place_without_rebuilding_rows() {
+    use rusqlite::params;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    assert_eq!(installed_version(&store, "timeline"), Some(1));
+
+    let imeta_a = r#"["imeta","url https://example.com/a.bin","m image/png"]"#;
+    let imeta_b = r#"["imeta","url https://example.com/b.bin","m image/png"]"#;
+    let media_a = format!(r#"{{"imeta":[{imeta_a}]}}"#);
+    let media_b = format!(r#"{{"imeta":[{imeta_b}]}}"#);
+    let reaction_slot = r#"["imeta","v encrypted-media-v2","m image/png","locator blossom-v1 https://example.com/party.bin"]"#;
+    let reaction_tags = format!(
+        r#"[["e","root-msg"],{reaction_slot},["emoji","party","https://example.com/party.bin"]]"#
+    );
+
+    {
+        let conn = store.lock().unwrap();
+        // Sentinel unsourced row proves v1 -> v2 never drops or rebuilds `message_timeline`.
+        insert_unsourced_row(&conn);
+        conn.execute_batch(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, pending_confirmation)
+             VALUES ('aa', '', 0, 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                 source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+             VALUES ('aa', 'root-msg', 'src-root', 1, 'received', 'alice', 'root', 9, '[]', 1, 1),
+                    ('aa', 'chat-msg', 'src-chat', 3, 'received', 'alice', 'pic', 9, '[]', 2, 2),
+                    ('aa', 'import-msg', NULL, 4, 'received', 'alice', 'imp', 9, '[]', 3, 3),
+                    ('aa', 'react-msg', 'src-react', 5, 'received', 'alice', ':party:', 7, ?1, 4, 4)",
+            [&reaction_tags],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_event_imports(group_id_hex, message_id_hex, imported_at, source_slot)
+             VALUES ('aa', 'import-msg', 10, zeroblob(32))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                 source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                 received_at, media_json, reactions_json)
+             VALUES ('aa', 'root-msg', 'src-root', 1, 'received', 'alice', 'root', 9, '[]', 1, 1, NULL, '{}'),
+                    ('aa', 'chat-msg', 'src-chat', 3, 'received', 'alice', 'pic', 9, '[]', 2, 2, ?1, '{}'),
+                    ('aa', 'import-msg', NULL, 4, 'received', 'alice', 'imp', 9, '[]', 3, 3, ?1, '{}')",
+            [&media_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                 attachment_index, source_message_id_hex, source_epoch, slot_json,
+                 plaintext_digest, state, due)
+             VALUES (x'01010101010101010101010101010101', 'aa', 'chat-msg', 0, 'src-chat', 3, ?1, zeroblob(32), 0, 0),
+                    (x'02020202020202020202020202020202', 'aa', 'import-msg', 0, 'import-msg', 4, ?1, zeroblob(32), 0, 0),
+                    (x'03030303030303030303030303030303', 'aa', 'react-msg', 0, 'src-react', 5, ?2, zeroblob(32), 0, 0)",
+            params![imeta_a, reaction_slot],
+        )
+        .unwrap();
+    }
+
+    // A failed in-place upgrade rolls back partial DDL mutations cleanly and
+    // keeps version 1 and the original triggers.
+    let schema_before = schema(&store);
+    fn fail_in_place(conn: &Connection) -> cgka_traits::storage::StorageResult<()> {
+        conn.execute_batch("DROP TRIGGER attachment_acquisition_source_INSERT;")
+            .storage()?;
+        Err(StorageError::Backend("in-place upgrade failed".to_owned()))
+    }
+    let failing = CacheSchema {
+        in_place_upgrade: Some(super::InPlaceCacheUpgrade {
+            from_version: 1,
+            to_version: 2,
+            apply: fail_in_place,
+        }),
+        ..TIMELINE
+    };
+    let err = install(&store.app_storage(), &[failing], &context()).unwrap_err();
+    assert!(matches!(&err, StorageError::Backend(reason) if reason == "in-place upgrade failed"));
+    assert_eq!(installed_version(&store, "timeline"), Some(1));
+    assert_eq!(schema(&store), schema_before);
+
+    // Real upgrade advances v1 -> v2 in place without dropping or rebuilding rows.
+    store.app_storage().install_caches(&context()).unwrap();
+    assert_eq!(installed_version(&store, "timeline"), Some(2));
+    assert!(
+        has_unsourced_row(&store),
+        "v1 -> v2 trigger upgrade must not drop or rebuild message_timeline rows"
+    );
+
+    let acquisition_count = |message: &str| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM attachment_acquisition
+                 WHERE group_id_hex = 'aa' AND message_id_hex = ?1",
+                [message],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // 1. Matching chat and imported rows survive both UPDATE and DELETE+INSERT rebuilds.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE message_timeline SET plaintext = 'edited-caption'
+             WHERE group_id_hex = 'aa' AND message_id_hex IN ('chat-msg', 'import-msg')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(acquisition_count("chat-msg"), 1);
+    assert_eq!(acquisition_count("import-msg"), 1);
+
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "DELETE FROM message_timeline WHERE group_id_hex = 'aa' AND message_id_hex = 'chat-msg'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                 source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                 received_at, media_json, reactions_json)
+             VALUES ('aa', 'chat-msg', 'src-chat', 3, 'received', 'alice', 'rebuilt', 9, '[]', 2, 2, ?1, '{}')",
+            [&media_a],
+        )
+        .unwrap();
+    }
+    assert_eq!(acquisition_count("chat-msg"), 1);
+
+    // 2. Reaction artwork acquisition survives while `reaction_attachment_history_source`
+    //    still matches and is deleted once the reaction source is invalidated.
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                 source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                 received_at, media_json, reactions_json)
+             VALUES ('aa', 'react-msg', 'src-react', 5, 'received', 'alice', ':party:', 7, '[]', 4, 4, NULL, '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(acquisition_count("react-msg"), 1);
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "UPDATE app_events SET invalidated = 1
+             WHERE group_id_hex = 'aa' AND message_id_hex = 'react-msg'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE message_timeline SET plaintext = ':party:!'
+             WHERE group_id_hex = 'aa' AND message_id_hex = 'react-msg'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(acquisition_count("react-msg"), 0);
+
+    // 3. Mutating slot material, deleting, or invalidating a chat message drops its acquisition.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE message_timeline SET media_json = ?1
+             WHERE group_id_hex = 'aa' AND message_id_hex = 'chat-msg'",
+            [&media_b],
+        )
+        .unwrap();
+    assert_eq!(acquisition_count("chat-msg"), 0);
+
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE message_timeline SET deleted = 1
+             WHERE group_id_hex = 'aa' AND message_id_hex = 'import-msg'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(acquisition_count("import-msg"), 0);
+
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                 attachment_index, source_message_id_hex, source_epoch, slot_json,
+                 plaintext_digest, state, due)
+             VALUES (x'05050505050505050505050505050505', 'aa', 'chat-msg', 0, 'src-chat', 3, ?1, zeroblob(32), 0, 0)",
+            [imeta_b],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE message_timeline SET invalidation_status = 'SupersededByBranchSelection'
+             WHERE group_id_hex = 'aa' AND message_id_hex = 'chat-msg'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(acquisition_count("chat-msg"), 0);
+
+    // 4. Re-inserting with changed source_epoch invalidates via the INSERT trigger.
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                 attachment_index, source_message_id_hex, source_epoch, slot_json,
+                 plaintext_digest, state, due)
+             VALUES (x'04040404040404040404040404040404', 'aa', 'chat-msg', 0, 'src-chat', 3, ?1, zeroblob(32), 0, 0)",
+            [imeta_b],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM message_timeline WHERE group_id_hex = 'aa' AND message_id_hex = 'chat-msg'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                 source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                 received_at, media_json, reactions_json)
+             VALUES ('aa', 'chat-msg', 'src-chat', 99, 'received', 'alice', 'rebuilt', 9, '[]', 2, 2, ?1, '{}')",
+            [&media_b],
+        )
+        .unwrap();
+    }
+    assert_eq!(acquisition_count("chat-msg"), 0);
 }
 
 /// A real writer's history, rebuilt, gives back the rows the projector and

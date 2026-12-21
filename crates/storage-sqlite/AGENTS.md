@@ -44,7 +44,7 @@ says how to pick the class. A `Cache` table also needs its cache in `src/app/cac
 | `src/base/connection.rs` | SQLCipher key application, operational PRAGMAs, options, the shared connection (`CloseableConnection`, plus the dedicated WAL read-only companion opened for file-backed WAL databases and closed before the read-write closing checkpoint so UI reads never block on writes or compaction while same-thread transactions keep reading uncommitted writes) and opening an account database. |
 | `src/protocol/handle.rs` | `SqliteAccountStorage`, the engine's handle: open, close and the lifecycle around the shared connection. |
 | `src/app/handle.rs` | `SqliteAppStorage`, the app side's handle over the same connection. |
-| `src/app/caches.rs` | The cache registry (`CACHES`, in install order) and `install_caches`, which rebuilds a cache whose version in `cache_schema_versions` differs from its registered one. A cache table changes shape by a version bump and new DDL here, never by a numbered migration; the DDL carries every index and trigger on its tables and seeds singleton rows. `chat_list_rows` is not a cache (its presentation columns come from the runtime); its activity anchors live in `chat_activity_anchors`. |
+| `src/app/caches.rs` | The cache registry (`CACHES`, in install order) and `install_caches`, which upgrades a cache whose version in `cache_schema_versions` differs from its registered one: either via an `InPlaceCacheUpgrade` (allowed only for schema-only changes such as triggers or indexes where persisted cache rows remain unchanged, when `installed == Some(from_version)` and `cache.version == to_version`), or by emptying, dropping, recreating, and rebuilding the cache in one transaction. A cache table changes shape by a version bump and new DDL here, never by a numbered migration; the DDL carries every index and trigger on its tables and seeds singleton rows. `chat_list_rows` is not a cache (its presentation columns come from the runtime); its activity anchors live in `chat_activity_anchors`. |
 | `src/base/codec.rs` | JSON serialization helpers and SQLite error mapping. |
 | `src/base/migrations.rs` | Rust migration runner and migration tests. |
 | `src/base/migrations/baseline.rs` | Fresh-database baseline: an empty account/session database applies `baseline.sql` (the dumped result of migrations through `BASELINE_VERSION`, with `RENEWED_PER_DATABASE` expressions inline and triggers created after seed rows) in one transaction, then replays only later migrations. |
@@ -153,7 +153,9 @@ says how to pick the class. A `Cache` table also needs its cache in `src/app/cac
   legacy format-1 rows remain readable and promote atomically on mutation.
 - Keep history-wide format promotion out of account open. The app runtime owns bounded post-readiness scheduling;
   storage owns only the atomic, idempotent batch and aggregate progress result. A cache version bump is the one
-  exception: readers need the new shape, so `install_caches` rebuilds the cache at open, before any reader.
+  exception: readers need the new shape, so `install_caches` upgrades the cache at open, before any reader — either
+  in place via a registered schema-only `InPlaceCacheUpgrade` when cache rows are unchanged, or by rebuilding the
+  cache.
 - Never make `record` and normalized message columns competing authorities. In format 2, scalar columns, `payload`,
   and `deferred_peel` are authoritative and `record` is `NULL`.
 - Migration file names use padded numeric prefixes, for example `0001_initial_schema.rs`. Never regenerate a

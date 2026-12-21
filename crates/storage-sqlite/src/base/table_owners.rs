@@ -280,8 +280,10 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // Derived from the `e` tags of `app_events`, one event at a time; no rebuild
     // derives it yet. It holds the only copy of tags that no longer decode.
     ("message_modifier_edges", Side::App, TableClass::Ledger),
-    // The `timeline` cache in `app::caches` rebuilds it from `app_events`. That
-    // cache's doc names the gaps to settle before its first version bump.
+    // The `timeline` cache in `app::caches` maintains it from `app_events`
+    // (schema-only trigger/index bumps may upgrade in place). That cache's doc
+    // names the gaps to settle before any future bump that drops and rebuilds
+    // every group.
     ("message_timeline", Side::App, TableClass::Cache),
     ("moderation_report_outbox", Side::App, TableClass::Ledger),
     ("notification_settings", Side::App, TableClass::LocalState),

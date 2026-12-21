@@ -148,8 +148,11 @@ A cache is a set of tables that one function rebuilds in full from tables that a
 before it. There are two: `timeline` (`message_timeline`, rebuilt from `app_events`) and `chat_list` (the chat list's
 unread tables and navigation flag, rebuilt with every chat-list row). Call `SqliteAppStorage::install_caches` once per
 account open with the account's `CacheRebuildContext`, before anything reads the storage; `marmot-app` does. When a
-cache's registered version differs from the one `cache_schema_versions` holds, it drops, recreates and rebuilds the
-cache in one transaction. A failed rebuild rolls back and returns its error, and the old tables stay. Migration 0242
+cache's registered version differs from the one `cache_schema_versions` holds, `install_caches` either runs a
+registered in-place upgrade — permitted only for schema-only changes such as triggers or indexes whose persisted cache
+rows remain unchanged, when the stored version matches `from_version` and the registered version matches `to_version` —
+or empties, drops, recreates and rebuilds the cache, all in one transaction. A failed upgrade or rebuild rolls back and
+returns its error, and the old tables, triggers and version stay. Migration 0242
 records version 1 for the tables a database already has, so upgrading rebuilds nothing. Older binaries refuse schema
 242; downgrade is unsupported.
 
