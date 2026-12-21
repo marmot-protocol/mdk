@@ -28,7 +28,7 @@ use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
 
 use cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN;
-use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
+use cgka_traits::app_components::{BLOSSOM_LOCATOR_KIND_V1, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN};
 
 const BLOSSOM_UPLOAD_AUTH_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long Blossom authorization waits for the account's signer before it
@@ -52,6 +52,22 @@ pub(super) fn file_upload_timeout(body_len: u64) -> Duration {
     MEDIA_BLOB_TRANSFER_TIMEOUT.max(Duration::from_secs(
         body_len.div_ceil(FILE_UPLOAD_MIN_BYTES_PER_SECOND),
     ))
+}
+
+/// Aggregate time budget for all best-effort deployment media mirrors across
+/// one upload batch so stalled deployment mirror servers cannot stall a group
+/// send or push byte uploads past `APP_RUNTIME_WORKER_RESPONSE_WAIT`.
+pub(super) const BEST_EFFORT_MIRROR_BATCH_BUDGET: Duration = Duration::from_secs(30);
+const BEST_EFFORT_MIRROR_ATTEMPT_FLOOR: Duration = Duration::from_secs(10);
+
+/// Per-attempt cap for a best-effort deployment media mirror PUT, before
+/// clamping to the batch's remaining mirror budget and fair-share split.
+pub(super) fn best_effort_mirror_attempt_timeout(body_len: u64) -> Duration {
+    BEST_EFFORT_MIRROR_ATTEMPT_FLOOR
+        .saturating_add(Duration::from_secs(
+            body_len.div_ceil(FILE_UPLOAD_MIN_BYTES_PER_SECOND),
+        ))
+        .min(BEST_EFFORT_MIRROR_BATCH_BUDGET)
 }
 
 const RATCHET_TREE_UPLOAD_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
@@ -822,6 +838,41 @@ pub(crate) async fn upload_blossom_blob(
     .await
 }
 
+/// Best-effort bounded mirror PUT of already-uploaded ciphertext bytes to a
+/// deployment trusted Blossom server, bounding DNS, connect, and transfer
+/// together under `deadline`.
+pub(crate) async fn upload_blossom_blob_mirror(
+    server: &str,
+    blob: Bytes,
+    blob_hash_hex: &str,
+    signer: &dyn MarmotNostrSigner,
+    transport: &BlossomHttpTransport,
+    deadline: Duration,
+) -> Result<String, AppError> {
+    let len = blob.len() as u64;
+    match tokio::time::timeout(
+        deadline,
+        upload_blossom_body(
+            server,
+            reqwest::Body::from(blob),
+            len,
+            blob_hash_hex,
+            signer,
+            transport,
+            BLOSSOM_UPLOAD_CONTENT_TYPE,
+            None,
+            false,
+            deadline,
+            ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(AppError::MediaUploadTimedOut),
+    }
+}
+
 pub(crate) async fn upload_blossom_blob_with_content_type(
     server: &str,
     blob: Bytes,
@@ -843,6 +894,7 @@ pub(crate) async fn upload_blossom_blob_with_content_type(
         fallback_extension,
         false,
         MEDIA_BLOB_TRANSFER_TIMEOUT,
+        ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
     )
     .await
 }
@@ -873,6 +925,13 @@ pub(crate) enum UploadRules {
     Bytes,
 }
 
+#[derive(Clone, Copy)]
+struct FileUploadOptions {
+    rules: UploadRules,
+    deadline: Duration,
+    report_progress: bool,
+}
+
 /// Streams one staged body to `server` under `rules`. Reports progress as
 /// twice the body length plus the bytes sent, after the stage and hash passes.
 pub(crate) async fn upload_blossom_file(
@@ -883,11 +942,78 @@ pub(crate) async fn upload_blossom_file(
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
     rules: UploadRules,
 ) -> Result<String, AppError> {
+    let deadline = if rules == UploadRules::File {
+        file_upload_timeout(file.len)
+    } else {
+        MEDIA_BLOB_TRANSFER_TIMEOUT
+    };
+    upload_blossom_file_inner(
+        server,
+        file,
+        signer,
+        transport,
+        control,
+        FileUploadOptions {
+            rules,
+            deadline,
+            report_progress: true,
+        },
+    )
+    .await
+}
+
+/// Best-effort bounded mirror PUT of an already-uploaded staged body to a
+/// deployment trusted Blossom server. Preserves host cancellation without
+/// mutating upload byte progress, and bounds DNS, connect, and transfer under
+/// `deadline`.
+pub(crate) async fn upload_blossom_file_mirror(
+    server: &str,
+    file: &FileUploadBody,
+    signer: &dyn MarmotNostrSigner,
+    transport: &BlossomHttpTransport,
+    control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    rules: UploadRules,
+    deadline: Duration,
+) -> Result<String, AppError> {
+    match tokio::time::timeout(
+        deadline,
+        upload_blossom_file_inner(
+            server,
+            file,
+            signer,
+            transport,
+            control.clone(),
+            FileUploadOptions {
+                rules,
+                deadline,
+                report_progress: false,
+            },
+        ),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            control.check()?;
+            Err(AppError::MediaUploadTimedOut)
+        }
+    }
+}
+
+async fn upload_blossom_file_inner(
+    server: &str,
+    file: &FileUploadBody,
+    signer: &dyn MarmotNostrSigner,
+    transport: &BlossomHttpTransport,
+    control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    options: FileUploadOptions,
+) -> Result<String, AppError> {
     use futures::TryStreamExt;
     control.check()?;
     let mut sent = 0u64;
     let total = file.len;
     let progress = control.clone();
+    let report_progress = options.report_progress;
     let (upload_progress, upload_observer) = tokio::sync::watch::channel(());
     let stream_progress = upload_progress.clone();
     let stream = (file.open)()?.and_then(move |chunk| {
@@ -898,7 +1024,9 @@ pub(crate) async fn upload_blossom_file(
                 "media transfer cancelled",
             ))
         } else {
-            progress.advance(total.saturating_mul(2).saturating_add(sent));
+            if report_progress {
+                progress.advance(total.saturating_mul(2).saturating_add(sent));
+            }
             if !chunk.is_empty() {
                 stream_progress.send_replace(());
             }
@@ -908,17 +1036,12 @@ pub(crate) async fn upload_blossom_file(
     });
     let body = reqwest::Body::wrap_stream(stream);
     let hash = hex::encode(file.digest);
-    let file_rules = rules == UploadRules::File;
-    // A byte upload's re-upload keeps a byte upload's deadline, as its rules.
-    let deadline = if file_rules {
-        file_upload_timeout(file.len)
-    } else {
-        MEDIA_BLOB_TRANSFER_TIMEOUT
-    };
+    let file_rules = options.rules == UploadRules::File;
     let result = tokio::select! {
         error = file_upload_idle_timeout(upload_observer), if file_rules => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, deadline) => result,
+            BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, options.deadline,
+            ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN) => result,
         () = control.cancelled() => {
             return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
         }
@@ -946,13 +1069,17 @@ async fn upload_blossom_body(
     require_descriptor_digest_and_size: bool,
     // The whole request's deadline, response headers included.
     deadline: Duration,
+    // Maximum allowed descriptor URL length (2,048 for media; 2,176 for ratchet trees).
+    max_descriptor_url_len: usize,
 ) -> Result<String, AppError> {
     let (upload_url, server_host) = blossom_endpoint(server, "upload")?;
     let upload_transport = BlossomHttpTransport {
         kind: MediaHttpKind::Upload,
         ..transport.clone()
     };
-    let client = upload_transport.client_for_url(&upload_url).await?;
+    let client = upload_transport
+        .client_for_url_with_max_len(&upload_url, max_descriptor_url_len)
+        .await?;
     let authorization =
         blossom_authorization_header(signer, &server_host, blob_hash_hex, "upload", "Upload Blob")
             .await?;
@@ -1007,10 +1134,21 @@ async fn upload_blossom_body(
         .unwrap_or_else(|| {
             blossom_blob_url_with_extension(server, blob_hash_hex, fallback_extension)
         });
+    if url.len() > max_descriptor_url_len {
+        return Err(AppError::BlobStore(format!(
+            "unsafe upload descriptor URL: URL exceeds {max_descriptor_url_len} bytes"
+        )));
+    }
     let parsed_url = Url::parse(&url)
         .map_err(|_| AppError::BlobStore("upload descriptor URL is invalid".into()))?;
     validate_blossom_redirect_host(&upload_url, &parsed_url)
         .map_err(|err| AppError::BlobStore(format!("unsafe upload descriptor host: {err}")))?;
+    validate_blossom_fetch_url_with_max_len(
+        &parsed_url,
+        transport.allow_loopback_http,
+        max_descriptor_url_len,
+    )
+    .map_err(|err| AppError::BlobStore(format!("unsafe upload descriptor URL: {err}")))?;
     let content_hash = blossom_content_hash_from_url(&url).ok_or_else(|| {
         AppError::BlobStore("upload descriptor URL did not include blob hash".into())
     })?;
@@ -1086,7 +1224,10 @@ pub(crate) async fn head_ratchet_tree_blob(
         kind: MediaHttpKind::Download,
         ..transport.clone()
     };
-    let Ok(client) = head_transport.client_for_url(&url).await else {
+    let Ok(client) = head_transport
+        .client_for_url_with_max_len(&url, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN)
+        .await
+    else {
         return RatchetTreeHeadStatus::TransientError;
     };
     let Ok(response) = client
@@ -1141,6 +1282,7 @@ pub(crate) async fn upload_ratchet_tree_blob(
         None,
         true,
         ratchet_tree_upload_timeout(len),
+        RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
     )
     .await?;
     let locator = cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
@@ -1176,7 +1318,9 @@ pub(crate) async fn delete_ratchet_tree_blob(
         kind: MediaHttpKind::Upload,
         ..transport.clone()
     };
-    let client = delete_transport.client_for_url(&url).await?;
+    let client = delete_transport
+        .client_for_url_with_max_len(&url, RATCHET_TREE_MAX_LOCATOR_VALUE_LEN)
+        .await?;
     let keys = ephemeral_blossom_keys(upload_secret_key)?;
     let blob_hash_hex = hex::encode(blob_sha256);
     let authorization =
@@ -2926,11 +3070,141 @@ fn record_download_phase(
     }
 }
 
-/// Apply the real transport's static contact policy to the actual upload URL.
-/// DNS resolution and connection failures remain the transfer's responsibility.
+/// Canonical Blossom upload URL (`<base>/upload`) when `server` is a valid V2
+/// encrypted-media endpoint base (rejecting queries, fragments, credentials,
+/// and overlong bases BEFORE deriving request paths) and both `<base>/upload`
+/// and extensionless `<base>/<sha256>` pass host-safety and length validation
+/// under `allow_loopback_http`, else `None`.
+pub(crate) fn canonical_deployment_blossom_upload_url(
+    server: &str,
+    allow_loopback_http: bool,
+) -> Option<String> {
+    canonical_blossom_upload_url_inner(server, allow_loopback_http, true)
+}
+
+/// Canonical Blossom upload URL (`<base>/upload`) for a group-policy endpoint
+/// (which may be V1 or V2; V2 component decode already rejects queries, while
+/// legacy V1 component state may carry a query). Rejects raw credentials,
+/// fragments, and overlong bases before deriving `/upload` and extensionless
+/// `/<sha256>`, and validates host safety and length under `allow_loopback_http`.
+pub(crate) fn canonical_group_blossom_upload_url(
+    server: &str,
+    allow_loopback_http: bool,
+) -> Option<String> {
+    canonical_blossom_upload_url_inner(server, allow_loopback_http, false)
+}
+
+fn canonical_blossom_upload_url_inner(
+    server: &str,
+    allow_loopback_http: bool,
+    enforce_v2_base_rules: bool,
+) -> Option<String> {
+    let base = if enforce_v2_base_rules {
+        cgka_traits::app_components::validate_and_normalize_blob_endpoint_url_v2(server).ok()?
+    } else {
+        let trimmed = server.trim();
+        if trimmed.is_empty() || trimmed.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
+            return None;
+        }
+        let parsed = Url::parse(trimmed).ok()?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
+        trimmed.to_owned()
+    };
+    let (upload_url, _) = blossom_endpoint(&base, "upload").ok()?;
+    validate_blossom_fetch_url(&upload_url, allow_loopback_http).ok()?;
+    let (blob_url, _) = blossom_endpoint(&base, &"0".repeat(64)).ok()?;
+    validate_blossom_fetch_url(&blob_url, allow_loopback_http).ok()?;
+    Some(upload_url.into())
+}
+
+/// Apply the real transport's static contact and V2 base-URL policy to an
+/// upload/fetch Blossom endpoint. DNS resolution and connection failures remain
+/// the transfer's responsibility.
 pub(crate) fn blossom_upload_endpoint_allowed(server: &str, allow_loopback_http: bool) -> bool {
-    blossom_endpoint(server, "upload")
-        .is_ok_and(|(url, _)| validate_blossom_fetch_url(&url, allow_loopback_http).is_ok())
+    canonical_deployment_blossom_upload_url(server, allow_loopback_http).is_some()
+}
+
+/// Apply the real transport's static contact and V2 base-URL policy to a
+/// ratchet-tree Blossom upload endpoint, preserving the 2,176-byte
+/// `RATCHET_TREE_MAX_LOCATOR_VALUE_LEN` bound used by `validate_ratchet_tree_fetch_url`.
+pub(crate) fn ratchet_tree_upload_endpoint_allowed(
+    server: &str,
+    allow_loopback_http: bool,
+) -> bool {
+    let Ok(base) = cgka_traits::app_components::validate_and_normalize_blob_endpoint_url_v2(server)
+    else {
+        return false;
+    };
+    let Ok((upload_url, _)) = blossom_endpoint(&base, "upload") else {
+        return false;
+    };
+    if validate_ratchet_tree_fetch_url(&upload_url, allow_loopback_http).is_err() {
+        return false;
+    }
+    let Ok((blob_url, _)) = blossom_endpoint(&base, &"0".repeat(64)) else {
+        return false;
+    };
+    validate_ratchet_tree_fetch_url(&blob_url, allow_loopback_http).is_ok()
+}
+
+/// Canonical Blossom upload URL (`<base>/upload`) when `server` is a valid V2
+/// deployment media endpoint whose receiver `.bin` fetch URL
+/// (`<base>/<64-hex>.bin`) and `<base>/upload` both pass host-safety and
+/// 2,048-byte length validation under `allow_loopback_http`.
+///
+/// Using this stricter receiver-compatible check for deployment mirroring
+/// ensures MDK never stops mirroring after uploading to a boundary-length
+/// deployment server whose `.bin` URL same-deployment receivers would skip.
+pub(crate) fn canonical_deployment_blossom_mirror_upload_url(
+    server: &str,
+    allow_loopback_http: bool,
+) -> Option<String> {
+    let base = canonical_deployment_blossom_fetch_base_url(server, allow_loopback_http)?;
+    let (upload_url, _) = blossom_endpoint(&base, "upload").ok()?;
+    validate_blossom_fetch_url(&upload_url, allow_loopback_http).ok()?;
+    Some(upload_url.into())
+}
+
+/// V2-normalized base URL for a deployment media endpoint that receivers can
+/// actually fetch at `<base>/<64-hex>.bin` under `allow_loopback_http` and the
+/// 2,048-byte media URL limit (rejecting queries, fragments, credentials, and
+/// bases whose `.bin` URL would exceed `ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN`).
+pub(crate) fn canonical_deployment_blossom_fetch_base_url(
+    server: &str,
+    allow_loopback_http: bool,
+) -> Option<String> {
+    let base =
+        cgka_traits::app_components::validate_and_normalize_blob_endpoint_url_v2(server).ok()?;
+    let (bin_url, _) = blossom_endpoint(&base, &format!("{}.bin", "0".repeat(64))).ok()?;
+    validate_blossom_fetch_url(&bin_url, allow_loopback_http).ok()?;
+    Some(base)
+}
+
+/// Normalized, deduplicated deployment `blossom-v1` endpoints whose `.bin`
+/// fetch URL passes V2 base-URL, host-safety, and 2,048-byte length rules.
+pub(crate) fn usable_deployment_fetch_endpoints(
+    endpoints: &[String],
+    allow_loopback_http: bool,
+) -> Vec<crate::AppBlobEndpoint> {
+    let mut seen = HashSet::new();
+    let mut usable = Vec::new();
+    for endpoint in endpoints {
+        if let Some(base_url) =
+            canonical_deployment_blossom_fetch_base_url(endpoint, allow_loopback_http)
+            && seen.insert(base_url.clone())
+        {
+            usable.push(crate::AppBlobEndpoint {
+                locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                base_url,
+            });
+        }
+    }
+    usable
 }
 
 fn blossom_endpoint(server: &str, leaf: &str) -> Result<(Url, String), AppError> {

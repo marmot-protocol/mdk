@@ -140,20 +140,14 @@ fn allows_category_with_policy(
 }
 
 /// Whether `config`'s deployment has at least one usable media server endpoint
-/// for automatic `TrustedServersOnly` attachment fetches.
+/// whose `.bin` fetch URL passes V2 base-URL, host-safety, and length rules for
+/// automatic `TrustedServersOnly` attachment fetches.
 pub(crate) fn deployment_has_usable_media_endpoint(config: &MarmotAppConfig) -> bool {
-    let dummy_hash = "0".repeat(64);
-    config
-        .deployment
-        .new_group_media_endpoints
-        .iter()
-        .any(|ep| {
-            let url_str = crate::media::blossom_blob_url(ep, &dummy_hash);
-            url::Url::parse(&url_str).is_ok_and(|url| {
-                crate::media::validate_blossom_fetch_url(&url, config.allow_loopback_blob_endpoints)
-                    .is_ok()
-            })
-        })
+    !crate::media::usable_deployment_fetch_endpoints(
+        &config.deployment.new_group_media_endpoints,
+        config.allow_loopback_blob_endpoints,
+    )
+    .is_empty()
 }
 
 /// Trusted origin strings for `RemoteImage` avatar host-policy checks:

@@ -40,7 +40,10 @@ pub struct MarmotDeploymentFfi {
     /// account's relay list and profile. Never adopted as messaging relays.
     pub discovery_indexer_relays: Vec<String>,
     /// Blossom servers signed into a new group's encrypted-media component.
-    /// Each must accept opaque `application/octet-stream` blobs.
+    /// Each must accept opaque `application/octet-stream` blobs. Also trusted
+    /// for automatic `TrustedServersOnly` attachment fetches, pre-acceptance
+    /// invite ratchet trees, and bounded best-effort mirroring/fallback on
+    /// default uploads (`blossom_server: None`).
     pub new_group_media_endpoints: Vec<String>,
     /// Blossom server for encrypted group images. Group state records no
     /// server, so every client sharing a group must use the same one.

@@ -625,7 +625,7 @@ pub(crate) enum MediaCommand {
         #[arg(
             long,
             value_name = "URL",
-            help = "Blossom server URL for upload; defaults to the group's encrypted-media endpoint"
+            help = "Pin upload to one Blossom server URL without failover or deployment mirroring; without it, uses group endpoints in order with bounded best-effort deployment mirroring"
         )]
         server: Option<String>,
     },

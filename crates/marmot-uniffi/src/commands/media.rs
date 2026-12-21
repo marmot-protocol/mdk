@@ -204,8 +204,11 @@ impl Marmot {
     /// (1..=64, in that order), read from the copies the draft holds. Upload
     /// only: send the returned references, in order, with
     /// `send_message_draft` and the same revision. `revision` must be
-    /// current when the bodies are read. `blossom_server` overrides the
-    /// group's endpoints. `control` reports progress and cancels.
+    /// current when the bodies are read. `blossom_server` pins the upload to
+    /// that single server without failover or deployment mirroring (omitting it
+    /// uses the same group-order primary and bounded best-effort deployment
+    /// mirroring strategy as `upload_media_files`). `control` reports progress
+    /// and cancels.
     pub async fn upload_message_draft_attachments(
         &self,
         account_ref: String,

@@ -1207,12 +1207,14 @@ struct MockBlossom {
 /// Independent fixture counters; never infer HTTP activity from app progress.
 #[derive(Default)]
 struct BlossomLedger {
+    connections: AtomicUsize,
     puts: AtomicUsize,
     gets: AtomicUsize,
     heads: AtomicUsize,
     uploaded_bytes: AtomicUsize,
     response_bytes: AtomicUsize,
     deny_reads: AtomicBool,
+    deny_puts: AtomicBool,
 }
 
 struct CapturedAuditUpload {
@@ -1347,6 +1349,7 @@ async fn mock_blossom() -> MockBlossom {
             let Ok((mut stream, _peer)) = listener.accept().await else {
                 break;
             };
+            server_ledger.connections.fetch_add(1, Ordering::SeqCst);
             let blobs = server_blobs.clone();
             let server_url = server_url.clone();
             let ledger = server_ledger.clone();
@@ -1398,6 +1401,16 @@ async fn mock_blossom() -> MockBlossom {
                 match (method.as_str(), path.as_str()) {
                     ("PUT", "/upload") => {
                         ledger.puts.fetch_add(1, Ordering::SeqCst);
+                        if ledger.deny_puts.load(Ordering::SeqCst) {
+                            write_http_response(
+                                &mut stream,
+                                500,
+                                "text/plain",
+                                b"upload unavailable",
+                            )
+                            .await;
+                            return;
+                        }
                         ledger
                             .uploaded_bytes
                             .fetch_add(body.len(), Ordering::SeqCst);
@@ -10479,10 +10492,9 @@ async fn upload_media_errors_when_policy_has_no_blossom_endpoint() {
                     thumbhash: None,
                 }],
                 caption: None,
-                // An explicit Blossom override is the dev escape hatch, but it
-                // does not relax the requirement that the group policy actually
-                // allow Blossom uploads; the chosen default endpoint must still
-                // be a Blossom endpoint.
+                // An explicit Blossom override pins a single upload server,
+                // but it does not relax the requirement that the group policy
+                // actually allow Blossom uploads.
                 send: false,
                 blossom_server: Some(blossom.url.clone()),
             },
@@ -10493,6 +10505,604 @@ async fn upload_media_errors_when_policy_has_no_blossom_endpoint() {
         error.to_string().contains("Blossom endpoint"),
         "expected a no-usable-Blossom-endpoint error, got: {error}"
     );
+}
+
+/// Default media uploads (`blossom_server: None`) preserve the group's
+/// endpoint order for primary uploads and best-effort mirror to a deployment
+/// trusted server (preferring one also in the group's endpoints, skipping
+/// mirroring when the primary already used a deployment server) so both same-
+/// deployment and cross-deployment receivers whose deployments trust the
+/// primary or mirror server auto-fetch under `TrustedServersOnly` without
+/// dialing untrusted hosts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_media_uploads_serve_same_and_cross_deployment_trusted_auto_fetch() {
+    use marmot_app::{
+        AttachmentAcquisitionMode, AttachmentLocalTarget, AttachmentTransferState,
+        AutoFetchHostPolicy, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
+        MediaFileUploadRequest, RuntimeNetworkClass,
+    };
+
+    async fn acquire_auto_attachment_bytes(
+        app: &MarmotApp,
+        runtime: &MarmotAppRuntime,
+        account_label: &str,
+        account_id: &str,
+        group: &GroupId,
+        msg_id: &str,
+    ) -> Vec<u8> {
+        let group_hex = hex::encode(group.as_slice());
+        let row = app
+            .timeline_message(account_label, &group_hex, msg_id)
+            .unwrap()
+            .expect("received media message row");
+        let target = AttachmentLocalTarget {
+            message_id_hex: msg_id.to_owned(),
+            source_message_id_hex: row
+                .source_message_id_hex
+                .expect("received message source_message_id_hex"),
+            attachment_index: 0,
+        };
+        let transfers = runtime
+            .subscribe_attachment_transfers(account_id, group, vec![target.clone()])
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .request_automatic_attachment(account_id, group, target.clone())
+                .await
+                .unwrap()
+                .status
+                .is_some()
+        );
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = transfers
+                    .next()
+                    .await
+                    .unwrap()
+                    .expect("live attachment transfer subscription");
+                let row = rows[0].as_ref().expect("attachment status");
+                if row.state == AttachmentTransferState::Ready {
+                    break;
+                }
+                assert!(
+                    !matches!(
+                        row.state,
+                        AttachmentTransferState::PolicyBlocked
+                            | AttachmentTransferState::Failed
+                            | AttachmentTransferState::RetryExhausted
+                    ),
+                    "default upload must auto-fetch cleanly under TrustedServersOnly, got: {row:?}"
+                );
+            }
+        })
+        .await
+        .expect("default upload auto-fetched under TrustedServersOnly");
+        transfers.close();
+
+        let asset = runtime
+            .attachment_local_assets(account_id, group, vec![target])
+            .await
+            .unwrap()
+            .remove(0)
+            .expect("retained local asset");
+        runtime
+            .read_attachment_asset(account_id, asset.reference, 0, 4096)
+            .await
+            .unwrap()
+            .expect("readable local asset")
+            .to_vec()
+    }
+
+    storage_sqlite::relax_storage_for_test_process();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (_relay, relay_url) = mock_relay().await;
+    let trusted_a1 = mock_blossom().await;
+    let trusted_a2 = mock_blossom().await;
+    let group_b = mock_blossom().await;
+
+    let build_app = |root: &std::path::Path, endpoints: Vec<String>| {
+        MarmotApp::with_relay_and_config(
+            root,
+            relay_url.clone(),
+            MarmotAppConfig::default()
+                .with_allow_loopback_blob_endpoints(true)
+                .with_allow_loopback_relay_endpoints(true)
+                .with_attachment_acquisition_mode(AttachmentAcquisitionMode::HostManaged)
+                .with_deployment(marmot_app::MarmotDeployment {
+                    new_group_media_endpoints: endpoints,
+                    ..marmot_app::MarmotDeployment::neutral()
+                }),
+        )
+    };
+    let app_a = build_app(
+        dir_a.path(),
+        vec![trusted_a1.url.clone(), trusted_a2.url.clone()],
+    );
+    let app_b = build_app(dir_b.path(), vec![group_b.url.clone()]);
+    let runtime_a = MarmotAppRuntime::new(app_a.clone());
+    let runtime_b = MarmotAppRuntime::new(app_b.clone());
+
+    let make_setup = || AccountSetupRequest {
+        default_relays: vec![endpoint(&relay_url)],
+        bootstrap_relays: vec![endpoint(&relay_url)],
+        publish_initial_key_package: true,
+        ..Default::default()
+    };
+    let sender_a = create_network_ready_identity(&runtime_a, make_setup().relay_options_only())
+        .await
+        .account;
+    let receiver_a = create_network_ready_identity(&runtime_a, make_setup())
+        .await
+        .account;
+    let receiver_b = create_network_ready_identity(&runtime_b, make_setup())
+        .await
+        .account;
+    let sa = &sender_a.account_id_hex;
+    let ra = &receiver_a.account_id_hex;
+    let rb = &receiver_b.account_id_hex;
+
+    for (rt, acct) in [(&runtime_a, ra), (&runtime_b, rb)] {
+        assert_eq!(
+            rt.automatic_fetch_policy(acct).await.unwrap().host_policy,
+            AutoFetchHostPolicy::TrustedServersOnly
+        );
+        let generation = rt.begin_network_class_update(acct).await.unwrap();
+        assert!(
+            rt.set_runtime_network_class(acct, generation, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+    }
+
+    let mut events_a = runtime_a.subscribe();
+    let mut events_b = runtime_b.subscribe();
+    let group = runtime_a
+        .create_group(sa, "two deployments", &[ra.clone(), rb.clone()], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    wait_for_event(
+        &mut events_a,
+        |event| matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == ra && group_id == &group),
+    )
+    .await;
+    // Deployment B does not trust Deployment A's media servers, so the founding
+    // out-of-band ratchet-tree Welcome is held for explicit consent rather than
+    // auto-dialing A1/A2. Accept that external-tree invite so receiver B joins.
+    let pending_invite = timeout(Duration::from_secs(20), async {
+        loop {
+            let pending = runtime_b.pending_external_tree_invites(rb).await.unwrap();
+            if let Some(invite) = pending.into_iter().next() {
+                break invite;
+            }
+            let _ = events_b.recv().await;
+        }
+    })
+    .await
+    .expect("receiver B receives cross-deployment external-tree invite");
+    runtime_b
+        .accept_external_tree_invite(rb, &pending_invite.delivery_id_hex)
+        .await
+        .unwrap();
+    accept_group_invite_retrying_busy(&runtime_a, ra, &group)
+        .await
+        .unwrap();
+    accept_group_invite_retrying_busy(&runtime_b, rb, &group)
+        .await
+        .unwrap();
+
+    // 1. Partial overlap (`trusted_A = [A1, A2]`, `group = [B, A2]`, `trusted_B = [B]`):
+    //    primary preserves group order and lands on B, while best-effort mirroring
+    //    prefers shared deployment endpoint A2 over off-group A1 (zero PUT to A1).
+    //    BOTH receiver_a (from A2) and receiver_b (from B) auto-fetch without
+    //    dialing untrusted hosts.
+    let epoch_before = runtime_a.group_mls_state(sa, &group).await.unwrap().epoch;
+    runtime_a
+        .replace_encrypted_media_blob_endpoints(
+            sa,
+            &group,
+            vec![
+                marmot_app::AppBlobEndpoint {
+                    locator_kind: "blossom-v1".to_owned(),
+                    base_url: group_b.url.clone(),
+                },
+                marmot_app::AppBlobEndpoint {
+                    locator_kind: "blossom-v1".to_owned(),
+                    base_url: trusted_a2.url.clone(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if runtime_a.group_mls_state(sa, &group).await.unwrap().epoch > epoch_before
+                && runtime_a.group_mls_state(ra, &group).await.unwrap().epoch > epoch_before
+                && runtime_b.group_mls_state(rb, &group).await.unwrap().epoch > epoch_before
+            {
+                break;
+            }
+            tokio::select! {
+                _ = events_a.recv() => {}
+                _ = events_b.recv() => {}
+            }
+        }
+    })
+    .await
+    .expect("all peers apply partially overlapping endpoints");
+
+    let a1_puts = trusted_a1.ledger.puts.load(Ordering::SeqCst);
+    let a2_puts = trusted_a2.ledger.puts.load(Ordering::SeqCst);
+    let b_puts = group_b.ledger.puts.load(Ordering::SeqCst);
+    let overlap_bytes = b"shared endpoint image payload".to_vec();
+    let overlap_upload = runtime_a
+        .upload_media(
+            sa,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "shared.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: overlap_bytes.clone(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_b.ledger.puts.load(Ordering::SeqCst) - b_puts, 1);
+    assert_eq!(trusted_a2.ledger.puts.load(Ordering::SeqCst) - a2_puts, 1);
+    assert_eq!(trusted_a1.ledger.puts.load(Ordering::SeqCst) - a1_puts, 0);
+    assert!(
+        overlap_upload.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&group_b.url),
+        "primary locator must preserve group endpoint order (group_b first), got: {}",
+        overlap_upload.attachments[0].reference.locators[0].value
+    );
+    let overlap_msg_id = overlap_upload.sent.as_ref().unwrap().message_ids[0].clone();
+    wait_for_event(
+        &mut events_a,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == ra && m.message.message_id_hex == overlap_msg_id),
+    )
+    .await;
+    wait_for_event(
+        &mut events_b,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == rb && m.message.message_id_hex == overlap_msg_id),
+    )
+    .await;
+    let b_conns_before = group_b.ledger.connections.load(Ordering::SeqCst);
+    let fetched_a = acquire_auto_attachment_bytes(
+        &app_a,
+        &runtime_a,
+        &receiver_a.label,
+        ra,
+        &group,
+        &overlap_msg_id,
+    )
+    .await;
+    assert_eq!(fetched_a, overlap_bytes);
+    assert_eq!(
+        group_b.ledger.connections.load(Ordering::SeqCst),
+        b_conns_before,
+        "same-deployment receiver A must auto-fetch from A2 without opening any TCP connection to B"
+    );
+    let a1_conns_before_b = trusted_a1.ledger.connections.load(Ordering::SeqCst);
+    let a2_conns_before_b = trusted_a2.ledger.connections.load(Ordering::SeqCst);
+    let fetched_b = acquire_auto_attachment_bytes(
+        &app_b,
+        &runtime_b,
+        &receiver_b.label,
+        rb,
+        &group,
+        &overlap_msg_id,
+    )
+    .await;
+    assert_eq!(fetched_b, overlap_bytes);
+    assert_eq!(
+        trusted_a1.ledger.connections.load(Ordering::SeqCst),
+        a1_conns_before_b,
+        "cross-deployment receiver B must auto-fetch from B without opening any TCP connection to A1"
+    );
+    assert_eq!(
+        trusted_a2.ledger.connections.load(Ordering::SeqCst),
+        a2_conns_before_b,
+        "cross-deployment receiver B must auto-fetch from B without opening any TCP connection to A2"
+    );
+
+    // 2. Disjoint deployments (`trusted_A = [A1, A2]`, `group = [B]`, `trusted_B = [B]`):
+    //    primary upload lands on group server B AND mirrors to A1 so BOTH
+    //    same-deployment (A) and cross-deployment (B) receivers auto-fetch cleanly
+    //    without dialing untrusted hosts.
+    let epoch_before = runtime_a.group_mls_state(sa, &group).await.unwrap().epoch;
+    runtime_a
+        .replace_encrypted_media_blob_endpoints(
+            sa,
+            &group,
+            vec![marmot_app::AppBlobEndpoint {
+                locator_kind: "blossom-v1".to_owned(),
+                base_url: group_b.url.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if runtime_a.group_mls_state(sa, &group).await.unwrap().epoch > epoch_before
+                && runtime_a.group_mls_state(ra, &group).await.unwrap().epoch > epoch_before
+                && runtime_b.group_mls_state(rb, &group).await.unwrap().epoch > epoch_before
+            {
+                break;
+            }
+            tokio::select! {
+                _ = events_a.recv() => {}
+                _ = events_b.recv() => {}
+            }
+        }
+    })
+    .await
+    .expect("all peers apply disjoint group endpoint");
+
+    // 2a. Byte upload (`upload_media`, `blossom_server: None`).
+    let a1_puts = trusted_a1.ledger.puts.load(Ordering::SeqCst);
+    let a2_puts = trusted_a2.ledger.puts.load(Ordering::SeqCst);
+    let b_puts = group_b.ledger.puts.load(Ordering::SeqCst);
+    let byte_payload = b"cross-deployment byte image payload".to_vec();
+    let byte_upload = runtime_a
+        .upload_media(
+            sa,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "chart.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: byte_payload.clone(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("chart".into()),
+                send: true,
+                blossom_server: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_b.ledger.puts.load(Ordering::SeqCst) - b_puts, 1);
+    assert_eq!(trusted_a1.ledger.puts.load(Ordering::SeqCst) - a1_puts, 1);
+    assert_eq!(trusted_a2.ledger.puts.load(Ordering::SeqCst) - a2_puts, 0);
+    assert!(
+        byte_upload.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&group_b.url),
+        "primary imeta locator must preserve the group's chosen endpoint, got: {}",
+        byte_upload.attachments[0].reference.locators[0].value
+    );
+    let byte_msg_id = byte_upload.sent.as_ref().unwrap().message_ids[0].clone();
+    wait_for_event(
+        &mut events_a,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == ra && m.message.message_id_hex == byte_msg_id),
+    )
+    .await;
+    wait_for_event(
+        &mut events_b,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == rb && m.message.message_id_hex == byte_msg_id),
+    )
+    .await;
+
+    let b_conns_before_a = group_b.ledger.connections.load(Ordering::SeqCst);
+    assert_eq!(
+        acquire_auto_attachment_bytes(
+            &app_a,
+            &runtime_a,
+            &receiver_a.label,
+            ra,
+            &group,
+            &byte_msg_id
+        )
+        .await,
+        byte_payload
+    );
+    assert_eq!(
+        group_b.ledger.connections.load(Ordering::SeqCst),
+        b_conns_before_a,
+        "Deployment A receiver must auto-fetch from A1 without opening any TCP connection to B"
+    );
+
+    let a1_conns_before_b = trusted_a1.ledger.connections.load(Ordering::SeqCst);
+    let a2_conns_before_b = trusted_a2.ledger.connections.load(Ordering::SeqCst);
+    assert_eq!(
+        acquire_auto_attachment_bytes(
+            &app_b,
+            &runtime_b,
+            &receiver_b.label,
+            rb,
+            &group,
+            &byte_msg_id
+        )
+        .await,
+        byte_payload
+    );
+    assert_eq!(
+        trusted_a1.ledger.connections.load(Ordering::SeqCst),
+        a1_conns_before_b,
+        "Deployment B receiver must auto-fetch from B without opening any TCP connection to A1"
+    );
+    assert_eq!(
+        trusted_a2.ledger.connections.load(Ordering::SeqCst),
+        a2_conns_before_b,
+        "Deployment B receiver must auto-fetch from B without opening any TCP connection to A2"
+    );
+
+    // 2b. File-backed upload (`upload_media_files`, `blossom_server: None`).
+    let a1_puts = trusted_a1.ledger.puts.load(Ordering::SeqCst);
+    let a2_puts = trusted_a2.ledger.puts.load(Ordering::SeqCst);
+    let b_puts = group_b.ledger.puts.load(Ordering::SeqCst);
+    let file_payload = b"cross-deployment file-backed image payload".to_vec();
+    let file_path = dir_a.path().join("upload-source.png");
+    fs_private::write_private(&file_path, &file_payload).unwrap();
+    let file_upload = runtime_a
+        .upload_media_files(
+            sa,
+            &group,
+            MediaFileUploadRequest {
+                attachments: vec![MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(file_payload.len() as u64),
+                    file_name: "photo.png".into(),
+                    media_type: "image/png".into(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            Arc::new(MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_b.ledger.puts.load(Ordering::SeqCst) - b_puts, 1);
+    assert_eq!(trusted_a1.ledger.puts.load(Ordering::SeqCst) - a1_puts, 1);
+    assert_eq!(trusted_a2.ledger.puts.load(Ordering::SeqCst) - a2_puts, 0);
+    assert!(
+        file_upload.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&group_b.url)
+    );
+    let file_msg_id = file_upload.sent.as_ref().unwrap().message_ids[0].clone();
+    wait_for_event(
+        &mut events_a,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == ra && m.message.message_id_hex == file_msg_id),
+    )
+    .await;
+    wait_for_event(
+        &mut events_b,
+        |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == rb && m.message.message_id_hex == file_msg_id),
+    )
+    .await;
+
+    let b_conns_before_a = group_b.ledger.connections.load(Ordering::SeqCst);
+    assert_eq!(
+        acquire_auto_attachment_bytes(
+            &app_a,
+            &runtime_a,
+            &receiver_a.label,
+            ra,
+            &group,
+            &file_msg_id
+        )
+        .await,
+        file_payload
+    );
+    assert_eq!(
+        group_b.ledger.connections.load(Ordering::SeqCst),
+        b_conns_before_a
+    );
+    let a1_conns_before_b = trusted_a1.ledger.connections.load(Ordering::SeqCst);
+    let a2_conns_before_b = trusted_a2.ledger.connections.load(Ordering::SeqCst);
+    assert_eq!(
+        acquire_auto_attachment_bytes(
+            &app_b,
+            &runtime_b,
+            &receiver_b.label,
+            rb,
+            &group,
+            &file_msg_id
+        )
+        .await,
+        file_payload
+    );
+    assert_eq!(
+        trusted_a1.ledger.connections.load(Ordering::SeqCst),
+        a1_conns_before_b
+    );
+    assert_eq!(
+        trusted_a2.ledger.connections.load(Ordering::SeqCst),
+        a2_conns_before_b
+    );
+
+    // 3. Best-effort mirror failure is non-fatal (both A1 and A2 fail while B succeeds),
+    //    and total group endpoint outage falls back to deployment trusted server A1.
+    trusted_a1.ledger.deny_puts.store(true, Ordering::SeqCst);
+    trusted_a2.ledger.deny_puts.store(true, Ordering::SeqCst);
+    let a1_puts = trusted_a1.ledger.puts.load(Ordering::SeqCst);
+    let a2_puts = trusted_a2.ledger.puts.load(Ordering::SeqCst);
+    let b_puts = group_b.ledger.puts.load(Ordering::SeqCst);
+    let mirror_fail_ok = runtime_a
+        .upload_media(
+            sa,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "mirror-fail.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: b"non-fatal mirror failure payload".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: None,
+            },
+        )
+        .await
+        .expect("dead deployment mirror servers must not fail the group upload");
+    assert_eq!(group_b.ledger.puts.load(Ordering::SeqCst) - b_puts, 1);
+    assert_eq!(trusted_a1.ledger.puts.load(Ordering::SeqCst) - a1_puts, 1);
+    assert_eq!(trusted_a2.ledger.puts.load(Ordering::SeqCst) - a2_puts, 1);
+    assert!(
+        mirror_fail_ok.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&group_b.url)
+    );
+
+    trusted_a1.ledger.deny_puts.store(false, Ordering::SeqCst);
+    group_b.ledger.deny_puts.store(true, Ordering::SeqCst);
+    let a1_puts = trusted_a1.ledger.puts.load(Ordering::SeqCst);
+    let a2_puts = trusted_a2.ledger.puts.load(Ordering::SeqCst);
+    let b_puts = group_b.ledger.puts.load(Ordering::SeqCst);
+    let group_outage_fallback = runtime_a
+        .upload_media(
+            sa,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "fallback.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: b"group outage fallback payload".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: None,
+            },
+        )
+        .await
+        .expect("total group outage must fall back to deployment trusted server");
+    assert_eq!(group_b.ledger.puts.load(Ordering::SeqCst) - b_puts, 1);
+    assert_eq!(trusted_a1.ledger.puts.load(Ordering::SeqCst) - a1_puts, 1);
+    assert_eq!(trusted_a2.ledger.puts.load(Ordering::SeqCst) - a2_puts, 0);
+    assert!(
+        group_outage_fallback.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&trusted_a1.url)
+    );
+
+    runtime_a.shutdown_and_close().await.unwrap();
+    runtime_b.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

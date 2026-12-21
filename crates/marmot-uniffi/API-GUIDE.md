@@ -1456,7 +1456,7 @@ Set (or clear, with `url = None`) the group's URL-based avatar (`marmot.group.av
 
 **Current.**
 
-Replace the group's encrypted-media default blob endpoints as a full `marmot.group.encrypted-media.v1` component update. Requires the caller to be an admin.
+Replace the group's encrypted-media default blob endpoints as a full `marmot.group.encrypted-media.v1` component update. Requires the caller to be an admin. Note that group endpoints set the group's primary upload targets, not an exclusive storage boundary: default uploads without an explicit `blossom_server` still best-effort mirror ciphertext to the sender's receiver-fetchable deployment `new_group_media_endpoints` when the winning primary server is not in that subset; see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints).
 
 ### `Marmot::promote_admin`
 
@@ -1712,7 +1712,7 @@ Backward-compatible single-attachment send helper. Prefer `send_media_attachment
 
 Encrypt plaintext attachments, upload the ciphertext blobs, and optionally send the resulting media references into the group. Upload references include local `source_epoch_identity`; preserve it unchanged when saving or sending them. Each body is first kept in the account's encrypted media store, so the sender reads its own attachments locally once the message is confirmed; a body the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded.
 
-MDK signs each ciphertext's Blossom upload with a fresh key, not the Nostr account key. Server fallback reuses that upload key for the same ciphertext. If no server accepts the upload key, the upload fails without asking the account to sign.
+MDK signs each ciphertext's Blossom upload with a fresh key, not the Nostr account key. When `blossom_server` is omitted, uploads preserve usable `blossom-v1` group endpoints in group policy order as primary targets (falling back to usable deployment `new_group_media_endpoints` only if every group endpoint fails) and run a bounded, best-effort mirror of the same ciphertext and upload key to a receiver-fetchable deployment server (preferring one also in group endpoints) whenever the winning primary server is not in the sender's receiver-fetchable `new_group_media_endpoints` subset; under `TrustedServersOnly`, automatic fetch requires a server trusted by the receiver's deployment to hold the ciphertext alongside the receiver's policy rules (see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)). An explicit `blossom_server` pins the upload to that single server without failover or mirroring. Server fallback and mirroring reuse that upload key for the same ciphertext. If no server accepts the upload key, the upload fails without asking the account to sign.
 
 For JPEG, PNG/APNG, WebP, and GIF attachments (detected from magic bytes), MDK losslessly strips EXIF, XMP, IPTC, comments, embedded thumbnails, and trailing container bytes before staging and encryption (retaining only a canonical non-default `Orientation` tag `2..=8` when present) and fails closed if a supported image container is malformed. Other file types (such as PDF, video, audio, or HEIC/AVIF) pass through unchanged.
 
@@ -1730,7 +1730,7 @@ File-backed uploads have no fixed worker-response timeout; per-endpoint network 
 
 **Current.** **C:** `marmot_upload_message_draft_attachments`.
 
-`upload_media_files` for a draft's own attachments: encrypts and uploads the attachments `attachment_ids` names (1..=64 distinct ids, in that order) from the copies the draft holds, inline or file-backed, so the host never re-reads or re-sends large bodies. Upload only: pass the returned references, in order, to `send_message_draft` with the same revision; they carry the draft's descriptors and the staged bodies' `plaintext_sha256`, and durable acceptance clears the draft, releasing its files. `revision` must be current when the bodies are read. `blossom_server` overrides the group's endpoints. Progress, cancellation, the batch bound, `StorageFull` and server fallback are as for `upload_media_files`; the draft and its files are untouched by the upload.
+`upload_media_files` for a draft's own attachments: encrypts and uploads the attachments `attachment_ids` names (1..=64 distinct ids, in that order) from the copies the draft holds, inline or file-backed, so the host never re-reads or re-sends large bodies. Upload only: pass the returned references, in order, to `send_message_draft` with the same revision; they carry the draft's descriptors and the staged bodies' `plaintext_sha256`, and durable acceptance clears the draft, releasing its files. `revision` must be current when the bodies are read. `blossom_server` pins the upload to that single server without failover or deployment mirroring (omitting it uses the same group-order primary and bounded best-effort deployment mirroring strategy as `upload_media_files`; see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)). Progress, cancellation, the batch bound, `StorageFull` and server fallback are as for `upload_media_files`; the draft and its files are untouched by the upload.
 
 ### `Marmot::download_media`
 

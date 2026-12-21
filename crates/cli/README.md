@@ -602,14 +602,28 @@ wn --account <npub-or-hex> media download <group-hex> <file-hash> --output ./fil
 **Upload.** `media upload` encrypts each file with the group's current `MLS-Exporter("marmot", "encrypted-media", 32)`
 media secret, uploads the ciphertext to Blossom, and with `--send` sends one kind-9 media message whose `imeta` tags keep
 the command-line order (`attachment_index` in `media list`). The server must accept opaque `application/octet-stream`
-uploads. Without `--server`, the upload targets the ordered endpoints in the group's versioned encrypted-media
-component: frozen V1 (`0x8008`) for already-joined legacy groups and V2 (`0x800b`) for current-profile groups. Upload
-JSON returns an `attachments` array with each attachment's `plaintext_sha256`, `ciphertext_sha256`, and locators.
+uploads. Without `--server`, the upload tries usable `blossom-v1` endpoints in the group's versioned encrypted-media
+component — frozen V1 (`0x8008`) for already-joined legacy groups and V2 (`0x800b`) for current-profile groups — in
+group policy order (falling back to usable deployment endpoints only if every group endpoint fails) and, when the
+winning primary server is not in the active deployment's receiver-fetchable media endpoints (`.bin` fetch URL <= 2,048
+bytes), runs a bounded best-effort mirror of the same ciphertext and upload key to a receiver-fetchable deployment
+server (preferring one also in the group's endpoints; skipped when the primary is already receiver-fetchable in that
+deployment). Under `TrustedServersOnly`, automatic fetch requires a server
+trusted by the receiver's deployment to hold the ciphertext alongside the receiver's policy rules; see
+[Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints). Pass `--server <url>` to pin an upload
+to one specific Blossom server without failover or deployment mirroring. Upload JSON returns an `attachments` array
+with each attachment's `plaintext_sha256`, `ciphertext_sha256`, and locators.
 
 **Endpoints.** Newly created groups use White Noise's ciphertext-compatible endpoint list, which `wn` takes from
 its White Noise deployment. Endpoint policy is signed group state, so upgrading MDK changes
 defaults for new groups only. An active group admin runs `media set-endpoints <group-hex> <url> [...]`
 (`--locator-kind` defaults to `blossom-v1`) to replace a group's default endpoints without changing its media version.
+Note that `media set-endpoints` sets the group's primary upload targets, not an exclusive storage boundary: unless a
+member passes `--server <url>` (or uses a neutral deployment with no media endpoints), default uploads into the group
+still best-effort mirror ciphertext to a receiver-fetchable deployment media server when the primary host is not in
+that receiver-fetchable subset; that deployment mirror server sees the sender's IP (unless routed over SOCKS5), upload timing, ciphertext
+size, hash, and ephemeral upload key, and retains the blob (MDK does not delete media blobs from Blossom; there is no
+group-level or admin opt-out; see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)).
 Non-admins get `not_group_admin`; the response carries the refreshed `encrypted_media` component.
 
 **Re-sending.** `media send` publishes already-uploaded references as one ordered message without re-uploading. Each

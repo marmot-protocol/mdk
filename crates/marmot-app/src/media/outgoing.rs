@@ -650,18 +650,18 @@ fn produce_staged<C: MediaCatalog + 'static>(
     }))
 }
 
-/// Uploads every staged body with ordered server fallback, streaming each
-/// wire ciphertext from its staged file in two passes, under the `rules` of
-/// the payload the host handed over. The descriptors carry the staged
-/// digests; nothing is written to disk.
+/// Uploads every staged body with ordered server fallback and optional
+/// best-effort deployment mirroring, streaming each wire ciphertext from its
+/// staged file in two passes, under the `rules` of the payload the host handed
+/// over. The descriptors carry the staged digests; nothing is written to disk.
 #[expect(
     clippy::too_many_arguments,
-    reason = "store, sources, servers and upload controls are separate inputs"
+    reason = "store, sources, targets and upload controls are separate inputs"
 )]
 pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     media: &MediaStore<C>,
     sources: Vec<StagedSource>,
-    servers: &[String],
+    targets: &super::UploadTargets,
     source_epoch: u64,
     media_secret: &[u8],
     policy: MediaOperationPolicy<'_>,
@@ -671,6 +671,15 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
 ) -> Result<MediaUploadResult, AppError> {
     use rand::RngCore;
+    if !super::locator_kind_allowed(
+        cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1,
+        policy.allowed_locator_kinds,
+    ) {
+        return Err(AppError::InvalidEncryptedMedia(
+            "media locator kind is not allowed by the group policy".into(),
+        ));
+    }
+    let mut mirror_budget = super::BatchMirrorBudget::new();
     let mut attachments = Vec::with_capacity(sources.len());
     for source in sources {
         control.check()?;
@@ -701,6 +710,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             .await
             .map_err(|_| AppError::BlockingTask("media file preparation failed".into()))?;
         let digest = digest?;
+        let ciphertext_sha256 = hex::encode(digest);
         let len = source.len + MEDIA_AEAD_TAG_BYTES;
         let (stream_media, file, plaintext_len, stream_tasks) =
             (media.clone(), source.file, source.len, tasks.clone());
@@ -718,13 +728,21 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 ))
             }),
         };
+        // One identity for this ciphertext across primary failover and deployment mirroring.
         let upload_keys = nostr::prelude::Keys::generate();
+        let mut tried_keys = std::collections::HashSet::new();
         let mut failures = Vec::new();
-        let mut uploaded = None;
+        let mut uploaded: Option<(&str, super::MediaAttachmentReference)> = None;
         let mut timed_out = false;
-        for (index, server) in servers.iter().enumerate() {
+        for (index, server) in targets.primary.iter().enumerate() {
             control.check()?;
-            match super::blossom::upload_blossom_file(
+            if let Some(key) = super::blossom::canonical_group_blossom_upload_url(
+                server,
+                policy.allow_loopback_http,
+            ) {
+                tried_keys.insert(key);
+            }
+            let outcome = match super::blossom::upload_blossom_file(
                 server,
                 &body,
                 &upload_keys,
@@ -734,8 +752,19 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             )
             .await
             {
-                Ok(url) => {
-                    uploaded = Some(url);
+                Ok(url) => source.descriptor.build_reference(
+                    policy,
+                    source_epoch,
+                    nonce,
+                    source.digest,
+                    &ciphertext_sha256,
+                    url,
+                ),
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(reference) => {
+                    uploaded = Some((server.as_str(), reference));
                     break;
                 }
                 Err(error) => {
@@ -749,8 +778,8 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 }
             }
         }
-        let url = match uploaded {
-            Some(url) => url,
+        let (winning_server, reference) = match uploaded {
+            Some(result) => result,
             // Same aggregate as the in-memory path: any pre-publication
             // timeout keeps the batch safely retryable.
             None if timed_out => return Err(AppError::MediaUploadTimedOut),
@@ -761,14 +790,55 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 )));
             }
         };
-        let reference = source.descriptor.into_reference(
-            policy,
-            source_epoch,
-            nonce,
-            source.digest,
-            hex::encode(digest),
-            url,
-        )?;
+        let mirror_servers = mirror_budget.candidates(
+            winning_server,
+            &tried_keys,
+            &targets.mirror_trusted,
+            policy.allow_loopback_http,
+        );
+        if !mirror_servers.is_empty() {
+            let mut mirrored = false;
+            let mut attempted = 0usize;
+            for (idx, (server, key)) in mirror_servers.iter().enumerate() {
+                control.check()?;
+                let Some(deadline) =
+                    mirror_budget.attempt_deadline(len, mirror_servers.len() - idx)
+                else {
+                    break;
+                };
+                attempted += 1;
+                let started = tokio::time::Instant::now();
+                let outcome = super::blossom::upload_blossom_file_mirror(
+                    server,
+                    &body,
+                    &upload_keys,
+                    transport,
+                    control.clone(),
+                    rules,
+                    deadline,
+                )
+                .await;
+                mirror_budget.consume(started.elapsed());
+                match outcome {
+                    Ok(_) => {
+                        mirrored = true;
+                        break;
+                    }
+                    Err(_) => {
+                        control.check()?;
+                        mirror_budget.mark_failed(key.clone());
+                    }
+                }
+            }
+            if !mirrored && attempted > 0 {
+                tracing::warn!(
+                    target: "marmot_app::media",
+                    method = "mirror_staged_media_to_trusted_servers",
+                    attempted,
+                    "best-effort deployment media mirror failed; continuing with primary upload"
+                );
+            }
+        }
         attachments.push(MediaUploadAttachmentResult {
             reference,
             encrypted_size_bytes: len,

@@ -165,6 +165,9 @@ enum Reply {
     Descriptor,
     DescriptorWithoutHash,
     DescriptorWrongSize,
+    DescriptorWithFragment,
+    DescriptorOverlong,
+    DescriptorDotSegmentOverlong,
     /// `{}`: a server that omits every BUD-02 field.
     BareDescriptor,
 }
@@ -200,6 +203,31 @@ async fn scripted_upload_server(
                 Reply::Descriptor => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size}).to_string()),
                 Reply::DescriptorWithoutHash => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "size": size}).to_string()),
                 Reply::DescriptorWrongSize => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size + 1}).to_string()),
+                Reply::DescriptorWithFragment => (200, serde_json::json!({"url": format!("{server_url}/{hash}#frag"), "sha256": hash, "size": size}).to_string()),
+                Reply::DescriptorOverlong => (
+                    200,
+                    serde_json::json!({
+                        "url": format!(
+                            "{server_url}/{}/{hash}",
+                            "a".repeat(cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN)
+                        ),
+                        "sha256": hash,
+                        "size": size
+                    })
+                    .to_string(),
+                ),
+                Reply::DescriptorDotSegmentOverlong => (
+                    200,
+                    serde_json::json!({
+                        "url": format!(
+                            "{server_url}/{}/{hash}",
+                            "a/../".repeat(500)
+                        ),
+                        "sha256": hash,
+                        "size": size
+                    })
+                    .to_string(),
+                ),
                 Reply::BareDescriptor => (200, "{}".to_owned()),
             };
             let _ = socket
@@ -227,15 +255,20 @@ async fn upload_with_rules(
     rules: UploadRules,
 ) -> Result<MediaUploadResult, AppError> {
     let allowed = ["blossom-v1".to_owned()];
+    let targets = super::super::UploadTargets {
+        primary: servers.to_vec(),
+        mirror_trusted: Vec::new(),
+    };
     upload_staged(
         media,
         sources,
-        servers,
+        &targets,
         42,
         &[7u8; 32],
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V2,
             default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
         },
@@ -269,9 +302,15 @@ async fn staged_upload_fails_over_413_then_500_then_succeeds_with_identical_ciph
     let reference = &result.attachments[0].reference;
     assert!(reference.locators[0].value.starts_with(&healthy));
     let bodies = [
-        first.recv().await.unwrap(),
-        second.recv().await.unwrap(),
-        third.recv().await.unwrap(),
+        first
+            .try_recv()
+            .expect("first server must have received upload before failover"),
+        second
+            .try_recv()
+            .expect("second server must have received upload before failover"),
+        third
+            .try_recv()
+            .expect("third server must have received winning upload before return"),
     ];
     assert_eq!(bodies[0].0, reference.ciphertext_sha256);
     assert_eq!(bodies[1], bodies[0]);
@@ -568,4 +607,210 @@ fn staging_a_host_image_file_strips_exif_and_matches_plaintext_digest() {
     let (replay_len, replay_digest) = replay_source.plaintext_digest().unwrap();
     assert_eq!(replay_len, sanitized_len);
     assert_eq!(replay_digest, hex::encode(staged_digest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_staged_fails_over_when_descriptor_url_fails_outbound_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 4096);
+    for (idx, bad_reply) in [
+        Reply::DescriptorWithFragment,
+        Reply::DescriptorOverlong,
+        Reply::DescriptorDotSegmentOverlong,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let staged = stage_generated(&catalog, &media, &path, idx as u32);
+        let (bad_server, mut first) = scripted_upload_server(vec![bad_reply]).await;
+        let (good_server, mut second) = scripted_upload_server(vec![Reply::Descriptor]).await;
+        let control = Arc::new(MediaFileTransferControl::default());
+        let result = upload_with(
+            &media,
+            &[bad_server, good_server.clone()],
+            vec![staged],
+            control,
+        )
+        .await
+        .expect("file upload must fail over when descriptor URL fails outbound validation");
+        let reference = &result.attachments[0].reference;
+        assert!(
+            reference.locators[0]
+                .value
+                .starts_with(&format!("{good_server}/")),
+            "expected failover to good server, got {}",
+            reference.locators[0].value
+        );
+        let first_put = first
+            .try_recv()
+            .expect("first server must have received upload before failover");
+        let second_put = second
+            .try_recv()
+            .expect("second server must have received failover upload before return");
+        assert_eq!(first_put, second_put);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_staged_mirrors_exact_ciphertext_and_key_to_first_trusted_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), FILE_TRANSFER_BUFFER_BYTES + 123);
+    let staged = stage_generated(&catalog, &media, &path, 0);
+    let (group_server, mut group_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let (failing_trusted, mut failing_rx) = scripted_upload_server(vec![Reply::Status(500)]).await;
+    let (healthy_trusted, mut healthy_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let allowed = ["blossom-v1".to_owned()];
+    let targets = super::super::UploadTargets {
+        primary: vec![
+            group_server.clone(),
+            failing_trusted.clone(),
+            healthy_trusted.clone(),
+        ],
+        mirror_trusted: vec![failing_trusted, healthy_trusted],
+    };
+    let control = Arc::new(MediaFileTransferControl::default());
+    let result = upload_staged(
+        &media,
+        vec![staged],
+        &targets,
+        42,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &BlossomHttpTransport::new(true),
+        control,
+        UploadRules::File,
+        &crate::runtime::account_worker::WorkerTaskScope::new(),
+    )
+    .await
+    .expect("file upload primary + best-effort mirror failover must succeed");
+
+    let reference = &result.attachments[0].reference;
+    assert!(
+        reference.locators[0]
+            .value
+            .starts_with(&format!("{group_server}/"))
+    );
+    let primary_put = group_rx
+        .try_recv()
+        .expect("primary group upload must have completed before return");
+    let mirror_fail_put = failing_rx
+        .try_recv()
+        .expect("first mirror server must have been attempted before return");
+    let mirror_ok_put = healthy_rx
+        .try_recv()
+        .expect("second mirror server must have received mirrored blob before return");
+    assert_eq!(primary_put.0, reference.ciphertext_sha256);
+    assert_eq!(mirror_fail_put, primary_put);
+    assert_eq!(mirror_ok_put, primary_put);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_staged_bounds_stalled_mirror_and_skips_it_for_rest_of_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path_a, _) = generated_source(directory.path(), 4096);
+    let (path_b, _) = generated_source(directory.path(), 4096);
+    let staged_a = stage_generated(&catalog, &media, &path_a, 0);
+    let staged_b = stage_generated(&catalog, &media, &path_b, 1);
+
+    let (group_server, mut group_rx) =
+        scripted_upload_server(vec![Reply::Descriptor, Reply::Descriptor]).await;
+    let (healthy_mirror, mut healthy_rx) =
+        scripted_upload_server(vec![Reply::Descriptor, Reply::Descriptor]).await;
+
+    let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_mirror = format!("http://{}", stalled_listener.local_addr().unwrap());
+    let stalled_hits = Arc::new(AtomicUsize::new(0));
+    let stalled_hits_task = Arc::clone(&stalled_hits);
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let stalled_task = tokio::spawn(async move {
+        let mut seen_tx = Some(seen_tx);
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = stalled_listener.accept().await {
+            stalled_hits_task.fetch_add(1, Ordering::SeqCst);
+            let _ = read_headers(&mut tokio::io::BufReader::new(&mut stream)).await;
+            if let Some(tx) = seen_tx.take() {
+                let _ = tx.send(());
+            }
+            held.push(stream);
+        }
+    });
+
+    let allowed = ["blossom-v1".to_owned()];
+    let targets = super::super::UploadTargets {
+        primary: vec![
+            group_server.clone(),
+            stalled_mirror.clone(),
+            healthy_mirror.clone(),
+        ],
+        mirror_trusted: vec![stalled_mirror, healthy_mirror],
+    };
+    let control = Arc::new(MediaFileTransferControl::default());
+    let transport = BlossomHttpTransport::new(true);
+    let tasks = crate::runtime::account_worker::WorkerTaskScope::new();
+    let started = tokio::time::Instant::now();
+    let upload = upload_staged(
+        &media,
+        vec![staged_a, staged_b],
+        &targets,
+        42,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        control,
+        UploadRules::File,
+        &tasks,
+    );
+    tokio::pin!(upload);
+
+    crate::media::tests::drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("staged upload finished before stalled mirror was hit: {result:?}"),
+            seen = seen_rx => seen.expect("stalled mirror exited before seeing request"),
+        }
+    })
+    .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(stalled_hits.load(Ordering::SeqCst), 1);
+
+    // Advance past the per-attempt mirror deadline (10 s + 1 s for a 4 KiB body).
+    tokio::time::advance(Duration::from_secs(12)).await;
+
+    let result = crate::media::tests::drive_with_manual_time(upload)
+        .await
+        .expect("staged batch upload must succeed when mirror #1 stalls");
+    let elapsed = started.elapsed();
+    stalled_task.abort();
+
+    assert_eq!(result.attachments.len(), 2);
+    assert_eq!(elapsed, Duration::from_secs(12));
+    assert_eq!(
+        stalled_hits.load(Ordering::SeqCst),
+        1,
+        "stalled mirror must be skipped for the second staged attachment"
+    );
+    assert!(group_rx.try_recv().is_ok());
+    assert!(group_rx.try_recv().is_ok());
+    assert!(group_rx.try_recv().is_err());
+    assert!(healthy_rx.try_recv().is_ok());
+    assert!(healthy_rx.try_recv().is_ok());
+    assert!(healthy_rx.try_recv().is_err());
 }
