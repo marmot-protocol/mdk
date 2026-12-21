@@ -1459,7 +1459,7 @@ fn external_db_key_migration() {
     let legacy = home
         .account_dir(&account.label)
         .join(marmot_account::EXTERNAL_SQLCIPHER_SECRET_FILE);
-    std::fs::write(&legacy, "02".repeat(32)).unwrap();
+    fs_private::write_private(&legacy, "02".repeat(32).as_bytes()).unwrap();
     assert_eq!(*existing_db_secret(&home, &account), [2; 32]);
     assert!(!legacy.exists());
     let reopened = AccountHome::open_with_secret_store(dir.path(), store);
@@ -3514,4 +3514,119 @@ fn restore_account_onboarding_requires_signed_out_and_restores_or_clears() {
     home.restore_account_onboarding(&account.label, None)
         .unwrap();
     assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn accounts_strict_rejects_fifo_record_without_wedging_mutations() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (dir, home) = file_home();
+    let fifo_dir = dir.path().join("accounts").join("fifo-account");
+    std::fs::create_dir_all(&fifo_dir).unwrap();
+    let fifo = fifo_dir.join("account.json");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let home = Arc::new(home);
+    let home_for_thread = Arc::clone(&home);
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(home_for_thread.accounts_strict());
+    });
+
+    let error = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("accounts_strict must not block on a FIFO record")
+        .unwrap_err();
+    handle.join().unwrap();
+    assert!(
+        matches!(error, AccountHomeError::Io(ref err) if err.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput from accounts_strict on FIFO record, got {error:?}"
+    );
+
+    // Subsequent mutations on the same AccountHome must not be wedged behind mutation_lock.
+    let created = home.create_account("healthy").unwrap();
+    assert_eq!(created.label, "healthy");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_db_key_rejects_symlink_permissive_mode_oversized_and_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (dir, store, home) = memory_home(false);
+    let user = Keys::parse(&"01".repeat(32)).unwrap();
+    let account = external_account(&home, &user);
+    let legacy = home
+        .account_dir(&account.label)
+        .join(marmot_account::EXTERNAL_SQLCIPHER_SECRET_FILE);
+
+    // 1. External symlink must be rejected and its target must not be adopted.
+    let outside = dir.path().join("outside-secret.hex");
+    fs_private::write_private(&outside, "03".repeat(32).as_bytes()).unwrap();
+    symlink(&outside, &legacy).unwrap();
+    let err = home
+        .external_database_secret(&account.label, ExternalSecretMode::Create)
+        .unwrap_err();
+    assert!(
+        matches!(err, AccountHomeError::Io(_)),
+        "expected Io error for legacy symlink, got {err:?}"
+    );
+    assert!(store.keys.lock().unwrap().is_empty());
+    std::fs::remove_file(&legacy).unwrap();
+
+    // 2. Permissive mode (0644) must be rejected with PermissionDenied.
+    fs_private::write_private(&legacy, "04".repeat(32).as_bytes()).unwrap();
+    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = home
+        .external_database_secret(&account.label, ExternalSecretMode::Create)
+        .unwrap_err();
+    assert!(
+        matches!(err, AccountHomeError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied for 0644 legacy secret, got {err:?}"
+    );
+    assert!(store.keys.lock().unwrap().is_empty());
+    std::fs::remove_file(&legacy).unwrap();
+
+    // 3. Oversized (> 64 KiB) legacy file must be rejected with InvalidData.
+    fs_private::write_private(&legacy, &vec![b'a'; 64 * 1024 + 1]).unwrap();
+    let err = home
+        .external_database_secret(&account.label, ExternalSecretMode::Create)
+        .unwrap_err();
+    assert!(
+        matches!(err, AccountHomeError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
+        "expected InvalidData for oversized legacy secret, got {err:?}"
+    );
+    assert!(store.keys.lock().unwrap().is_empty());
+    std::fs::remove_file(&legacy).unwrap();
+
+    // 4. FIFO at legacy secret path must fail promptly without wedging mutation_lock.
+    let c_fifo = std::ffi::CString::new(legacy.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let home = Arc::new(home);
+    let home_for_thread = Arc::clone(&home);
+    let label = account.label.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ =
+            tx.send(home_for_thread.external_database_secret(&label, ExternalSecretMode::Create));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("external_database_secret must not block on a FIFO legacy secret")
+        .unwrap_err();
+    handle.join().unwrap();
+    assert!(
+        matches!(err, AccountHomeError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput for FIFO legacy secret, got {err:?}"
+    );
+    assert!(store.keys.lock().unwrap().is_empty());
+    assert_eq!(home.create_account("unwedged").unwrap().label, "unwedged");
 }
