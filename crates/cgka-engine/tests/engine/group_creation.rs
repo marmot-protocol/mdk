@@ -609,7 +609,7 @@ fn create_group_with_three_members_happy_path() {
     let bob_kp = bob.fresh_key_package().expect("bob kp");
     let carol_kp = carol.fresh_key_package().expect("carol kp");
 
-    let (group_id, _, welcomes) = stage_legacy_group(
+    let (group_id, pending, welcomes) = stage_legacy_group(
         &mut alice,
         CreateGroupRequest {
             description: "integration smoke".into(),
@@ -624,12 +624,16 @@ fn create_group_with_three_members_happy_path() {
     let members = alice.members(&group_id).unwrap();
     assert_eq!(members.len(), 3);
 
-    // Every welcome is addressed (envelope discriminator populated).
-    for w in seal_and_bind(&mut alice, &welcomes) {
-        match w.envelope {
-            TransportEnvelope::Welcome { .. } => {}
-            _ => panic!("welcome envelope"),
-        }
+    let sealed = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).unwrap();
+    for (peer, name) in [
+        (&mut bob, b"bob-identity".as_slice()),
+        (&mut carol, b"carol-identity"),
+    ] {
+        let welcome = support::welcome_for(&sealed, name);
+        assert_eq!(join_raw(peer, welcome).unwrap(), group_id);
+        assert_eq!(peer.epoch(&group_id).unwrap().0, 1);
+        assert_eq!(peer.members(&group_id).unwrap(), members);
     }
 }
 

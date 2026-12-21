@@ -107,16 +107,15 @@ fn test_context(epoch: u64, secret: &[u8; 32]) -> GroupContextSnapshot {
 fn sealed_payload_round_trips_under_the_sealing_context() {
     let ctx = test_context(4, &[0xAB; 32]);
 
-    let sealed = seal_group_payload(b"inner mls bytes", &ctx).unwrap();
-
-    assert_ne!(
-        sealed, b"inner mls bytes",
-        "a sealed payload must not carry the plaintext on the wire"
+    let plaintext = b"inner mls bytes";
+    let sealed = seal_group_payload(plaintext, &ctx).unwrap();
+    assert!(
+        !sealed
+            .windows(plaintext.len())
+            .any(|window| window == plaintext),
+        "the sealed frame must not contain the plaintext"
     );
-    assert_eq!(
-        unseal_group_payload(&sealed, &ctx).unwrap(),
-        b"inner mls bytes"
-    );
+    assert_eq!(unseal_group_payload(&sealed, &ctx).unwrap(), plaintext);
 }
 
 #[test]
