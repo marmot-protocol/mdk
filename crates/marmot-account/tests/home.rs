@@ -993,23 +993,31 @@ fn nip46_interrupted_store() {
 #[cfg(unix)]
 #[test]
 fn nip46_atomic_metadata() {
+    use marmot_account::Nip46SessionWrite;
     use std::io::Read;
     let (_dir, home) = file_home();
-    let (_user, client, account, mut record) = nip46_setup(&home);
-    store_session(&home, &account, &client, &record);
+    let (_user, client, account, original) = nip46_setup(&home);
+    assert!(matches!(
+        home.store_nip46_session(&account.label, &client, &original)
+            .unwrap(),
+        Nip46SessionWrite::Created
+    ));
+    assert_eq!(original.name, "Marmot");
+    let mut record = original.clone();
     let mut reader =
         std::fs::File::open(home.account_dir(&account.label).join(".nip46-session.json")).unwrap();
     record.name = "Updated".into();
-    store_session(&home, &account, &client, &record);
+    let outcome = home
+        .store_nip46_session(&account.label, &client, &record)
+        .unwrap();
+    assert!(matches!(outcome, Nip46SessionWrite::Existing(previous) if previous == original));
     let mut old = String::new();
     reader.read_to_string(&mut old).unwrap();
     assert_eq!(
-        serde_json::from_str::<Nip46SessionRecord>(&old)
-            .unwrap()
-            .name,
-        "Marmot"
+        serde_json::from_str::<Nip46SessionRecord>(&old).unwrap(),
+        original
     );
-    assert_eq!(loaded_session(&home, &account).1.name, "Updated");
+    assert_eq!(loaded_session(&home, &account).1, record);
 }
 
 #[test]
@@ -1523,11 +1531,14 @@ fn account_home_persists_reversible_sign_out_marker() {
         .unwrap();
     assert!(!reactivated.signed_out);
     assert!(reactivated.is_active_local_signing());
+    let active = AccountHome::open(dir.path());
+    assert_eq!(active.account(&created.account_id_hex).unwrap(), created);
+    assert_signing_id(&active, &created.account_id_hex, &created.account_id_hex);
 }
 
 #[test]
 fn account_home_persists_reversible_external_signer_sign_out_marker() {
-    let (_dir, home) = file_home();
+    let (dir, home) = file_home();
     let public_key = Keys::generate().public_key().to_hex();
 
     let created = home.add_external_signer_account(&public_key).unwrap();
@@ -1541,11 +1552,17 @@ fn account_home_persists_reversible_external_signer_sign_out_marker() {
     assert!(signed_out.signed_out);
     assert!(!signed_out.is_active_signing());
 
-    let reactivated = home
+    let reopened = AccountHome::open(dir.path());
+    assert_eq!(reopened.account(&public_key).unwrap(), signed_out);
+    let reactivated = reopened
         .set_account_signed_out(&created.account_id_hex, false)
         .unwrap();
     assert!(!reactivated.signed_out);
     assert!(reactivated.is_active_signing());
+    assert_eq!(
+        AccountHome::open(dir.path()).account(&public_key).unwrap(),
+        created
+    );
 }
 
 #[test]
@@ -1745,7 +1762,9 @@ fn account_home_scrubs_tombstoned_local_secret_before_failed_recursive_delete() 
     let account = home.create_account("wipe-secret").unwrap();
     let account_dir = dir.path().join("accounts").join(&account.label);
     let secret_path = account_dir.join("secret.json");
-    assert!(secret_path.exists());
+    let mut reader = std::fs::File::open(&secret_path).unwrap();
+    let original_len = reader.metadata().unwrap().len();
+    assert!(original_len > 0);
 
     // Force tombstone deletion to fail after `remove_account` has renamed the
     // live account out of `accounts/`, letting the test inspect the tombstone.
@@ -1758,6 +1777,8 @@ fn account_home_scrubs_tombstoned_local_secret_before_failed_recursive_delete() 
     let tombstone_root = dir.path().join(".wipe-tombstones");
     let tombstone = only_entry(&tombstone_root);
     assert!(!dir.path().join("accounts").join(&account.label).exists());
+    assert_scrubbed(&mut reader);
+    assert_eq!(reader.metadata().unwrap().len(), original_len);
     assert!(!tombstone.join("secret.json").exists());
 
     // Restore permissions so the tempdir cleanup can remove the tombstone.
@@ -2080,6 +2101,7 @@ fn onboarding_latest_evidence_and_recovery_journal_are_private() {
     let first = br#"{"approved":true,"signed":"uncertain"}"#;
     home.set_account_onboarding(&account.label, first).unwrap();
     home.archive_account_onboarding(&account.label).unwrap();
+    assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
     assert_eq!(
         home.cancelled_account_onboarding(&account.label)
             .unwrap()
@@ -2089,6 +2111,7 @@ fn onboarding_latest_evidence_and_recovery_journal_are_private() {
     let latest = b"latest cancellation";
     home.set_account_onboarding(&account.label, latest).unwrap();
     home.archive_account_onboarding(&account.label).unwrap();
+    assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
     home.archive_account_onboarding(&account.label).unwrap();
     assert_eq!(
         home.cancelled_account_onboarding(&account.label)
@@ -2098,13 +2121,24 @@ fn onboarding_latest_evidence_and_recovery_journal_are_private() {
     );
     let opaque = b"opaque recovery journal";
     assert!(
-        home.finish_recovered_account_onboarding(&account.label, b"tombstone")
-            .is_err()
+        matches!(home.finish_recovered_account_onboarding(&account.label, b"tombstone"), Err(AccountHomeError::AccountExists(label)) if label == account.label)
+    );
+    assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
+    assert_eq!(
+        home.account_onboarding_recovery(&account.label).unwrap(),
+        None
+    );
+    assert_eq!(
+        home.cancelled_account_onboarding(&account.label)
+            .unwrap()
+            .unwrap(),
+        latest
     );
     home.set_account_onboarding_recovery(&account.label, opaque)
         .unwrap();
     home.finish_recovered_account_onboarding(&account.label, b"tombstone")
         .unwrap();
+    assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
     assert_eq!(
         home.account_onboarding_recovery(&account.label)
             .unwrap()
@@ -2140,6 +2174,8 @@ fn replaceable_record_floors_only_advance_and_survive_reopen() {
 
     home.advance_replaceable_record_floor(&account.label, 3, 20)
         .unwrap();
+    home.advance_replaceable_record_floor(&account.label, 3, 30)
+        .unwrap();
     home.advance_replaceable_record_floor(&account.label, 3, 10)
         .unwrap();
     home.advance_replaceable_record_floor(&account.label, 0, 5)
@@ -2149,7 +2185,7 @@ fn replaceable_record_floors_only_advance_and_survive_reopen() {
     let floors = reopened
         .replaceable_record_floors(&account.account_id_hex)
         .unwrap();
-    assert_eq!(floors.get(&3), Some(&20), "a floor never moves backwards");
+    assert_eq!(floors.get(&3), Some(&30));
     assert_eq!(floors.get(&0), Some(&5));
     #[cfg(unix)]
     {
@@ -2173,26 +2209,29 @@ fn relay_list_replication_persists_privately_until_removed() {
     let account = home.create_nostr_account().unwrap();
     assert_eq!(home.relay_list_replication(&account.label).unwrap(), None);
 
-    home.set_relay_list_replication(&account.label, Some(b"owed"))
-        .unwrap();
-    let reopened = AccountHome::open(root.path());
-    assert_eq!(
-        reopened
-            .relay_list_replication(&account.account_id_hex)
-            .unwrap()
-            .as_deref(),
-        Some(&b"owed"[..])
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        file_mode(
-            &reopened
-                .account_dir(&account.label)
-                .join("relay-list-replication.json")
-        ),
-        0o600
-    );
+    for debt in [b"owed".as_slice(), b"remaining"] {
+        home.set_relay_list_replication(&account.label, Some(debt))
+            .unwrap();
+        let reopened = AccountHome::open(root.path());
+        assert_eq!(
+            reopened
+                .relay_list_replication(&account.account_id_hex)
+                .unwrap()
+                .as_deref(),
+            Some(debt)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            file_mode(
+                &reopened
+                    .account_dir(&account.label)
+                    .join("relay-list-replication.json")
+            ),
+            0o600
+        );
+    }
 
+    let reopened = AccountHome::open(root.path());
     reopened
         .set_relay_list_replication(&account.label, None)
         .unwrap();
@@ -3393,17 +3432,25 @@ fn reused_label_never_adopts_a_wiped_accounts_pq_seed() {
 
     // The wipe commits but the vault keeps the old seed.
     store.block_removal(&old_cred);
-    assert!(home.remove_account(&old.label).is_err());
-    store.fail_remove_keys.lock().unwrap().clear();
+    assert!(
+        matches!(home.remove_account(&old.label), Err(AccountHomeError::SecretStore(message)) if message == "injected removal failure")
+    );
 
     let new = home.create_account("alice").unwrap();
     assert_ne!(new.account_id_hex, old.account_id_hex);
     let new_seed = home.ensure_pq_identity_seed(&new.label).unwrap();
-    assert_ne!(new_seed.as_slice(), old_seed.as_slice());
+    assert!(new_seed.as_slice() != old_seed.as_slice());
+    {
+        let keys = store.keys.lock().unwrap();
+        assert!(keys.get(&old_cred) == Some(&hex::encode(*old_seed)));
+        assert!(keys.get(&pq_label(&new)) == Some(&hex::encode(*new_seed)));
+    }
 
-    // The same-label account does not keep the old seed's cleanup pending.
-    home.reconcile_pending_credential_cleanups().unwrap();
+    store.fail_remove_keys.lock().unwrap().clear();
+    assert_cleanup(&home, 1, 0);
     assert!(!store.keys.lock().unwrap().contains_key(&old_cred));
+    let retained = home.pq_identity_seed(&new.label).unwrap().unwrap();
+    assert!(retained.as_slice() == new_seed.as_slice());
 }
 
 #[test]
