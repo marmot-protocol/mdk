@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::key_package_inventory::slot_publication;
 use crate::client::boxed;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
@@ -476,8 +475,8 @@ fn sign_key_package_publication(
     kp: KeyPackage,
     created_at: u64,
 ) -> NostrTransportEvent {
-    let publication = slot_publication(
-        account_id_hex,
+    let publication = super::package_publication(
+        hex::decode(account_id_hex).unwrap(),
         kp,
         slot_id.to_owned(),
         "wss://relay.example",
@@ -2025,8 +2024,8 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
     let mut bob = open_client(&bob_app, "bob").await;
 
     let kp_valid = bob.publish_key_package().await.unwrap();
-    let mut publication = slot_publication(
-        &bob_id,
+    let mut publication = super::package_publication(
+        hex::decode(&bob_id).unwrap(),
         kp_valid,
         hex::encode([0x77_u8; 32]),
         "wss://relay.example",

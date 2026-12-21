@@ -2421,7 +2421,7 @@ async fn a_queued_send_refused_for_a_new_member_is_settled_durably() {
     };
     // A chat-list refresh that fails takes the retraction back with it, so
     // the retried announcement retracts the rows and builds the update.
-    let faults = projection_fault_connection(&h.app);
+    let faults = crate::tests::fault_connection(&h.app);
     faults
         .execute_batch(
             "CREATE TRIGGER fail_chat_list_update BEFORE UPDATE ON chat_list_rows
@@ -2449,25 +2449,6 @@ async fn a_queued_send_refused_for_a_new_member_is_settled_durably() {
     assert!(retracted(&announced_id));
     assert!(retracted(&also_refused));
     runtime.shutdown_and_close().await.unwrap();
-}
-
-/// A raw connection to alice's account database, for installing failure
-/// triggers beside the app's own connection.
-fn projection_fault_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
 }
 
 /// A member-limited edit carries the item again in full, so it is refused,

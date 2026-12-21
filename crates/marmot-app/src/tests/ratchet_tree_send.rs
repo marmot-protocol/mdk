@@ -9,15 +9,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cgka_engine::DEFAULT_CIPHERSUITE;
-use cgka_engine::account_identity_proof::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-};
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::padded_len;
-use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-    BLOSSOM_LOCATOR_KIND_V1, SAFE_AAD_COMPONENT_ID, encode_components_list,
-};
+use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
 use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RatchetTreeCustodyPolicy,
 };
@@ -25,14 +19,10 @@ use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{
     EngineError, InboxSealer as _, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _,
 };
-use nostr_sdk::prelude::{Event as NostrSdkEvent, FinalizeEvent as _, Keys};
-use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+use nostr_sdk::prelude::{Event as NostrSdkEvent, Keys};
+use openmls::extensions::Extension;
 use openmls::group::MlsGroup;
-use openmls::prelude::tls_codec::Serialize as _;
-use openmls::prelude::{
-    Capabilities, CredentialType, CredentialWithKey, ExtensionType, Extensions,
-    KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider, ProposalType,
-};
+use openmls::prelude::{ExtensionType, OpenMlsProvider};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use sha2::{Digest, Sha256};
@@ -40,10 +30,9 @@ use storage_sqlite::SqliteAccountStorage;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, KIND_MARMOT_WELCOME_RUMOR};
 
-use super::invite_plans::{deliver_new, register_directory_member};
+use super::invite_plans::register_directory_member;
 use super::*;
 use crate::AppBlobEndpoint;
-use crate::client::boxed;
 use crate::messages::AppMessageIntent;
 
 #[expect(
@@ -539,22 +528,6 @@ fn create_accounts(app: &MarmotApp, labels: &[&str]) {
     }
 }
 
-struct TestAccountIdentitySigner(Keys);
-
-impl AccountIdentityProofSigner for TestAccountIdentitySigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        Ok(request
-            .proof_event()?
-            .finalize(&self.0)
-            .map_err(|err| err.to_string())?
-            .sig
-            .to_bytes())
-    }
-}
-
 fn build_variant_key_package(
     keys: &Keys,
     account_id_hex: &str,
@@ -563,80 +536,21 @@ fn build_variant_key_package(
     supported_components: &[u16],
     leaf: TreeSupport,
 ) -> KeyPackage {
-    let account_bytes = hex::decode(account_id_hex).unwrap();
-    let proof = account_identity_proof_component(
-        &account_bytes,
-        sig_keys.public(),
-        DEFAULT_CIPHERSUITE,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-        unix_now_seconds(),
-        &TestAccountIdentitySigner(keys.clone()),
-    )
-    .unwrap();
-    let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
-    advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
-    // A hand-built leaf carries no `0x8011` proof, so it must not advertise it.
-    advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    if !matches!(leaf, TreeSupport::Legacy) {
-        advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-    } else {
-        advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
+    PackageVariant {
+        suite: DEFAULT_CIPHERSUITE,
+        advertised_suites: &[DEFAULT_CIPHERSUITE],
+        supported_components,
+        extra_extensions: if matches!(leaf, TreeSupport::Reference) {
+            &[ExtensionType::Unknown(
+                RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
+            )]
+        } else {
+            &[]
+        },
+        with_0x800d: !matches!(leaf, TreeSupport::Legacy),
+        lifetime_days: 30,
     }
-    let mut dict = AppDataDictionary::new();
-    dict.insert(
-        APP_COMPONENTS_COMPONENT_ID,
-        encode_components_list(&advertised),
-    );
-    dict.insert(
-        SAFE_AAD_COMPONENT_ID,
-        encode_components_list(&BTreeSet::new()),
-    );
-    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-        AppDataDictionaryExtension::new(dict),
-    )])
-    .unwrap();
-
-    let mut supported_ext = vec![
-        ExtensionType::AppDataDictionary,
-        ExtensionType::Unknown(0xF2D1),
-    ];
-    if matches!(leaf, TreeSupport::Reference) {
-        supported_ext.push(ExtensionType::Unknown(
-            RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
-        ));
-    }
-    supported_ext.sort();
-    supported_ext.dedup();
-    let capabilities = Capabilities::new(
-        None,
-        Some(&[DEFAULT_CIPHERSUITE]),
-        Some(&supported_ext),
-        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-        Some(&[CredentialType::Basic]),
-    );
-    let credential = openmls::prelude::BasicCredential::new(account_bytes);
-    let bundle = MlsKeyPackage::builder()
-        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
-        .leaf_node_capabilities(capabilities)
-        .leaf_node_extensions(leaf_extensions)
-        .mark_as_last_resort()
-        .build(
-            DEFAULT_CIPHERSUITE,
-            provider,
-            &sig_keys.signer(provider.crypto()),
-            CredentialWithKey {
-                credential: credential.into(),
-                signature_key: sig_keys.public().into(),
-            },
-        )
-        .unwrap();
-    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-        .tls_serialize_detached()
-        .unwrap();
-    KeyPackage::new(kp_bytes).with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+    .build(keys, account_id_hex, provider, sig_keys)
 }
 
 fn generate_synthetic_member(
@@ -811,17 +725,6 @@ async fn publish_variant(
     account
 }
 
-fn deliver_to_client<'a>(
-    client: &'a mut AppClient,
-    relay: &'a ScriptedPushRelayClient,
-) -> impl Future<Output = ()> + 'a {
-    boxed(move || async move {
-        let mut cursor = 0;
-        boxed(|| deliver_new(client, relay, &mut cursor)).await;
-        let _ = boxed(|| client.sync()).await;
-    })
-}
-
 fn add_capable_members(
     app: &MarmotApp,
     fetcher: &MemberResolutionDirectoryFetcher,
@@ -855,7 +758,7 @@ async fn invite_one(
 }
 
 async fn deliver_and_fetch(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-    deliver_to_client(client, relay).await;
+    deliver_to(client, relay).await;
     assert_eq!(
         client.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -962,7 +865,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     );
     let small_group = small_res.operation.unwrap();
     assert_eq!(blossom_inviter.put_count(), 0);
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert!(
         bob.state_group_record(&small_group).is_some(),
         "bob must join small_group (published={}, pending={:?})",
@@ -1147,7 +1050,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         puts_before_dave,
         "legacy invitee must use inline Welcome without Blossom PUT"
     );
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to(&mut dave, &relay).await;
     assert!(dave.state_group_record(&large_group).is_some());
 }
 
@@ -1222,7 +1125,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("a mixed invite over a known inbox limit runs its reference batch");
     assert_eq!(blossom.put_count(), puts_before_mixed + 1);
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to(&mut dave, &relay).await;
     assert!(dave.state_group_record(&mixed).is_some());
     deliver_and_fetch(&mut erin, &relay).await;
     assert!(erin.state_group_record(&mixed).is_some());
@@ -1253,7 +1156,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
     // Inline fallback published 1 Commit and Bob joined!
     let commits_after = group_message_count(&relay1);
     assert_eq!(commits_after, commits_before + 1);
-    deliver_to_client(&mut bob1, &relay1).await;
+    deliver_to(&mut bob1, &relay1).await;
     assert!(bob1.state_group_record(&large1).is_some());
 
     // 1b. Unknown relay limit: Blossom upload failure publishes NOTHING and fails
@@ -1476,7 +1379,7 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
 
     // All four invited members receive Welcomes and join (inline for leg1/leg2, Blossom for cap1/cap2).
     let mut leg1_r = app_restarted.client("leg1").await.unwrap();
-    deliver_to_client(&mut leg1_r, &relay).await;
+    deliver_to(&mut leg1_r, &relay).await;
     assert!(leg1_r.state_group_record(&group_id).is_some());
     let mut cap1_r = app_restarted.client("cap1").await.unwrap();
     deliver_and_fetch(&mut cap1_r, &relay).await;
@@ -1564,7 +1467,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
 
     assert!(
         blossom.delete_records().is_empty(),
@@ -1806,7 +1709,7 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
 
     deliver_and_fetch(&mut cap_admin, &relay2).await;
     assert!(cap_admin.state_group_record(&gid).is_some());
-    deliver_to_client(&mut leg_admin, &relay2).await;
+    deliver_to(&mut leg_admin, &relay2).await;
     assert!(leg_admin.state_group_record(&gid).is_some());
 }
 
@@ -1850,7 +1753,7 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
         legacy_welcome_len > 65_536,
         "fixture must genuinely exceed 64 KiB inline threshold (got {legacy_welcome_len})"
     );
-    deliver_to_client(&mut legacy, &relay).await;
+    deliver_to(&mut legacy, &relay).await;
     assert!(
         legacy.state_group_record(&gid).is_some(),
         "legacy member lacking 0x800d/0xF2E1 must join directly"
@@ -2318,7 +2221,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .expect("single tight short endpoint must succeed without multi-URL false rejection");
     assert_eq!(short_blossom_b.put_count(), 1);
     let mut bob_b = case_b.app.client("bob").await.unwrap();
-    deliver_to_client(&mut bob_b, &case_b.relay).await;
+    deliver_to(&mut bob_b, &case_b.relay).await;
     assert_eq!(
         bob_b.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -2583,7 +2486,7 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
             .is_some()
     );
     let mut leg_admin_reopened = app2_reopened.client("leg_admin").await.unwrap();
-    deliver_to_client(&mut leg_admin_reopened, &relay2).await;
+    deliver_to(&mut leg_admin_reopened, &relay2).await;
     assert!(
         leg_admin_reopened
             .state_group_record(&created_gid)
@@ -2742,7 +2645,7 @@ async fn pr5_app_external_founding_ref_lookup_failure_defers_to_maintenance_and_
         "maintenance must publish the deferred external founding Welcome"
     );
 
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert!(
         bob.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1,
         "recipient must fetch external ratchet_tree from Blossom using the tag"
@@ -3659,7 +3562,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
 
     let active_left = alice
         .runtime
@@ -3934,7 +3837,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     let t1_until = blob1.available_until.expect("blob 1 deadline");
 
     assert!(blossom.evict_blob(&sha1_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1
@@ -3995,7 +3898,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
     assert!(
         alice
             .runtime
@@ -4061,7 +3964,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
 
     // Day 3: Blossom loses blob 2 and Bob comes online to fetch it.
     assert!(blossom.evict_blob(&sha2_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1
@@ -4243,7 +4146,7 @@ async fn queued_invite_over_64kib_upgrades_to_blossom_at_drain_and_refuses_unkno
         })
         .await
         .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
 
     // Inviting Carol while the window is open queues cleanly (no InvalidTransition).
     let puts_before_queue = blossom.put_count();

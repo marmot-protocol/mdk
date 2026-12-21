@@ -1,5 +1,5 @@
 //! Independent account-switcher attention. Durable chat rows own all counters.
-use super::event_routing::{chat_list_event_route, projection_update_from_event};
+use super::event_routing::{projection_update_from_event, runtime_group_event_route};
 use super::{AccountManager, MarmotAppRuntime, blocking_app_task, wait_for_runtime_shutdown};
 use crate::chat_presentation::signals::PresentationInvalidation;
 use crate::{AppError, MarmotAppEvent};
@@ -293,7 +293,7 @@ impl Dirty {
     fn event(&mut self, event: MarmotAppEvent, known: &Catalog) {
         if let Some(update) = projection_update_from_event(&event) {
             self.account(&update.account_id_hex, known);
-        } else if let Some((id, _)) = chat_list_event_route(&event) {
+        } else if let Some((id, _)) = runtime_group_event_route(&event) {
             self.account(id, known);
         }
     }

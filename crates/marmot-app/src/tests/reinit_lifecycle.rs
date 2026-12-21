@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use super::reinit_continuity::{continuity_app, hex_of, synthetic_reinit_tombstone};
 use super::*;
 use crate::conversation_presentation::{ConversationAuthority, ConversationParticipation};
 use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -13,7 +14,7 @@ use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
 };
 use cgka_traits::engine::{CreateGroupRequest, GroupEvent, GroupStateChange};
-use cgka_traits::group::{Group, GroupReInitLineage, GroupReInitLineageEdge, ReInitTombstone};
+use cgka_traits::group::{GroupReInitLineage, GroupReInitLineageEdge, ReInitTombstone};
 use cgka_traits::storage::GroupStorage as _;
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use marmot_session::AccountDeviceEffects;
@@ -21,41 +22,6 @@ use nostr::prelude::Keys;
 use storage_sqlite::{ConversationOpenQuery, ConversationOpenTarget, ConversationWindowQuery};
 
 const RELAY: &str = "wss://relay.example";
-
-fn hex_of(group_id: &GroupId) -> String {
-    hex::encode(group_id.as_slice())
-}
-
-fn synthetic_reinit_tombstone(
-    old_group: &Group,
-    new_group_id: &GroupId,
-    new_ciphersuite: u16,
-) -> ReInitTombstone {
-    ReInitTombstone {
-        old_group_epoch: old_group.epoch,
-        old_ciphersuite: DEFAULT_CIPHERSUITE_ID,
-        new_group_id: new_group_id.clone(),
-        new_version: 1,
-        new_ciphersuite,
-        new_extensions_tls: Vec::new(),
-        primary_creator: MemberId::new(vec![0x11; 32]),
-        old_creator_leaf_index: 0,
-        primary_creator_signature_key: vec![0x22; 32],
-        local_was_committer_leaf: true,
-        old_leaf_keys: Vec::new(),
-        former_members: old_group.members.clone(),
-        origin_commit_id: None,
-        commit_digest: [0x33; 32],
-        openmls_reinit_info: None,
-        resumption_psk_erased: true,
-        staged_creator_offers: None,
-        settled_at: unix_now_seconds(),
-        abandonment_deadline: unix_now_seconds().saturating_add(7 * 24 * 60 * 60),
-        dismissed: false,
-        announced: true,
-        accepted_reinit_welcomes: Vec::new(),
-    }
-}
 
 fn stamp_authenticated_reinit_edge(
     client: &AppClient,
@@ -163,20 +129,10 @@ async fn observe_welcome_and_save(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_lifecycle_projection_capabilities_and_offline_snapshot_across_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let alice = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (dir, app, alice) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
 
-    let g1 = client
-        .create_group("Lifecycle Upgrade Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
+    let g1 = invite_plans::create_solo_group(&mut client, "Lifecycle Upgrade Chat").await;
     let g1_hex = hex_of(&g1);
     let g2_placeholder = GroupId::new(vec![0x77; 16]);
 
@@ -314,12 +270,7 @@ async fn reinit_push_rotation_retires_old_group_and_registers_rotated_successor(
         )
         .unwrap();
 
-    let g1 = client
-        .create_group("Push Rotation Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
+    let g1 = invite_plans::create_solo_group(&mut client, "Push Rotation Chat").await;
     let g1_hex = hex_of(&g1);
     client.share_push_registration().await.unwrap();
     assert!(
@@ -470,20 +421,10 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
     let mut client = app.client("alice").await.unwrap();
 
     // Case A: Accepted & archived G1 -> G2 auto-accepts via Welcome while preserving `archived = true`.
-    let g1 = client
-        .create_group("Accepted Archived", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1 = invite_plans::create_solo_group(&mut client, "Accepted Archived").await;
     let g1_hex = hex_of(&g1);
     client.set_group_archived(&g1, true).unwrap();
-    let g2 = client
-        .create_group("Accepted Archived", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g2 = invite_plans::create_solo_group(&mut client, "Accepted Archived").await;
     let g2_hex = hex_of(&g2);
     {
         let rec = client.state.groups.get_hex_mut(&g2_hex).unwrap();
@@ -512,12 +453,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
     );
 
     // Case B: Pending-confirmation predecessor G1_p -> G2_p MUST NOT auto-accept.
-    let g1_p = client
-        .create_group("Pending Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1_p = invite_plans::create_solo_group(&mut client, "Pending Pred").await;
     let g1_p_hex = hex_of(&g1_p);
     client
         .state
@@ -562,12 +498,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
     );
 
     // Case C: Declined predecessor G1_d -> G2_d MUST NOT auto-accept.
-    let g1_d = client
-        .create_group("Declined Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1_d = invite_plans::create_solo_group(&mut client, "Declined Pred").await;
     let g1_d_hex = hex_of(&g1_d);
     let storage = app.account_storage("alice").unwrap();
     let adm = storage.invitation_admission(&g1_d).unwrap().unwrap();
@@ -581,12 +512,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
     assert!(saved_g2_d.pending_confirmation);
 
     // Case D: Locally deleted predecessor G1_del -> G2_del MUST NOT auto-accept.
-    let g1_del = client
-        .create_group("Deleted Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1_del = invite_plans::create_solo_group(&mut client, "Deleted Pred").await;
     let g2_del = create_engine_only_group(&mut client, "Deleted Succ", [0xd2; 32]).await;
     stamp_authenticated_reinit_edge(&client, &g1_del, &g2_del, 0x0020, true);
     assert!(client.delete_group_local(&g1_del).await.unwrap());
@@ -653,12 +579,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
         }
     }
 
-    let g1_ds = client
-        .create_group("Declined Succ Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1_ds = invite_plans::create_solo_group(&mut client, "Declined Succ Pred").await;
     let g2_ds = create_engine_only_group(&mut client, "Declined Succ", [0xf1; 32]).await;
     let g2_ds_hex = hex_of(&g2_ds);
     stamp_authenticated_reinit_edge(&client, &g1_ds, &g2_ds, 0x0020, true);
@@ -683,12 +604,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
         "declined successor MUST NOT auto-accept a verified sibling ReInit Welcome"
     );
 
-    let g1_ord = client
-        .create_group("Ordinary Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1_ord = invite_plans::create_solo_group(&mut client, "Ordinary Pred").await;
     let g2_ord = create_engine_only_group(&mut client, "Ordinary ReInvite", [0xf2; 32]).await;
     stamp_authenticated_reinit_edge(&client, &g1_ord, &g2_ord, 0x0020, false);
     let saved_g2_ord =
@@ -701,12 +617,7 @@ async fn reinit_linked_sibling_auto_accepts_accepted_chat_and_preserves_other_ca
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcome_and_terminal_reinit_without_app_projection_drains_effects_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
 
     // Create an engine-only group (no account_groups row in memory or SQLite) and mark it removed + ReInit-terminal.
@@ -760,26 +671,11 @@ async fn welcome_and_terminal_reinit_without_app_projection_drains_effects_clean
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn locally_created_reinit_successor_crash_between_membership_restore_and_checkpoint_stays_pending()
  {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
 
-    let g1 = client
-        .create_group("Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let g2_local = client
-        .create_group("Local Succ", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let g1 = invite_plans::create_solo_group(&mut client, "Pred").await;
+    let g2_local = invite_plans::create_solo_group(&mut client, "Local Succ").await;
     let g2_local_hex = hex_of(&g2_local);
     let initial = app.group("alice", &g2_local_hex).unwrap().unwrap();
     assert!(!initial.pending_confirmation);
@@ -866,19 +762,9 @@ async fn locally_created_reinit_successor_crash_between_membership_restore_and_c
 /// dismissal that never reaches the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("Successor Wait Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
+    let g1 = invite_plans::create_solo_group(&mut client, "Successor Wait Chat").await;
     let g1_hex = hex_of(&g1);
     let g2 = GroupId::new(vec![0x77; 16]);
 
@@ -1012,18 +898,8 @@ async fn group_mls_state_encryption_status_tracks_active_suite_and_hides_termina
     .with_test_relay_client(relay.clone());
     let (g_classical, g_pred) = {
         let mut client = classical_app.client("alice").await.unwrap();
-        let g_classical = client
-            .create_group("Classical Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("classical group");
-        let g_pred = client
-            .create_group("Upgrading Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("predecessor group");
+        let g_classical = invite_plans::create_solo_group(&mut client, "Classical Chat").await;
+        let g_pred = invite_plans::create_solo_group(&mut client, "Upgrading Chat").await;
         let state = client.group_mls_state(&g_classical).unwrap();
         assert_eq!(state.ciphersuite, DEFAULT_CIPHERSUITE_ID);
         assert_eq!(state.encryption_status, AppGroupEncryptionStatus::Classical);
@@ -1037,36 +913,11 @@ async fn group_mls_state_encryption_status_tracks_active_suite_and_hides_termina
             .with_test_relay_client(relay.clone());
     let (g_pq, g_succ, g_retired, g_removed, g_disbanded) = {
         let mut client = pq_app.client("alice").await.unwrap();
-        let g_pq = client
-            .create_group("Fresh PQ Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("pq group");
-        let g_succ = client
-            .create_group("Upgrading Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("successor group");
-        let g_retired = client
-            .create_group("Retired PQ Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("retired group");
-        let g_removed = client
-            .create_group("Removed PQ Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("removed group");
-        let g_disbanded = client
-            .create_group("Disbanded PQ Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("disbanded group");
+        let g_pq = invite_plans::create_solo_group(&mut client, "Fresh PQ Chat").await;
+        let g_succ = invite_plans::create_solo_group(&mut client, "Upgrading Chat").await;
+        let g_retired = invite_plans::create_solo_group(&mut client, "Retired PQ Chat").await;
+        let g_removed = invite_plans::create_solo_group(&mut client, "Removed PQ Chat").await;
+        let g_disbanded = invite_plans::create_solo_group(&mut client, "Disbanded PQ Chat").await;
 
         let pq_suite = client.group_mls_state(&g_pq).unwrap().ciphersuite;
         assert!(
@@ -1194,22 +1045,18 @@ async fn group_mls_state_encryption_status_tracks_active_suite_and_hides_termina
     );
 
     // Direct suite classifier fails closed for zero and unknown/unoperated suites.
-    assert_eq!(
-        AppGroupEncryptionStatus::from_live_ciphersuite(0),
-        AppGroupEncryptionStatus::Unavailable
-    );
-    assert_eq!(
-        AppGroupEncryptionStatus::from_live_ciphersuite(0xffff),
-        AppGroupEncryptionStatus::Unavailable
-    );
-    assert_eq!(
-        AppGroupEncryptionStatus::from_live_ciphersuite(DEFAULT_CIPHERSUITE_ID),
-        AppGroupEncryptionStatus::Classical
-    );
-    assert_eq!(
-        AppGroupEncryptionStatus::from_live_ciphersuite(0x0020),
-        AppGroupEncryptionStatus::PostQuantum
-    );
+    use AppGroupEncryptionStatus::{Classical, PostQuantum, Unavailable};
+    for (suite, expected) in [
+        (0, Unavailable),
+        (0xffff, Unavailable),
+        (DEFAULT_CIPHERSUITE_ID, Classical),
+        (0x0020, PostQuantum),
+    ] {
+        assert_eq!(
+            AppGroupEncryptionStatus::from_live_ciphersuite(suite),
+            expected
+        );
+    }
 
     // Missing/unknown ciphersuites and serde default deserialization fail closed to Unavailable.
     let deserialized: AppGroupMlsState = serde_json::from_value(serde_json::json!({

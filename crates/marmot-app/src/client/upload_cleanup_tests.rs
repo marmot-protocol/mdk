@@ -6,6 +6,7 @@
 )]
 
 use super::*;
+use crate::tests::{fault_connection, media_files_on_disk};
 use marmot_account::AccountHome;
 use sha2::Digest;
 
@@ -140,45 +141,6 @@ fn count(connection: &rusqlite::Connection, table: &str) -> i64 {
             row.get(0)
         })
         .unwrap()
-}
-
-/// Files under the account's media store directory.
-fn media_files_on_disk(app: &MarmotApp) -> usize {
-    fn walk(path: &std::path::Path) -> usize {
-        std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| {
-                        if entry.file_type().unwrap().is_dir() {
-                            walk(&entry.path())
-                        } else {
-                            1
-                        }
-                    })
-                    .sum()
-            })
-            .unwrap_or(0)
-    }
-    walk(&app.account_dir("alice").join(media_store::MEDIA_DIRECTORY))
-}
-
-/// Open the encrypted fixture database for deterministic optional-retention faults.
-fn fault_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
 }
 
 /// Holds each PUT after its body arrives: `entered` is notified, and the
@@ -1911,7 +1873,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
         .expect("eligible fixture members");
     drop(alice);
     let mut bob_cursor = 0;
-    crate::tests::invite_plans::deliver_new(&mut bob, &relay, &mut bob_cursor).await;
+    crate::tests::deliver_publications(&mut bob, &relay, &mut bob_cursor).await;
     boxed(|| bob.sync()).await.unwrap();
     bob.accept_group_invite(&group).unwrap();
     let alice_epoch = || {
@@ -2006,7 +1968,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     }
     let id = sent.sent.unwrap().message_ids[0].clone();
 
-    crate::tests::invite_plans::deliver_new(&mut bob, &relay, &mut bob_cursor).await;
+    crate::tests::deliver_publications(&mut bob, &relay, &mut bob_cursor).await;
     let received = app
         .messages("bob")
         .unwrap()

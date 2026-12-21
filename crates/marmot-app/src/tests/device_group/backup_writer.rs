@@ -1187,6 +1187,24 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
     );
 }
 
+fn condemn_live_head(
+    devices: &Devices,
+    first: &PointerEntry,
+    words: &Words,
+    blossom: &LocalBlossom,
+) {
+    let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
+    alice_storage(&devices.phone_app)
+        .condemn_backup_blobs(
+            &words.public,
+            &live_backup_id,
+            &[(first.head.sha256.clone(), blossom.url.clone())],
+            1,
+            0,
+        )
+        .unwrap();
+}
+
 /// Partial relay discovery (`any_complete` only, where one relay completes empty
 /// while another holding the active pointer does not complete) must fail the pass
 /// without deleting live blobs, condemning blobs, or publishing a truncated pointer.
@@ -1200,17 +1218,7 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     // Condemn one of the live backup's blobs as if an older pass queued it:
     // on an authoritative pointer listing `first`, it would be spared, whereas
     // an empty partial view would have deleted it!
-    let live_blob_hash = first.head.sha256.clone();
-    let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
-    alice_storage(&devices.phone_app)
-        .condemn_backup_blobs(
-            &words.public,
-            &live_backup_id,
-            &[(live_blob_hash.clone(), blossom.url.clone())],
-            1,
-            0,
-        )
-        .unwrap();
+    condemn_live_head(&devices, &first, &words, &blossom);
     // Age the live pointer so a pass would also try to write and publish a new
     // pointer if it accepted the empty partial view.
     age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
@@ -1297,16 +1305,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
     let (mut devices, _chat, words) = lone_writer(&blossom).await;
     devices.phone.drive_backup_pass().await;
     let first = pointer(&devices.relay, &words.public).remove(0);
-    let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
-    alice_storage(&devices.phone_app)
-        .condemn_backup_blobs(
-            &words.public,
-            &live_backup_id,
-            &[(first.head.sha256.clone(), blossom.url.clone())],
-            1,
-            0,
-        )
-        .unwrap();
+    condemn_live_head(&devices, &first, &words, &blossom);
 
     // First verify normal succeeded schedule (failed_passes == 0) keeps due-delete
     // wakeups and admission working while next_pass_at is far in the future.

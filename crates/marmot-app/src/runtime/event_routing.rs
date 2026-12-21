@@ -133,45 +133,6 @@ pub(crate) fn runtime_group_event_route(event: &MarmotAppEvent) -> Option<(&str,
     }
 }
 
-pub(crate) fn chat_list_event_route(event: &MarmotAppEvent) -> Option<(&str, &GroupId)> {
-    match event {
-        MarmotAppEvent::GroupJoined {
-            account_id_hex,
-            group_id,
-            ..
-        }
-        | MarmotAppEvent::GroupStateUpdated {
-            account_id_hex,
-            group_id,
-            ..
-        } => Some((account_id_hex, group_id)),
-        MarmotAppEvent::GroupEvent(group_event) => match &group_event.event {
-            GroupEvent::MessageReceived { .. } | GroupEvent::AppMessageInvalidated { .. } => None,
-            event => Some((&group_event.account_id_hex, group_id_from_event(event))),
-        },
-        MarmotAppEvent::ProjectionUpdated(_)
-        | MarmotAppEvent::MessageReceived(_)
-        | MarmotAppEvent::WelcomeDeliveryPending { .. }
-        | MarmotAppEvent::InviteDeliveryChanged { .. }
-        | MarmotAppEvent::EpochStallEscalated { .. }
-        | MarmotAppEvent::GroupChangeSuperseded { .. }
-        | MarmotAppEvent::HistoryNoticesChanged { .. }
-        | MarmotAppEvent::RecoveryStatusChanged { .. }
-        | MarmotAppEvent::LinkedDevicesChanged { .. }
-        | MarmotAppEvent::KeyPackageRefreshOverdueChanged { .. }
-        | MarmotAppEvent::RelayHealthChanged { .. }
-        | MarmotAppEvent::UnrecognizedSignInsChanged { .. }
-        | MarmotAppEvent::CompromiseWarningChanged { .. }
-        | MarmotAppEvent::PeerPqKeyAlertsChanged { .. }
-        | MarmotAppEvent::PendingExternalTreeInvitesChanged { .. }
-        | MarmotAppEvent::DeviceLinkChanged { .. }
-        | MarmotAppEvent::DeviceLinkActivityChanged { .. }
-        | MarmotAppEvent::ChatHistoryImportsChanged { .. }
-        | MarmotAppEvent::DeviceUnlinked { .. }
-        | MarmotAppEvent::AccountError(_) => None,
-    }
-}
-
 pub(crate) fn chat_list_trigger_from_event(event: &MarmotAppEvent) -> ChatListUpdateTrigger {
     match event {
         MarmotAppEvent::GroupJoined { .. } => ChatListUpdateTrigger::NewGroup,

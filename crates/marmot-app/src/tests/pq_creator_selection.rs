@@ -190,28 +190,20 @@ async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key
 }
 
 mod pq_suite_selection {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use crate::tests::key_package_selection::signed_leaf_extensions;
     use cgka_engine::provider::EngineOpenMlsProvider;
-    use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, DeviceSlotId, derive_suite_slot,
-    };
+    use cgka_traits::StorageProvider as _;
+    use cgka_traits::app_components::{DeviceSlotId, derive_suite_slot};
     use cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_EXTENSION_TYPE;
-    use cgka_traits::{MemberId, StorageProvider as _, Timestamp};
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
-    use openmls::prelude::tls_codec::Serialize as _;
-    use openmls::prelude::{
-        Capabilities, Ciphersuite, CredentialType, CredentialWithKey, ExtensionType,
-        KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider, ProposalType,
-    };
+    use openmls::prelude::{Ciphersuite, ExtensionType, OpenMlsProvider};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::OpenMlsRustCrypto;
     use sha2::{Digest, Sha256};
     use storage_sqlite::SqliteAccountStorage;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
 
     use super::*;
 
@@ -374,55 +366,15 @@ mod pq_suite_selection {
         supported_components: &[u16],
         extra_extensions: &[ExtensionType],
     ) -> KeyPackage {
-        let account_bytes = hex::decode(account_id_hex).unwrap();
-        let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
-        advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
-        advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-        advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-        let leaf_extensions = signed_leaf_extensions(
-            keys,
-            &account_bytes,
-            sig_keys.public(),
-            PQ_128_SUITE,
-            unix_now_seconds(),
-            advertised,
-        );
-
-        let mut supported_ext = vec![
-            ExtensionType::AppDataDictionary,
-            ExtensionType::Unknown(0xF2D1),
-        ];
-        supported_ext.extend_from_slice(extra_extensions);
-        supported_ext.sort();
-        supported_ext.dedup();
-        let capabilities = Capabilities::new(
-            None,
-            Some(&[PQ_128_SUITE]),
-            Some(&supported_ext),
-            Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-            Some(&[CredentialType::Basic]),
-        );
-        let credential = openmls::prelude::BasicCredential::new(account_bytes);
-        let bundle = MlsKeyPackage::builder()
-            .key_package_lifetime(Lifetime::new(40 * 24 * 60 * 60))
-            .leaf_node_capabilities(capabilities)
-            .leaf_node_extensions(leaf_extensions)
-            .mark_as_last_resort()
-            .build(
-                PQ_128_SUITE,
-                provider,
-                &sig_keys.signer(provider.crypto()),
-                CredentialWithKey {
-                    credential: credential.into(),
-                    signature_key: sig_keys.public().into(),
-                },
-            )
-            .unwrap();
-        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-            .tls_serialize_detached()
-            .unwrap();
-        KeyPackage::new(kp_bytes)
-            .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+        PackageVariant {
+            suite: PQ_128_SUITE,
+            advertised_suites: &[PQ_128_SUITE],
+            supported_components,
+            extra_extensions,
+            with_0x800d: true,
+            lifetime_days: 40,
+        }
+        .build(keys, account_id_hex, provider, sig_keys)
     }
 
     fn sign_kp_event(
@@ -433,8 +385,8 @@ mod pq_suite_selection {
         created_at: u64,
         publish_relay: &str,
     ) -> NostrTransportEvent {
-        let publication = crate::tests::key_package_inventory::slot_publication(
-            account_id_hex,
+        let publication = package_publication(
+            hex::decode(account_id_hex).unwrap(),
             kp,
             hex::encode(slot),
             publish_relay,
@@ -512,45 +464,6 @@ mod pq_suite_selection {
             remember_test_member_inbox(creator_app, &acct_hex, inbox_relay);
             acct_hex
         })
-    }
-
-    async fn deliver_to(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-        let events = relay.published_events.lock().unwrap().clone();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        for event in &events {
-            let plane = match event.kind {
-                1059 if event.tags.iter().any(|tag| {
-                    tag.first().is_some_and(|v| v == "p")
-                        && tag.get(1) == Some(&account.account_id_hex)
-                }) =>
-                {
-                    cgka_traits::TransportDeliveryPlane::AccountInbox
-                }
-                KIND_MARMOT_GROUP_MESSAGE => cgka_traits::TransportDeliveryPlane::Group,
-                _ => continue,
-            };
-            client
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                    group_id_hint: None,
-                    message: event.to_transport_message().unwrap(),
-                    received_at: Timestamp(unix_now_seconds()),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
-                .await
-                .unwrap();
-        }
-        let _ = client.sync().await;
     }
 
     /// Run `client`'s convergence passes for `gid`, as its worker's timer

@@ -42,36 +42,9 @@ pub(super) async fn deliver_events(
         .account(&client.state.label)
         .unwrap();
     for event in events {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
-            }
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
-                cgka_traits::TransportDeliveryPlane::Group
-            }
-            _ => continue,
-        };
-        summary.merge(
-            client
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                    group_id_hint: None,
-                    message: event.to_transport_message().unwrap(),
-                    received_at: cgka_traits::Timestamp(unix_now_seconds()),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
-                .await
-                .unwrap(),
-        );
+        if let Some(delivery) = publication_delivery(&account, event) {
+            summary.merge(client.ingest_received_delivery(delivery).await.unwrap());
+        }
     }
     summary
 }
@@ -122,35 +95,10 @@ pub(super) async fn collect_new_deliveries(
         .account(&client.state.label)
         .unwrap();
     for event in &events[*cursor..] {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
-            }
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
-                cgka_traits::TransportDeliveryPlane::Group
-            }
-            _ => continue,
+        let Some(delivery) = publication_delivery(&account, event) else {
+            continue;
         };
-        let ingested = client
-            .runtime
-            .ingest_delivery(&cgka_traits::TransportDelivery {
-                account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                group_id_hint: None,
-                message: event.to_transport_message().unwrap(),
-                received_at: cgka_traits::Timestamp(unix_now_seconds()),
-                source: cgka_traits::TransportDeliverySource {
-                    transport: cgka_traits::transport::TransportSource("nostr".into()),
-                    plane,
-                    endpoint: None,
-                    subscription_id: None,
-                    wire: None,
-                },
-            })
-            .await
-            .unwrap();
+        let ingested = client.runtime.ingest_delivery(&delivery).await.unwrap();
         collect_effects(batch, ingested.effects);
     }
     *cursor = events.len();
@@ -771,19 +719,7 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
         // The durable terminal marker survives an app-projection write failure.
         // Eager open stays usable and retains the repair for its bounded retry.
         drop(sibling);
-        let path = sibling_app.account_storage_path("bob");
-        let keys = sibling_app.account_home().load_signing_keys("bob").unwrap();
-        let key = sibling_app
-            .sqlcipher_key("bob", &keys, &path, SqlcipherDatabaseKind::Session)
-            .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let connection = rusqlite::Connection::open(path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &connection,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
+        let connection = account_connection(&sibling_app, "bob");
         connection.execute_batch("CREATE TRIGGER fail_terminal_repair BEFORE UPDATE OF self_membership ON account_groups
             BEGIN SELECT RAISE(FAIL, 'injected terminal repair failure'); END;").unwrap();
         let mut recovered = sibling_app
@@ -834,19 +770,7 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
     drop(alice);
     drop(app);
     let reopened = app_at(&dir, relay.clone());
-    let path = reopened.account_storage_path("bob");
-    let keys = reopened.account_home().load_signing_keys("bob").unwrap();
-    let key = reopened
-        .sqlcipher_key("bob", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
+    let connection = account_connection(&reopened, "bob");
     connection
         .execute_batch(&format!(
             "CREATE TRIGGER fail_reopen_leaf_cleanup BEFORE DELETE ON group_push_tokens
@@ -1264,19 +1188,7 @@ async fn partial_native_projection_retries_without_republishing() {
         )
         .unwrap();
 
-        let path = app.account_storage_path("alice");
-        let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let key = app
-            .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-            .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let connection = rusqlite::Connection::open(path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &connection,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
+        let connection = fault_connection(&app);
         connection
             .execute_batch(
                 "CREATE TRIGGER fail_restoration BEFORE UPDATE OF self_membership ON account_groups
@@ -1499,19 +1411,7 @@ async fn committed_activity_tail_retries_after_storage_failure() {
         .operation
         .expect("eligible fixture members");
     client.take_pending_applied_sync_summary();
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
+    let connection = fault_connection(&app);
     connection
         .execute_batch(
             "CREATE TRIGGER fail_activity_tail BEFORE INSERT ON app_events
@@ -1620,19 +1520,7 @@ async fn failed_push_sweep_does_not_block_other_groups_or_routes() {
     let healthy = if blocked == first { second } else { first };
     let blocked_hex = hex::encode(blocked.as_slice());
     let healthy_hex = hex::encode(healthy.as_slice());
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
+    let connection = fault_connection(&app);
     connection
         .execute_batch(&format!(
             "CREATE TRIGGER fail_one_leaf_sweep BEFORE DELETE ON group_push_tokens

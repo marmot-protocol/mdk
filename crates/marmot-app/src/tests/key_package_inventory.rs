@@ -31,49 +31,14 @@ fn endpoint(url: &str) -> TransportEndpoint {
     TransportEndpoint(url.to_owned())
 }
 
-pub(super) fn slot_publication(
-    account_id_hex: &str,
-    key_package: KeyPackage,
-    slot_id: String,
-    relay: &str,
-) -> transport_nostr_adapter::NostrKeyPackagePublication {
-    let metadata = key_package_metadata(&key_package).unwrap();
-    transport_nostr_adapter::NostrKeyPackagePublication {
-        client_name: None,
-        account_id: MemberId::new(hex::decode(account_id_hex).unwrap()),
-        key_package,
-        key_package_slot_id: slot_id,
-        key_package_ref: metadata.key_package_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-        mls_extensions: metadata
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: metadata
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: metadata
-            .app_components
-            .iter()
-            .copied()
-            .filter(|id| *id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![endpoint(relay)],
-    }
-}
-
 pub(crate) fn key_package_event(
     account: &AccountSummary,
     key_package: KeyPackage,
     slot_id: &str,
     created_at: u64,
 ) -> NostrTransportEvent {
-    slot_publication(
-        &account.account_id_hex,
+    super::package_publication(
+        hex::decode(&account.account_id_hex).unwrap(),
         key_package,
         slot_id.to_owned(),
         DIRECTORY,

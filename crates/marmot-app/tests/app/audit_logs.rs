@@ -9,6 +9,33 @@ use marmot_app::{
 };
 use serde_json::Value;
 
+fn alice_app() -> (tempfile::TempDir, marmot_account::AccountSummary, MarmotApp) {
+    storage_sqlite::relax_storage_for_test_process();
+    let tmp = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(tmp.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    (tmp, account, app)
+}
+
+fn audit_rows(path: &str) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn create_chat(client: &mut marmot_app::AppClient, name: &str) -> cgka_traits::GroupId {
+    client
+        .create_group(name, &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracker_update_without_a_v5_destination_reports_only_the_audit_switch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -50,11 +77,7 @@ fn audit_log_files_lists_local_jsonl_logs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_log_setting_enables_jsonl_recorder_for_opened_accounts() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(tmp.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
 
     let client = app.client(&account.label).await.unwrap();
     assert!(
@@ -76,19 +99,9 @@ async fn audit_log_setting_enables_jsonl_recorder_for_opened_accounts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_runtime_open_records_the_stored_group_baseline() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(tmp.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     let mut client = app.client(&account.label).await.unwrap();
-    let group = client
-        .create_group("stored baseline", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(&mut client, "stored baseline").await;
     drop(client);
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
@@ -159,31 +172,17 @@ async fn deferred_runtime_open_records_the_stored_group_baseline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opened_baseline_inventory_exposes_the_64_group_cap() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(tmp.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     let mut client = app.client(&account.label).await.unwrap();
     for index in 0..65 {
-        client
-            .create_group(&format!("baseline group {index}"), &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        create_chat(&mut client, &format!("baseline group {index}")).await;
     }
     drop(client);
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let _reopened = app.client(&account.label).await.unwrap();
     let files = app.audit_log_files().unwrap();
-    let body = std::fs::read_to_string(&files[0].path).unwrap();
-    let rows = body
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
+    let rows = audit_rows(&files[0].path);
     let inventory = rows
         .iter()
         .find(|row| row["event"]["type"] == "group_baseline_inventory")
@@ -204,29 +203,16 @@ async fn opened_baseline_inventory_exposes_the_64_group_cap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_group_action_writes_human_action_context() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(tmp.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
 
     let mut client = app.client(&account.label).await.unwrap();
-    client
-        .create_group("audit actions", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    create_chat(&mut client, "audit actions").await;
 
     let files = app.audit_log_files().unwrap();
     assert_eq!(files.len(), 1);
-    let body = std::fs::read_to_string(&files[0].path).unwrap();
-    let events = body
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
+    let events = audit_rows(&files[0].path);
 
     let human_action = events
         .iter()
@@ -281,23 +267,14 @@ async fn local_message_send_tags_engine_rows_with_human_action() {
         .unwrap();
 
     let mut client = app.client(&account.label).await.unwrap();
-    let group_id = client
-        .create_group("audit actions", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_chat(&mut client, "audit actions").await;
     client
         .send(&group_id, b"hello marmots")
         .await
         .expect("mock relay should accept the audited send");
 
     let files = app.audit_log_files().unwrap();
-    let body = std::fs::read_to_string(&files[0].path).unwrap();
-    let events = body
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
+    let events = audit_rows(&files[0].path);
 
     // The app threads the human action through `send_with_audit_context`, so the
     // engine's `send_entry` row carries it (previously context-free for sends).
@@ -366,11 +343,7 @@ async fn wait_for_audit_file_quiesce(path: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enabled_recorder_emits_local_member_ref_before_any_group_mutation() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(tmp.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let _client = app.client(&account.label).await.unwrap();
@@ -397,11 +370,7 @@ fn assert_source_linkage(actual: &Value, expected: &Value) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reopen_and_toggle_restore_source_row_without_group_mutation() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(tmp.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let client = app.client(&account.label).await.unwrap();
@@ -504,11 +473,7 @@ async fn reopen_and_toggle_restore_source_row_without_group_mutation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_delete_rotates_and_replays_source_context() {
-    storage_sqlite::relax_storage_for_test_process();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(tmp.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let (_tmp, account, app) = alice_app();
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let runtime = MarmotAppRuntime::new(app);
