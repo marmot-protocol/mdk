@@ -687,55 +687,75 @@ mod tests {
         );
         let group = Some(group.as_str());
         let key = Some(key.as_str());
-        for (sender, group, key, valid) in [
-            ("new_device", None, None, true),
-            ("existing_device", group, key, true),
-            ("new_device", group, None, false),
-            ("new_device", None, key, false),
-            ("new_device", group, key, false),
-            ("existing_device", None, None, false),
-            ("existing_device", group, None, false),
-            ("existing_device", None, key, false),
-            ("existing_device", Some("null"), key, false),
-            ("existing_device", group, Some("null"), false),
-            ("existing_device", Some(r#""""#), key, false),
-            ("existing_device", group, Some(r#""""#), false),
-            ("existing_device", Some(long_group.as_str()), key, false),
-            ("existing_device", group, Some(long_key.as_str()), false),
-            ("someone_else", None, None, false),
+        let new_confirm = PairingMessage::Confirm(PairingConfirm {
+            session_id: SessionId::new([1; 32]),
+            sender: ConfirmSender::NewDevice,
+            mac: [5; 32],
+        });
+        for (sender, group, key, expected) in [
+            ("new_device", None, None, new_confirm),
+            ("existing_device", group, key, existing_confirm(16, 32)),
         ] {
             let content = confirm_json(sender, group, key);
-            assert_eq!(
-                PairingMessage::from_content(KIND_PAIRING_CONFIRM, &content).is_ok(),
-                valid,
-                "{content}"
+            assert!(
+                PairingMessage::from_content(KIND_PAIRING_CONFIRM, &content) == Ok(expected),
+                "wrong confirmation from {sender}"
+            );
+        }
+        for (sender, group, key) in [
+            ("new_device", Some("null"), None),
+            ("new_device", None, Some("null")),
+            ("new_device", group, None),
+            ("new_device", None, key),
+            ("new_device", group, key),
+            ("existing_device", None, None),
+            ("existing_device", group, None),
+            ("existing_device", None, key),
+            ("existing_device", Some("null"), key),
+            ("existing_device", group, Some("null")),
+            ("existing_device", Some(r#""""#), key),
+            ("existing_device", group, Some(r#""""#)),
+            ("existing_device", Some(long_group.as_str()), key),
+            ("existing_device", group, Some(long_key.as_str())),
+            ("someone_else", None, None),
+        ] {
+            let content = confirm_json(sender, group, key);
+            let decoded = PairingMessage::from_content(KIND_PAIRING_CONFIRM, &content);
+            assert!(
+                matches!(decoded, Err(PairingMessageError::Malformed)),
+                "expected malformed confirmation from {sender}"
             );
         }
     }
 
     #[test]
     fn message_cancel_reason_tokens() {
-        for reason in [
-            CancelReason::User,
-            CancelReason::Timeout,
-            CancelReason::MismatchedCommitment,
-            CancelReason::MismatchedCode,
-            CancelReason::MismatchedConfirm,
-            CancelReason::UnexpectedMessage,
-            CancelReason::CompetingRequests,
-            CancelReason::RateLimited,
-            CancelReason::CannotLink,
+        let longest = "a".repeat(32);
+        for (token, reason) in [
+            ("user", CancelReason::User),
+            ("timeout", CancelReason::Timeout),
+            ("mismatched_commitment", CancelReason::MismatchedCommitment),
+            ("mismatched_code", CancelReason::MismatchedCode),
+            ("mismatched_confirm", CancelReason::MismatchedConfirm),
+            ("unexpected_message", CancelReason::UnexpectedMessage),
+            ("competing_requests", CancelReason::CompetingRequests),
+            ("rate_limited", CancelReason::RateLimited),
+            ("cannot_link", CancelReason::CannotLink),
+            ("x", CancelReason::Other("x".into())),
+            ("v2_cancel", CancelReason::Other("v2_cancel".into())),
+            (longest.as_str(), CancelReason::Other(longest.clone())),
         ] {
-            assert_eq!(CancelReason::parse(reason.as_str()), Some(reason));
+            assert_eq!(reason.as_str(), token);
+            let Ok(PairingMessage::Cancel(cancel)) =
+                PairingMessage::from_content(KIND_PAIRING_CANCEL, &cancel_json(token))
+            else {
+                panic!("expected a cancel for {token}");
+            };
+            assert_eq!(cancel.reason, reason);
         }
-        let longest = "a".repeat(MAX_REASON_LEN);
-        assert_eq!(
-            CancelReason::parse(&longest),
-            Some(CancelReason::Other(longest.clone()))
-        );
         for invalid in [
             String::new(),
-            "a".repeat(MAX_REASON_LEN + 1),
+            "a".repeat(33),
             "Timeout".to_owned(),
             "two words".to_owned(),
             "dash-ed".to_owned(),

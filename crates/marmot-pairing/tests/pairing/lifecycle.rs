@@ -9,10 +9,9 @@ use common::{
     new_device, published, slot, to_comparison, welcome_signer,
 };
 use marmot_pairing::{
-    ANSWER_WINDOW_SECS, CancelReason, ConfirmSender, EndReason, ExistingDeviceEvent, IgnoreReason,
-    MAX_ANSWERS_PER_WINDOW, MAX_TRACKED_REQUESTS, NewDeviceConfirmation, NewDeviceEvent,
-    PairingCancel, PairingConfirm, PairingError, PairingMessage, REQUEST_MAX_FUTURE_SECS,
-    REQUEST_TTL_SECS, SESSION_TTL_SECS, SessionId,
+    CancelReason, ConfirmSender, EndReason, ExistingDeviceEvent, IgnoreReason,
+    MAX_TRACKED_REQUESTS, NewDeviceConfirmation, NewDeviceEvent, PairingCancel, PairingConfirm,
+    PairingError, PairingMessage, REQUEST_TTL_SECS, SESSION_TTL_SECS, SessionId,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -347,7 +346,7 @@ fn timeout_cancel(session_id: SessionId) -> PairingCancel {
 
 #[test]
 fn pairing_request_expires_ten_minutes_without_an_answer() {
-    let deadline = T0 + REQUEST_TTL_SECS;
+    let deadline = T0 + 600;
 
     // The new device ends the session and cancels it.
     let (mut new, request) = new_device(1, T0);
@@ -394,7 +393,7 @@ fn pairing_request_expires_ten_minutes_without_an_answer() {
 #[test]
 fn pairing_session_expires_ten_minutes_after_the_answer() {
     let answered = T0 + 300;
-    let deadline = answered + SESSION_TTL_SECS;
+    let deadline = answered + 600;
     let run = || {
         let (mut new, request) = new_device(1, T0);
         let mut existing_device = existing(1);
@@ -409,7 +408,10 @@ fn pairing_session_expires_ten_minutes_after_the_answer() {
     // comparison is still open.
     let (mut new, mut existing_device, session_id) = run();
     assert!(T0 + REQUEST_TTL_SECS < deadline - 1);
-    assert!(new.confirm_match(deadline - 1).is_ok());
+    assert_eq!(
+        new.confirm_match(deadline - 1),
+        Ok(NewDeviceConfirmation::Waiting)
+    );
     assert!(
         existing_device
             .confirm_link(&session_id, device_group(), welcome_signer(), deadline - 1)
@@ -468,7 +470,7 @@ fn pairing_later_traffic_ends_quiet_sessions() {
     // `expire`. The next request arrives as the last session runs out, so
     // without the sweep the dead sessions would fill every slot.
     let mut existing_device = existing(1);
-    let sessions = MAX_TRACKED_REQUESTS as u8 + 1;
+    let sessions = 33_u8;
     for session in 0..sessions {
         let now = T0 + u64::from(session) * SESSION_TTL_SECS;
         let (_, request) = new_device(session, now);
@@ -476,11 +478,15 @@ fn pairing_later_traffic_ends_quiet_sessions() {
         answer(&mut existing_device, &request, 0x22, now);
     }
     let end = T0 + u64::from(sessions) * SESSION_TTL_SECS;
-    assert_eq!(
-        existing_device.expire(end).len(),
-        MAX_TRACKED_REQUESTS,
-        "the newest cancels are still owed"
-    );
+    let mut cancels = existing_device.expire(end);
+    cancels.sort_unstable_by_key(|cancel| cancel.session_id);
+    assert_eq!(cancels.len(), 32);
+    for (session, cancel) in (1..sessions).zip(cancels) {
+        assert!(
+            cancel == timeout_cancel(SessionId::new([session; 32])),
+            "wrong timeout at position {session}"
+        );
+    }
     assert!(existing_device.expire(end).is_empty(), "once");
 }
 
@@ -596,10 +602,10 @@ fn pairing_every_timed_call_ends_a_session_that_ran_out() {
 fn pairing_request_dated_outside_the_window_is_ignored() {
     let now = T0 + 3_600;
     for (session, created_at, tracked) in [
-        (1, now - REQUEST_TTL_SECS, false),
-        (2, now - REQUEST_TTL_SECS + 1, true),
-        (3, now + REQUEST_MAX_FUTURE_SECS, true),
-        (4, now + REQUEST_MAX_FUTURE_SECS + 1, false),
+        (1, now - 600, false),
+        (2, now - 599, true),
+        (3, now + 300, true),
+        (4, now + 301, false),
     ] {
         let (_, request) = new_device(session, created_at);
         let mut existing_device = existing(1);
@@ -620,24 +626,11 @@ fn pairing_request_dated_outside_the_window_is_ignored() {
 
     // A request from the future expires ten minutes after this device's now,
     // not after its own date.
-    let (_, request) = new_device(5, now + REQUEST_MAX_FUTURE_SECS);
+    let (_, request) = new_device(5, now + 300);
     let mut existing_device = existing(1);
-    existing_device.receive(
-        &PairingMessage::Request(request),
-        now + REQUEST_MAX_FUTURE_SECS,
-        now,
-    );
-    assert_eq!(
-        existing_device
-            .live_requests(now + REQUEST_TTL_SECS - 1)
-            .len(),
-        1
-    );
-    assert!(
-        existing_device
-            .live_requests(now + REQUEST_TTL_SECS)
-            .is_empty()
-    );
+    existing_device.receive(&PairingMessage::Request(request), now + 300, now);
+    assert_eq!(existing_device.live_requests(now + 599).len(), 1);
+    assert!(existing_device.live_requests(now + 600).is_empty());
 }
 
 #[test]
@@ -652,12 +645,12 @@ fn pairing_answers_at_most_ten_sessions_an_hour() {
     };
 
     // Requests that go unanswered don't count.
-    for _ in 0..MAX_ANSWERS_PER_WINDOW + 2 {
+    for _ in 0..12 {
         let session_id = request_at(&mut existing_device, T0);
         assert_eq!(existing_device.cancel(&session_id), None);
     }
 
-    for index in 0..MAX_ANSWERS_PER_WINDOW as u64 {
+    for index in 0..10 {
         let now = T0 + index * 60;
         let session_id = request_at(&mut existing_device, now);
         existing_device
@@ -666,26 +659,23 @@ fn pairing_answers_at_most_ten_sessions_an_hour() {
         assert!(existing_device.cancel(&session_id).is_some());
     }
 
+    let retry_at = T0 + 3_600;
     let session_id = request_at(&mut existing_device, T0 + 700);
     assert_eq!(
         existing_device.answer(&session_id, &published(), T0 + 700),
-        Err(PairingError::RateLimited {
-            retry_at: T0 + ANSWER_WINDOW_SECS,
-        })
+        Err(PairingError::RateLimited { retry_at })
     );
     existing_device.cancel(&session_id);
 
-    let late = T0 + ANSWER_WINDOW_SECS - 1;
+    let late = retry_at - 1;
     let session_id = request_at(&mut existing_device, late);
     assert_eq!(
         existing_device.answer(&session_id, &published(), late),
-        Err(PairingError::RateLimited {
-            retry_at: T0 + ANSWER_WINDOW_SECS,
-        })
+        Err(PairingError::RateLimited { retry_at })
     );
     assert!(
         existing_device
-            .answer(&session_id, &published(), T0 + ANSWER_WINDOW_SECS)
+            .answer(&session_id, &published(), retry_at)
             .is_ok(),
         "the oldest answer left the window"
     );
