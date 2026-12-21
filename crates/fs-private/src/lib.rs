@@ -2657,23 +2657,22 @@ mod unix_tests {
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_a_real_untrusted_symlinked_prefix() {
-        if effectively_root() {
+        if effectively_root() || (cfg!(target_os = "android") && unsafe { libc::geteuid() } == 1000)
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        // Canonical spelling throughout, so only ownership can reject the link.
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let target = base.join("target");
-        std::fs::create_dir(&target).unwrap();
-        symlink(&target, base.join("link")).unwrap();
+        let (_, link) = directory_symlink(&base, "link");
 
-        let error = resolve_platform_directory_aliases(
-            &base.join("link").join("leaf"),
-            TRUSTED_PATH_IDS,
-            inspect_path,
-        )
-        .expect_err("test-user-owned symlinked prefix");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error =
+            resolve_platform_directory_aliases(&link.join("leaf"), TRUSTED_PATH_IDS, inspect_path)
+                .expect_err("test-user-owned symlinked prefix");
+        assert_alias_refused(
+            &error,
+            &link.to_string_lossy(),
+            "symlink is not trusted-owned",
+        );
     }
 
     #[test]
@@ -2704,13 +2703,17 @@ mod unix_tests {
         let prepared = prepare_directory_path(&root, 0o700, ExistingDirectoryMode::Enforce)
             .expect("prepare fresh root");
         let name = std::ffi::OsStr::new(".runtime.lock");
+        let moved = dir.path().join("moved");
+        std::fs::rename(&root, &moved).unwrap();
 
         let first = prepared
             .try_acquire_private_exclusive_file_lease(name)
             .expect("acquire initial lease");
-        assert_eq!(mode_of(&root), 0o700);
-        assert_eq!(mode_of(&root.join(name)), 0o600);
+        assert_eq!(mode_of(&moved), 0o700);
+        assert_eq!(mode_of(&moved.join(name)), 0o600);
+        assert!(!root.try_exists().unwrap());
 
+        std::fs::create_dir(&root).unwrap();
         let blocked = prepared
             .try_acquire_private_exclusive_file_lease(name)
             .expect_err("second owner must not block");
@@ -2722,6 +2725,7 @@ mod unix_tests {
                 .try_acquire_private_exclusive_file_lease(name)
                 .expect("released lease can be reacquired"),
         );
+        assert!(!root.join(name).try_exists().unwrap());
     }
 
     #[test]
