@@ -104,18 +104,35 @@ fn container_loss_preserves_completed_summary() {
     assert_eq!(doc.blocks.last(), Some(&common::heading(1, "After")));
 }
 
+fn scan_boundary(header: &str, suffix: &str) -> marmot_markdown::Document {
+    let closer = "\n</details>";
+    let pad = 65_536 - header.len() - closer.len();
+    let input = |n| format!("{header}{}{closer}{suffix}", "y".repeat(n));
+    let inside = parse(&input(pad));
+    let (summary, body) = details(&inside.blocks[0]);
+    assert!(!summary.is_empty());
+    assert!(matches!(body, [Block::Paragraph { .. }]));
+
+    let outside = parse(&input(pad + 1));
+    assert!(
+        !has_details(&outside),
+        "closer past the window must not commit"
+    );
+    assert_eq!(outside.blocks[0], paragraph("<details>"));
+    assert_eq!(outside.blocks[3], paragraph("</details>"));
+    outside
+}
+
 #[test]
 fn scan_refusal_preserves_completed_summary() {
-    let header = "<details>\n<summary>KEEP_THIS_SUMMARY</summary>\n";
-    let pad = 65_536_usize.saturating_sub(header.len());
-    let md = format!("{header}{}</details>\n# After", "y".repeat(pad));
-    let doc = parse(&md);
-    assert!(!has_details(&doc), "closer past the window must not commit");
-    assert!(
-        texts(&doc).contains("KEEP_THIS_SUMMARY"),
-        "scan-refused fallback must keep the completed summary"
+    let doc = scan_boundary(
+        "<details>\n<summary>KEEP_THIS_SUMMARY</summary>\n",
+        "\n# After",
     );
-    assert!(texts(&doc).contains("<summary>"));
+    assert_eq!(
+        doc.blocks[1],
+        paragraph("<summary>KEEP_THIS_SUMMARY</summary>")
+    );
     assert_eq!(doc.blocks.last(), Some(&common::heading(1, "After")));
 }
 
@@ -180,12 +197,18 @@ fn fallback_preserves_summary_mention_and_gaps() {
         "<details>\n<summary>see @{npub} **now**</summary>\n\nbody\n"
     ));
     assert!(!has_details(&doc));
-    assert_eq!(doc.blank_lines_before[0], 0);
-    assert!(
-        texts(&doc).contains(&npub),
-        "summary mention must survive fallback: {doc:?}"
+    assert_eq!(doc.blank_lines_before, [0, 0, 1]);
+    assert_eq!(doc.blocks[0], paragraph("<details>"));
+    assert_eq!(
+        common::paragraph_inlines(&doc.blocks[1]),
+        &[
+            t("<summary>see "),
+            common::npub(&npub),
+            t(" "),
+            common::strong(vec![t("now")]),
+            t("</summary>")
+        ]
     );
-    assert!(texts(&doc).contains("now"));
     assert_eq!(doc.blocks.last(), Some(&paragraph("body")));
 }
 
@@ -267,6 +290,10 @@ fn fallback_multiline_keeps_lists_code_refs_and_siblings() {
             .any(|block| matches!(block, Block::Heading { .. })),
         "following heading must survive: {doc:?}"
     );
+    assert!(doc.blocks.contains(&common::inline_paragraph(vec![
+        t("see "),
+        common::link("/url", None, vec![t("lab")]),
+    ])));
     assert_eq!(doc.blocks.last(), Some(&paragraph("sibling")));
 }
 
@@ -281,16 +308,9 @@ fn fallback_blank_before_summary_on_container_loss_and_scan_refusal() {
     );
     assert_eq!(listed.blocks.last(), Some(&common::heading(1, "After")));
 
-    let header = "<details>\n\n<summary>sum</summary>\n";
-    let pad = 65_536_usize.saturating_sub(header.len());
-    let md = format!("{header}{}</details>", "y".repeat(pad));
-    let doc = parse(&md);
-    assert!(!has_details(&doc));
-    assert_eq!(doc.blank_lines_before[0], 0);
-    assert!(
-        doc.blank_lines_before.get(1) == Some(&1),
-        "scan-refused fallback must keep the blank before summary: {doc:?}"
-    );
+    let doc = scan_boundary("<details>\n\n<summary>sum</summary>\n", "");
+    assert_eq!(doc.blocks[1], paragraph("<summary>sum</summary>"));
+    assert_eq!(doc.blank_lines_before, [0, 1, 0, 0]);
 }
 
 #[test]

@@ -734,11 +734,44 @@ mod tests {
         assert!(details_work_get() < 200 * 64);
     }
 
-    fn check_ticks(prefix: &str) {
+    #[test]
+    fn details_first_ticks_fence_bypasses_summary_scan() {
+        let mut prev = 0;
+        for n in [4_000, 8_000, 16_000, 32_000, 65_519] {
+            let ticks = "`".repeat(n);
+            let doc = parse(&format!("<details>\n{ticks}\n</details>"));
+            let work = details_work_get();
+            assert!(matches!(doc.blocks.as_slice(), [
+                Block::Paragraph { inlines },
+                Block::CodeBlock { kind: crate::CodeBlockKind::Fenced, content, .. }
+            ] if matches!(inlines.as_slice(), [crate::Inline::Text(text)] if text == "<details>")
+                && content == "</details>\n"));
+            assert!((1..=64).contains(&work));
+            if prev > 0 {
+                assert!(work <= prev * 3);
+            }
+            prev = work;
+
+            let overhead = "<details>\n<summary>\nx\n</summary>\n</details>".len();
+            let run = &ticks[..(n - overhead) / 2];
+            let doc = parse(&format!(
+                "<details>\n<summary>\n{run}x{run}\n</summary>\n</details>"
+            ));
+            let work = details_work_get();
+            assert!((n as u64..=n as u64 * 16 + 4_096).contains(&work));
+            assert!(
+                matches!(doc.blocks.as_slice(), [Block::Details { summary, .. }]
+                if matches!(summary.as_slice(), [crate::Inline::Code(text)] if text == "x"))
+            );
+        }
+    }
+
+    #[test]
+    fn details_summary_ticks_linear() {
         let mut prev = 0u64;
         for n in [4_000usize, 8_000, 16_000, 32_000] {
             details_work_reset();
-            let md = format!("<details>\n{prefix}{}\n</details>", "`".repeat(n));
+            let md = format!("<details>\n<summary>{}\n</details>", "`".repeat(n));
             let _ = parse(&md);
             let work = details_work_get();
             assert!(work <= (n as u64) * 16 + 4_096);
@@ -747,21 +780,6 @@ mod tests {
             }
             prev = work;
         }
-    }
-
-    #[test]
-    fn details_first_ticks_linear() {
-        check_ticks("");
-        details_work_reset();
-        let near_cap = 65_519usize.min(MAX_DETAILS_SCAN_BYTES - 16);
-        let md = format!("<details>\n{}\n</details>", "`".repeat(near_cap));
-        let _ = parse(&md);
-        assert!(details_work_get() <= (near_cap as u64) * 16 + 4_096);
-    }
-
-    #[test]
-    fn details_summary_ticks_linear() {
-        check_ticks("<summary>");
     }
 
     #[test]
