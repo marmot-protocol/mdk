@@ -1749,7 +1749,7 @@ mod tests {
         resolve_dev_settlement_quiescence_ms, resolve_relay, run_from,
     };
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// `WN_DEVICE_GROUPS` turns device groups off only with an explicit off
     /// value; unset, `1`, `true` and anything unrecognized leave them on.
@@ -1777,9 +1777,9 @@ mod tests {
         assert_eq!(value["unread_count"], 0);
         assert_eq!(value["has_unread"], false);
         assert_eq!(value["activity_sort_at"], 0);
-        assert!(value["last_message"].is_null());
-        assert!(value["last_read_message_id_hex"].is_null());
-        assert!(value["last_read_timeline_at"].is_null());
+        assert_eq!(value.get("last_message"), Some(&Value::Null));
+        assert_eq!(value.get("last_read_message_id_hex"), Some(&Value::Null));
+        assert_eq!(value.get("last_read_timeline_at"), Some(&Value::Null));
     }
 
     #[test]
@@ -2279,7 +2279,7 @@ mod tests {
 
     #[test]
     fn message_cursors_match_whitenoise_forward_order_paging_shape() {
-        let messages = ["a", "b", "c", "d"]
+        let messages = ["c", "d", "a", "b"]
             .into_iter()
             .enumerate()
             .map(|(index, id)| AppMessageRecord {
@@ -2294,7 +2294,7 @@ mod tests {
                 source_epoch: None,
                 retention: None,
                 recorded_at: 100 + u64::try_from(index / 2).unwrap(),
-                received_at: 100 + u64::try_from(index / 2).unwrap(),
+                received_at: 110 + u64::try_from(index).unwrap(),
                 insert_order: i64::try_from(index).unwrap(),
                 invalidated: false,
                 moderation_grant: false,
@@ -2302,22 +2302,22 @@ mod tests {
             .collect::<Vec<_>>();
 
         let before =
-            apply_message_cursors(messages.clone(), Some(101), Some("d"), None, None, Some(2));
+            apply_message_cursors(messages.clone(), Some(101), Some("b"), None, None, Some(2));
         assert_eq!(
             before
                 .iter()
                 .map(|message| message.message_id_hex.as_str())
                 .collect::<Vec<_>>(),
-            vec!["b", "c"]
+            vec!["d", "a"]
         );
 
-        let after = apply_message_cursors(messages, None, None, Some(100), Some("a"), Some(2));
+        let after = apply_message_cursors(messages, None, None, Some(100), Some("c"), Some(2));
         assert_eq!(
             after
                 .iter()
                 .map(|message| message.message_id_hex.as_str())
                 .collect::<Vec<_>>(),
-            vec!["b", "c"]
+            vec!["d", "a"]
         );
     }
 
@@ -3006,8 +3006,16 @@ mod tests {
             other => panic!("expected a messages list command, got {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["wn", "messages", "subscribe", "--kind", "30078"])
-            .expect("subscribe args parse");
+        let cli = Cli::try_parse_from([
+            "wn",
+            "messages",
+            "subscribe",
+            "--kind",
+            "30078",
+            "--kind",
+            "9",
+        ])
+        .expect("subscribe args parse");
         match cli.command {
             Command::Messages {
                 command:
@@ -3018,7 +3026,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(group, None);
-                assert_eq!(kinds, vec![30078]);
+                assert_eq!(kinds, vec![30078, 9]);
                 assert_eq!(limit, None);
             }
             other => panic!("expected a messages subscribe command, got {other:?}"),
@@ -3412,9 +3420,12 @@ mod tests {
             value["ok"], true,
             "help with exit 0 must be ok:true, got: {value}"
         );
+        let help = value["result"]["help"].as_str().expect("result.help");
+        assert!(help.contains("Usage: wn"), "{help}");
         assert!(
-            value["result"]["help"].is_string(),
-            "expected result.help string, got: {value}"
+            help.lines()
+                .any(|line| line.trim_start().starts_with("messages ")),
+            "{help}"
         );
     }
 
@@ -3431,10 +3442,8 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(output.stdout.trim()).expect("json version must be valid JSON");
         assert_eq!(value["ok"], true, "version with exit 0 must be ok:true");
-        assert!(
-            value["result"]["version"].is_string(),
-            "expected result.version string, got: {value}"
-        );
+        let version = value["result"]["version"].as_str().expect("result.version");
+        assert_eq!(version.trim(), concat!("wn ", env!("CARGO_PKG_VERSION")));
     }
 
     #[tokio::test]

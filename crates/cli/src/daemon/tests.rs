@@ -788,11 +788,16 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
     // workers lock, so a concurrent lock holder (e.g. another command mid-reconcile against a
     // slow relay) cannot head-of-line block it (#633). We hold the workers lock for the entire
     // call: if the handler tried to lock it, this would deadlock and hit the timeout.
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let account = marmot_account::AccountHome::open(home)
+        .create_account("alice")
+        .unwrap();
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home-hol"),
-        socket: PathBuf::from("/tmp/wn-daemon-hol.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon-hol.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon-hol.log"),
+        home: home.to_owned(),
+        socket: home.join("wnd.sock"),
+        pid_path: home.join("wnd.pid"),
+        log_path: home.join("wnd.log"),
         relay: None,
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
@@ -831,8 +836,21 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
     .expect("a relay-less Execute must not block on the held workers lock");
     result.expect("handle_execute_connection should succeed off the lock");
 
+    let mut client = client;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut bytes))
+        .await
+        .expect("Execute reply closes under the held lock")
+        .unwrap();
+    let reply: CliOutput = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.code, 0, "{}", reply.stderr);
+    let body: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(
+        body["result"]["accounts"][0]["account_id"],
+        account.account_id_hex
+    );
     drop(busy);
-    drop(client);
 }
 
 #[tokio::test]
@@ -1602,28 +1620,28 @@ async fn daemon_subscription_guard_errors_are_followed_by_stream_end() {
 
 #[test]
 fn timeline_messages_subscribe_is_routed_by_command_shape() {
-    let cli = Cli {
-        home: None,
-        socket: None,
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Messages {
+    let subscribe = |group: &str| {
+        daemon_test_cli(crate::Command::Messages {
             command: crate::MessageCommand::Timeline {
                 command: crate::MessageTimelineCommand::Subscribe {
-                    group: Some("not-hex".to_owned()),
+                    group: Some(group.to_owned()),
                     limit: Some(25),
                 },
             },
-        },
+        })
     };
-
+    let cli = subscribe("not-hex");
     assert!(is_timeline_messages_subscribe(&cli));
-    assert!(timeline_messages_subscribe_args(&cli).is_err());
+    assert_eq!(
+        timeline_messages_subscribe_args(&cli).unwrap_err(),
+        "Odd number of digits"
+    );
+    let valid = subscribe("AB12");
+    assert!(is_timeline_messages_subscribe(&valid));
+    assert_eq!(
+        timeline_messages_subscribe_args(&valid),
+        Ok((Some("ab12".to_owned()), Some(25)))
+    );
 }
 
 #[test]

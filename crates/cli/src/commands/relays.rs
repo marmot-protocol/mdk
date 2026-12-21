@@ -1572,24 +1572,35 @@ mod tests {
         );
         assert!(output.plain.contains("+ wss://good.example [inbox]"));
         assert_eq!(output.json["applied"], false);
+        assert!(
+            output
+                .plain
+                .contains("- wss://evil.example]8;;https://bad.example [inbox] (retired)")
+        );
+        assert!(
+            output
+                .plain
+                .contains(r#"- ["relay", "wss://evil.example]8;;https://bad.example"] (retired)"#)
+        );
         assert_eq!(output.json["outcome"], Value::Null);
+        assert_eq!(output.json["proposal"]["removing"][0]["url"], hostile_url);
+        assert_eq!(
+            output.json["proposal"]["inbox_changes"][0]["raw_fields"][1],
+            hostile_url
+        );
         assert_eq!(output.json["proposal"]["proposal_id"], "prop-123");
         assert_eq!(output.json["proposal"]["scope"], "all");
         assert_eq!(output.json["proposal"]["mode"], "applicable");
         assert_eq!(output.json["proposal"]["removing"][0]["reason"], "retired");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn one_shot_relay_health_check_waits_for_slow_nip11_warm_before_shutdown() {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::{TcpListener, TcpStream};
         use tokio::sync::Notify;
 
-        // Proxy WebSocket connections to an in-process MockRelay and hold the
-        // HTTP NIP-11 response until the isolated reachability WebSocket probe
-        // finishes and closes, deterministically forcing reachability to settle
-        // before NIP-11 warming returns.
         let upstream = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let upstream_url = url::Url::parse(&upstream.url().await.to_string()).unwrap();
         let upstream_addr = format!(
@@ -1597,17 +1608,20 @@ mod tests {
             upstream_url.host_str().unwrap(),
             upstream_url.port_or_known_default().unwrap()
         );
-        let ws_probe_done = Arc::new(Notify::new());
+        let requested = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn({
-            let ws_probe_done = ws_probe_done.clone();
+            let requested = requested.clone();
+            let release = release.clone();
             async move {
                 let mut connections = tokio::task::JoinSet::new();
                 while let Ok((mut stream, _)) = listener.accept().await {
                     let upstream_addr = upstream_addr.clone();
-                    let ws_probe_done = ws_probe_done.clone();
+                    let requested = requested.clone();
+                    let release = release.clone();
                     connections.spawn(async move {
                         let mut buf = Vec::with_capacity(512);
                         let mut chunk = [0u8; 512];
@@ -1632,11 +1646,9 @@ mod tests {
                                 return;
                             }
                             let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend).await;
-                            ws_probe_done.notify_waiters();
                         } else {
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(5), ws_probe_done.notified())
-                                    .await;
+                            requested.notify_one();
+                            release.notified().await;
                             let body = serde_json::json!({
                                 "name": "Delayed NIP-11 Relay",
                                 "limitation": { "max_message_length": 65_546 }
@@ -1673,15 +1685,44 @@ mod tests {
             .remember_directory_relay_lists(&account.account_id_hex, &lists)
             .unwrap();
 
-        let output = relays_command(
+        let observer = app.runtime();
+        let check = relays_command(
             &account_home,
             &app,
             RelaysCommand::Health { check: true },
             Some(account.account_id_hex.clone()),
             None,
-        )
-        .await
-        .expect("one-shot relay health check succeeds");
+        );
+        tokio::pin!(check);
+        let pending = async {
+            requested.notified().await;
+            loop {
+                let health = observer.account_relay_health(&account.label).await.unwrap();
+                if health
+                    .rows
+                    .iter()
+                    .any(|row| row.state == RelayHealthState::Healthy)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut check => panic!("command returned before NIP-11 release"),
+            ready = tokio::time::timeout(Duration::from_secs(5), pending) => ready.expect("reachability settled with NIP-11 still pending"),
+        }
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut check)
+                .await
+                .is_err(),
+            "command skipped the pending NIP-11 response"
+        );
+        tokio::time::resume();
+        release.notify_one();
+        let output = check.await.expect("one-shot relay health check succeeds");
+        observer.shutdown().await;
 
         let row = &output.json["rows"][0];
         assert_eq!(row["state"], "healthy");
