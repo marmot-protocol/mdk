@@ -755,13 +755,18 @@ impl V5WelcomePass {
         endpoints: &[TransportEndpoint],
         accepted_before: usize,
     ) -> Option<Self> {
+        let mut pass = self.follow_up(endpoints, accepted_before)?;
+        pass.started.route_source = audit_v5::RouteSource::RetainedTarget;
+        Some(pass)
+    }
+
+    fn follow_up(&self, endpoints: &[TransportEndpoint], accepted_before: usize) -> Option<Self> {
         let (targets, target_count, targets_complete) = v5_pass_targets(endpoints)?;
         Some(Self {
             welcome_id: self.welcome_id.clone(),
             source: self.source.clone(),
             group_ref: self.group_ref.clone(),
             started: audit_v5::WelcomePublishStarted {
-                route_source: audit_v5::RouteSource::RetainedTarget,
                 targets,
                 target_count: Some(target_count),
                 targets_complete,
@@ -849,27 +854,21 @@ impl V5WelcomePass {
         // Reconstruct Attempt 1's truthful outcome for its outer event id by
         // restoring each retried endpoint's initial `pow:` failure instead of
         // falsely crediting Attempt 1's outer event id with the retry's ack.
-        let attempt1_report = match report {
-            Some(merged) => {
-                let mut initial = merged.clone();
-                initial
-                    .accepted
-                    .retain(|receipt| !delta.initial_failures.contains_key(&receipt.endpoint));
-                initial
-                    .failed
-                    .retain(|failure| !delta.initial_failures.contains_key(&failure.endpoint));
-                initial
-                    .failed
-                    .extend(delta.initial_failures.values().cloned());
-                initial
-            }
-            None => TransportPublishReport {
-                message_id: self.welcome_id.clone(),
-                accepted: Vec::new(),
-                failed: delta.initial_failures.values().cloned().collect(),
-                required_acks,
-            },
-        };
+        let mut attempt1_report = report.cloned().unwrap_or_else(|| TransportPublishReport {
+            message_id: self.welcome_id.clone(),
+            accepted: Vec::new(),
+            failed: Vec::new(),
+            required_acks,
+        });
+        attempt1_report
+            .accepted
+            .retain(|receipt| !delta.initial_failures.contains_key(&receipt.endpoint));
+        attempt1_report
+            .failed
+            .retain(|failure| !delta.initial_failures.contains_key(&failure.endpoint));
+        attempt1_report
+            .failed
+            .extend(delta.initial_failures.into_values());
         let mut running_accepted = self.started.accepted_before_count as usize;
         let attempt1_acks = attempt1_report.accepted.len();
         running_accepted = running_accepted.saturating_add(attempt1_acks);
@@ -890,27 +889,10 @@ impl V5WelcomePass {
             else {
                 continue;
             };
-            let Some((targets, target_count, targets_complete)) = v5_pass_targets(&retry.endpoints)
-            else {
+            let Some(mut retry_pass) = self.follow_up(&retry.endpoints, running_accepted) else {
                 continue;
             };
-            let Ok(accepted_before_count) = u32::try_from(running_accepted) else {
-                continue;
-            };
-            let mut retry_pass = Self {
-                welcome_id: self.welcome_id.clone(),
-                source: self.source.clone(),
-                group_ref: self.group_ref.clone(),
-                started: audit_v5::WelcomePublishStarted {
-                    outer_event_ref: retry_outer,
-                    targets,
-                    target_count: Some(target_count),
-                    targets_complete,
-                    accepted_before_count,
-                    ..self.started.clone()
-                },
-                recorded: false,
-            };
+            retry_pass.started.outer_event_ref = retry_outer;
             retry_pass.start(audit);
             let retry_acks = retry
                 .report

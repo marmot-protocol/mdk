@@ -3,17 +3,16 @@
     reason = "chaos reports are build output under target/session-stack-chaos, not private state"
 )]
 
-use crate::support;
+use super::{create_stack_group, invite_carol, publish_app_message, settle_immediately};
 
 use std::path::Path;
 
 use crate::support::nostr_stack::{CreatedGroup, NostrStackHarness, StackClient};
-use cgka_engine::canonicalization::CanonicalizationPolicy;
-use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::engine::{CreateGroupRequest, GroupEvent, KeyPackage, SendIntent};
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::GroupEvent;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, StaleReason};
-use cgka_traits::{EpochId, GroupId, MemberId, MessageId, TransportEndpoint, TransportMessage};
-use marmot_session::{IngestEffects, PublishWork};
+use cgka_traits::{EpochId, GroupId, MemberId, MessageId, TransportEndpoint};
+use marmot_session::IngestEffects;
 use serde::Serialize;
 use transport_nostr_peeler::NostrTransportEvent;
 
@@ -46,52 +45,6 @@ async fn establish_group(
     group_id
 }
 
-async fn publish_carol_invite(
-    stack: &NostrStackHarness,
-    alice: &mut StackClient,
-    carol: &mut StackClient,
-    group_id: &GroupId,
-) -> MessageId {
-    let invite = invite_carol(alice, carol, group_id).await;
-    let commit_report = stack
-        .publish_group(alice, group_id, invite.commit, 1)
-        .await
-        .unwrap();
-    let welcome_report = stack
-        .publish_welcome(alice, carol, invite.welcome, 1)
-        .await
-        .unwrap();
-    assert!(commit_report.met_required_acks());
-    assert!(welcome_report.met_required_acks());
-    alice
-        .session
-        .confirm_published(invite.pending)
-        .await
-        .unwrap();
-    welcome_report.message_id
-}
-
-fn assert_carol_joined(
-    carol: &StackClient,
-    alice: &StackClient,
-    group_id: &GroupId,
-    welcome_id: MessageId,
-    carol_joined: &IngestEffects,
-) {
-    assert_eq!(carol_joined.outcome, IngestOutcome::Processed);
-    assert_eq!(
-        carol_joined.effects.events,
-        vec![GroupEvent::GroupJoined {
-            group_id: group_id.clone(),
-            via_welcome: welcome_id,
-            explicitly_confirmed: false,
-            welcomer: Some(alice.account_id.clone()),
-            forwarded: Default::default(),
-        }]
-    );
-    assert_eq!(carol.session.epoch(group_id).unwrap(), EpochId(2));
-}
-
 #[tokio::test]
 async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_commit() {
     let seed = 0x1FEC7_u64;
@@ -101,13 +54,8 @@ async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_
     let mut carol = stack.client("carol").await;
     let group_id = establish_group(&stack, &mut alice, &mut bob, seed).await;
 
-    let welcome_id = publish_carol_invite(&stack, &mut alice, &mut carol, &group_id).await;
-    bob.session
-        .set_convergence_policy(CanonicalizationPolicy {
-            settlement_quiescence_ms: 0,
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
+    let welcome_report = invite_carol(&stack, &mut alice, &mut carol, &group_id).await;
+    settle_immediately(&mut bob);
 
     let commit_event = stack.take_next_published();
     let welcome_event = stack.take_next_published();
@@ -144,7 +92,13 @@ async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_
         )
         .await
         .expect("valid welcome should route to Carol");
-    assert_carol_joined(&carol, &alice, &group_id, welcome_id, &carol_joined);
+    assert_carol_joined(
+        &carol_joined,
+        &carol,
+        &alice,
+        &group_id,
+        welcome_report.message_id,
+    );
     assert_eq!(carol.session.members(&group_id).unwrap().len(), 3);
 
     let carol_welcome_replay = stack
@@ -210,14 +164,9 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
     let mut bob = stack.client("bob").await;
     let mut carol = stack.client("carol").await;
     let group_id = establish_group(&stack, &mut alice, &mut bob, seed).await;
-    bob.session
-        .set_convergence_policy(CanonicalizationPolicy {
-            settlement_quiescence_ms: 0,
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
+    settle_immediately(&mut bob);
 
-    let welcome_id = publish_carol_invite(&stack, &mut alice, &mut carol, &group_id).await;
+    let welcome_report = invite_carol(&stack, &mut alice, &mut carol, &group_id).await;
 
     let commit_event = stack.take_next_published();
     let welcome_event = stack.take_next_published();
@@ -254,7 +203,13 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
         )
         .await
         .expect("valid welcome should route to Carol");
-    assert_carol_joined(&carol, &alice, &group_id, welcome_id, &carol_joined);
+    assert_carol_joined(
+        &carol_joined,
+        &carol,
+        &alice,
+        &group_id,
+        welcome_report.message_id,
+    );
 
     stack.sync_group(&carol, &group_id).await;
     let bob_account_id = bob.account_id.clone();
@@ -320,12 +275,6 @@ struct ChaosRunState<'a> {
     expected_payloads: Vec<String>,
     observed_payloads: Vec<String>,
     failures: Vec<String>,
-}
-
-struct InvitePublish {
-    pending: cgka_traits::PendingStateRef,
-    commit: TransportMessage,
-    welcome: TransportMessage,
 }
 
 fn stack_chaos_scenarios() -> Vec<StackChaosScenario> {
@@ -469,28 +418,22 @@ async fn run_stack_chaos_scenario(scenario: &StackChaosScenario) -> StackChaosRe
                     .await;
                 run.observe_wrong_endpoint(step_index, step, outcome.is_some());
             }
-            DeliveryStep::Deliver { message_index } => {
+            DeliveryStep::Deliver { message_index } | DeliveryStep::Replay { message_index } => {
+                let action = if matches!(step, DeliveryStep::Replay { .. }) {
+                    run.observe_replay_before_first_delivery(step_index, message_index);
+                    "replay"
+                } else {
+                    "deliver"
+                };
                 let ingest = stack
                     .deliver_event_to_session(
                         &mut bob,
                         stack.group_endpoint(),
-                        format!("deliver-{step_index}"),
+                        format!("{action}-{step_index}"),
                         events[message_index].clone(),
                     )
                     .await;
-                run.observe_valid_delivery(step_index, step, message_index, ingest);
-            }
-            DeliveryStep::Replay { message_index } => {
-                run.observe_replay_before_first_delivery(step_index, message_index);
-                let ingest = stack
-                    .deliver_event_to_session(
-                        &mut bob,
-                        stack.group_endpoint(),
-                        format!("replay-{step_index}"),
-                        events[message_index].clone(),
-                    )
-                    .await;
-                run.observe_replay(step_index, step, message_index, ingest);
+                run.observe_delivery(step_index, step, message_index, ingest);
             }
         }
     }
@@ -545,16 +488,18 @@ impl ChaosRunState<'_> {
         });
     }
 
-    fn observe_valid_delivery(
+    fn observe_delivery(
         &mut self,
         step_index: usize,
         step: DeliveryStep,
         message_index: usize,
         ingest: Option<IngestEffects>,
     ) {
+        let replay = matches!(step, DeliveryStep::Replay { .. });
+        let delivery = if replay { "replay" } else { "valid delivery" };
         let Some(ingest) = ingest else {
             self.failures.push(format!(
-                "step {step_index} valid delivery for message {message_index} did not route"
+                "step {step_index} {delivery} for message {message_index} did not route"
             ));
             self.observations.push(DeliveryObservation {
                 step_index,
@@ -566,7 +511,12 @@ impl ChaosRunState<'_> {
         };
 
         let payloads = message_payloads(&ingest);
-        if self.seen[message_index] {
+        if replay || self.seen[message_index] {
+            let duplicate = if replay {
+                "replay"
+            } else {
+                "duplicate valid delivery"
+            };
             if !matches!(
                 ingest.outcome,
                 IngestOutcome::Ignored {
@@ -574,45 +524,42 @@ impl ChaosRunState<'_> {
                 }
             ) {
                 self.failures.push(format!(
-                    "step {step_index} duplicate valid delivery for message {message_index} returned {:?}",
+                    "step {step_index} {duplicate} for message {message_index} returned {:?}",
                     ingest.outcome
                 ));
             }
             if !payloads.is_empty() {
-                self.failures.push(format!(
-                    "step {step_index} duplicate valid delivery emitted payloads {payloads:?}"
-                ));
+                self.failures.push(if replay {
+        format!("step {step_index} replay for message {message_index} emitted payloads {payloads:?}")
+    } else {
+        format!("step {step_index} duplicate valid delivery emitted payloads {payloads:?}")
+    });
             }
             if !ingest.effects.events.is_empty() {
-                self.failures.push(format!(
-                    "step {step_index} duplicate valid delivery emitted {} events",
-                    ingest.effects.events.len()
-                ));
+                let count = ingest.effects.events.len();
+                self.failures.push(if replay {
+        format!("step {step_index} replay for message {message_index} emitted {count} events")
+    } else {
+        format!("step {step_index} duplicate valid delivery emitted {count} events")
+    });
             }
-            self.observations.push(DeliveryObservation {
-                step_index,
-                step,
-                outcome: format!("{:?}", ingest.outcome),
-                payloads,
-            });
-            return;
-        }
+        } else {
+            self.seen[message_index] = true;
+            let expected = payload_label(self.scenario.seed, message_index);
+            self.expected_payloads.push(expected.clone());
+            self.observed_payloads.extend(payloads.clone());
 
-        self.seen[message_index] = true;
-        let expected = payload_label(self.scenario.seed, message_index);
-        self.expected_payloads.push(expected.clone());
-        self.observed_payloads.extend(payloads.clone());
-
-        if ingest.outcome != IngestOutcome::Processed {
-            self.failures.push(format!(
+            if ingest.outcome != IngestOutcome::Processed {
+                self.failures.push(format!(
                 "step {step_index} first valid delivery for message {message_index} returned {:?}",
                 ingest.outcome
             ));
-        }
-        if payloads != vec![expected] {
-            self.failures.push(format!(
+            }
+            if payloads != [expected] {
+                self.failures.push(format!(
                 "step {step_index} first valid delivery for message {message_index} emitted {payloads:?}"
             ));
+            }
         }
         self.observations.push(DeliveryObservation {
             step_index,
@@ -628,57 +575,6 @@ impl ChaosRunState<'_> {
                 "step {step_index} replayed message {message_index} before first valid delivery"
             ));
         }
-    }
-
-    fn observe_replay(
-        &mut self,
-        step_index: usize,
-        step: DeliveryStep,
-        message_index: usize,
-        ingest: Option<IngestEffects>,
-    ) {
-        let Some(ingest) = ingest else {
-            self.failures.push(format!(
-                "step {step_index} replay for message {message_index} did not route"
-            ));
-            self.observations.push(DeliveryObservation {
-                step_index,
-                step,
-                outcome: "not_routed".into(),
-                payloads: vec![],
-            });
-            return;
-        };
-
-        let payloads = message_payloads(&ingest);
-        if !matches!(
-            ingest.outcome,
-            IngestOutcome::Ignored {
-                category: InputRejectionCategory::Duplicate
-            }
-        ) {
-            self.failures.push(format!(
-                "step {step_index} replay for message {message_index} returned {:?}",
-                ingest.outcome
-            ));
-        }
-        if !payloads.is_empty() {
-            self.failures.push(format!(
-                "step {step_index} replay for message {message_index} emitted payloads {payloads:?}"
-            ));
-        }
-        if !ingest.effects.events.is_empty() {
-            self.failures.push(format!(
-                "step {step_index} replay for message {message_index} emitted {} events",
-                ingest.effects.events.len()
-            ));
-        }
-        self.observations.push(DeliveryObservation {
-            step_index,
-            step,
-            outcome: format!("{:?}", ingest.outcome),
-            payloads,
-        });
     }
 
     fn finalize(mut self) -> StackChaosReport {
@@ -707,25 +603,14 @@ async fn create_group_for_bob(
     bob: &mut StackClient,
     seed: u64,
 ) -> CreatedGroup {
-    let bob_key_package = key_package_with_event_id(
-        bob.session.fresh_key_package().await.unwrap(),
+    create_stack_group(
+        alice,
+        bob,
         (seed & 0xff) as u8,
-    );
-    let created = alice
-        .session
-        .create_group(CreateGroupRequest {
-            name: format!("stack-chaos-{seed:x}"),
-            description: "seeded session stack chaos".into(),
-            members: vec![bob_key_package],
-            required_features: vec![],
-            app_components: vec![support::nostr_stack::nostr_routing_component(
-                format!("stack-chaos-{seed:x}").as_bytes(),
-            )],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    CreatedGroup::from_effects(&mut alice.session, created).await
+        format!("stack-chaos-{seed:x}"),
+        "seeded session stack chaos",
+    )
+    .await
 }
 
 async fn publish_confirm_and_deliver_welcome(
@@ -769,67 +654,16 @@ async fn publish_app_events(
 ) -> Vec<NostrTransportEvent> {
     let mut events = Vec::new();
     for message_index in 0..count {
-        let sent = sender
-            .session
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(sender, payload_label(seed, message_index).as_bytes()),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .await
-            .unwrap();
-        let message = match &sent.publish[0] {
-            PublishWork::ApplicationMessage { msg, .. } => msg.clone(),
-            other => panic!("expected application message publish work, got {other:?}"),
-        };
-        let report = stack
-            .publish_group(sender, group_id, message, 1)
-            .await
-            .unwrap();
-        assert!(report.met_required_acks());
+        publish_app_message(
+            stack,
+            sender,
+            group_id,
+            payload_label(seed, message_index).as_bytes(),
+        )
+        .await;
         events.push(stack.take_one_published().event);
     }
     events
-}
-
-async fn invite_carol(
-    alice: &mut StackClient,
-    carol: &mut StackClient,
-    group_id: &GroupId,
-) -> InvitePublish {
-    let carol_key_package =
-        key_package_with_event_id(carol.session.fresh_key_package().await.unwrap(), 0xC0);
-    let invite = alice
-        .session
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_key_package],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    match &invite.publish[0] {
-        PublishWork::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => InvitePublish {
-            pending: *pending,
-            commit: msg.clone(),
-            welcome: support::nostr_stack::seal_and_bind(&mut alice.session, welcomes)
-                .await
-                .remove(0),
-        },
-        other => panic!("expected group evolution publish work, got {other:?}"),
-    }
-}
-
-fn key_package_with_event_id(key_package: KeyPackage, marker: u8) -> KeyPackage {
-    KeyPackage::with_source_event_id(
-        key_package.bytes().to_vec(),
-        MessageId::new(vec![marker; 32]),
-    )
 }
 
 fn message_payloads(ingest: &IngestEffects) -> Vec<String> {
@@ -847,19 +681,6 @@ fn message_payloads(ingest: &IngestEffects) -> Vec<String> {
         .collect()
 }
 
-fn app_payload_for(sender: &StackClient, payload: impl AsRef<[u8]>) -> Vec<u8> {
-    let content = String::from_utf8(payload.as_ref().to_vec()).expect("chaos payloads are utf8");
-    MarmotAppEvent::new(
-        hex::encode(sender.session.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("chaos app event encodes")
-}
-
 fn take_effect_for(
     deliveries: &mut Vec<(MemberId, IngestEffects)>,
     account_id: &MemberId,
@@ -869,6 +690,27 @@ fn take_effect_for(
         .position(|(delivered, _)| delivered == account_id)
         .expect("expected delivery for account");
     deliveries.remove(position).1
+}
+
+fn assert_carol_joined(
+    carol_joined: &IngestEffects,
+    carol: &StackClient,
+    alice: &StackClient,
+    group_id: &GroupId,
+    welcome_id: MessageId,
+) {
+    assert_eq!(carol_joined.outcome, IngestOutcome::Processed);
+    assert_eq!(
+        carol_joined.effects.events,
+        vec![GroupEvent::GroupJoined {
+            group_id: group_id.clone(),
+            via_welcome: welcome_id,
+            explicitly_confirmed: false,
+            welcomer: Some(alice.account_id.clone()),
+            forwarded: Default::default(),
+        }]
+    );
+    assert_eq!(carol.session.epoch(group_id).unwrap(), EpochId(2));
 }
 
 fn assert_invite_commit_processed(

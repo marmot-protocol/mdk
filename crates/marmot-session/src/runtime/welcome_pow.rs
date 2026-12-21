@@ -27,8 +27,8 @@ use cgka_traits::peeler::InboxSealer;
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
     MemberId, MessageId, Timestamp, TransportAdapter, TransportAdapterError, TransportEndpoint,
-    TransportEndpointFailure, TransportEndpointRejectionCategory, TransportPublishFailure,
-    TransportPublishReport, TransportPublishRequest, WallClock,
+    TransportEndpointFailure, TransportEndpointRejectionCategory, TransportPublishReport,
+    TransportPublishRequest, WallClock,
 };
 use futures::FutureExt as _;
 
@@ -96,6 +96,12 @@ pub(super) struct PowWrapCache {
 }
 
 impl PowWrapCache {
+    fn state(&self) -> std::sync::MutexGuard<'_, PowWrapState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Return a previously mined wrap meeting `target_difficulty`, or mine one
     /// via `sealer` while holding the per-Welcome mining lock so concurrent
     /// endpoints on the same Welcome share one mining run.
@@ -108,10 +114,7 @@ impl PowWrapCache {
     ) -> Option<TransportMessage> {
         let _mining = self.mining.lock().await;
         if let Some(existing) = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = self.state();
             state
                 .wraps
                 .iter()
@@ -129,20 +132,14 @@ impl PowWrapCache {
             Ok(None) | Err(_) => return None,
         };
         let achieved = sealer.message_pow_difficulty(&mined).max(target_difficulty);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.state();
         state.wraps.insert(achieved, mined.clone());
         Some(mined)
     }
 
     /// Highest-PoW wrap mined during this pass, if any.
     pub(super) fn highest_wrap(&self) -> Option<(u8, TransportMessage)> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self.state();
         state
             .wraps
             .iter()
@@ -154,14 +151,14 @@ impl PowWrapCache {
     /// failures for the endpoints it retried.
     fn record_retry_attempt(
         &self,
-        initial_failures: &[TransportEndpointFailure],
+        failures: &[TransportEndpointFailure],
         attempt: PowRetryAuditAttempt,
     ) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for failure in initial_failures {
+        let mut state = self.state();
+        for failure in failures
+            .iter()
+            .filter(|failure| attempt.endpoints.contains(&failure.endpoint))
+        {
             state
                 .initial_failures
                 .entry(failure.endpoint.clone())
@@ -174,33 +171,25 @@ impl PowWrapCache {
     /// pass (leaving any other endpoints' deltas intact for a detached
     /// `RemainingPass`).
     pub(super) fn take_audit_delta_for(&self, endpoints: &[TransportEndpoint]) -> PowAuditDelta {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.state();
         let mut initial_failures = HashMap::new();
         for endpoint in endpoints {
             if let Some(failure) = state.initial_failures.remove(endpoint) {
                 initial_failures.insert(endpoint.clone(), failure);
             }
         }
-        let mut owned_attempts = Vec::new();
-        let mut remaining_attempts = Vec::with_capacity(state.retry_attempts.len());
-        for attempt in state.retry_attempts.drain(..) {
-            if attempt
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoints.contains(endpoint))
-            {
-                owned_attempts.push(attempt);
-            } else {
-                remaining_attempts.push(attempt);
-            }
-        }
-        state.retry_attempts = remaining_attempts;
+        let retry_attempts = state
+            .retry_attempts
+            .extract_if(.., |attempt| {
+                attempt
+                    .endpoints
+                    .iter()
+                    .any(|endpoint| endpoints.contains(endpoint))
+            })
+            .collect();
         PowAuditDelta {
             initial_failures,
-            retry_attempts: owned_attempts,
+            retry_attempts,
         }
     }
 }
@@ -364,9 +353,9 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
         return adapter.publish(request).await;
     }
 
-    let original_message = request.message.clone();
-    let canonical_id = args.canonical_message_id.clone();
-    let mut current_pow = sealer.message_pow_difficulty(&original_message);
+    let original_message = &request.message;
+    let canonical_id = &args.canonical_message_id;
+    let mut current_pow = sealer.message_pow_difficulty(original_message);
     let mut result = adapter.publish(request.clone()).await;
 
     for _ in 0..MAX_POW_ESCALATIONS_PER_PASS {
@@ -375,45 +364,33 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
         {
             break;
         }
-        let failures = match &result {
-            Ok(report) => report.failed.as_slice(),
-            Err(TransportAdapterError::PublishEndpoints(failure)) => {
-                failure.endpoint_failures.as_slice()
-            }
-            Err(_) => break,
-        };
-
-        let mut eligible: Vec<(TransportEndpoint, u8)> = Vec::new();
+        let failures = publish_failures(&result);
+        let mut retry_endpoints = Vec::new();
+        let mut next_diff = 0;
         for failure in failures {
             if failure.rejection_category != Some(TransportEndpointRejectionCategory::Pow) {
                 continue;
             }
-            if let Some(required) = failure.required_pow_difficulty {
-                adapter.note_relay_pow_difficulty(&failure.endpoint, required);
-                if required > MAX_WELCOME_POW_DIFFICULTY {
-                    continue;
-                } else if required > current_pow {
-                    eligible.push((failure.endpoint.clone(), required));
-                } else if let Some(next_step) = next_pow_ladder_step(current_pow) {
-                    // Relay still rejected with `pow:` naming a difficulty not
-                    // above what we already sent; escalate on the ladder rather
-                    // than stalling.
-                    eligible.push((failure.endpoint.clone(), next_step));
-                }
-            } else if let Some(cached) = adapter.cached_relay_pow_difficulty(&failure.endpoint) {
-                if cached > MAX_WELCOME_POW_DIFFICULTY {
-                    // Already proven to demand more PoW than MDK's safety cap.
-                    continue;
-                } else if cached > current_pow {
-                    eligible.push((failure.endpoint.clone(), cached));
-                } else if let Some(next_step) = next_pow_ladder_step(current_pow) {
-                    eligible.push((failure.endpoint.clone(), next_step));
-                }
-            } else if let Some(next_step) = next_pow_ladder_step(current_pow) {
-                eligible.push((failure.endpoint.clone(), next_step));
-            }
+            let endpoint = &failure.endpoint;
+            let required = if let Some(required) = failure.required_pow_difficulty {
+                adapter.note_relay_pow_difficulty(endpoint, required);
+                Some(required)
+            } else {
+                adapter.cached_relay_pow_difficulty(endpoint)
+            };
+            let difficulty = match required {
+                Some(bits) if bits > MAX_WELCOME_POW_DIFFICULTY => continue,
+                Some(bits) if bits > current_pow => bits,
+                // A relay can reject even the difficulty it just named.
+                _ => match next_pow_ladder_step(current_pow) {
+                    Some(step) => step,
+                    None => continue,
+                },
+            };
+            next_diff = next_diff.max(difficulty);
+            retry_endpoints.push(endpoint.clone());
         }
-        if eligible.is_empty() {
+        if retry_endpoints.is_empty() {
             break;
         }
         // Yield once before touching `holds` or `selection`: if Attempt 1
@@ -424,24 +401,11 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
             break;
         }
 
-        let next_diff = eligible
-            .iter()
-            .map(|(_, diff)| *diff)
-            .max()
-            .expect("eligible is non-empty");
-        let retry_endpoints: Vec<TransportEndpoint> =
-            eligible.into_iter().map(|(endpoint, _)| endpoint).collect();
-        let retry_initial_failures: Vec<TransportEndpointFailure> = failures
-            .iter()
-            .filter(|failure| retry_endpoints.contains(&failure.endpoint))
-            .cloned()
-            .collect();
-
         let Some(pow_message) = args
             .wrap_cache
             .get_or_mine(
                 sealer,
-                &original_message,
+                original_message,
                 args.rewrap_material.as_deref(),
                 next_diff,
             )
@@ -486,7 +450,7 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
             Err(_) => None,
         };
         args.wrap_cache.record_retry_attempt(
-            &retry_initial_failures,
+            failures,
             PowRetryAuditAttempt {
                 published_id,
                 endpoints: retry_endpoints.clone(),
@@ -499,14 +463,7 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
             }
         }
         if next_diff >= MAX_WELCOME_POW_DIFFICULTY {
-            let retry_failures = match &retry_result {
-                Ok(report) => report.failed.as_slice(),
-                Err(TransportAdapterError::PublishEndpoints(failure)) => {
-                    failure.endpoint_failures.as_slice()
-                }
-                Err(_) => &[],
-            };
-            for failure in retry_failures {
+            for failure in publish_failures(&retry_result) {
                 if failure.rejection_category == Some(TransportEndpointRejectionCategory::Pow)
                     && failure.required_pow_difficulty.is_none()
                 {
@@ -521,15 +478,24 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
             result,
             retry_result,
             &retry_endpoints,
-            &canonical_id,
+            canonical_id,
             request.required_acks,
         );
     }
 
     if let Ok(report) = &mut result {
-        report.message_id = canonical_id;
+        report.message_id = canonical_id.clone();
     }
     result
+}
+
+fn publish_failures(
+    result: &Result<TransportPublishReport, TransportAdapterError>,
+) -> &[TransportEndpointFailure] {
+    match result {
+        Ok(report) => &report.failed,
+        Err(error) => error.publish_endpoint_failures(),
+    }
 }
 
 fn next_pow_ladder_step(current_pow: u8) -> Option<u8> {
@@ -546,11 +512,11 @@ fn merge_pow_retry_result(
     original_id: &MessageId,
     required_acks: usize,
 ) -> Result<TransportPublishReport, TransportAdapterError> {
-    match (prior, retry) {
-        (Ok(mut base), Ok(retry_report)) => {
-            base.failed
-                .retain(|failure| !retried_endpoints.contains(&failure.endpoint));
-            for receipt in retry_report.accepted {
+    let keep = |failure: &TransportEndpointFailure| !retried_endpoints.contains(&failure.endpoint);
+    let mut report = match (prior, retry) {
+        (Ok(mut base), Ok(retry)) => {
+            base.failed.retain(keep);
+            for receipt in retry.accepted {
                 if !base
                     .accepted
                     .iter()
@@ -559,69 +525,50 @@ fn merge_pow_retry_result(
                     base.accepted.push(receipt);
                 }
             }
-            base.failed.extend(retry_report.failed);
-            base.message_id = original_id.clone();
-            base.required_acks = required_acks;
-            Ok(base)
+            base.failed.extend(retry.failed);
+            base
         }
-        (Ok(mut base), Err(TransportAdapterError::PublishEndpoints(retry_failure))) => {
-            base.failed
-                .retain(|failure| !retried_endpoints.contains(&failure.endpoint));
-            base.failed.extend(retry_failure.endpoint_failures);
-            base.message_id = original_id.clone();
-            base.required_acks = required_acks;
-            Ok(base)
+        (Ok(mut base), Err(TransportAdapterError::PublishEndpoints(retry))) => {
+            base.failed.retain(keep);
+            base.failed.extend(retry.endpoint_failures);
+            base
         }
         (Ok(base), Err(other)) => {
-            if base.accepted.is_empty() && retried_endpoints.len() == base.failed.len() {
+            return if base.accepted.is_empty() && retried_endpoints.len() == base.failed.len() {
                 Err(other)
             } else {
                 Ok(base)
-            }
+            };
         }
-        (Err(TransportAdapterError::PublishEndpoints(mut base_failure)), Ok(mut retry_report)) => {
-            base_failure
-                .endpoint_failures
-                .retain(|failure| !retried_endpoints.contains(&failure.endpoint));
-            let mut failed: Vec<TransportEndpointFailure> = base_failure.endpoint_failures;
-            failed.extend(retry_report.failed);
-            retry_report.message_id = original_id.clone();
-            retry_report.failed = failed;
-            retry_report.required_acks = required_acks;
-            Ok(retry_report)
+        (Err(TransportAdapterError::PublishEndpoints(mut base)), Ok(mut retry)) => {
+            base.endpoint_failures.retain(keep);
+            base.endpoint_failures.extend(retry.failed);
+            retry.failed = base.endpoint_failures;
+            retry
         }
         (
-            Err(TransportAdapterError::PublishEndpoints(mut base_failure)),
-            Err(TransportAdapterError::PublishEndpoints(retry_failure)),
+            Err(TransportAdapterError::PublishEndpoints(mut base)),
+            Err(TransportAdapterError::PublishEndpoints(mut retry)),
         ) => {
-            base_failure
-                .endpoint_failures
-                .retain(|failure| !retried_endpoints.contains(&failure.endpoint));
-            base_failure
-                .endpoint_failures
-                .extend(retry_failure.endpoint_failures);
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure {
-                    summary: retry_failure.summary,
-                    message_id: Some(original_id.clone()),
-                    endpoint_failures: base_failure.endpoint_failures,
-                    event_size_class: retry_failure.event_size_class,
-                },
-            ))
+            base.endpoint_failures.retain(keep);
+            base.endpoint_failures.extend(retry.endpoint_failures);
+            retry.endpoint_failures = base.endpoint_failures;
+            retry.message_id = Some(original_id.clone());
+            return Err(TransportAdapterError::PublishEndpoints(retry));
         }
-        (Err(_), Err(retry_error)) => Err(retry_error),
-        (Err(_), Ok(mut retry_report)) => {
-            retry_report.message_id = original_id.clone();
-            retry_report.required_acks = required_acks;
-            Ok(retry_report)
-        }
-    }
+        (Err(_), retry) => retry?,
+    };
+    report.message_id = original_id.clone();
+    report.required_acks = required_acks;
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cgka_traits::{TransportEndpointFailureKind, TransportEndpointReceipt};
+    use cgka_traits::{
+        TransportEndpointFailureKind, TransportEndpointReceipt, TransportPublishFailure,
+    };
 
     fn ep(url: &str) -> TransportEndpoint {
         TransportEndpoint(url.into())
@@ -674,68 +621,54 @@ mod tests {
         let orig_id = MessageId::new(vec![0xAA; 32]);
         let retry_id = MessageId::new(vec![0xBB; 32]);
 
-        let assert_retry_accepted = |original| {
-            let merged = merge_pow_retry_result(
-                original,
-                Ok(TransportPublishReport {
-                    message_id: retry_id.clone(),
-                    accepted: vec![receipt("wss://a.example")],
-                    failed: vec![],
-                    required_acks: 1,
-                }),
-                &[ep("wss://a.example")],
-                &orig_id,
-                1,
-            )
-            .unwrap();
-            assert_eq!(merged.message_id, orig_id);
-            assert_eq!(merged.accepted.len(), 1);
-            assert_eq!(merged.failed.len(), 1);
-            assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
-        };
-        let partial = || {
+        let report = |id: &MessageId, accepted, failed, required_acks| {
             Ok(TransportPublishReport {
-                message_id: orig_id.clone(),
-                accepted: vec![receipt("wss://ok.example")],
-                failed: vec![pow_fail("wss://a.example")],
-                required_acks: 2,
+                message_id: id.clone(),
+                accepted,
+                failed,
+                required_acks,
             })
         };
-        let all_failed = || {
+        let failed = |id: &MessageId, summary: &str, endpoint_failures| {
             Err(TransportAdapterError::PublishEndpoints(
                 TransportPublishFailure {
-                    summary: "all failed".into(),
-                    message_id: Some(orig_id.clone()),
-                    endpoint_failures: vec![
-                        pow_fail("wss://a.example"),
-                        blocked_fail("wss://b.example"),
-                    ],
+                    summary: summary.into(),
+                    message_id: Some(id.clone()),
+                    endpoint_failures,
                     event_size_class: None,
                 },
             ))
         };
+        let both_failed = || vec![pow_fail("wss://a.example"), blocked_fail("wss://b.example")];
+        let partial = || {
+            report(
+                &orig_id,
+                vec![receipt("wss://ok.example")],
+                vec![pow_fail("wss://a.example")],
+                2,
+            )
+        };
+        let accepted = || report(&retry_id, vec![receipt("wss://a.example")], vec![], 1);
+        let all_failed = || failed(&orig_id, "all failed", both_failed());
+        let merge = |prior, retry, acks| {
+            merge_pow_retry_result(prior, retry, &[ep("wss://a.example")], &orig_id, acks)
+        };
 
         // 1. Ok + Ok replaces retried failure with acceptance and normalizes id.
-        assert_retry_accepted(Ok(TransportPublishReport {
-            message_id: orig_id.clone(),
-            accepted: vec![],
-            failed: vec![pow_fail("wss://a.example"), blocked_fail("wss://b.example")],
-            required_acks: 1,
-        }));
+        let merged = merge(report(&orig_id, vec![], both_failed(), 1), accepted(), 1).unwrap();
+        assert_eq!(merged.message_id, orig_id);
+        assert_eq!(merged.accepted.len(), 1);
+        assert_eq!(merged.failed.len(), 1);
+        assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
 
         // 2. Ok + Err(PublishEndpoints) replaces retried endpoint failure in Ok report.
-        let merged = merge_pow_retry_result(
+        let merged = merge(
             partial(),
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure {
-                    summary: "retry failed".into(),
-                    message_id: Some(retry_id.clone()),
-                    endpoint_failures: vec![blocked_fail("wss://a.example")],
-                    event_size_class: None,
-                },
-            )),
-            &[ep("wss://a.example")],
-            &orig_id,
+            failed(
+                &retry_id,
+                "retry failed",
+                vec![blocked_fail("wss://a.example")],
+            ),
             2,
         )
         .unwrap();
@@ -747,45 +680,31 @@ mod tests {
 
         // 3. Ok + Err(other) preserves partial Ok report when other endpoints exist,
         //    and returns Err(other) when all failed endpoints were retried with no accepts.
-        let preserved = merge_pow_retry_result(
+        let preserved = merge(
             partial(),
             Err(TransportAdapterError::Publish("disconnected".into())),
-            &[ep("wss://a.example")],
-            &orig_id,
             2,
         )
         .unwrap();
         assert_eq!(preserved.accepted.len(), 1);
-        let propagated = merge_pow_retry_result(
-            Ok(TransportPublishReport {
-                message_id: orig_id.clone(),
-                accepted: vec![],
-                failed: vec![pow_fail("wss://a.example")],
-                required_acks: 1,
-            }),
+        let propagated = merge(
+            report(&orig_id, vec![], vec![pow_fail("wss://a.example")], 1),
             Err(TransportAdapterError::Publish("disconnected".into())),
-            &[ep("wss://a.example")],
-            &orig_id,
             1,
         );
         assert!(matches!(propagated, Err(TransportAdapterError::Publish(_))));
 
         // 4. Err(PublishEndpoints) + Ok promotes to Ok report while retaining non-retried failures.
-        assert_retry_accepted(all_failed());
+        let merged = merge(all_failed(), accepted(), 1).unwrap();
+        assert_eq!(merged.message_id, orig_id);
+        assert_eq!(merged.accepted.len(), 1);
+        assert_eq!(merged.failed.len(), 1);
+        assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
 
         // 5. Err(PublishEndpoints) + Err(PublishEndpoints) merges endpoint failures and keeps orig_id.
-        let err = merge_pow_retry_result(
+        let err = merge(
             all_failed(),
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure {
-                    summary: "still pow".into(),
-                    message_id: Some(retry_id),
-                    endpoint_failures: vec![pow_fail("wss://a.example")],
-                    event_size_class: None,
-                },
-            )),
-            &[ep("wss://a.example")],
-            &orig_id,
+            failed(&retry_id, "still pow", vec![pow_fail("wss://a.example")]),
             1,
         )
         .unwrap_err();

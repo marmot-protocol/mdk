@@ -230,25 +230,13 @@ where
         welcome_id: &cgka_traits::MessageId,
         lookup_failed: bool,
     ) {
-        let problem = route_less_problem(lookup_failed);
-        let recorded = match self.session.welcome_delivery_record(welcome_id) {
-            Ok(Some(mut record)) => {
-                record.attempts = record.attempts.saturating_add(1);
-                record.last_attempt_at = Some(self.wall_clock.now());
-                record.last_problem = Some(problem);
-                record.relays = WelcomeRelayCounts::default();
-                self.session
-                    .put_welcome_delivery_record(&record)
-                    .map(|()| Some(record))
-            }
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
-        match recorded {
-            Ok(Some(record)) => self.queue_welcome_delivery_change(&record),
-            Ok(None) => {}
-            Err(error) => log_unrecorded_welcome_delivery(&error.into()),
-        }
+        self.update_route_record(welcome_id, |record| {
+            record.attempts = record.attempts.saturating_add(1);
+            record.last_attempt_at = Some(self.wall_clock.now());
+            record.last_problem = Some(route_less_problem(lookup_failed));
+            record.relays = WelcomeRelayCounts::default();
+            true
+        });
     }
 
     /// A lookup of the recipient's inbox list ended with no route: make
@@ -261,28 +249,41 @@ where
         failed: bool,
     ) {
         let problem = route_less_problem(failed);
-        let recorded = match self.session.welcome_delivery_record(welcome_id) {
-            Ok(Some(mut record))
-                if matches!(
-                    record.last_problem,
-                    Some(
-                        WelcomeDeliveryProblem::NoInboxRelays
-                            | WelcomeDeliveryProblem::InboxLookupFailed
-                    )
-                ) && record.last_problem != Some(problem) =>
+        self.update_route_record(welcome_id, |record| {
+            if !matches!(
+                record.last_problem,
+                Some(
+                    WelcomeDeliveryProblem::NoInboxRelays
+                        | WelcomeDeliveryProblem::InboxLookupFailed
+                )
+            ) || record.last_problem == Some(problem)
             {
-                record.last_problem = Some(problem);
-                self.session
-                    .put_welcome_delivery_record(&record)
-                    .map(|()| Some(record))
+                return false;
             }
-            Ok(_) => Ok(None),
-            Err(error) => Err(error),
-        };
-        match recorded {
-            Ok(Some(record)) => self.queue_welcome_delivery_change(&record),
-            Ok(None) => {}
-            Err(error) => log_unrecorded_welcome_delivery(&error.into()),
+            record.last_problem = Some(problem);
+            true
+        });
+    }
+
+    fn update_route_record(
+        &self,
+        welcome_id: &cgka_traits::MessageId,
+        update: impl FnOnce(&mut WelcomeDeliveryRecord) -> bool,
+    ) {
+        let recorded = self
+            .session
+            .welcome_delivery_record(welcome_id)
+            .and_then(|record| {
+                if let Some(mut record) = record
+                    && update(&mut record)
+                {
+                    self.session.put_welcome_delivery_record(&record)?;
+                    self.queue_welcome_delivery_change(&record);
+                }
+                Ok(())
+            });
+        if let Err(error) = recorded {
+            log_unrecorded_welcome_delivery(&error.into());
         }
     }
 
@@ -477,12 +478,11 @@ pub(super) fn record_pass(
     pass: &PassCounts<'_>,
     now: Timestamp,
 ) {
-    let relays = relay_counts(fanout, pass.attempted, pass.report);
+    let (relays, all_refused_pow) = relay_counts(fanout, pass.attempted, pass.report);
     if pass.counts_attempt {
         record.attempts = record.attempts.saturating_add(1);
         record.last_attempt_at = Some(now);
     }
-    let all_refused_pow = all_refused_for_pow(fanout, pass.attempted, pass.report);
     record.last_problem = relay_problem(relays, fanout.required_acks, all_refused_pow);
     record.relays = relays;
     if relays.accepted > 0 && record.accepted_at.is_none() {
@@ -497,7 +497,8 @@ fn relay_counts(
     fanout: &DurableTransportFanout,
     attempted: &[TransportEndpoint],
     report: Option<&TransportPublishReport>,
-) -> WelcomeRelayCounts {
+) -> (WelcomeRelayCounts, bool) {
+    let mut only_pow = true;
     let mut counts = WelcomeRelayCounts::default();
     for target in &fanout.targets {
         counts.total = counts.total.saturating_add(1);
@@ -505,22 +506,23 @@ fn relay_counts(
             &mut counts.accepted
         } else if !attempted.contains(&target.endpoint) {
             &mut counts.untried
-        } else if report
+        } else if let Some(failure) = report
             .and_then(|report| {
                 report
                     .failed
                     .iter()
                     .find(|failure| failure.endpoint == target.endpoint)
             })
-            .is_some_and(relay_refused)
+            .filter(|failure| relay_refused(failure))
         {
+            only_pow &= failure.rejection_category == Some(TransportEndpointRejectionCategory::Pow);
             &mut counts.refused
         } else {
             &mut counts.unreachable
         };
         *count = count.saturating_add(1);
     }
-    counts
+    (counts, counts.refused > 0 && only_pow)
 }
 
 /// Whether `failure` is the relay's own answer refusing it, for now or for
@@ -531,39 +533,6 @@ fn relay_refused(failure: &cgka_traits::TransportEndpointFailure) -> bool {
         || failure
             .rejection_category
             .is_some_and(|category| category != TransportEndpointRejectionCategory::Error)
-}
-
-/// Whether at least one relay refused this pass and every refusing relay
-/// specifically rejected the Welcome for insufficient proof of work (`pow:`).
-fn all_refused_for_pow(
-    fanout: &DurableTransportFanout,
-    attempted: &[TransportEndpoint],
-    report: Option<&TransportPublishReport>,
-) -> bool {
-    let mut saw_refusal = false;
-    for target in &fanout.targets {
-        if target.state == TransportFanoutAttemptState::Accepted
-            || !attempted.contains(&target.endpoint)
-        {
-            continue;
-        }
-        let Some(failure) = report.and_then(|report| {
-            report
-                .failed
-                .iter()
-                .find(|failure| failure.endpoint == target.endpoint)
-        }) else {
-            continue;
-        };
-        if !relay_refused(failure) {
-            continue;
-        }
-        saw_refusal = true;
-        if failure.rejection_category != Some(TransportEndpointRejectionCategory::Pow) {
-            return false;
-        }
-    }
-    saw_refusal
 }
 
 /// Why a pass whose relays answered `counts` fell short of `required_acks`;
