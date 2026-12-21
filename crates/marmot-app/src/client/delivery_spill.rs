@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use cgka_traits::TransportDelivery;
+use cgka_traits::{EntropySource, OsEntropy, TransportDelivery};
 use storage_sqlite::{DeliverySpillDisposition, DeliverySpillLimits, SpilledDelivery};
 
 use super::AppClient;
@@ -356,7 +356,6 @@ impl AppClient {
     /// then fence the cursor until the runner's loss import has turned that
     /// evidence into ledger debt, as overflow observation does.
     pub(super) fn discard_spilled_deliveries(&mut self, seqs: &[i64]) -> Result<(), AppError> {
-        use rand::RngCore;
         #[cfg(test)]
         if std::mem::take(&mut self.delivery_spill.fail_next_discard) {
             return Err(AppError::BlockingTask(
@@ -364,7 +363,7 @@ impl AppClient {
             ));
         }
         let storage = self.app.account_storage(&self.state.label)?;
-        let token = rand::rngs::OsRng.next_u64() & i64::MAX as u64;
+        let token = OsEntropy.next_u64() & i64::MAX as u64;
         storage.app_storage().discard_spilled_account_deliveries(
             seqs,
             &self.state.label,

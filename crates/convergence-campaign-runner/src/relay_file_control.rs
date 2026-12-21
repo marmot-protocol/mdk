@@ -14,7 +14,6 @@ use nostr_database::{
 use nostr_memory::MemoryDatabase;
 use nostr_sdk::local_relay::LocalRelayBuilder;
 use nostr_sdk::prelude::{Event, EventId, Filter, Kind};
-use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -182,12 +181,18 @@ pub struct FileProcessRelayControl {
 
 impl FileProcessRelayControl {
     pub fn new(control_root: impl Into<PathBuf>) -> io::Result<Self> {
-        let control_root = control_root.into();
+        Self::new_with_entropy(control_root.into(), getrandom::fill)
+    }
+
+    fn new_with_entropy(
+        control_root: PathBuf,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> io::Result<Self> {
+        let mut secret = [0_u8; 32];
+        fill(&mut secret).map_err(io::Error::other)?;
         fs_private::create_dir_all_private(&control_root)?;
         fs_private::create_dir_all_private(&control_root.join(HIDDEN_EVENTS))?;
         fs_private::ensure_private_file(&control_root.join(PUBLICATION_LOG))?;
-        let mut secret = [0_u8; 32];
-        OsRng.fill_bytes(&mut secret);
         fs_private::write_private(&control_root.join(CONTROL_SECRET), &secret)?;
         Ok(Self {
             control_root,
@@ -365,6 +370,18 @@ mod tests {
             event_token: event_token.into(),
             class,
         }
+    }
+
+    #[test]
+    fn failed_entropy_never_writes_a_control_secret() {
+        let root = tempfile::tempdir().unwrap();
+        let result = FileProcessRelayControl::new_with_entropy(root.path().to_owned(), |bytes| {
+            bytes[0] = 1;
+            Err(getrandom::Error::UNSUPPORTED)
+        });
+        let error = result.err().expect("entropy failure must abort setup");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(!root.path().join(CONTROL_SECRET).try_exists().unwrap());
     }
 
     #[tokio::test]

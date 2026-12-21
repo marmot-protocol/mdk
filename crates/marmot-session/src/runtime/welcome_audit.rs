@@ -63,7 +63,9 @@ pub(super) struct V5WelcomePass {
 impl V5WelcomePass {
     /// Record the started row, at the moment the transport is called.
     pub(super) fn start(&mut self, audit: &SharedRecorder) {
-        let Ok(attempt_id) = hex::encode(rand::random::<[u8; 16]>()).try_into() else {
+        let mut bytes = [0_u8; 16];
+        OsEntropy.fill_bytes(&mut bytes);
+        let Ok(attempt_id) = hex::encode(bytes).try_into() else {
             return;
         };
         self.started.attempt_id = attempt_id;

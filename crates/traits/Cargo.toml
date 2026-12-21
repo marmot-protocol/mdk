@@ -15,14 +15,15 @@ serde_json.workspace = true
 hex.workspace = true
 url.workspace = true
 openmls_traits.workspace = true
-rand.workspace = true
+getrandom.workspace = true
 sha2.workspace = true
 web-time.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { workspace = true, features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 criterion.workspace = true

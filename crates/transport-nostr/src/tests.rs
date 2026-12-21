@@ -352,6 +352,7 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
     overflow.persist_marker_before_drop(marker.clone()).await;
     let (fresh, dropped, routes) = written.lock().unwrap().pop().unwrap();
     assert_ne!(fresh, 7);
+    assert!(i64::try_from(fresh).is_ok());
     assert_eq!(
         (dropped, routes),
         (2, Some(vec![(DeliveryRoute::Inbox, 400)]))
@@ -6391,6 +6392,21 @@ fn publish_report_preserves_fallback_message_id() {
     );
     assert_eq!(report.message_id.as_slice(), vec![0x55; 32].as_slice());
     assert_eq!(report.required_acks, 2);
+}
+
+#[test]
+fn each_notification_loss_renews_only_the_notification_token() {
+    let overflow = AccountDeliveryOverflowState::default();
+    let loss = NostrNotificationLossBounds::account_wide(NostrNotificationLossFloor::Unbounded);
+    overflow.record_notification_loss(&loss);
+    let first = overflow.pending_snapshot().unwrap();
+    overflow.record_notification_loss(&loss);
+    let second = overflow.pending_snapshot().unwrap();
+    assert_eq!(first.marker_token, second.marker_token);
+    assert_ne!(first.notification_token, second.notification_token);
+    assert!(i64::try_from(first.marker_token).is_ok());
+    assert!(i64::try_from(first.notification_token).is_ok());
+    assert!(i64::try_from(second.notification_token).is_ok());
 }
 
 #[test]

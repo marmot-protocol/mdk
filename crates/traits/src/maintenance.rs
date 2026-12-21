@@ -11,7 +11,6 @@ use crate::group::{Member, ReInitOldLeafKey, StagedReInitCreatorOffer};
 use crate::transport::{Timestamp, TransportMessage};
 use crate::transport_adapter::{TransportEndpoint, TransportPublishTarget};
 use crate::types::{EpochId, GroupId, MemberId, MessageId};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -89,7 +88,7 @@ pub struct OsEntropy;
 
 impl EntropySource for OsEntropy {
     fn fill_bytes(&self, dest: &mut [u8]) {
-        rand::rngs::OsRng.fill_bytes(dest);
+        getrandom::fill(dest).expect("OS entropy unavailable");
     }
 }
 

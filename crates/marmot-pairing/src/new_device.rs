@@ -1,8 +1,6 @@
 //! The new device's side: one session, from its request to a verified link.
 
-use cgka_traits::GroupId;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use cgka_traits::{EntropySource, GroupId, OsEntropy};
 
 use crate::code::SasCode;
 use crate::message::{
@@ -100,7 +98,7 @@ impl NewDevicePairing {
         now: u64,
     ) -> (Self, PairingRequest) {
         let mut session_id = [0_u8; 32];
-        OsRng.fill_bytes(&mut session_id);
+        OsEntropy.fill_bytes(&mut session_id);
         Self::start_with_key(
             SessionId::new(session_id),
             EphemeralKey::generate(),
