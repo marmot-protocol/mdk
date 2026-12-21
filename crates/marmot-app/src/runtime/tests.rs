@@ -13,14 +13,37 @@ use crate::AppMessageProjection;
 use crate::publish_endpoints_from_bootstrap;
 use crate::tests::{ScriptedPushRelayClient, remember_test_member_inbox};
 
+pub(super) fn relayless_alice(root: &std::path::Path) -> (MarmotApp, AccountSummary) {
+    let app = MarmotApp::with_relays(root, vec![]);
+    let account = app.account_home().create_account("alice").unwrap();
+    (app, account)
+}
+pub(super) fn scripted_group<'a>(
+    root: &'a std::path::Path,
+    relay: &'a str,
+    name: &'a str,
+) -> impl std::future::Future<Output = (MarmotApp, AccountSummary, crate::AppClient, GroupId)> + 'a
+{
+    crate::client::boxed(|| async move {
+        let account = AccountHome::open(root).create_account("alice").unwrap();
+        let app = MarmotApp::with_relay(root, relay)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = crate::client::boxed(|| app.client("alice")).await.unwrap();
+        let group = crate::client::boxed(|| client.create_group(name, &[]))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, account, client, group)
+    })
+}
 mod live_notifications {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fixture() -> (tempfile::TempDir, MarmotApp, AccountSummary, GroupId) {
         let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(root.path(), vec![]);
-        let account = app.account_home().create_account("alice").unwrap();
+        let (app, account) = relayless_alice(root.path());
         let group = GroupId::new(vec![0xEE; 16]);
         let mut state = app.load_state("alice").unwrap();
         state.groups.push(AppGroupRecord::new(
@@ -1568,8 +1591,7 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
 #[tokio::test(flavor = "current_thread")]
 async fn worker_lookup_skips_reconcile() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (commands, received) = crate::runtime::test_worker_channel(1);
@@ -1699,8 +1721,7 @@ async fn message_journey_early_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_send() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let group = GroupId::new(vec![1; 16]);
     let group_id_hex = hex::encode(group.as_slice());
@@ -3418,8 +3439,7 @@ fn timeline_subscription_receive_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let mut state = app.load_state("alice").unwrap();
     for (group, route) in [("aa", 0xaa), ("bb", 0xbb)] {
         state.groups.push(AppGroupRecord::new(
@@ -4277,18 +4297,8 @@ async fn timeline_tied_group_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_search_window() {
     let root = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("search", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, account, _client, group) =
+        scripted_group(root.path(), "wss://test.example", "search").await;
     let group_hex = hex::encode(group.as_slice());
     let storage = app.account_storage("alice").unwrap().app_storage();
     let sender = "ee".repeat(32);
@@ -5545,8 +5555,7 @@ async fn audit_recording_follows_the_stored_switch_when_applies_land_out_of_orde
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_startup_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(dir.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (reached, proceed) = install_local_open_gate(&app, "alice");
@@ -9898,62 +9907,41 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
     let runtime = MarmotAppRuntime::new(app.clone());
 
     app.drop_account_caches("alice");
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice")
-    );
+    assert!(!app.account_storage_cached_for_test("alice"));
 
     runtime
         .accounts
         .set_account_tearing_down(&alice.account_id_hex, true);
 
-    let msg_err = match runtime
-        .subscribe_messages("alice", AppMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            msg_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_messages, got {msg_err:?}"
+    fn assert_refused<T>(app: &MarmotApp, method: &str, result: Result<T, AppError>) {
+        let Err(err) = result else {
+            panic!("{method} must refuse an account tearing down");
+        };
+        assert!(
+            matches!(
+                err,
+                AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+            ),
+            "expected UnknownAccount from {method}, got {err:?}"
+        );
+        assert!(
+            !app.account_storage_cached_for_test("alice"),
+            "rejected {method} must not repopulate account_storages"
+        );
+    }
+    assert_refused(
+        &app,
+        "subscribe_messages",
+        runtime
+            .subscribe_messages("alice", AppMessageQuery::default())
+            .await,
     );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_messages must not repopulate account_storages"
-    );
-
-    let timeline_err = match runtime
-        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_timeline_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            timeline_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_timeline_messages, got {timeline_err:?}"
-    );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_timeline_messages must not repopulate account_storages"
+    assert_refused(
+        &app,
+        "subscribe_timeline_messages",
+        runtime
+            .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+            .await,
     );
 
     runtime

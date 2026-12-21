@@ -31,19 +31,13 @@ impl WorkerStartupRetries {
     }
 
     pub(super) fn fail(&mut self, account_id: String, now: Instant) {
-        let failures = self
-            .failures
-            .get(&account_id)
-            .map_or(1, |prior| prior.failures.saturating_add(1));
-        let multiplier = 1_u64 << failures.saturating_sub(1).min(6);
-        let delay = (RETRY_BASE * multiplier as u32).min(RETRY_CAP);
-        self.failures.insert(
-            account_id,
-            StartupFailure {
-                failures,
-                retry_at: now + delay,
-            },
-        );
+        let failure = self.failures.entry(account_id).or_insert(StartupFailure {
+            failures: 0,
+            retry_at: now,
+        });
+        let multiplier = 1_u32 << failure.failures.min(6);
+        failure.failures = failure.failures.saturating_add(1);
+        failure.retry_at = now + (RETRY_BASE * multiplier).min(RETRY_CAP);
     }
 
     pub(super) fn clear(&mut self, account_id: &str) {
