@@ -389,6 +389,7 @@ mod tests {
     use super::*;
     use crate::io::overwrite_file_with_zeros;
     use std::fs;
+    use std::io::Read;
 
     #[test]
     fn overwrite_file_with_zeros_replaces_all_bytes_in_place() {
@@ -396,7 +397,8 @@ mod tests {
         let path = dir.path().join("secret.json");
         let secret = "deadbeef".repeat(8);
         fs::write(&path, secret.as_bytes()).unwrap();
-        let original_len = fs::metadata(&path).unwrap().len();
+        let mut reader = fs::File::open(&path).unwrap();
+        let original_len = reader.metadata().unwrap().len();
         assert!(original_len > 0);
 
         overwrite_file_with_zeros(&path).unwrap();
@@ -406,7 +408,9 @@ mod tests {
         let scrubbed = fs::read(&path).unwrap();
         assert_eq!(scrubbed.len() as u64, original_len);
         assert!(scrubbed.iter().all(|byte| *byte == 0));
-        assert!(!scrubbed.windows(4).any(|w| w == b"dead"));
+        let mut original = Vec::new();
+        reader.read_to_end(&mut original).unwrap();
+        assert!(original == scrubbed);
     }
 
     #[test]
@@ -467,7 +471,13 @@ mod tests {
         let on_disk = fs::read_to_string(&secret_path).unwrap();
         assert!(on_disk.contains(&secret_hex));
 
+        let mut reader = fs::File::open(&secret_path).unwrap();
         store.remove_secret(&account).unwrap();
+        let mut scrubbed = Vec::new();
+        reader.read_to_end(&mut scrubbed).unwrap();
+        drop(reader);
+        assert_eq!(scrubbed.len(), on_disk.len());
+        assert!(scrubbed.iter().all(|byte| *byte == 0));
         assert!(!secret_path.exists());
 
         // Removing an already-removed secret stays idempotent.
