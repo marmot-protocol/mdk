@@ -53,7 +53,7 @@ pub(crate) async fn relays_command(
     let runtime = app.runtime();
     let result = match command {
         RelaysCommand::Health { check: true } => {
-            check_relay_health_one_shot(account_home, &runtime, account_flag).await
+            check_relay_health_one_shot(account_home, app, &runtime, account_flag).await
         }
         other => {
             relays_command_with_runtime(
@@ -103,7 +103,13 @@ pub(crate) async fn relays_command_with_runtime(
         RelaysCommand::Health { check } => {
             let health = if check {
                 ensure_signing_ready(runtime, &account).await?;
-                runtime.check_account_relays(&account.label).await?
+                let _ = runtime.check_account_relays(&account.label).await?;
+                let _ = tokio::time::timeout(
+                    ONE_SHOT_NIP11_WARM_TIMEOUT,
+                    app.warm_account_relay_caps(&account.label),
+                )
+                .await;
+                runtime.account_relay_health(&account.label).await?
             } else {
                 runtime.account_relay_health(&account.label).await?
             };
@@ -163,24 +169,42 @@ pub(crate) async fn relays_command_with_runtime(
     update_relay_list(app, runtime, account, relay, relay_type, url, add).await
 }
 
+/// Upper bound for waiting on one bounded NIP-11 warming pass during
+/// `wn relays health --check` so one-shot invocations persist fetched
+/// capabilities before shutting down the worker without hanging indefinitely.
+const ONE_SHOT_NIP11_WARM_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn check_relay_health_one_shot(
     account_home: &AccountHome,
+    app: &MarmotApp,
     runtime: &MarmotAppRuntime,
     account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
     let account = resolve_account(account_home, account_flag)?;
     ensure_signing_ready(runtime, &account).await?;
     runtime.reconcile_accounts().await?;
-    let health = match runtime.check_account_relays(&account.label).await {
-        Ok(health) => health,
+    match runtime.check_account_relays(&account.label).await {
+        Ok(_) => {}
         // A fresh one-shot runtime's own worker may have just started its
         // initial inbox check; wait for that same check to settle instead of
         // failing against our own startup.
         Err(AppError::RelayCheckRunning) => {
-            wait_for_one_shot_relay_check(runtime, &account.label).await?
+            let _ = wait_for_one_shot_relay_check(runtime, &account.label).await?;
         }
         Err(err) => return Err(err.into()),
-    };
+    }
+    // Wait for one bounded NIP-11 warming pass (joining any in-flight worker
+    // fetch via RelayCapsCache's single-flight lock) before reading the final
+    // snapshot and tearing down the one-shot worker.
+    if let Ok(result) = tokio::time::timeout(
+        ONE_SHOT_NIP11_WARM_TIMEOUT,
+        app.warm_account_relay_caps(&account.label),
+    )
+    .await
+    {
+        result?;
+    }
+    let health = runtime.account_relay_health(&account.label).await?;
     relay_health_output(&account, health)
 }
 
@@ -1553,5 +1577,126 @@ mod tests {
         assert_eq!(output.json["proposal"]["scope"], "all");
         assert_eq!(output.json["proposal"]["mode"], "applicable");
         assert_eq!(output.json["proposal"]["removing"][0]["reason"], "retired");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_shot_relay_health_check_waits_for_slow_nip11_warm_before_shutdown() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::Notify;
+
+        // Proxy WebSocket connections to an in-process MockRelay and hold the
+        // HTTP NIP-11 response until the isolated reachability WebSocket probe
+        // finishes and closes, deterministically forcing reachability to settle
+        // before NIP-11 warming returns.
+        let upstream = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let upstream_url = url::Url::parse(&upstream.url().await.to_string()).unwrap();
+        let upstream_addr = format!(
+            "{}:{}",
+            upstream_url.host_str().unwrap(),
+            upstream_url.port_or_known_default().unwrap()
+        );
+        let ws_probe_done = Arc::new(Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn({
+            let ws_probe_done = ws_probe_done.clone();
+            async move {
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let upstream_addr = upstream_addr.clone();
+                    let ws_probe_done = ws_probe_done.clone();
+                    connections.spawn(async move {
+                        let mut buf = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 512];
+                        while buf.len() < 8192 {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        if head.contains("upgrade: websocket") {
+                            let Ok(mut backend) = TcpStream::connect(&upstream_addr).await else {
+                                return;
+                            };
+                            if backend.write_all(&buf).await.is_err() {
+                                return;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend).await;
+                            ws_probe_done.notify_waiters();
+                        } else {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(5), ws_probe_done.notified())
+                                    .await;
+                            let body = serde_json::json!({
+                                "name": "Delayed NIP-11 Relay",
+                                "limitation": { "max_message_length": 65_546 }
+                            })
+                            .to_string();
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(reply.as_bytes()).await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let account_home = AccountHome::open(dir.path());
+        let account = account_home.create_account("alice").unwrap();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            relay_url.clone(),
+            marmot_app::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+        );
+        let mut lists = marmot_app::AccountRelayListStatus::empty();
+        lists.inbox.created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        lists.inbox.relays = vec![relay_url.clone()];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &lists)
+            .unwrap();
+
+        let output = relays_command(
+            &account_home,
+            &app,
+            RelaysCommand::Health { check: true },
+            Some(account.account_id_hex.clone()),
+            None,
+        )
+        .await
+        .expect("one-shot relay health check succeeds");
+
+        let row = &output.json["rows"][0];
+        assert_eq!(row["state"], "healthy");
+        assert_eq!(row["capabilities"]["nip11_status"], "available");
+        assert_eq!(row["capabilities"]["name"], "Delayed NIP-11 Relay");
+        assert_eq!(row["capabilities"]["effective_max_event_bytes"], 65_536);
+        assert!(
+            output.json["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["kind"] == "relay_event_limit_too_small")
+        );
+
+        server.abort();
+        upstream.shutdown();
     }
 }

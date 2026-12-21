@@ -893,6 +893,9 @@ impl fmt::Debug for RelayRepairInput {
 pub(crate) struct RelayRemoval {
     pub(crate) endpoint: String,
     pub(crate) reason: RelayRepairReason,
+    /// Worst-first intra-tier tie-breaker from `EndpointSummary::fault_tiebreak`
+    /// so cross-list summary aggregation preserves capability ordering.
+    pub(crate) fault_tiebreak: u64,
 }
 
 impl fmt::Debug for RelayRemoval {
@@ -1344,6 +1347,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
         .map(|(entry, reason)| RelayRemoval {
             endpoint: entry.canonical_url.clone(),
             reason,
+            fault_tiebreak: entry.fault_tiebreak,
         })
         .collect();
 
@@ -1747,6 +1751,8 @@ fn merge_role(roles: &mut Vec<RelayRole>, role: RelayRole) {
 fn aggregate_summaries(
     inbox_changes: &[RelayRepairTagChange],
     nip65_changes: &[RelayRepairTagChange],
+    inbox_removals: &[RelayRemoval],
+    nip65_removals: &[RelayRemoval],
 ) -> (
     Vec<RelayRepairEntry>,
     Vec<RelayRepairEntry>,
@@ -1756,6 +1762,19 @@ fn aggregate_summaries(
     let mut adding_map: HashMap<String, RelayRepairEntry> = HashMap::new();
     let mut removing_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
     let mut retaining_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
+    let mut removal_ranks: HashMap<&str, (RelayRepairReason, u64, usize)> = HashMap::new();
+
+    for (idx, removal) in inbox_removals.iter().chain(nip65_removals).enumerate() {
+        let candidate = (removal.reason, removal.fault_tiebreak, idx);
+        removal_ranks
+            .entry(removal.endpoint.as_str())
+            .and_modify(|existing| {
+                if candidate < *existing {
+                    *existing = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
 
     for change in inbox_changes.iter().chain(nip65_changes) {
         let Some(url) = change.url.as_ref() else {
@@ -1817,8 +1836,19 @@ fn aggregate_summaries(
         .collect();
     let mut removing: Vec<RelayRepairEntry> = removing_map.into_values().collect();
     removing.sort_by(|left, right| {
+        let left_rank = removal_ranks
+            .get(left.url.as_str())
+            .copied()
+            .map(|(_, tiebreak, idx)| (tiebreak, idx))
+            .unwrap_or((u64::MAX, usize::MAX));
+        let right_rank = removal_ranks
+            .get(right.url.as_str())
+            .copied()
+            .map(|(_, tiebreak, idx)| (tiebreak, idx))
+            .unwrap_or((u64::MAX, usize::MAX));
         left.reason
             .cmp(&right.reason)
+            .then_with(|| left_rank.cmp(&right_rank))
             .then_with(|| left.url.cmp(&right.url))
     });
     let retaining = retaining_map.into_values().collect();
@@ -2088,7 +2118,8 @@ pub(crate) fn plan_account_relay_repair(
             }
             SingleListOutcome::OutOfScope | SingleListOutcome::Unknown => Vec::new(),
         };
-        let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+        let (adding, removing, retaining) =
+            aggregate_summaries(&inbox_changes, &nip65_changes, &[], &[]);
         let proposal_id = compute_proposal_id(
             scope,
             RelayRepairMode::ManualReview,
@@ -2123,7 +2154,7 @@ pub(crate) fn plan_account_relay_repair(
         };
     }
 
-    let (inbox_changes, inbox_event) = match inbox_outcome {
+    let (inbox_changes, inbox_removals, inbox_event) = match inbox_outcome {
         SingleListOutcome::Planned { plan, content } => {
             let plan = *plan;
             let has_edits = plan.has_changes();
@@ -2138,14 +2169,14 @@ pub(crate) fn plan_account_relay_repair(
                 .into_iter()
                 .map(public_tag_change)
                 .collect();
-            (changes, event)
+            (changes, plan.relays_to_remove, event)
         }
         SingleListOutcome::OutOfScope
         | SingleListOutcome::Unknown
-        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), Vec::new(), None),
     };
 
-    let (nip65_changes, nip65_event) = match nip65_outcome {
+    let (nip65_changes, nip65_removals, nip65_event) = match nip65_outcome {
         SingleListOutcome::Planned { plan, content } => {
             let plan = *plan;
             let has_edits = plan.has_changes();
@@ -2160,11 +2191,11 @@ pub(crate) fn plan_account_relay_repair(
                 .into_iter()
                 .map(public_tag_change)
                 .collect();
-            (changes, event)
+            (changes, plan.relays_to_remove, event)
         }
         SingleListOutcome::OutOfScope
         | SingleListOutcome::Unknown
-        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), Vec::new(), None),
     };
 
     let mode = if inbox_event.is_some() || nip65_event.is_some() {
@@ -2172,7 +2203,12 @@ pub(crate) fn plan_account_relay_repair(
     } else {
         RelayRepairMode::NoChanges
     };
-    let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+    let (adding, removing, retaining) = aggregate_summaries(
+        &inbox_changes,
+        &nip65_changes,
+        &inbox_removals,
+        &nip65_removals,
+    );
     let proposal_id = compute_proposal_id(
         scope,
         mode,
@@ -4313,6 +4349,67 @@ mod tests {
                 ),
                 (
                     "wss://nip65-pow.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+            ]
+        );
+
+        // Public account proposal (`Scope::All`) must preserve worst-first
+        // capability tie-breakers across both lists instead of sorting equal
+        // reasons alphabetically (32 KiB < 64 KiB < 96 KiB; payment < writes <
+        // auth; 28-bit > 25-bit > 23-bit).
+        let all_planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            no_default_caps,
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(all_planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(
+            all_planned
+                .proposal
+                .removing
+                .iter()
+                .map(|e| (e.url.as_str(), e.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "wss://small-32k.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://nip65-small.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://small-96k.example",
+                    Some(RelayRepairReason::EventLimitTooSmall)
+                ),
+                (
+                    "wss://restrict-pay.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://restrict-writes.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://restrict-auth.example",
+                    Some(RelayRepairReason::RestrictsSenders)
+                ),
+                (
+                    "wss://pow-28.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+                (
+                    "wss://nip65-pow.example",
+                    Some(RelayRepairReason::RequiresHighPow)
+                ),
+                (
+                    "wss://pow-23.example",
                     Some(RelayRepairReason::RequiresHighPow)
                 ),
             ]

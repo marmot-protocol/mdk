@@ -2955,8 +2955,57 @@ struct Nip11TestRelay {
     server: tokio::task::JoinHandle<()>,
 }
 
+/// Wraps a `TcpStream` so bytes read during protocol sniffing are replayed
+/// verbatim to `tokio_tungstenite::accept_async`.
+struct PrefixedTcpStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: tokio::net::TcpStream,
+}
+
+impl tokio::io::AsyncRead for PrefixedTcpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        dst: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let take = rem.len().min(dst.remaining());
+            dst.put_slice(&rem[..take]);
+            self.pos += take;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, dst)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedTcpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        src: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, src)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn nip11_and_ws_relay(nip11_json: Arc<std::sync::Mutex<String>>) -> Nip11TestRelay {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -2969,13 +3018,28 @@ async fn nip11_and_ws_relay(nip11_json: Arc<std::sync::Mutex<String>>) -> Nip11T
                 let nip11_json = nip11_json.clone();
                 let nip11_fetches = nip11_fetches.clone();
                 connections.spawn(async move {
-                    let mut peek_buf = [0u8; 2048];
-                    let Ok(n) = stream.peek(&mut peek_buf).await else {
-                        return;
-                    };
-                    let head = String::from_utf8_lossy(&peek_buf[..n]).to_ascii_lowercase();
+                    let mut buf = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 512];
+                    while buf.len() < 8192 {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
                     if head.contains("upgrade: websocket") {
-                        let Ok(mut socket) = accept_async(stream).await else {
+                        let prefixed = PrefixedTcpStream {
+                            prefix: buf,
+                            pos: 0,
+                            inner: stream,
+                        };
+                        let Ok(mut socket) = accept_async(prefixed).await else {
                             return;
                         };
                         while let Some(Ok(message)) = socket.next().await {
@@ -3433,6 +3497,123 @@ async fn runtime_learned_too_large_and_pow_refusals_emit_relay_health_changed_wi
     assert_eq!(pow_warn.severity, crate::RelayWarningSeverity::Warning);
     assert_eq!(pow_warn.observed_value, Some(24));
     assert_eq!(pow_warn.relays, vec![relay_a.url.clone()]);
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+    relay_b.server.abort();
+}
+
+/// An idle running account worker refreshes positive NIP-11 documents on its
+/// lifetime-tied capability refresh schedule (independent of the 6-hour
+/// reachability timer) so updated or continuing restrictions stay visible and
+/// feed `propose_relay_repair` without a 5-hour expiry gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_worker_refreshes_nip11_capabilities_before_document_expiry() {
+    let relay_a_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Relay A Clean",
+            "limitation": { "max_message_length": 1_048_576 }
+        })
+        .to_string(),
+    ));
+    let relay_b_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Relay B Clean",
+            "limitation": { "max_message_length": 1_048_576 }
+        })
+        .to_string(),
+    ));
+    let relay_a = nip11_and_ws_relay(relay_a_doc.clone()).await;
+    let relay_b = nip11_and_ws_relay(relay_b_doc).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let mut config = crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true);
+    // Keep the 6-hour periodic reachability timer untouched; only speed up the
+    // dedicated lifetime-tied NIP-11 capability refresh schedule.
+    config.caps_refresh_interval = Some(Duration::from_millis(80));
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone(), relay_b.url.clone()],
+        config,
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Wait for initial startup check + startup NIP-11 warming to settle cleanly.
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows.len() == 2
+                && h.rows.iter().all(|r| {
+                    r.state == RelayHealthState::Healthy
+                        && !r.checking
+                        && r.capabilities.nip11_status == crate::RelayNip11Status::Available
+                })
+            {
+                return;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("startup health and NIP-11 warming settle");
+    let fetches_after_startup = relay_a.nip11_fetches.load(Ordering::SeqCst);
+    assert!(fetches_after_startup >= 1);
+
+    // Relay A starts advertising restricted writes and a small event limit.
+    *relay_a_doc.lock().unwrap() = serde_json::json!({
+        "name": "Relay A Restricted",
+        "limitation": {
+            "max_message_length": 65_546,
+            "restricted_writes": true
+        }
+    })
+    .to_string();
+
+    // Without any manual check, list edit, or 6-hour reachability probe, the
+    // dedicated NIP-11 refresh schedule must pick up the new restrictions and
+    // announce RelayHealthChanged.
+    let refreshed = timeout(Duration::from_secs(15), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows.iter().any(|r| {
+                r.url == relay_a.url
+                    && r.capabilities.restricted_writes
+                    && r.capabilities.effective_max_event_bytes == Some(65_536)
+            }) {
+                return h;
+            }
+        }
+    })
+    .await
+    .expect("idle worker refreshes NIP-11 capabilities on lifetime-tied schedule");
+
+    assert!(relay_a.nip11_fetches.load(Ordering::SeqCst) > fetches_after_startup);
+    assert!(
+        refreshed
+            .warnings
+            .iter()
+            .any(|w| w.kind == crate::RelayWarningKind::InboxRelayRestrictsSenders)
+    );
+    assert!(
+        refreshed
+            .warnings
+            .iter()
+            .any(|w| w.kind == crate::RelayWarningKind::RelayEventLimitTooSmall)
+    );
 
     runtime.shutdown().await;
     relay_a.server.abort();

@@ -94,10 +94,12 @@ MDK stores relay health data in two distinct SQLite databases per
    `Restricted`) stay `Suspected` rather than `Failing` because the external signer may have declined or timed out the
    challenge.
 4. **Proactive NIP-11 warming bounds (on `master`):** Bounded, non-blocking background NIP-11 warming runs on account
-   worker startup, relay-list changes, `check_account_relays`, and periodic check cycles via
-   `RelayCapsCache::warm_relays_with_policy` (up to `24` unique policy-allowed relays at concurrency `4`, skipping fresh
-   entries and respecting dial-safety timeouts and offline test mode) without blocking UI reads. `account_relay_health`
-   itself never dials or waits on the network.
+   worker startup, relay-list changes, `check_account_relays`, periodic reachability cycles, and a dedicated
+   lifetime-tied capability refresh schedule (~50–55m before the 1-hour document TTL expires, independent of the 6-hour
+   reachability timer) via `RelayCapsCache::warm_relays_with_refresh_lead_and_policy` (up to `24` unique policy-allowed
+   relays at concurrency `4`, skipping fresh entries and respecting dial-safety timeouts and offline test mode) without
+   blocking UI reads. `account_relay_health` itself never dials or waits on the network; one-shot
+   `wn relays health --check` awaits one bounded warming pass before snapshotting and shutting down the worker.
 5. **Debounced change announcements (on `master`):** `AccountRelayHealth::announced()` strips transient fields
    (`liveness`, `checked_at_unix`, `checking`, `last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`,
    elapsed unreachable durations, `dismissed_until_unix`, and transient non-`Available` NIP-11 fetch statuses

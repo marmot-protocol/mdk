@@ -57,7 +57,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 /// How long a fetched document's caps and runtime-learned limits hold. A relay
 /// that lowers its cap is trusted at the old one for at most this long.
-const DOCUMENT_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+pub(crate) const DOCUMENT_FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+/// Lead window before [`DOCUMENT_FRESH_FOR`] expiry during which background
+/// capability refresh proactively re-fetches positive (`Available`) NIP-11
+/// documents so an idle account never loses known restrictions across expiry.
+pub(crate) const DOCUMENT_REFRESH_LEAD: Duration = Duration::from_secs(10 * 60);
+/// Floor on dynamic proactive refresh scheduling so a near-expiring hydrated
+/// document never triggers a tight refresh loop.
+const MIN_PROACTIVE_REFRESH_DELAY: Duration = Duration::from_secs(60);
 /// How long negative fetch outcomes (`Unavailable` / `Malformed`) hold before
 /// the document is asked for again.
 const UNKNOWN_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
@@ -1134,6 +1141,21 @@ impl RelayCapsCache {
         endpoints: impl IntoIterator<Item = impl AsRef<str>>,
         policy: &RelaySafetyPolicy,
     ) {
+        self.warm_relays_with_refresh_lead_and_policy(endpoints, policy, Duration::ZERO)
+            .await;
+    }
+
+    /// Like [`Self::warm_relays_with_policy`], but also refreshes positive
+    /// (`Available`) cached NIP-11 documents whose remaining freshness is at or
+    /// below `refresh_lead` so background workers renew documents before
+    /// [`DOCUMENT_FRESH_FOR`] expires. Negative outcomes (`Unavailable` /
+    /// `Malformed`) continue to honor their [`UNKNOWN_FRESH_FOR`] backoff.
+    pub(crate) async fn warm_relays_with_refresh_lead_and_policy(
+        &self,
+        endpoints: impl IntoIterator<Item = impl AsRef<str>>,
+        policy: &RelaySafetyPolicy,
+        refresh_lead: Duration,
+    ) {
         if self.is_offline_disabled() {
             return;
         }
@@ -1170,7 +1192,7 @@ impl RelayCapsCache {
                         if entry
                             .nip11
                             .as_ref()
-                            .is_some_and(|slot| now < slot.fresh_until) =>
+                            .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead)) =>
                     {
                         continue;
                     }
@@ -1231,7 +1253,7 @@ impl RelayCapsCache {
             }
         }
 
-        // Keep only relays still missing a fresh NIP-11 slot after hydration.
+        // Keep only relays still missing a fresh-enough NIP-11 slot after hydration.
         let now = Instant::now();
         let to_fetch: Vec<RelayTarget> = {
             let entries = self
@@ -1244,7 +1266,7 @@ impl RelayCapsCache {
                     !entries
                         .get(&target.canonical_relay)
                         .and_then(|entry| entry.nip11.as_ref())
-                        .is_some_and(|slot| now < slot.fresh_until)
+                        .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead))
                 })
                 .collect()
         };
@@ -1255,9 +1277,43 @@ impl RelayCapsCache {
         let allow_loopback = policy.allow_loopback();
         stream::iter(to_fetch)
             .for_each_concurrent(WARM_CONCURRENCY, |target| async move {
-                let _ = self.fetch_target(target, allow_loopback).await;
+                let _ = self
+                    .fetch_target(target, allow_loopback, refresh_lead)
+                    .await;
             })
             .await;
+    }
+
+    /// Earliest proactive refresh delay for in-memory `Available` NIP-11
+    /// documents among `endpoints`, targeting [`DOCUMENT_REFRESH_LEAD`] before
+    /// expiry (clamped to [`MIN_PROACTIVE_REFRESH_DELAY`]). Returns `None` when
+    /// no fresh `Available` documents are currently cached for `endpoints`.
+    pub(crate) fn next_nip11_refresh_delay_with_policy(
+        &self,
+        endpoints: &[String],
+        policy: &RelaySafetyPolicy,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.is_offline_disabled() {
+            return None;
+        }
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let earliest_remaining = endpoints
+            .iter()
+            .filter_map(|endpoint| resolve_relay_target(endpoint, policy).ok())
+            .filter_map(|target| entries.get(&target.canonical_relay))
+            .filter_map(|entry| entry.nip11.as_ref())
+            .filter(|slot| slot.status == Nip11FetchStatus::Available && now < slot.fresh_until)
+            .map(|slot| slot.fresh_until.saturating_duration_since(now))
+            .min()?;
+        Some(
+            earliest_remaining
+                .saturating_sub(DOCUMENT_REFRESH_LEAD)
+                .max(MIN_PROACTIVE_REFRESH_DELAY),
+        )
     }
 
     fn cached_document_in_memory_with_policy(
@@ -1294,13 +1350,15 @@ impl RelayCapsCache {
                 return None;
             }
         };
-        self.fetch_target(target, policy.allow_loopback()).await
+        self.fetch_target(target, policy.allow_loopback(), Duration::ZERO)
+            .await
     }
 
     async fn fetch_target(
         &self,
         target: RelayTarget,
         allow_loopback: bool,
+        refresh_lead: Duration,
     ) -> Option<Nip11Document> {
         // Fast path: fresh in memory.
         {
@@ -1312,7 +1370,7 @@ impl RelayCapsCache {
             if let Some(slot) = entries
                 .get(&target.canonical_relay)
                 .and_then(|entry| entry.nip11.as_ref())
-                .filter(|slot| now < slot.fresh_until)
+                .filter(|slot| slot_fresh_for_lead(slot, now, refresh_lead))
             {
                 return slot.document.clone();
             }
@@ -1333,7 +1391,7 @@ impl RelayCapsCache {
                     if entry
                         .nip11
                         .as_ref()
-                        .is_some_and(|slot| now < slot.fresh_until) =>
+                        .is_some_and(|slot| slot_fresh_for_lead(slot, now, refresh_lead)) =>
                 {
                     return entry.nip11.as_ref().and_then(|slot| slot.document.clone());
                 }
@@ -1371,7 +1429,7 @@ impl RelayCapsCache {
                 if let Some(slot) = entry
                     .nip11
                     .as_ref()
-                    .filter(|slot| now_instant < slot.fresh_until)
+                    .filter(|slot| slot_fresh_for_lead(slot, now_instant, refresh_lead))
                 {
                     return slot.document.clone();
                 }
@@ -1535,6 +1593,15 @@ impl RelayCapsCache {
                 "failed to persist runtime-learned relay limits"
             );
         }
+    }
+}
+
+fn slot_fresh_for_lead(slot: &CachedNip11Slot, now: Instant, refresh_lead: Duration) -> bool {
+    if slot.status == Nip11FetchStatus::Available && !refresh_lead.is_zero() {
+        now.checked_add(refresh_lead)
+            .is_some_and(|cutoff| cutoff < slot.fresh_until)
+    } else {
+        now < slot.fresh_until
     }
 }
 

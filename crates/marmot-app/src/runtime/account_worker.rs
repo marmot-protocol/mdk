@@ -1886,8 +1886,15 @@ async fn run_app_runtime_account_worker(
     let periodic_relay_check_override = app.inner.config.periodic_relay_check_interval;
     #[cfg(not(test))]
     let periodic_relay_check_override = None;
-    let mut relay_checks =
-        relay_checks::RelayChecks::new(&account_id_hex, periodic_relay_check_override);
+    #[cfg(test)]
+    let caps_refresh_override = app.inner.config.caps_refresh_interval;
+    #[cfg(not(test))]
+    let caps_refresh_override = None;
+    let mut relay_checks = relay_checks::RelayChecks::new(
+        &account_id_hex,
+        periodic_relay_check_override,
+        caps_refresh_override,
+    );
     let startup_catch_up_coalesced = deferred
         .iter()
         .any(|deferred_command| matches!(deferred_command, DeferredStartupCommand::CatchUp(_)));
@@ -2636,7 +2643,11 @@ async fn run_app_runtime_account_worker(
                         if !health_read {
                             relay_config_work = RelayConfigWork::Ready;
                         }
+                        relay_checks.sync_caps_refresh(&client, &account_label);
                         relay_checks.finish_warm(&client, &account_label);
+                    }
+                    relay_checks::RelayCheckEvent::CapsRefreshDue => {
+                        relay_checks.start_warm_refresh(&client, &account_label);
                     }
                 }
             }

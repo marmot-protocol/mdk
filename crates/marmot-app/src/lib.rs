@@ -2135,6 +2135,46 @@ impl MarmotApp {
         !self.inner.relay_caps.is_offline_disabled()
     }
 
+    /// Run one bounded NIP-11 capability warming pass for `label`'s
+    /// policy-allowed account and deployment default relays (up to
+    /// `MAX_WARM_RELAYS`, skipping fresh entries and deduplicating against any
+    /// in-flight background worker fetch).
+    ///
+    /// Intended for one-shot callers such as `wn relays health --check` that
+    /// shut down the runtime immediately after reading health so in-flight
+    /// NIP-11 fetches complete and persist before teardown.
+    pub async fn warm_account_relay_caps(&self, label: &str) -> Result<(), AppError> {
+        if !self.relay_caps_warming_enabled() {
+            return Ok(());
+        }
+        let targets = self.relay_caps_warm_targets(label)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .relay_caps
+            .warm_relays_with_policy(&targets, &self.inner.config.relay_safety_policy())
+            .await;
+        Ok(())
+    }
+
+    /// Earliest proactive NIP-11 refresh delay for `label`'s cached `Available`
+    /// relay documents, if any are currently in memory.
+    pub(crate) fn next_relay_caps_refresh_delay(&self, label: &str) -> Option<Duration> {
+        if !self.relay_caps_warming_enabled() {
+            return None;
+        }
+        let targets = self.relay_caps_warm_targets(label).ok()?;
+        if targets.is_empty() {
+            return None;
+        }
+        self.inner.relay_caps.next_nip11_refresh_delay_with_policy(
+            &targets,
+            &self.inner.config.relay_safety_policy(),
+            tokio::time::Instant::now(),
+        )
+    }
+
     /// Proactively warm cached NIP-11 documents for up to
     /// [`relay_caps::MAX_WARM_RELAYS`] allowed unique relays.
     #[cfg(test)]

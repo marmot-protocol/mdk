@@ -267,6 +267,10 @@ pub struct MarmotAppConfig {
     /// reachability check interval.
     #[cfg(test)]
     pub(crate) periodic_relay_check_interval: Option<std::time::Duration>,
+    /// Test-only override for the account worker's proactive NIP-11 capability
+    /// refresh interval (production ties this to `DOCUMENT_FRESH_FOR`).
+    #[cfg(test)]
+    pub(crate) caps_refresh_interval: Option<std::time::Duration>,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -323,6 +327,8 @@ impl Default for MarmotAppConfig {
             require_push_v2_only: false,
             #[cfg(test)]
             periodic_relay_check_interval: None,
+            #[cfg(test)]
+            caps_refresh_interval: None,
         }
     }
 }
