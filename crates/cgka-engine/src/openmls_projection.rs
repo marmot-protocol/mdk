@@ -5944,8 +5944,8 @@ fn tls_hex<T: TlsSerialize>(value: &T) -> Result<String, OpenMlsProjectionError>
 #[cfg(test)]
 mod replay_budget_tests {
     use super::{
-        CANDIDATE_REPLAY_BUDGET_FLOOR, CANDIDATE_REPLAY_BUDGET_SLACK, CandidateBranchPeelFailure,
-        OpenMlsProjectionError, ReplayBudget,
+        CANDIDATE_REPLAY_BUDGET_FLOOR, CANDIDATE_REPLAY_BUDGET_SLACK, OpenMlsProjectionError,
+        ReplayBudget,
     };
 
     #[test]
@@ -5989,16 +5989,137 @@ mod replay_budget_tests {
 
     #[test]
     fn candidate_failure_preserves_consumed_replay_count() {
-        let mut budget = ReplayBudget::new(3);
-        budget.consume().expect("first probe");
-        budget.consume().expect("second probe");
-        let failure = CandidateBranchPeelFailure::new(
-            OpenMlsProjectionError::Storage("injected failure".into()),
-            budget.consumed,
-        );
+        use crate::engine::test_support::{
+            PassthroughPeeler, SeedProofSigner, join_raw, seal_and_bind, signing_key,
+        };
+        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
+        use cgka_traits::message::MessageState;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::{cell::Cell, sync::Arc};
+        use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
-        assert_eq!(failure.replay_probe_count, 2);
-        assert!(matches!(failure.error, OpenMlsProjectionError::Storage(_)));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("peel.sqlite3");
+        let key = SqlCipherKey::raw([0x73; 32]);
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let client = |seed: &[u8], store| {
+            let signer = signing_key(seed);
+            crate::EngineBuilder::new(store)
+                .identity(signer.verifying_key().to_bytes().to_vec())
+                .account_identity_proof_signer(Arc::new(SeedProofSigner(signer)))
+                .peeler(Box::new(PassthroughPeeler))
+                .build()
+                .unwrap()
+        };
+        let mut sender = client(
+            b"sender",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+        );
+        let mut receiver = client(b"receiver", storage.clone());
+        let (group_id, created) = sender
+            .create_group(CreateGroupRequest {
+                name: "peel".into(),
+                description: String::new(),
+                members: vec![receiver.fresh_key_package().unwrap()],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected founding group")
+        };
+        join_raw(
+            &mut receiver,
+            seal_and_bind(&mut sender, &welcomes).pop().unwrap(),
+        );
+        let epoch = receiver.epoch(&group_id).unwrap();
+        for _ in 0..2 {
+            let SendResult::GroupEvolution { msg, pending, .. } = sender
+                .send(SendIntent::SelfUpdate {
+                    group_id: group_id.clone(),
+                })
+                .unwrap()
+            else {
+                panic!("expected self-update")
+            };
+            sender.publish_failed(pending).unwrap();
+            receiver
+                .persist_openmls_wire_message(
+                    &msg,
+                    &group_id,
+                    epoch,
+                    MessageState::ConvergenceDeferred,
+                )
+                .unwrap();
+        }
+        let rewinds = super::Rewinds::default();
+        let inputs =
+            super::seed_stored_openmls_graph_inputs(&storage, &rewinds, &group_id, epoch.0, None)
+                .unwrap();
+        let enumerate = || {
+            super::candidate_branch_peel_contexts_from_current(
+                &storage,
+                &rewinds,
+                &group_id,
+                inputs.clone(),
+                crate::convergence::V1_MAX_REWIND_COMMITS,
+                super::ReplayProfilePolicy::default(),
+                2,
+            )
+        };
+
+        let observer = rusqlite::Connection::open(path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &observer,
+            &key,
+            storage_sqlite::SqlCipherHardening::live_cache(),
+        )
+        .unwrap();
+        thread_local! {
+            static PROBES: Cell<u64> = const { Cell::new(0) };
+            static FAULT: Cell<Option<rusqlite::Connection>> = const { Cell::new(None) };
+        }
+        PROBES.set(0);
+        FAULT.set(Some(observer));
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(_, "BEGIN DEFERRED") = event {
+                        PROBES.set(PROBES.get() + 1);
+                        if PROBES.get() == 3 {
+                            let observer = FAULT.take().unwrap();
+                            observer
+                                .execute_batch(
+                                    "ALTER TABLE openmls_values RENAME TO openmls_values_hidden;",
+                                )
+                                .unwrap();
+                            FAULT.set(Some(observer));
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        let failed = enumerate()
+            .err()
+            .expect("first tip capture must fail after both branches replay");
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        FAULT
+            .take()
+            .unwrap()
+            .execute_batch("ALTER TABLE openmls_values_hidden RENAME TO openmls_values;")
+            .unwrap();
+        assert!(
+            matches!(&failed.error, OpenMlsProjectionError::Storage(reason) if reason.contains("openmls_values")),
+            "{failed:?}"
+        );
+        assert_eq!(failed.replay_probe_count, 3);
+        let recovered = enumerate().unwrap();
+        assert_eq!(recovered.contexts.len(), 2);
+        assert_eq!(recovered.replay_probe_count, 4);
     }
 
     #[test]
