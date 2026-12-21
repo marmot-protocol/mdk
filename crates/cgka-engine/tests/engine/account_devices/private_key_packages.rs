@@ -1181,12 +1181,15 @@ fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     select_tag_slot(&mut laptop, &gid, 2);
     set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
-    issue(&mut laptop, &slot(1), 2, None, NOW);
+    assert_eq!(issue(&mut laptop, &slot(1), 2, None, NOW), 2);
     let laptop_public = laptop.engine.fresh_key_package().unwrap();
     let roster = roster_of(&phone, &gid);
     let alice = phone.engine.self_id();
     let bob = device(b"bob", true).engine.self_id();
-    for key_package in private_key_packages(&laptop) {
+    let packages = private_key_packages(&laptop);
+    assert_eq!(packages.len(), 2);
+    assert_ne!(packages[0], packages[1]);
+    for key_package in packages {
         let metadata =
             validate_received_private_key_package(&key_package, &alice, &roster, &slot(2), NOW)
                 .unwrap();

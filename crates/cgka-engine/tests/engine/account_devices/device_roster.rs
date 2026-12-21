@@ -1581,17 +1581,70 @@ fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed() {
 /// changes land.
 #[test]
 fn a_superseded_account_entry_replacement_is_reissued_when_the_winner_left_it_alone() {
-    let (mut loser, _winner, gid, report) = race_roster_commits(
-        |phone, gid| set_account(phone, gid, 1, 7),
-        |laptop, gid| replace(laptop, gid, 2, "By laptop"),
-    );
-    assert_eq!(report.kind, SupersededIntentKind::AppComponents);
-    assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
+    for account_loses in [true, false] {
+        let (phone, laptop, gid) = phone_and_laptop();
+        let by_phone = set_account(&phone, &gid, 1, 7);
+        let by_laptop = replace(&laptop, &gid, 2, "By laptop");
+        let (mut loser, lost, mut winner, won) = if account_loses {
+            (phone, by_phone, laptop, by_laptop)
+        } else {
+            (laptop, by_laptop, phone, by_phone)
+        };
+        let rival = send_commit(&mut loser, lost.clone(), &gid);
+        let change = send_commit(&mut winner, won, &gid);
+        let extension = send_commit(&mut winner, self_update(&gid), &gid);
+        winner
+            .engine
+            .buffer_openmls_convergence_message_at(&gid, rival, 500)
+            .unwrap();
+        for commit in [change, extension] {
+            loser
+                .engine
+                .buffer_openmls_convergence_message_at(&gid, commit, 500)
+                .unwrap();
+        }
+        for device in [&mut winner, &mut loser] {
+            device
+                .engine
+                .converge_stored_openmls_messages_at(&gid, 1_000_000)
+                .unwrap();
+        }
+        assert_eq!(roster_of(&loser, &gid), roster_of(&winner, &gid));
+        assert!(
+            loser
+                .engine
+                .owes_superseded_own_commit_reissue(&gid)
+                .unwrap()
+        );
+        assert!(
+            !winner
+                .engine
+                .owes_superseded_own_commit_reissue(&gid)
+                .unwrap()
+        );
+        assert!(
+            winner
+                .engine
+                .reissue_superseded_own_commits_from_state()
+                .unwrap()
+                .is_empty()
+        );
+        let reports = loser
+            .engine
+            .reissue_superseded_own_commits_from_state()
+            .unwrap();
+        let [report] = reports.as_slice() else {
+            panic!("expected one lost edit: {reports:?}")
+        };
+        assert_eq!(report.kind, SupersededIntentKind::AppComponents);
+        assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
+        assert_eq!(queued_intents(&loser, &gid), [lost]);
 
-    publish_reissued(&mut loser, &gid, "the re-issued change is prepared");
-    let roster = roster_of(&loser, &gid);
-    assert_eq!(roster.account, account(1, 7));
-    assert_eq!(roster.devices[&slot(2)].label, "By laptop");
+        publish_reissued(&mut loser, &gid, "the re-issued change is prepared");
+        let roster = roster_of(&loser, &gid);
+        assert_eq!(roster.account, account(1, 7));
+        assert_eq!(roster.devices[&slot(2)].label, "By laptop");
+    }
 }
 
 /// Two account entry replacements from the same epoch: the loser's is a
