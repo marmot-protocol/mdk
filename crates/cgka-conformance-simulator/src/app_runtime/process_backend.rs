@@ -161,6 +161,36 @@ fn tally_queued_intent_refusals(
     });
 }
 
+impl ProcessClient {
+    async fn app_call<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        method: &str,
+        arguments: Value,
+    ) -> Result<T, AppError> {
+        self.call_async(method, arguments)
+            .await
+            .map_err(WireError::app)
+    }
+}
+
+async fn invite_members(
+    runtime: &MarmotAppRuntime,
+    account: &str,
+    group: &GroupId,
+    members: &[String],
+) -> Result<SendReceipt, AppError> {
+    let result = runtime
+        .invite_members_with_initial_admins(
+            account,
+            group,
+            members,
+            &[],
+            MemberResolutionPolicy::Atomic,
+        )
+        .await?;
+    require_member_operation(result).map(Into::into)
+}
+
 impl ParticipantRuntime {
     pub async fn set_audit_log(&self, enabled: bool) -> Result<(), AppError> {
         match self {
@@ -168,19 +198,13 @@ impl ParticipantRuntime {
                 .set_audit_log_settings(marmot_app::AuditLogSettings { enabled })
                 .await
                 .map(drop),
-            Self::Remote(p) => p
-                .call_async("set_audit_log", json!([enabled]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("set_audit_log", json!([enabled])).await,
         }
     }
     pub async fn audit_records(&self) -> Result<Vec<Value>, AppError> {
         match self {
             Self::Local(r) => audit_records(r).await,
-            Self::Remote(p) => p
-                .call_async("audit_records", json!([]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("audit_records", json!([])).await,
         }
     }
     pub async fn queued_intent_refusals(&self) -> Result<super::QueuedIntentRefusals, AppError> {
@@ -189,10 +213,7 @@ impl ParticipantRuntime {
             Self::Local(_) => Err(AppError::Io(std::io::Error::other(
                 "queued intent refusals are tallied in participant processes",
             ))),
-            Self::Remote(p) => p
-                .call_async("queued_intent_refusals", json!([]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("queued_intent_refusals", json!([])).await,
         }
     }
     pub fn drain_events(&self) -> Result<EventSummary, AppError> {
@@ -225,19 +246,16 @@ impl ParticipantRuntime {
     ) -> Result<(), AppError> {
         match self {
             Self::Local(r) => super::accept_group_invite_retrying_busy(r, account, group).await,
-            Self::Remote(p) => p
-                .call_async("accept_group_invite_retrying_busy", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("accept_group_invite_retrying_busy", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.catch_up_accounts().await,
-            Self::Remote(p) => p
-                .call_async("catch_up_accounts", json!([]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("catch_up_accounts", json!([])).await,
         }
     }
     pub async fn repair_full_history(
@@ -246,28 +264,19 @@ impl ParticipantRuntime {
     ) -> Result<HistoryRepairOutcome, AppError> {
         match self {
             Self::Local(r) => history_repair_outcome(r.repair_full_history(account).await),
-            Self::Remote(p) => p
-                .call_async("repair_full_history", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("repair_full_history", json!([account])).await,
         }
     }
     pub async fn pause_maintenance(&self, account: &str) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.pause_maintenance(account).await,
-            Self::Remote(p) => p
-                .call_async("pause_maintenance", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("pause_maintenance", json!([account])).await,
         }
     }
     pub async fn resume_maintenance(&self, account: &str) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.resume_maintenance(account).await,
-            Self::Remote(p) => p
-                .call_async("resume_maintenance", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("resume_maintenance", json!([account])).await,
         }
     }
     pub async fn create_group(
@@ -291,10 +300,10 @@ impl ParticipantRuntime {
                 )
                 .await
                 .and_then(require_member_operation),
-            Self::Remote(p) => p
-                .call_async("create_group", json!([account, name, members, description]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("create_group", json!([account, name, members, description]))
+                    .await
+            }
         }
     }
     pub async fn group_members(
@@ -304,10 +313,7 @@ impl ParticipantRuntime {
     ) -> Result<Vec<AppGroupMemberRecord>, AppError> {
         match self {
             Self::Local(r) => r.group_members(account, group).await,
-            Self::Remote(p) => p
-                .call_async("group_members", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("group_members", json!([account, group])).await,
         }
     }
     pub async fn group_mls_state(
@@ -317,10 +323,7 @@ impl ParticipantRuntime {
     ) -> Result<AppGroupMlsState, AppError> {
         match self {
             Self::Local(r) => r.group_mls_state(account, group).await,
-            Self::Remote(p) => p
-                .call_async("group_mls_state", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("group_mls_state", json!([account, group])).await,
         }
     }
     pub async fn group_recovery_status(
@@ -330,10 +333,10 @@ impl ParticipantRuntime {
     ) -> Result<GroupRecoveryStatus, AppError> {
         match self {
             Self::Local(r) => r.group_recovery_status(account, group).await,
-            Self::Remote(p) => p
-                .call_async("group_recovery_status", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("group_recovery_status", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn account_recovery_status(
@@ -342,30 +345,27 @@ impl ParticipantRuntime {
     ) -> Result<marmot_app::AccountRecoveryStatus, AppError> {
         match self {
             Self::Local(r) => r.account_recovery_status(account).await,
-            Self::Remote(p) => p
-                .call_async("account_recovery_status", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("account_recovery_status", json!([account]))
+                    .await
+            }
         }
     }
     /// [`marmot_app::worker_fences::worker_startup_finished`].
     pub async fn worker_startup_finished(&self, account: &str) -> Result<(), AppError> {
         match self {
             Self::Local(r) => marmot_app::worker_fences::worker_startup_finished(r, account).await,
-            Self::Remote(p) => p
-                .call_async("worker_startup_finished", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("worker_startup_finished", json!([account]))
+                    .await
+            }
         }
     }
     /// [`marmot_app::worker_fences::worker_round_trip`].
     pub async fn worker_round_trip(&self, account: &str) -> Result<(), AppError> {
         match self {
             Self::Local(r) => marmot_app::worker_fences::worker_round_trip(r, account).await,
-            Self::Remote(p) => p
-                .call_async("worker_round_trip", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("worker_round_trip", json!([account])).await,
         }
     }
     pub async fn confirm_group_rejoin(
@@ -376,10 +376,10 @@ impl ParticipantRuntime {
     ) -> Result<GroupRecoveryStatus, AppError> {
         match self {
             Self::Local(r) => r.confirm_group_rejoin(account, welcome, token).await,
-            Self::Remote(p) => p
-                .call_async("confirm_group_rejoin", json!([account, welcome, token]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("confirm_group_rejoin", json!([account, welcome, token]))
+                    .await
+            }
         }
     }
     pub async fn schedule_manual_self_update(
@@ -389,10 +389,10 @@ impl ParticipantRuntime {
     ) -> Result<String, AppError> {
         match self {
             Self::Local(r) => r.schedule_manual_self_update(account, group).await,
-            Self::Remote(p) => p
-                .call_async("schedule_manual_self_update", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("schedule_manual_self_update", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn maintenance_status(
@@ -402,19 +402,16 @@ impl ParticipantRuntime {
     ) -> Result<cgka_traits::GroupMaintenanceStatus, AppError> {
         match self {
             Self::Local(r) => r.maintenance_status(account, group).await,
-            Self::Remote(p) => p
-                .call_async("maintenance_status", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("maintenance_status", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn run_due_maintenance(&self, account: &str) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.run_due_maintenance(account).await.map(|_| ()),
-            Self::Remote(p) => p
-                .call_async("run_due_maintenance", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("run_due_maintenance", json!([account])).await,
         }
     }
     pub async fn invite_members(
@@ -424,21 +421,11 @@ impl ParticipantRuntime {
         members: &[String],
     ) -> Result<SendReceipt, AppError> {
         match self {
-            Self::Local(r) => r
-                .invite_members_with_initial_admins(
-                    account,
-                    group,
-                    members,
-                    &[],
-                    MemberResolutionPolicy::Atomic,
-                )
-                .await
-                .and_then(require_member_operation)
-                .map(Into::into),
-            Self::Remote(p) => p
-                .call_async("invite_members", json!([account, group, members]))
-                .await
-                .map_err(WireError::app),
+            Self::Local(r) => invite_members(r, account, group, members).await,
+            Self::Remote(p) => {
+                p.app_call("invite_members", json!([account, group, members]))
+                    .await
+            }
         }
     }
     pub async fn remove_members(
@@ -452,10 +439,10 @@ impl ParticipantRuntime {
                 .remove_members(account, group, members)
                 .await
                 .map(Into::into),
-            Self::Remote(p) => p
-                .call_async("remove_members", json!([account, group, members]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("remove_members", json!([account, group, members]))
+                    .await
+            }
         }
     }
     pub async fn promote_admin(
@@ -469,10 +456,10 @@ impl ParticipantRuntime {
                 .promote_admin(account, group, member)
                 .await
                 .map(Into::into),
-            Self::Remote(p) => p
-                .call_async("promote_admin", json!([account, group, member]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("promote_admin", json!([account, group, member]))
+                    .await
+            }
         }
     }
     pub async fn demote_admin(
@@ -483,10 +470,10 @@ impl ParticipantRuntime {
     ) -> Result<SendReceipt, AppError> {
         match self {
             Self::Local(r) => r.demote_admin(account, group, member).await.map(Into::into),
-            Self::Remote(p) => p
-                .call_async("demote_admin", json!([account, group, member]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("demote_admin", json!([account, group, member]))
+                    .await
+            }
         }
     }
     pub async fn self_demote_admin(
@@ -496,10 +483,10 @@ impl ParticipantRuntime {
     ) -> Result<SendReceipt, AppError> {
         match self {
             Self::Local(r) => r.self_demote_admin(account, group).await.map(Into::into),
-            Self::Remote(p) => p
-                .call_async("self_demote_admin", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("self_demote_admin", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn leave_group(
@@ -509,10 +496,7 @@ impl ParticipantRuntime {
     ) -> Result<SendReceipt, AppError> {
         match self {
             Self::Local(r) => r.leave_group(account, group).await.map(Into::into),
-            Self::Remote(p) => p
-                .call_async("leave_group", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("leave_group", json!([account, group])).await,
         }
     }
     pub async fn update_group_profile(
@@ -527,13 +511,13 @@ impl ParticipantRuntime {
                 .update_group_profile(account, group, name, description)
                 .await
                 .map(Into::into),
-            Self::Remote(p) => p
-                .call_async(
+            Self::Remote(p) => {
+                p.app_call(
                     "update_group_profile",
                     json!([account, group, name, description]),
                 )
                 .await
-                .map_err(WireError::app),
+            }
         }
     }
     pub async fn send_message(
@@ -547,10 +531,10 @@ impl ParticipantRuntime {
                 .send_message(account, group, payload)
                 .await
                 .map(Into::into),
-            Self::Remote(p) => p
-                .call_async("send_message", json!([account, group, payload]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("send_message", json!([account, group, payload]))
+                    .await
+            }
         }
     }
     pub async fn accept_group_invite(
@@ -560,10 +544,10 @@ impl ParticipantRuntime {
     ) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.accept_group_invite(account, group).await.map(|_| ()),
-            Self::Remote(p) => p
-                .call_async("accept_group_invite", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("accept_group_invite", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn decline_group_invite(
@@ -573,10 +557,10 @@ impl ParticipantRuntime {
     ) -> Result<(), AppError> {
         match self {
             Self::Local(r) => r.decline_group_invite(account, group).await.map(|_| ()),
-            Self::Remote(p) => p
-                .call_async("decline_group_invite", json!([account, group]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("decline_group_invite", json!([account, group]))
+                    .await
+            }
         }
     }
     pub async fn start_device_link(&self, account: &str) -> Result<DeviceLinkSnapshotV1, AppError> {
@@ -585,10 +569,7 @@ impl ParticipantRuntime {
                 .start_device_link(account)
                 .await
                 .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
-            Self::Remote(p) => p
-                .call_async("start_device_link", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("start_device_link", json!([account])).await,
         }
     }
     pub async fn device_link_snapshot(
@@ -600,10 +581,7 @@ impl ParticipantRuntime {
                 .device_link_snapshot(account)
                 .await
                 .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
-            Self::Remote(p) => p
-                .call_async("device_link_snapshot", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("device_link_snapshot", json!([account])).await,
         }
     }
     pub async fn link_device(
@@ -627,13 +605,13 @@ impl ParticipantRuntime {
                 )
                 .await
                 .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
-            Self::Remote(p) => p
-                .call_async(
+            Self::Remote(p) => {
+                p.app_call(
                     "link_device",
                     json!([account, prompt_id, label, add_to_all_chats, bring_history]),
                 )
                 .await
-                .map_err(WireError::app),
+            }
         }
     }
     pub async fn confirm_device_link_match(
@@ -645,10 +623,10 @@ impl ParticipantRuntime {
                 .confirm_device_link_match(account)
                 .await
                 .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
-            Self::Remote(p) => p
-                .call_async("confirm_device_link_match", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("confirm_device_link_match", json!([account]))
+                    .await
+            }
         }
     }
     pub async fn linked_devices(&self, account: &str) -> Result<Vec<LinkedDeviceV1>, AppError> {
@@ -657,10 +635,7 @@ impl ParticipantRuntime {
                 .linked_devices(account)
                 .await
                 .map(|devices| devices.iter().map(LinkedDeviceV1::from).collect()),
-            Self::Remote(p) => p
-                .call_async("linked_devices", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("linked_devices", json!([account])).await,
         }
     }
     pub async fn remove_linked_device(
@@ -673,10 +648,10 @@ impl ParticipantRuntime {
                 r.remove_linked_device(account, slot_id_hex.to_owned())
                     .await
             }
-            Self::Remote(p) => p
-                .call_async("remove_linked_device", json!([account, slot_id_hex]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("remove_linked_device", json!([account, slot_id_hex]))
+                    .await
+            }
         }
     }
     pub async fn device_security_status(
@@ -685,10 +660,7 @@ impl ParticipantRuntime {
     ) -> Result<DeviceSecurityStatus, AppError> {
         match self {
             Self::Local(r) => r.device_security_status(account).await,
-            Self::Remote(p) => p
-                .call_async("device_security_status", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("device_security_status", json!([account])).await,
         }
     }
     pub async fn check_sign_ins(
@@ -700,10 +672,7 @@ impl ParticipantRuntime {
                 .check_sign_ins(account)
                 .await
                 .map(|items| items.iter().map(UnrecognizedSignInV1::from).collect()),
-            Self::Remote(p) => p
-                .call_async("check_sign_ins", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("check_sign_ins", json!([account])).await,
         }
     }
     pub async fn unrecognized_sign_ins(
@@ -715,19 +684,13 @@ impl ParticipantRuntime {
                 .unrecognized_sign_ins(account)
                 .await
                 .map(|items| items.iter().map(UnrecognizedSignInV1::from).collect()),
-            Self::Remote(p) => p
-                .call_async("unrecognized_sign_ins", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("unrecognized_sign_ins", json!([account])).await,
         }
     }
     pub async fn peer_pq_key_alerts(&self, account: &str) -> Result<Vec<PeerPqKeyAlert>, AppError> {
         match self {
             Self::Local(r) => r.peer_pq_key_alerts(account).await,
-            Self::Remote(p) => p
-                .call_async("peer_pq_key_alerts", json!([account]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => p.app_call("peer_pq_key_alerts", json!([account])).await,
         }
     }
     pub async fn confirm_peer_pq_key(
@@ -741,13 +704,13 @@ impl ParticipantRuntime {
                 r.confirm_peer_pq_key(account, peer_account_id_hex, observed_pq_key_hash_hex)
                     .await
             }
-            Self::Remote(p) => p
-                .call_async(
+            Self::Remote(p) => {
+                p.app_call(
                     "confirm_peer_pq_key",
                     json!([account, peer_account_id_hex, observed_pq_key_hash_hex]),
                 )
                 .await
-                .map_err(WireError::app),
+            }
         }
     }
     pub async fn dismiss_peer_pq_key_alert(
@@ -761,13 +724,13 @@ impl ParticipantRuntime {
                 r.dismiss_peer_pq_key_alert(account, peer_account_id_hex, observed_pq_key_hash_hex)
                     .await
             }
-            Self::Remote(p) => p
-                .call_async(
+            Self::Remote(p) => {
+                p.app_call(
                     "dismiss_peer_pq_key_alert",
                     json!([account, peer_account_id_hex, observed_pq_key_hash_hex]),
                 )
                 .await
-                .map_err(WireError::app),
+            }
         }
     }
     pub async fn set_native_push_enabled(
@@ -780,10 +743,10 @@ impl ParticipantRuntime {
                 .set_native_push_enabled(account, enabled)
                 .await
                 .map(|_| ()),
-            Self::Remote(p) => p
-                .call_async("set_native_push_enabled", json!([account, enabled]))
-                .await
-                .map_err(WireError::app),
+            Self::Remote(p) => {
+                p.app_call("set_native_push_enabled", json!([account, enabled]))
+                    .await
+            }
         }
     }
     pub async fn upsert_push_registration(
@@ -810,7 +773,7 @@ impl ParticipantRuntime {
                     PushPlatform::Apns => "apns",
                     PushPlatform::Fcm => "fcm",
                 };
-                p.call_async(
+                p.app_call(
                     "upsert_push_registration",
                     json!([
                         account,
@@ -821,7 +784,6 @@ impl ParticipantRuntime {
                     ]),
                 )
                 .await
-                .map_err(WireError::app)
             }
         }
     }
@@ -836,13 +798,13 @@ impl ParticipantRuntime {
                 .set_push_server_kem_public_key(account, server_pubkey_hex, server_kem_pk)
                 .await
                 .map(|_| ()),
-            Self::Remote(p) => p
-                .call_async(
+            Self::Remote(p) => {
+                p.app_call(
                     "set_push_server_kem_public_key",
                     json!([account, server_pubkey_hex, hex::encode(server_kem_pk)]),
                 )
                 .await
-                .map_err(WireError::app),
+            }
         }
     }
     pub fn timeline_message(
@@ -969,9 +931,7 @@ impl ParticipantServer {
         let setup: Result<String, WireError> = async {
             runtime.start().await?;
             let account = if init.create_identity {
-                let endpoints = super::relay_endpoints(&relay_urls);
-                crate::node_protocol::setup_runtime_identity(&runtime, endpoints, init.import_nsec)
-                    .await?
+                super::create_participant_identity(&runtime, &relay_urls, init.import_nsec).await?
             } else {
                 let accounts = runtime.accounts().managed_accounts()?;
                 if accounts.len() != 1 {
@@ -1101,16 +1061,7 @@ impl ParticipantServer {
             }
             "invite_members" => {
                 let (account, group, members): (String, GroupId, Vec<String>) = args(arguments)?;
-                value(SendReceipt::from(require_member_operation(
-                    r.invite_members_with_initial_admins(
-                        &account,
-                        &group,
-                        &members,
-                        &[],
-                        MemberResolutionPolicy::Atomic,
-                    )
-                    .await?,
-                )?))
+                value(invite_members(r, &account, &group, &members).await?)
             }
             "remove_members" => {
                 let (account, group, members): (String, GroupId, Vec<String>) = args(arguments)?;
