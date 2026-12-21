@@ -40,7 +40,7 @@ async fn direct_client() -> (tempfile::TempDir, LocalRelay, crate::MarmotApp, Ap
     (dir, relay, app, client)
 }
 
-async fn direct_client_on(url: String) -> (tempfile::TempDir, crate::MarmotApp, AppClient) {
+fn direct_app_on(url: String) -> (tempfile::TempDir, crate::MarmotApp) {
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
@@ -50,6 +50,11 @@ async fn direct_client_on(url: String) -> (tempfile::TempDir, crate::MarmotApp, 
         url,
         crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
+    (dir, app)
+}
+
+async fn direct_client_on(url: String) -> (tempfile::TempDir, crate::MarmotApp, AppClient) {
+    let (dir, app) = direct_app_on(url);
     let client = app.client("alice").await.unwrap();
     (dir, app, client)
 }
@@ -1184,7 +1189,8 @@ async fn serve_goal_future<T>(
 
 /// Failed mandatory goal writes must schedule a bounded local retry, retain
 /// the prior status, and recover without a new route/receipt wake (#2862).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Run the retry timer on Tokio's paused clock after opening the account.
+#[tokio::test(flavor = "current_thread")]
 async fn failed_route_goal_writes_retry_without_spinning_or_a_new_wake() {
     for failed_steps in [1, 4] {
         failed_route_goal_writes(failed_steps).await;
@@ -1234,24 +1240,37 @@ async fn failed_route_goal_writes(failed_steps: usize) {
         )
         .unwrap();
     let mut wake = wake(&client);
-    for _ in 0..failed_steps {
+    for failure in 0..failed_steps {
+        let mut step = Box::pin(account.runner.step());
+        // Deliver the pending route change between admission and survey.
+        // Otherwise admission fails too, and its outstanding one-second
+        // timer wins over every survey retry in these back-to-back steps.
+        let changes = client.routing.take_route_changes().unwrap();
+        assert!(changes.changed, "the failed write must retain the change");
+        loop {
+            tokio::select! {
+                _ = &mut step => panic!("the step skipped admission"),
+                turn = account.turns.recv() => {
+                    let turn = turn.unwrap();
+                    let admission = turn.kind() == super::RunnerTurnKind::Debt;
+                    turn.serve(&mut client).await;
+                    if admission { break; }
+                }
+            }
+        }
+        client.routing.restore_route_changes(changes);
         let before = unix_now_seconds();
-        let step = serve_goal_future(
-            &mut client,
-            &mut account.turns,
-            Box::pin(account.runner.step()),
-        )
-        .await;
+        let step = serve_goal_future(&mut client, &mut account.turns, step).await;
         let super::super::Step::Idle {
             next_due: Some(due),
         } = step
         else {
             panic!("a failed goal write must schedule a local retry, not report no debt");
         };
-        assert!(due > before, "persistent failure must not spin");
+        let delay = 1 << failure;
         assert!(
-            due <= unix_now_seconds() + 60,
-            "use the bounded local retry policy"
+            (before + delay..=unix_now_seconds() + delay).contains(&due),
+            "goal write failure {failure} must retry in {delay}s, got due={due} from {before}"
         );
         assert!(!woken(&mut wake), "failed preparation must not self-wake");
         assert!(
@@ -1264,6 +1283,26 @@ async fn failed_route_goal_writes(failed_steps: usize) {
         );
         assert_eq!(ledger.recovery_coverage_goal(&route).unwrap(), None);
     }
+    // Now let the same SQL fault reach both admission and survey. The
+    // background loop must retry without another route change.
+    tokio::time::pause();
+    account.runner.wake.borrow_and_update();
+    let mut runner = SpawnedRunner {
+        task: account.runner.spawn(),
+        handle: account.handle,
+        turns: account.turns,
+        _refund: account.refund,
+    };
+    let mut status = client.routing.subscribe_recovery_runner_catching_up();
+    tokio::time::timeout(Duration::from_secs(1), runner.next_turn())
+        .await
+        .expect("the runner tries the pending goal")
+        .serve(&mut client)
+        .await;
+    while let Ok(turn) = tokio::time::timeout(Duration::from_millis(1), runner.next_turn()).await {
+        turn.serve(&mut client).await;
+    }
+    assert_eq!(ledger.recovery_coverage_goal(&route).unwrap(), None);
     faults
         .execute_batch("DROP TRIGGER fail_route_goal")
         .unwrap();
@@ -1271,33 +1310,20 @@ async fn failed_route_goal_writes(failed_steps: usize) {
         !woken(&mut wake),
         "removing the fault supplied no unrelated wake"
     );
-    let host = account.runner.host.clone();
-    let survey = serve_goal_future(
-        &mut client,
-        &mut account.turns,
-        host.debt_turn(|turn, admission| {
-            let given_up = admission.given_up_groups()?;
-            super::super::select::survey(
-                turn,
-                &RecoveryRunnerPolicy::default(),
-                &super::super::admission::Stalled::default(),
-                admission,
-                &given_up,
-                None,
-            )
-        }),
-    )
+    tokio::time::timeout(Duration::from_secs((1 << failed_steps) + 1), async {
+        loop {
+            tokio::select! {
+                changed = status.changed() => { changed.unwrap(); break; }
+                turn = runner.next_turn() => turn.serve(&mut client).await,
+            }
+        }
+    })
     .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        survey
-            .candidates
-            .iter()
-            .any(|candidate| candidate.key.route == route)
-    );
+    .expect("the retry timer publishes the recovered survey");
+    assert!(status.borrow().as_ref().unwrap().contains(&route));
     assert!(ledger.recovery_coverage_goal(&route).unwrap().is_some());
-    host.surveyed(survey.catching_up);
+    runner.stop(&mut client).await;
+    tokio::time::resume();
     assert!(
         client
             .account_recovery_status()
@@ -2643,17 +2669,47 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
 /// A fresh account's open seeds the inbox's goal at the retention floor of
 /// its own clock reading, and the runner's first debt turn comes in a later
 /// second. Its prune leaves that goal whole: the seconds that slid out of the
-/// window in between were never asked of a relay, so the pass sweeps them
+/// window in between were never asked of a relay, so the pass compares them
 /// instead of parking them, the next hourly prune finds nothing owed either,
 /// and the account never shows a "history may be incomplete" notice
 /// (mdk#3040).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_runner_sweeps_rather_than_parks_what_the_open_seeded() {
-    let (_dir, _relay, app, mut client) = direct_client().await;
-    next_second().await;
-
-    client.run_recovery_runner_pass().await.unwrap();
+    let local = published_relay::app_relay().await;
+    let (_dir, app) = direct_app_on(local.url().await.to_string());
+    // An empty live reply would prove the inbox before the pass compared it.
+    let app = app.with_unvouched_relay_replies_for_test();
+    let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap().app_storage();
+    let inbox = TransportReconciliationRoute::Inbox;
+    let relay = client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|r| r.route == inbox)
+        .unwrap()
+        .required
+        .remove(0);
+    let seeded = storage
+        .recovery_coverage_goal(&inbox)
+        .unwrap()
+        .expect("open seeded an inbox goal");
+    assert_eq!(
+        storage.recovery_unit_debt(&inbox, &relay, seeded).unwrap()[0].since_seconds,
+        seeded
+    );
+    next_second().await;
+    assert!(seeded < unix_now_seconds() - 30 * DAY);
+    let report = client.run_recovery_runner_pass().await.unwrap();
+    assert_eq!(report.advanced, 1);
+    assert!(
+        storage
+            .recovery_coverage_ranges(&inbox, &relay)
+            .unwrap()
+            .iter()
+            .any(|proof| proof.proof == RecoveryCoverageProof::Comparison
+                && proof.range.since_seconds == seeded),
+        "the pass proved the oldest seeded second"
+    );
     assert!(
         storage.recovery_coverage_remainders().unwrap().is_empty(),
         "the first prune parked a remainder"
@@ -2670,7 +2726,7 @@ async fn the_runner_sweeps_rather_than_parks_what_the_open_seeded() {
     assert!(client.account_recovery_status().unwrap().notices.is_empty());
 
     // The next prune comes once the floor has moved an hour, a debt turn
-    // after the clock got there. The pass swept what the first prune kept.
+    // after the clock got there. The pass proved what the first prune kept.
     let later = unix_now_seconds() + HOUR;
     client.prune_runner_retention(&storage, later).unwrap();
     client.prune_runner_retention(&storage, later).unwrap();
@@ -2730,15 +2786,18 @@ async fn admission_learns_an_event_was_refused_for_its_groups_resources() {
 }
 
 /// `AppClient::note_connectivity_restored` wakes an idle spawned recovery
-/// runner promptly so overdue work runs after mobile suspend/resume, and once
-/// its survey finds nothing owed the runner returns to quiescence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// runner so its next survey sees debt incurred during suspend.
+// A paused clock lets the startup turns drain before the connectivity edge.
+#[tokio::test(flavor = "current_thread")]
 async fn connectivity_restored_wakes_idle_recovery_runner() {
     let dir = tempfile::tempdir().unwrap();
     let home = crate::AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example");
     let mut client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    cover_inbox(&client, &storage);
+    tokio::time::pause();
     let mut runner = client.spawn_recovery_runner().await.unwrap();
     let mut surveyed = client.routing.subscribe_recovery_runner_catching_up();
 
@@ -2757,15 +2816,35 @@ async fn connectivity_restored_wakes_idle_recovery_runner() {
     })
     .await
     .expect("startup survey must complete before signaling connectivity");
-    tokio::task::yield_now().await;
-
-    // Signal connectivity restored and verify the idle runner wakes promptly.
+    assert!(surveyed.borrow_and_update().as_ref().unwrap().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), runner.next_turn())
+            .await
+            .is_err()
+    );
+    let mut wake = wake(&client);
+    let inbox = TransportReconciliationRoute::Inbox;
+    storage
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&inbox),
+            unix_now_seconds() - HOUR,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    assert!(!woken(&mut wake));
     client.note_connectivity_restored().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), runner.next_turn())
-        .await
-        .expect("ConnectivityRestored must wake an idle recovery runner")
-        .serve(&mut client)
-        .await;
+    assert!(woken(&mut wake));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                changed = surveyed.changed() => { changed.unwrap(); break; }
+                turn = runner.next_turn() => turn.serve(&mut client).await,
+            }
+        }
+    })
+    .await
+    .expect("connectivity wakes a fresh survey");
+    assert!(surveyed.borrow().as_ref().unwrap().contains(&inbox));
 
     runner.stop(&mut client).await;
 }

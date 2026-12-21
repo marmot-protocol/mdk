@@ -362,11 +362,15 @@ async fn notification_lag_uncovers_every_route_from_its_floor() {
     let fixture = fixture().await;
     let app = fixture.storage.app_storage();
     let routes = routes(&fixture.client);
-    // Caught up: every route holds a live boundary.
+    assert_eq!(routes.len(), 2);
+    let floor = unix_now_seconds() - 30;
     for route in &routes {
         assert!(!owed(&fixture, route, unix_now_seconds()).await);
+        assert!(
+            app.recovery_coverage_covers(route, &[relay()], floor - 1, floor)
+                .unwrap()
+        );
     }
-    let floor = unix_now_seconds().saturating_sub(30);
     app.record_account_recovery_loss_bounded(
         "alice",
         storage_sqlite::RecoveryLossCause::NotificationConsumer,
@@ -385,7 +389,15 @@ async fn notification_lag_uncovers_every_route_from_its_floor() {
                 .all(|proved| proved.range.until_seconds < floor),
             "the lag un-covers its routes from the floor"
         );
-        assert!(app.recovery_coverage_goal(route).unwrap() <= Some(floor));
+        assert!(
+            app.recovery_coverage_goal(route)
+                .unwrap()
+                .is_some_and(|goal| goal <= floor)
+        );
+        assert!(
+            app.recovery_coverage_covers(route, &[relay()], floor - 1, floor - 1)
+                .unwrap()
+        );
         assert!(owed(&fixture, route, unix_now_seconds()).await);
     }
 }
@@ -546,14 +558,13 @@ async fn a_copys_welcome_time_starts_only_its_standing_goal() {
         app.recovery_coverage_goal(&group_route).unwrap(),
         Some(welcome_floor)
     );
-    for route in routes(&fixture.client) {
-        if route != group_route {
-            assert!(
-                app.recovery_coverage_goal(&route).unwrap()
-                    <= Some(super::retention_floor(recorded_by))
-            );
-        }
-    }
+    let inbox_goal = app
+        .recovery_coverage_goal(&TransportReconciliationRoute::Inbox)
+        .unwrap()
+        .expect("the inbox has a standing goal");
+    assert!(
+        (super::retention_floor(now)..=super::retention_floor(recorded_by)).contains(&inbox_goal)
+    );
 
     // Loss from before the Welcome owes from its own floor.
     let lost_from = welcome_at - 60 * 60;
@@ -786,6 +797,18 @@ fn epoch_gap_visit_floor_widens_by_visit_and_clamps_to_goal_and_retention() {
     // Non-multiple of 1_000 ensures `/ 1_000` diverges from `% 1_000` and `* 1_000`.
     let anchor = now - 100;
     let opened_at_ms = anchor * 1_000 + 500;
+    let recent = TransportReconciliationRoute::Group([0x45; 32]);
+    let recent_goal = now - 6 * 3600;
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&recent),
+        recent_goal,
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &recent, opened_at_ms, 1, now, retention_floor).unwrap(),
+        recent_goal
+    );
     assert_eq!(
         super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 0, now, retention_floor).unwrap(),
         anchor - day
@@ -846,6 +869,14 @@ async fn current_coverage_routes_excludes_required_relays_from_best_effort() {
         assert_eq!(route.best_effort, vec![expected_other.clone()]);
     }
     let route_groups = fixture.client.current_route_groups();
+    assert_eq!(current.len(), route_groups.len());
+    for (route, group_id) in &route_groups {
+        assert!(
+            current
+                .iter()
+                .any(|entry| &entry.route == route && &entry.group_id == group_id)
+        );
+    }
     assert!(
         route_groups
             .iter()

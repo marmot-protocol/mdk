@@ -2960,6 +2960,25 @@ async fn recovery_runner_tries_a_best_effort_relay_once_per_new_debt() {
     );
 }
 
+// Use a frozen clock to exercise the retry cap and reset after progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_backs_off_consecutive_survey_failures() {
+    let (account, _, now, route) = group_account();
+    let clock = Clock::frozen(now);
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = account.live_host(&clock, &route, &relay, now - HOUR, now);
+    let (mut runner, _handle) = runner(&host, test_policy());
+    for delay in [1, 2, 4, 8, 16, 32, 60, 60] {
+        host.fail_debt_preparations(1, 1);
+        assert_eq!(idle(runner.step().await), Some(clock.now() + delay));
+        clock.advance(delay);
+    }
+    assert_eq!(relay.requests(), 0);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    host.fail_debt_preparations(1, 1);
+    assert_eq!(idle(runner.step().await), Some(clock.now() + 1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_explicit_pass_serves_each_due_unit_once() {
     let (account, clock, t0) = timed_account();
@@ -2985,24 +3004,30 @@ async fn recovery_runner_explicit_pass_serves_each_due_unit_once() {
         window: BTreeSet::new(),
     });
 
-    let report = runner.run_pass(Duration::from_secs(30)).await;
-    assert_eq!(
-        report,
-        PassReport {
-            quanta: 4,
-            advanced: 4
+    for pass in 0..2 {
+        if pass > 0 {
+            clock.advance(60);
         }
-    );
-
-    clock.advance(60);
-    let report = runner.run_pass(Duration::from_secs(30)).await;
-    assert_eq!(
-        report,
-        PassReport {
-            quanta: 4,
-            advanced: 4
+        let report = runner.run_pass(Duration::from_secs(30)).await;
+        assert_eq!(
+            report,
+            PassReport {
+                quanta: 4,
+                advanced: 4
+            }
+        );
+        for (endpoint, expected) in [(&relay, groups.as_slice()), (&other, &groups[1..2])] {
+            let mut served: Vec<_> = endpoint
+                .queries
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|query| ledger_route(query.route))
+                .collect();
+            served.sort_unstable();
+            assert_eq!(served, expected, "pass {pass} on {}", endpoint.url);
         }
-    );
+    }
 }
 
 // A paused clock (Tokio allows one only on the current-thread runtime) lets
@@ -4354,9 +4379,7 @@ impl TwoCaptures {
         }
     }
 
-    /// Admit with each generation's count in turn, then restart, which
-    /// forgets the counts.
-    async fn admit_both_then_restart(&self, runner: &mut RecoveryRunner<TestHost>) {
+    async fn admit_both(&self, runner: &mut RecoveryRunner<TestHost>) {
         for capture in [self.first, self.second] {
             self.host.set_counts(vec![self.count(capture)]);
             assert_drained(runner).await;
@@ -4378,9 +4401,22 @@ impl TwoCaptures {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_keeps_every_owed_capture_across_a_restart() {
     let clock = Clock::new();
-    let case = TwoCaptures::new(&clock);
+    let mut case = TwoCaptures::new(&clock);
+    {
+        let (mut original, _handle) = runner(&case.host, test_policy());
+        case.admit_both(&mut original).await;
+    }
+    drop(case.host);
+    case.account._storage.close().unwrap();
+    case.account._storage = SqliteAccountStorage::open_encrypted(
+        case.account._dir.path().join(ACCOUNT_DB),
+        &account_key(),
+    )
+    .unwrap();
+    case.account.app = case.account._storage.app_storage();
+    let relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    case.host = case.account.single_host(&clock, &case.route, &relay);
     let (mut runner, _handle) = runner(&case.host, test_policy());
-    case.admit_both_then_restart(&mut runner).await;
     assert_eq!(case.account.fences(), case.kept(&[case.first, case.second]));
     let held = |release_before| vec![(vec![case.route.clone()], release_before)];
     assert_eq!(case.host.fences().await, held(case.first.since_seconds));
@@ -4411,7 +4447,7 @@ async fn recovery_runner_joins_the_newest_captures_past_its_bound() {
         ..test_policy()
     };
     let (mut runner, _handle) = runner(&case.host, policy);
-    case.admit_both_then_restart(&mut runner).await;
+    case.admit_both(&mut runner).await;
     let joined = range(case.first.since_seconds, case.second.until_seconds);
     assert_eq!(case.account.fences(), case.kept(&[joined]));
 
@@ -5817,6 +5853,51 @@ async fn recovery_runner_batch_mid_flight_uncover_and_released_receipt_never_fal
     let (account, clock, t0) = timed_account();
     let floor = t0 - HOUR;
     let (g1, g2) = (group(1), group(2));
+    use cgka_traits::storage::MessageStorage;
+    let receipt_second = floor + 600;
+    let item = storage_sqlite::TransportReconciliationItem {
+        event_id: [0xfb; 32],
+        created_at: receipt_second,
+    };
+    record_seen(&account.app, "runner", vec![hex::encode(item.event_id)]);
+    account
+        .app
+        .record_reconciliation_items(std::iter::once((&g2, &item)))
+        .unwrap();
+    let message = cgka_traits::MessageRecord {
+        id: MessageId::new(item.event_id.to_vec()),
+        group_id: cgka_traits::GroupId::new(vec![2; 16]),
+        epoch: cgka_traits::EpochId(0),
+        state: cgka_traits::MessageState::PeelDeferred,
+        payload: Vec::new(),
+        deferred_peel: None,
+    };
+    account
+        ._storage
+        .put_group(&cgka_traits::Group {
+            id: message.group_id.clone(),
+            name: "batch".into(),
+            description: String::new(),
+            epoch: message.epoch,
+            members: Vec::new(),
+            required_capabilities: Default::default(),
+            protocol_profile: Default::default(),
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: message.epoch,
+            local_copy_install_epoch: message.epoch,
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        })
+        .unwrap();
+    account._storage.put_message(&message).unwrap();
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_group_batching()
         .build();
@@ -5839,8 +5920,10 @@ async fn recovery_runner_batch_mid_flight_uncover_and_released_receipt_never_fal
     // 1. Uncover g1's entire window.
     account.loss(&g1, floor);
     // 2. Record a released-receipt uncover on a single second of g2.
-    let receipt_second = floor + 600;
-    account.loss(&g2, receipt_second);
+    account
+        ._storage
+        .release_message_for_replay(&message)
+        .unwrap();
 
     relay.gate.open();
     let (mut runner, step) = stepping.await.unwrap();
@@ -5855,18 +5938,10 @@ async fn recovery_runner_batch_mid_flight_uncover_and_released_receipt_never_fal
         !account.debt(&g1, RELAY, t0 - 1).is_empty(),
         "g1 uncovered mid-batch must NOT be falsely certified"
     );
-    let g2_debt = account.debt(&g2, RELAY, t0 - 1);
-    assert!(
-        !g2_debt.is_empty()
-            && g2_debt
-                .iter()
-                .any(|r| r.since_seconds <= receipt_second && receipt_second <= r.until_seconds),
-        "g2's mid-batch uncovered seconds must remain owed"
-    );
-    // g2's seconds strictly below `receipt_second` were genuinely proved.
-    assert!(
-        account.debt(&g2, RELAY, receipt_second - 1).is_empty(),
-        "g2's genuinely proved prefix below the mid-batch uncover may certify"
+    assert_eq!(
+        account.debt(&g2, RELAY, t0 - 1),
+        [range(receipt_second, receipt_second)],
+        "only the released second remains owed"
     );
     assert!(open.is_empty());
 
@@ -6178,7 +6253,22 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
         1,
         "unreachable batched REQ must increment relay unreachable_streak only once"
     );
+    assert_eq!(account.usage(clock.now()).attempts, 1);
+    let mut limit = test_policy().unit;
+    limit.max_route_attempts_per_hour = 1;
+    assert!(
+        account
+            .schedule(&g1, &limit, clock.now())
+            .paused_until_seconds
+            .is_some()
+    );
     for peer in [&g2, &g3] {
+        assert_eq!(
+            account
+                .schedule(peer, &limit, clock.now())
+                .paused_until_seconds,
+            None
+        );
         let unit = account.unit(peer, RELAY);
         assert_eq!((unit.no_progress, unit.backoff_step), (0, 0));
     }

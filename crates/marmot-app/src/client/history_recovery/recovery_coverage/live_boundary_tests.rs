@@ -850,13 +850,58 @@ async fn a_fence_armed_after_its_generation_synchronized_wakes_the_runner() {
 /// follow-up turns when no slices are written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_state_returns_consistent_tails_and_counts_on_write_and_steady_state() {
-    let fixture = fixture().await;
+    let mut fixture = fixture().await;
     owe_retained_window(&fixture);
     let app = fixture.storage.app_storage();
     let group = group_route(&fixture);
     let later = unix_now_seconds() + HOUR;
 
-    let (first_tails, first_read) = fixture.client.live_state(&app, later).await;
+    super::scenario_tests::reactivate_client(&mut fixture.client).await;
+    let client = &fixture.client;
+    let reads = || {
+        fixture
+            .relay
+            .connection_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before_probe = reads();
+    let held = client.recovery_runner_live_counts().await;
+    let per_look = reads() - before_probe;
+    assert!(per_look > 0);
+    assert!(held.held.contains(&group));
+    client
+        .history_recovery
+        .state
+        .live_coverage
+        .lock()
+        .await
+        .settled
+        .clear();
+
+    // Queue the fence answer between the two adapter reads. The inbox can
+    // write its boundary while the group still waits for the answer.
+    let guard = client.adapter.replay_admission().await;
+    let barrier = client.enable_live_fences();
+    let state = client.live_state(&app, later);
+    let release = client.fence_live_frames(held.ticket, &[]);
+    tokio::pin!(barrier, state, release);
+    assert!(futures::poll!(&mut barrier).is_pending());
+    assert!(futures::poll!(&mut state).is_pending());
+    assert!(futures::poll!(&mut release).is_pending());
+    drop(guard);
+    barrier.await;
+    // The queued writer blocks the second read. Leave it unpolled until
+    // the first read has observed the still-held group.
+    let before_write = reads();
+    assert!(futures::poll!(&mut state).is_pending());
+    assert_eq!(reads() - before_write, per_look);
+    release.await;
+    let (first_tails, first_read) = state.await;
+    assert_eq!(reads() - before_write, 2 * per_look);
+    assert!(
+        first_read.held.is_empty(),
+        "the post-write read sees the release"
+    );
     let expected_read = fixture.client.recovery_runner_live_counts().await;
     assert!(
         !first_read.counts.is_empty(),
@@ -871,8 +916,10 @@ async fn live_state_returns_consistent_tails_and_counts_on_write_and_steady_stat
         "standing tail present on initial observation"
     );
 
-    // Second observation writes zero new slices and returns the tails and
-    // fence counts from its post-write observation without a third adapter lock.
+    // The next write settles the released group. No slices remain after it.
+    let (released_tails, released_read) = client.live_state(&app, later).await;
+    assert_eq!(released_tails, first_tails);
+    assert!(released_read == first_read);
     let (steady_tails, steady_read) = fixture.client.live_state(&app, later).await;
     assert_eq!(steady_tails, first_tails);
     assert!(
