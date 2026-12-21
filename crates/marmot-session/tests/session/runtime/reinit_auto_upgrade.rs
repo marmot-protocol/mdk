@@ -1554,12 +1554,23 @@ mod reinit_auto_upgrade {
     /// `[5, 60] s` jitter window instead of echoing `kind 463` immediately.
     #[tokio::test]
     async fn a_reinit_offer_response_waits_for_randomized_jitter_before_sending() {
+        for (draw, delay) in [(0, 5), (55, 60)] {
+            assert_offer_after(draw, delay).await;
+        }
+    }
+
+    async fn assert_offer_after(draw: u64, delay: u64) {
         let mut fixture = ReInitFixture::ready_direct_message().await;
         let noticed = REINIT_START + REINIT_DELAY_SECS;
         fixture.recheck_at(noticed).await;
         fixture.exchange().await;
         let requested_at = noticed + REINIT_DELAY_SECS;
         fixture.run_at(requested_at).await;
+        fixture.bob.runtime = fixture.bob.runtime.with_maintenance_sources(
+            fixture.wall.clone(),
+            fixture.monotonic.clone(),
+            Arc::new(ReInitFixedRandom(draw)),
+        );
         // Bob's maintenance baseline before ingesting Alice's kind 462 request.
         let before_due = fixture.bob.runtime.maintenance_due(&[]).unwrap();
         let (to_bob, _) = fixture.exchange().await;
@@ -1568,14 +1579,8 @@ mod reinit_auto_upgrade {
         // Bob's offer is scheduled inside [requested_at + 5, requested_at + 60]
         // without changing retry_while_owed.
         let due = fixture.bob.runtime.maintenance_due(&[]).unwrap();
-        let offer_due = due
-            .at
-            .expect("maintenance_due must expose the jittered ReInit offer deadline");
-        let delay = offer_due.0.saturating_sub(requested_at);
-        assert!(
-            (5..=60).contains(&delay),
-            "expected ReInit offer jitter in 5..=60 s, got {delay} s"
-        );
+        let offer_due = Timestamp(requested_at + delay);
+        assert_eq!(due.at, Some(offer_due), "entropy draw {draw}");
         assert_eq!(
             due.retry_while_owed, before_due.retry_while_owed,
             "future ReInit offer jitter must not newly mark maintenance immediately owed (before={before_due:?}, after={due:?})"
