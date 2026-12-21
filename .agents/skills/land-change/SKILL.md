@@ -139,10 +139,13 @@ just dependents-nextest                                                        #
 
 By default `just dependents-nextest` runs in **fast mode**: full `nextest`
 suites on every directly changed crate (with Canary's test features) plus
-`cargo check --locked --all-targets` on every reverse-dependent crate so
-cross-crate API/signature breaks fail locally in seconds without running 15
-minutes of downstream e2e suites on leaf changes; continuous bare-metal Canary
-on `mdk-ci-1` runs the full workspace suite after merge. Pass `--full`
+`cargo check --locked --lib --bins --tests` with default features on shipped
+reverse-dependent crates (skipping offline `marmot-fuzz` and
+`convergence-campaign-runner` harnesses unless directly touched or on
+simulator-only edits), so cross-crate API/signature breaks fail locally while
+reusing `clippy`'s warmed default-feature artifacts without running 15 minutes
+of downstream e2e suites on leaf changes; continuous bare-metal Canary on
+`mdk-ci-1` runs the full workspace suite after merge. Pass `--full`
 (`just dependents-nextest --full`) whenever your change alters a cross-crate
 `pub` contract, core engine/storage invariants, or shared build inputs (shared
 build inputs automatically select the full workspace). Both `just
@@ -165,8 +168,11 @@ flake-stress <crate> 'test(=<name>)' 5`, adding `--features
 test-policy-overrides` when its module needs it. A test that fails once in
 five is a flake you are about to merge.
 
-Then run the end-to-end smoke, unless the change touches only docs or CI
-metadata:
+Then run the end-to-end smokes when your change touches the core runtime,
+protocol, transport, or CLI stack (`cgka-traits`, `cgka-engine`,
+`marmot-session`, `marmot-app`, `marmot-account`, `marmot-pairing`,
+`transport-nostr*`, `wn-cli`, `storage-sqlite/src/protocol/`, or shared build
+inputs):
 
 ```sh
 # App runtime, account, engine, SQLite, Nostr adapter and relay plane against
@@ -179,6 +185,15 @@ cargo nextest run -p cgka-conformance-simulator --locked \
 cargo nextest run -p wn-cli --locked --test cli --features test-policy-overrides \
   -E 'test(=local_group_message_workflow_runs_through_the_dm_contract) | test(=daemon_start_status_execute_and_stop_are_user_facing_commands)'
 ```
+
+Skip both end-to-end smokes locally for docs, CI/script changes, binding-only
+edits covered by their own binding tests, or leaf/utility crates outside that
+stack (`marmot-forensics`, `marmot-markdown`, `fs-private`, `media-store`,
+`nostr-directory`, `marmot-observability`, and `storage-sqlite`'s
+`shared`/`app`/`base` modules when no protocol storage or cross-crate `pub`
+contract changed): their own test suites, reverse-dependent `cargo check`, and
+post-merge bare-metal Canary (`simulator-smoke` + `workspace-nextest`) cover
+them without paying a multi-minute simulator compile.
 
 Keep them as two commands: one invocation would unify features and turn
 `test-policy-overrides` on for the simulator. Both run offline. The four tests

@@ -3,13 +3,17 @@
 
 Team PRs compile nothing in CI, while bare-metal Canary continuously runs the
 full workspace suite after merge. By default (fast mode) this script runs full
-`nextest` on the directly changed crates and `cargo check --all-targets` on
-every reverse-dependent crate so cross-crate API/signature breaks fail locally
-in seconds without running 15 minutes of downstream e2e suites on leaf changes.
-Pass `--full` (or touch a shared build input) to run full `nextest` across the
-entire reverse-dependency closure, including `wn-cli`'s subprocess-heavy `cli`
-binary when `wn-cli` is in scope. It leaves out `cgka-conformance-simulator`
-(the land-change smoke and `just simulator-smoke` cover it).
+`nextest` on the directly changed crates (with Canary's test features) and
+`cargo check --lib --bins --tests` with default features on shipped
+reverse-dependent crates (skipping heavy offline `marmot-fuzz` and
+`convergence-campaign-runner` harnesses unless directly touched or when no
+direct crate is testable), so cross-crate API/signature breaks fail locally
+without recompiling extra feature graphs or running 15 minutes of downstream
+e2e suites on leaf changes. Pass `--full` (or touch a shared build input) to
+run full `nextest` with Canary's test features across the entire
+reverse-dependency closure, including `wn-cli`'s subprocess-heavy `cli` binary
+when `wn-cli` is in scope. It leaves out `cgka-conformance-simulator` (the
+land-change smoke and `just simulator-smoke` cover it).
 
 Usage: python3 scripts/dependents_nextest.py [base] [--base origin/master] [--features <pkg/feat,...>] [--full] [--print]
 """
@@ -29,6 +33,11 @@ ROOT = Path(__file__).resolve().parent.parent
 # Inputs every crate builds from: a change here selects the whole workspace.
 SHARED_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "vendor/", ".config/nextest.toml")
 EXCLUDED_PACKAGES = frozenset({"cgka-conformance-simulator"})
+# Offline fuzzing and container-campaign harnesses: excluded from fast-mode
+# reverse-dependent `cargo check` when at least one directly testable crate
+# changed (editing them directly still tests them, simulator-only edits still
+# check `convergence-campaign-runner`, and `--full` / Canary cover both).
+FAST_CHECK_EXCLUDED_PACKAGES = frozenset({"marmot-fuzz", "convergence-campaign-runner"})
 # Crates with no tests of their own: a direct change promotes their immediate
 # reverse dependents into fast-mode nextest so `cargo nextest` runs real tests
 # instead of exiting nonzero with "no tests to run".
@@ -112,17 +121,17 @@ def check_commands(
     files: list[str], metadata: dict, features: list[str], *, full: bool = False
 ) -> list[list[str]]:
     """Return `cargo check` commands for reverse-dependent crates in fast mode; empty in full mode."""
+    del features  # Fast-mode rdep checks stay on default features to reuse clippy's warmed artifacts.
     if full:
         return []
-    _direct, dependents_only, deps = _selected_packages(files, metadata)
+    direct, dependents_only, _deps = _selected_packages(files, metadata)
+    if direct:
+        dependents_only = [name for name in dependents_only if name not in FAST_CHECK_EXCLUDED_PACKAGES]
     if not dependents_only:
         return []
-    kept = _kept_features(dependents_only, deps, features)
-    command = ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"]
+    command = ["nice", "-n", "10", "cargo", "check", "--locked", "--lib", "--bins", "--tests"]
     for name in dependents_only:
         command += ["-p", name]
-    if kept:
-        command += ["--features", ",".join(kept)]
     return [command]
 
 

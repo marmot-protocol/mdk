@@ -61,6 +61,7 @@ WORKSPACE = metadata(
         "wn-cli": ("crates/cli", ["marmot-app"]),
         "cgka-conformance-simulator": ("crates/cgka-conformance-simulator", ["marmot-app"]),
         "convergence-campaign-runner": ("crates/convergence-campaign-runner", ["cgka-conformance-simulator"]),
+        "marmot-fuzz": ("fuzz", ["transport-nostr", "marmot-app"]),
         "marmot-markdown": ("crates/marmot-markdown", []),
         "marmot-app-tests": ("crates/marmot-app/tests", []),
     }
@@ -95,7 +96,10 @@ class DependentsNextestTests(unittest.TestCase):
         # #3814 changed `transport-nostr` and broke `marmot-app` tests; local checks ran
         # only `transport-nostr`.
         command = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=True)
-        self.assertEqual(packages(command), ["convergence-campaign-runner", "marmot-app", "transport-nostr", "wn-cli"])
+        self.assertEqual(
+            packages(command),
+            ["convergence-campaign-runner", "marmot-app", "marmot-fuzz", "transport-nostr", "wn-cli"],
+        )
         self.assertEqual(command[-2:], ["-E", TEST_FILTER])
 
     def test_a_change_reaching_wn_cli_also_runs_its_cli_journeys(self):
@@ -114,7 +118,10 @@ class DependentsNextestTests(unittest.TestCase):
     def test_canary_features_are_kept_only_where_cargo_accepts_them(self):
         # Cargo rejects `pkg/feature` unless `pkg` is selected or a direct dependency of one.
         session = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES, full=True)
-        self.assertEqual(packages(session), ["convergence-campaign-runner", "marmot-app", "marmot-session", "wn-cli"])
+        self.assertEqual(
+            packages(session),
+            ["convergence-campaign-runner", "marmot-app", "marmot-fuzz", "marmot-session", "wn-cli"],
+        )
         self.assertEqual(features(session), FEATURES)
         nostr = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(features(nostr), ["wn-cli/test-policy-overrides"])
@@ -130,7 +137,7 @@ class DependentsNextestTests(unittest.TestCase):
             with self.subTest(shared=shared):
                 command = nextest_command([shared], WORKSPACE, FEATURES, full=True)
                 self.assertNotIn("cgka-conformance-simulator", packages(command))
-                self.assertEqual(len(packages(command)), 8)
+                self.assertEqual(len(packages(command)), 9)
 
     def test_docs_and_non_crate_changes_select_nothing(self):
         for files in (["crates/marmot-app/AGENTS.md"], ["scripts/dependents_nextest.py"], ["docs/x.md"]):
@@ -282,19 +289,30 @@ class DependentsNextestTests(unittest.TestCase):
             ["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False
         )
         self.assertEqual(len(checks), 1)
-        self.assertEqual(checks[0][:7], ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"])
-        self.assertEqual(packages(checks[0]), ["convergence-campaign-runner", "marmot-app", "wn-cli"])
-        self.assertEqual(features(checks[0]), ["wn-cli/test-policy-overrides"])
+        self.assertEqual(
+            checks[0][:9],
+            ["nice", "-n", "10", "cargo", "check", "--locked", "--lib", "--bins", "--tests"],
+        )
+        # Fast-mode reverse-dependent checks exclude offline fuzz/campaign harnesses
+        # and stay on default features so Cargo reuses clippy's warmed artifacts.
+        self.assertEqual(packages(checks[0]), ["marmot-app", "wn-cli"])
+        self.assertEqual(features(checks[0]), [])
 
         commands = nextest_commands(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False)
         self.assertEqual(len(commands), 1)
         self.assertEqual(packages(commands[0]), ["transport-nostr"])
         self.assertEqual(features(commands[0]), [])
 
+        # Directly editing a harness still runs its own nextest suite in fast mode.
+        fuzz_cmds = nextest_commands(["fuzz/src/lib.rs"], WORKSPACE, FEATURES, full=False)
+        self.assertEqual(packages(fuzz_cmds[0]), ["marmot-fuzz"])
+        runner_cmds = nextest_commands(["crates/convergence-campaign-runner/src/lib.rs"], WORKSPACE, FEATURES, full=False)
+        self.assertEqual(packages(runner_cmds[0]), ["convergence-campaign-runner"])
+
         # Shared build inputs select all workspace crates directly, so fast mode still tests the whole workspace.
         self.assertEqual(dependents_nextest.check_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False), [])
         shared_cmds = nextest_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False)
-        self.assertEqual(len(packages(shared_cmds[0])), 8)
+        self.assertEqual(len(packages(shared_cmds[0])), 9)
         self.assertEqual(len(shared_cmds), 2)
 
     def test_fast_mode_promotes_immediate_dependents_for_testless_crates(self):
