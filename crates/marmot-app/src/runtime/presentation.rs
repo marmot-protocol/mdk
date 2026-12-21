@@ -32,26 +32,14 @@ impl PresentationMaintenance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MarmotApp, tests::ScriptedPushRelayClient};
-    use marmot_account::AccountHome;
-    use std::sync::Arc;
+    use crate::runtime::tests::scripted_group;
     use storage_sqlite::{ChatPresentationRead, StoredAccountState};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn composed_maintenance_drains_reinserted_groups_and_defers_rejected_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("Original", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, account, client, group) =
+            scripted_group(dir.path(), "wss://relay.example", "Original").await;
         let id = hex::encode(group.as_slice());
         let storage = app.account_storage("alice").unwrap().app_storage();
         app.chat_list_row("alice", &id).unwrap().unwrap();
