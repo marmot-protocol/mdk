@@ -201,6 +201,26 @@ mod tests {
             .unwrap();
         (store, row)
     }
+    fn forbid_attachment_payload_reads(store: &SqliteAccountStorage) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut conn = store.lock().unwrap();
+        conn.flush_prepared_statement_cache();
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "message_draft_attachments",
+                column_name: "plaintext",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+        let error = conn
+            .prepare("SELECT plaintext FROM message_draft_attachments")
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+    }
     fn preview(store: &SqliteAccountStorage, row: &ChatListRow) -> SelectedChatPreview {
         selected_preview_tx(&store.lock().unwrap(), row).unwrap()
     }
@@ -309,6 +329,7 @@ mod tests {
         // Corrupt optional waveform metadata must not be decoded for a row preview.
         // Large BLOBs remain in SQLCipher; only type/count aggregates are selected.
         store.lock().unwrap().execute("INSERT INTO message_draft_attachments(group_id_hex,position,attachment_id,file_name,media_type,plaintext,waveform_samples_json) VALUES ('11',0,'a','secret','image/png',zeroblob(8000000),'invalid-json'),('11',1,'b','secret','audio/mp4',zeroblob(8000000),'invalid-json')", []).unwrap();
+        forbid_attachment_payload_reads(&store);
         let SelectedChatPreview::Draft(draft) = preview(&store, &row) else {
             panic!("draft")
         };
@@ -391,6 +412,7 @@ mod tests {
                 SELECT printf('other-%08d',x),'',0 FROM n;
                 INSERT INTO message_drafts(group_id_hex,content,created_at_ms,updated_at_ms)
                 SELECT group_id_hex,'unrelated',0,0 FROM account_groups WHERE group_id_hex != '11';")).unwrap();
+            forbid_attachment_payload_reads(&store);
             let (selected, steps) = measure(&store, || preview(&store, &row));
             assert!(
                 matches!(selected, SelectedChatPreview::Draft(d) if d.text == "selected" && d.attachment_count == 1)

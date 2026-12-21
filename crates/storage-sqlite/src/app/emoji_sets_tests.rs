@@ -113,10 +113,16 @@ fn discovered_set_replacement_follows_nip01_order() {
             .is_empty()
     );
 
-    let mut bad = discovered("cats", "", 11);
-    assert!(store.replace_emoji_set_if_newer(&bad).is_err());
-    bad.version.event_id_hex = "AB".repeat(32);
-    assert!(store.replace_emoji_set_if_newer(&bad).is_err());
+    let newer = discovered("cats", &"dd".repeat(32), 11);
+    assert!(store.replace_emoji_set_if_newer(&newer).unwrap());
+    assert_eq!(store.emoji_set(&current.coordinate).unwrap(), Some(newer));
+
+    for id in [String::new(), "AB".repeat(32)] {
+        assert!(
+            matches!(store.replace_emoji_set_if_newer(&discovered("cats", &id, 12)),
+            Err(StorageError::Backend(message)) if message == "emoji set event id must be 64 lowercase hex characters")
+        );
+    }
 }
 
 #[test]
@@ -146,6 +152,7 @@ fn search_matches_title_author_and_shortcode_literally() {
     // LIKE metacharacters are literal.
     assert_eq!(found("100%"), vec!["dogs"]);
     assert!(found("1%0").is_empty());
+    assert!(found("b_rk").is_empty());
     assert_eq!(found("  "), vec!["dogs", "cats"]);
 }
 
@@ -164,7 +171,8 @@ fn install_pins_bytes_hash_and_version_until_reinstall() {
     // version do not move.
     let mut newer = discovered("cats", &"cc".repeat(32), 11);
     newer.emoji[0].url = "https://elsewhere.example/wave.png".to_owned();
-    store.replace_emoji_set_if_newer(&newer).unwrap();
+    assert!(store.replace_emoji_set_if_newer(&newer).unwrap());
+    assert_eq!(store.emoji_set(&set.coordinate).unwrap(), Some(newer));
     let (row, bytes) = store
         .installed_custom_emoji_bytes(&set.coordinate, "Wave_1")
         .unwrap()
@@ -196,25 +204,48 @@ fn install_pins_bytes_hash_and_version_until_reinstall() {
     // Bytes that do not hash to their recorded digest never land.
     let mut forged = emoji("Forged", b"real");
     forged.1 = b"swap".to_vec();
-    assert!(install(&store, "cats", "cc", &[forged]).is_err());
-    assert!(install(&store, "cats", "cc", &[]).is_err());
+    assert!(
+        matches!(install(&store, "cats", "cc", &[forged]), Err(StorageError::Backend(message)) if message == "installed emoji bytes do not match their hash")
+    );
+    assert!(
+        matches!(install(&store, "cats", "cc", &[]), Err(StorageError::Backend(message)) if message == "an installed emoji set needs at least one emoji")
+    );
 }
 
 #[test]
 fn install_caps_refuse_without_changing_existing_snapshots() {
     let store = storage();
-    for (name, id) in [("a", "aa"), ("b", "bb")] {
-        install(&store, name, id, &[emoji("x", &[0; 16])]).unwrap();
+    let originals = [("a", "aa", [0; 16]), ("b", "bb", [2; 16])];
+    for (name, id, bytes) in originals {
+        assert_eq!(
+            install(&store, name, id, &[emoji("x", &bytes)]).unwrap(),
+            EmojiSetInstallOutcome::Installed
+        );
     }
+    let assert_unchanged = || {
+        assert_eq!(store.installed_custom_emoji().unwrap().len(), 2);
+        for (name, id, expected) in originals {
+            let key = coordinate(name);
+            let set = store.installed_emoji_set(&key).unwrap().unwrap();
+            assert_eq!(set.version.event_id_hex, id.repeat(32));
+            let (_, bytes) = store
+                .installed_custom_emoji_bytes(&key, "x")
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, expected);
+        }
+    };
     assert_eq!(
         install(&store, "c", "cc", &[emoji("x", &[0; 1])]).unwrap(),
         EmojiSetInstallOutcome::TooManySets
     );
+    assert_unchanged();
     // A reinstall at the set cap is allowed, but not past the byte budget.
     assert_eq!(
         install(&store, "a", "aa", &[emoji("y", &[1; 49])]).unwrap(),
         EmojiSetInstallOutcome::OverByteBudget
     );
+    assert_unchanged();
     assert_eq!(
         install(&store, "a", "aa", &[emoji("y", &[1; 48])]).unwrap(),
         EmojiSetInstallOutcome::Installed
@@ -287,14 +318,18 @@ fn uninstall_removes_stored_bytes_and_unprotects_discovery() {
 fn corrupt_stored_bytes_fail_the_read() {
     let store = storage();
     install(&store, "cats", "bb", &[emoji("Wave_1", b"png")]).unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute("UPDATE app_installed_emoji SET bytes = X'00'", [])
-        .unwrap();
-    assert!(
-        store
-            .installed_custom_emoji_bytes(&coordinate("cats"), "Wave_1")
-            .is_err()
-    );
+    for corrupt in [b"\0".as_slice(), b"pNg"] {
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .execute("UPDATE app_installed_emoji SET bytes = ?1", [corrupt])
+                .unwrap(),
+            1
+        );
+        assert!(
+            matches!(store.installed_custom_emoji_bytes(&coordinate("cats"), "Wave_1"),
+            Err(StorageError::Backend(message)) if message == "stored custom emoji failed its hash check")
+        );
+    }
 }

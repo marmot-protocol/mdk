@@ -712,7 +712,7 @@ mod tests {
             &[item(RejectedSignIn, "new", 2)],
             &[],
             None,
-            20
+            5
         ));
         assert_eq!(open(&store), [(RejectedSignIn, "new".to_owned())]);
         let count: i64 = store
