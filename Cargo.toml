@@ -144,7 +144,7 @@ tempfile = "3"
 miniz_oxide = "0.8"
 
 # test
-proptest = "1"
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 stateright = "0.31.0"
 criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 
