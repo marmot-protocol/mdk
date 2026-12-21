@@ -86,8 +86,8 @@ fn accepted_edit_records_preserve_metadata_and_deep_free() {
     let before = crate::memory::audit::live_allocations();
     let mut summary = MarmotTimelineEditSummary::from(TimelineEditSummaryFfi {
         edit_count: 2,
-        latest_edit_message_id_hex: "edit".into(),
-        edited_at: 4,
+        latest_edit_message_id_hex: "latest".into(),
+        edited_at: 8,
     });
     assert_eq!(summary.edit_count, 2);
     let mut page = MarmotTimelineEditHistoryPage::from(TimelineEditHistoryPageFfi {
@@ -101,6 +101,17 @@ fn accepted_edit_records_preserve_metadata_and_deep_free() {
     assert_eq!(page.versions_len, 1);
     assert!(page.has_more_before);
     unsafe {
+        let version = page.versions.as_ref().unwrap();
+        assert_eq!(summary.edited_at, 8);
+        assert_eq!(version.edited_at, 4);
+        for (field, expected) in [
+            (summary.latest_edit_message_id_hex, c"latest"),
+            (version.message_id_hex, c"edit"),
+            (version.plaintext, c"body"),
+        ] {
+            assert!(!field.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(field), expected);
+        }
         summary.free_in_place();
         page.free_in_place();
     }

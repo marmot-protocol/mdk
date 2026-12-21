@@ -282,10 +282,22 @@ fn notification_subscription_event_deep_frees_both_variants() {
                 is_from_self: false,
             },
         });
-    assert!(matches!(
-        candidate,
-        MarmotNotificationSubscriptionEvent::Notification { .. }
-    ));
+    let MarmotNotificationSubscriptionEvent::Notification { update } = &candidate else {
+        panic!("expected a notification, not a drain marker");
+    };
+    unsafe {
+        for (field, expected) in [
+            (update.notification_key, "nk"),
+            (update.conversation_key, "ck"),
+            (update.preview_text, "hello"),
+            (update.sender.account_id_hex, &"dd".repeat(32)),
+            (update.receiver.account_id_hex, &"aa".repeat(32)),
+        ] {
+            assert!(!field.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(field).to_str(), Ok(expected));
+        }
+        assert_eq!(update.timestamp_ms, 1_700_000_000_000);
+    }
     unsafe { marmot_notification_subscription_event_free(boxed(candidate)) };
 
     assert_eq!(audit::live_allocations(), start);

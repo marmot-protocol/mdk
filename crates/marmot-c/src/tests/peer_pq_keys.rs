@@ -39,6 +39,17 @@ fn peer_pq_key_alert_list_deep_free_preserves_every_field() {
         assert!(first.has_leaf_index);
         assert_eq!(first.leaf_index, 3);
         let second = &*(*list).items.add(1);
+        for (field, expected) in [
+            (first.account_id_hex, "ab".repeat(32)),
+            (first.pinned_pq_key_hash_hex, "ef".repeat(32)),
+            (first.group_id_hex, "12".repeat(16)),
+            (second.account_id_hex, "34".repeat(32)),
+            (second.pinned_pq_key_hash_hex, "56".repeat(32)),
+        ] {
+            assert!(!field.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(field).to_str().unwrap(), expected);
+        }
+        assert_eq!(first.first_seen_at, 7);
         assert_eq!(second.source, MarmotPeerPqKeyAlertSource::KeyPackage as u32);
         assert!(second.observed_pq_key_hash_hex.is_null());
         assert!(second.group_id_hex.is_null());
