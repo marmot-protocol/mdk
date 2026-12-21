@@ -1074,7 +1074,16 @@ mod tests {
         assert_eq!(commit.due_at, Timestamp(NOW.0 + DELAY));
         assert_eq!(commit.request, waiting.request);
         // An unchanged ready group keeps its countdown.
-        assert_eq!(next(Some(&commit), true, true, 3), Some(commit));
+        let reread = next_reinit_auto_upgrade(
+            Some(&commit),
+            TARGET,
+            true,
+            true,
+            EpochId(3),
+            Timestamp(NOW.0 + 10),
+            || 90,
+        );
+        assert_eq!(reread, Some(commit));
     }
 
     /// A missing or lapsed offer during the commit countdown sends the
@@ -1105,12 +1114,13 @@ mod tests {
     /// A schedule for another target is replaced.
     #[test]
     fn a_schedule_for_another_target_starts_over() {
-        let mut other = schedule(ReInitAutoUpgradeStep::Commit, Some((3, true)));
+        let mut other = schedule(ReInitAutoUpgradeStep::RequestOffers, Some((3, true)));
         other.target_ciphersuite = 0x0021;
         let fresh = next(Some(&other), true, false, 3).unwrap();
         assert_eq!(fresh.target_ciphersuite, TARGET);
         assert_eq!(fresh.step, ReInitAutoUpgradeStep::RequestOffers);
         assert_eq!(fresh.request, None);
+        assert_eq!(fresh.due_at, Timestamp(NOW.0 + DELAY));
     }
 
     /// Tier 1 is one or two accounts (notes to self, 1:1 direct messages),
