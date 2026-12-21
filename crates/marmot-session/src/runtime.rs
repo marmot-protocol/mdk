@@ -3983,52 +3983,92 @@ where
             .is_none_or(|group| self.secondary_advertisement_settled(group, ciphersuite))
     }
 
-    pub fn key_package_maintenance_requires_catch_up(&self) -> AccountResult<bool> {
+    /// Evaluate KeyPackage catch-up readiness and the earliest future time at
+    /// which catch-up will next become due by time alone from one wall-clock
+    /// sample and one lifecycle snapshot (mdk#2923, mdk#3265).
+    ///
+    /// Includes:
+    /// - `refresh_at`, publication + 7 days, and `current_not_after` for active
+    ///   ready suites that are neither consumed nor holding a pending
+    ///   replacement (so an old consumed or pending suite never masks a future
+    ///   eligible suite's deadline);
+    /// - `secondary_advertisement_dwell_ends` for secondary suites whose
+    ///   primary already advertises them and whose first-publication dwell is
+    ///   still elapsing.
+    pub fn key_package_maintenance_catch_up_plan(
+        &self,
+    ) -> AccountResult<(bool, Option<Timestamp>)> {
         let now = self.wall_clock.now();
         let lifecycles = self.session.key_package_lifecycles()?;
         let primary = lifecycles.get(&DEFAULT_CIPHERSUITE_ID);
-        for ciphersuite in self.session.supported_ciphersuite_ids() {
-            if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
-                continue;
-            }
-            let due = match lifecycles.get(&ciphersuite) {
-                None => true,
-                Some(lifecycle) => {
-                    lifecycle.pending_replacement.is_none()
-                        && lifecycle.last_consumed_key_package_ref
-                            != lifecycle.current_key_package_ref
-                        && self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now)
-                }
-            };
-            if due {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// When the current KeyPackage's refresh next comes due by time alone:
-    /// its `refresh_at`, or a week after its publication, whichever is
-    /// first, earliest across active suites. `None` with no lifecycle or no
-    /// timed refresh. The other reasons for a catch-up (supersession, a
-    /// generator or capability change, no KeyPackage) are not timed; the caller
-    /// is woken for those (mdk#2923).
-    pub fn key_package_maintenance_next_due(&self) -> AccountResult<Option<Timestamp>> {
-        let lifecycles = self.session.key_package_lifecycles()?;
-        let primary = lifecycles.get(&DEFAULT_CIPHERSUITE_ID);
+        let mut owed = false;
         let mut earliest = None::<Timestamp>;
         for ciphersuite in self.session.supported_ciphersuite_ids() {
-            if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
-                continue;
+            let lifecycle = lifecycles.get(&ciphersuite);
+            if ciphersuite != DEFAULT_CIPHERSUITE_ID {
+                if !self.primary_lifecycle_advertises_ciphersuite(primary, ciphersuite) {
+                    continue;
+                }
+                if let Some(group_id) = self.key_package_announcement_group.as_ref() {
+                    let (advertised, dwell_ends) = self.secondary_advertisement_dwell_status(
+                        group_id,
+                        ciphersuite,
+                        lifecycle,
+                        now,
+                    );
+                    if !advertised {
+                        continue;
+                    }
+                    if let Some(dwell_ends) = dwell_ends {
+                        earliest = Some(earliest.map_or(dwell_ends, |prev| prev.min(dwell_ends)));
+                        continue;
+                    }
+                }
             }
-            if let Some(at) = lifecycles
-                .get(&ciphersuite)
-                .and_then(key_package_refresh_next_due)
-            {
-                earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
+            match lifecycle {
+                None => owed = true,
+                Some(lifecycle) => {
+                    // Exclude suites with a pending replacement, suites whose
+                    // current KeyPackage is already consumed (handled by
+                    // normal maintenance jitter), and slot-only records with
+                    // no published package (`None == None`, so newly created
+                    // relayless accounts do not loop catch-up syncs).
+                    if lifecycle.pending_replacement.is_some()
+                        || lifecycle.last_consumed_key_package_ref
+                            == lifecycle.current_key_package_ref
+                    {
+                        continue;
+                    }
+                    if self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now) {
+                        owed = true;
+                    } else if let Some(at) = [
+                        key_package_refresh_next_due(lifecycle),
+                        lifecycle.current_not_after,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|at| at.0)
+                    {
+                        earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
+                    }
+                }
             }
         }
-        Ok(earliest)
+        Ok((owed, earliest))
+    }
+
+    pub fn key_package_maintenance_requires_catch_up(&self) -> AccountResult<bool> {
+        Ok(self.key_package_maintenance_catch_up_plan()?.0)
+    }
+
+    /// When the current KeyPackage's refresh or secondary-suite dwell next
+    /// comes due by time alone: `refresh_at`, a week after its publication,
+    /// `current_not_after`, or a dwelling secondary suite's dwell end,
+    /// earliest across active eligible suites (excluding consumed or
+    /// pending-replacement suites). `None` with no timed catch-up work
+    /// (mdk#2923, mdk#3265).
+    pub fn key_package_maintenance_next_due(&self) -> AccountResult<Option<Timestamp>> {
+        Ok(self.key_package_maintenance_catch_up_plan()?.1)
     }
 
     /// Delete expired private init-key material across all persisted suites

@@ -321,6 +321,10 @@ impl MarmotApp {
         let mut state = self.relay_list_replication_state();
         self.store_relay_list_replication(label, Some(&replication))?;
         state.backoff.remove(label);
+        drop(state);
+        self.inner
+            .device_group_wakes
+            .maintenance_state_changed(label);
         Ok(())
     }
 

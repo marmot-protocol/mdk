@@ -898,6 +898,10 @@ impl AppClient {
     /// cannot.
     pub(crate) fn sync_key_package_announcement_group(&mut self) -> Result<(), AppError> {
         let group = self.rostered_device_group()?;
+        if self.runtime.key_package_announcement_group() != group.as_ref() {
+            self.maintenance_due_dirty_from_client = true;
+            self.key_package_lifecycle_changed = true;
+        }
         self.runtime.set_key_package_announcement_group(group);
         self.runtime
             .set_device_self_report(self.device_self_report());
@@ -1099,12 +1103,16 @@ impl AppClient {
             return Ok(None);
         };
         let unavailable = || AppError::DeviceGroupRefused("roster_unavailable");
+        let was_live = self.runtime.group_record(&group_id).is_ok();
         if !self
             .runtime
             .ensure_group_hydrated(&group_id)
             .map_err(|_| unavailable())?
         {
             return Err(unavailable());
+        }
+        if !was_live {
+            self.maintenance_due_dirty_from_client = true;
         }
         let roster = self
             .runtime
@@ -1257,6 +1265,9 @@ impl AppClient {
         self.device_pairing.roster_changed = true;
         self.linked_devices_changed = true;
         self.unrecognized_sign_ins_changed = true;
+        // A roster or device-tag transition can make an existing unconsumed
+        // KeyPackage stale and eligible for catch-up (mdk#3265).
+        self.key_package_lifecycle_changed = true;
         self.note_compromise_warning_due();
     }
 
@@ -1311,8 +1322,14 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Ok(false);
         }
+        let catch_up_before = self.key_package_catch_up_state();
         self.sync_key_package_announcement_group()?;
-        Ok(self.runtime.key_package_refresh_overdue()?)
+        let overdue = self.runtime.key_package_refresh_overdue()?;
+        if self.key_package_catch_up_state() != catch_up_before {
+            self.maintenance_due_dirty_from_client = true;
+            self.key_package_lifecycle_changed = true;
+        }
+        Ok(overdue)
     }
 
     /// Recompute [`Self::key_package_refresh_overdue`] after a maintenance

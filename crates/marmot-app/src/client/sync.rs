@@ -1717,6 +1717,14 @@ impl AppClient {
             return Ok(false);
         }
         self.pending_runtime_group_subscription_refresh = true;
+        let had_retained_work = self.has_pending_effect_projections()
+            || !self.pending_push_leaf_reconciliations.is_empty();
+        if had_retained_work {
+            // Replaying retained projections or leaf reconciliations can
+            // persist new maintenance deadlines (for example received private
+            // KeyPackages or sibling gaps), even on partial failure (mdk#3265).
+            self.maintenance_due_dirty_from_client = true;
+        }
         self.retry_applied_effect_projections_buffered().await?;
         let push_cleanup_result = self.retry_pending_push_leaf_reconciliations();
         self.save_state_with_pending_local_group_deletion_frontier_clears()?;

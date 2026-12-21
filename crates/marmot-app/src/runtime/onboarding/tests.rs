@@ -12,6 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use transport_nostr::{DirectoryFetchRequest, DirectoryRelayFetcher};
 use transport_nostr_adapter::{NostrPublishOutcome, NostrRelayClient, NostrSubscription};
 
+pub(crate) fn seed_worker_allowed_incomplete_onboarding(
+    runtime: &MarmotAppRuntime,
+    account: &AccountSummary,
+) {
+    let setup = AccountSetup::new(&runtime.setup, &runtime.accounts);
+    let mut checkpoint =
+        OnboardingCheckpoint::new_attempt(account, OnboardingOptions::default(), 1, 0);
+    checkpoint.set(OnboardingStep::KeyPackage, OnboardingStatus::Passed, vec![]);
+    setup.create_onboarding_attempt(&mut checkpoint).unwrap();
+}
+
+pub(crate) fn mark_onboarding_ready(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let setup = AccountSetup::new(&runtime.setup, &runtime.accounts);
+    let mut checkpoint = setup.persisted_checkpoint(account_id_hex);
+    checkpoint.snapshot.ready = true;
+    setup.save_onboarding(&mut checkpoint).unwrap();
+}
+
 impl AccountSetup<'_> {
     fn persisted_checkpoint(&self, id: &str) -> OnboardingCheckpoint {
         self.records().onboarding_checkpoint(id).unwrap().unwrap()

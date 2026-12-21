@@ -1771,6 +1771,10 @@ impl AccountSetup<'_> {
             .is_none_or(|s| s.phase == AccountSetupPhase::KeyPackagePublicationConfirmed)
         {
             home.complete_account_setup(&checkpoint.snapshot.account_id_hex)?;
+            self.app()
+                .inner
+                .device_group_wakes
+                .maintenance_state_changed(&checkpoint.snapshot.account_id_hex);
         }
         checkpoint.setup_cleanup_pending = false;
         self.save_onboarding_locked(checkpoint)
@@ -2134,6 +2138,20 @@ impl AccountSetup<'_> {
             }
         }
         self.app().inner.presentation_signals.catalog_changed();
+        let maintenance_gate_changed = existing.as_ref().map_or(
+            checkpoint.snapshot.ready || checkpoint.snapshot.cancellation_pending,
+            |prev| {
+                prev.snapshot.ready != checkpoint.snapshot.ready
+                    || prev.snapshot.cancellation_pending
+                        != checkpoint.snapshot.cancellation_pending
+            },
+        );
+        if maintenance_gate_changed {
+            self.app()
+                .inner
+                .device_group_wakes
+                .maintenance_state_changed(&checkpoint.snapshot.account_id_hex);
+        }
         tracing::debug!(target: "marmot_app::onboarding", method = "save_onboarding",
             ready = checkpoint.snapshot.ready, cancellation_pending = checkpoint.snapshot.cancellation_pending,
             passed_count = checkpoint.snapshot.steps.iter().filter(|s| s.status == OnboardingStatus::Passed).count(),
@@ -5461,4 +5479,4 @@ fn relay_repair_event(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

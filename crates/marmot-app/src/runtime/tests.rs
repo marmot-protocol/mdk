@@ -6935,6 +6935,365 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
     bob_runtime.shutdown_and_close().await.unwrap();
 }
 
+/// A local submission whose relay publish fails leaves a timed fanout retry in
+/// `marmot-session`; the worker marks session maintenance due-time dirty so it
+/// re-reads `try_maintenance_due()` without waiting for the 15 s watchdog
+/// (mdk#2923, mdk#3265).
+// Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config)
+            .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    let plane = alice_runtime.shared_services().relay_plane().clone();
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    let group = alice_client
+        .create_group("local submit due", &[])
+        .await
+        .expect("alice creates group")
+        .operation
+        .expect("group id");
+    drop(alice_client);
+
+    alice_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("alice worker starts");
+    crate::worker_fences::worker_startup_finished(&alice_runtime, "alice")
+        .await
+        .expect("alice startup finished");
+    let count = |operation| startup_stage_snapshot(&alice_runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("alice startup session maintenance completed");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "alice WorkerMaintenanceNextDue settled before send");
+
+    relay.fail_publishes_as_unavailable();
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    alice_runtime
+        .submit_text(
+            "alice",
+            &group,
+            "retry me via maintenance".into(),
+            "tok-local-retry-1".into(),
+        )
+        .await
+        .expect("local submission admitted");
+
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("local submission triggered WorkerMaintenanceNextDue");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "re-read happened via local submission, not the 15 s watchdog"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "local submission retry backoff must not miss a session-maintenance wake"
+    );
+
+    alice_runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Off-worker maintenance state changes (onboarding completion, relay-list
+/// replication) wake only the targeted account's worker to re-read session
+/// maintenance due-time and check KeyPackage catch-up without waiting for the
+/// 15 s watchdog (mdk#2923, mdk#3265).
+// Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_package_catch_up() {
+    use cgka_traits::storage::MaintenanceStorage;
+    use nostr::prelude::ToBech32;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    let secret = nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_bech32()
+        .expect("bech32 secret");
+    let alice = app
+        .account_home()
+        .import_nostr_account_idempotent(&secret)
+        .expect("import alice")
+        .account()
+        .clone();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let plane = runtime.shared_services().relay_plane().clone();
+    let mut alice_client = app
+        .client_with_relay_plane(&alice.label, &plane, None)
+        .await
+        .expect("open alice");
+    alice_client
+        .sync()
+        .await
+        .expect("alice publishes key package");
+    drop(alice_client);
+
+    // Backdate the published KeyPackage's refresh deadline BEFORE opening the
+    // worker so read-state mirrors start consistent, and place the account in
+    // incomplete onboarding so `MaintenancePasses::Onboarding` defers
+    // KeyPackage catch-up until setup completes.
+    let storage = app.account_storage(&alice.label).expect("alice storage");
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .expect("read lifecycle")
+        .expect("published lifecycle");
+    lifecycle.refresh_at = Some(cgka_traits::Timestamp(
+        crate::unix_now_seconds().saturating_sub(60),
+    ));
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .expect("save backdated lifecycle");
+    drop(storage);
+    super::onboarding::tests::seed_worker_allowed_incomplete_onboarding(&runtime, &alice);
+
+    runtime.accounts().reconcile().await.expect("alice starts");
+
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    let catch_ups = || count(RuntimeOp::WorkerMaintenanceKeyPackageCatchUp);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("alice startup maintenance finished");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "WorkerMaintenanceNextDue settled");
+    let catch_ups_before = catch_ups();
+    assert_eq!(
+        catch_ups_before, 0,
+        "KeyPackage catch-up stays deferred while onboarding is incomplete"
+    );
+
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    // Another account's maintenance-state wake does not re-read or catch up alice.
+    app.inner
+        .device_group_wakes
+        .maintenance_state_changed("bob");
+    advance_held_clock(Duration::from_secs(2)).await;
+    assert_eq!(reads(), settled, "unrelated account wake must not re-read");
+    assert_eq!(
+        catch_ups(),
+        catch_ups_before,
+        "unrelated account wake must not run KeyPackage catch-up"
+    );
+
+    // Completing onboarding through `save_onboarding` flips
+    // `MaintenancePasses::Run` and emits `DeviceGroupWake::MaintenanceStateChanged`
+    // (keyed by `account_id_hex`), triggering BOTH a due re-read AND KeyPackage
+    // catch-up before the 15 s watchdog tick fires.
+    super::onboarding::tests::mark_onboarding_ready(&runtime, &alice.account_id_hex);
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled || catch_ups() == catch_ups_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "onboarding completion wake triggered both WorkerMaintenanceNextDue and WorkerMaintenanceKeyPackageCatchUp",
+    );
+    let after_onboarding = reads();
+
+    // Matching by account label also triggers a due re-read before the watchdog.
+    app.inner
+        .device_group_wakes
+        .maintenance_state_changed(&alice.label);
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == after_onboarding {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("label wake triggered WorkerMaintenanceNextDue");
+
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "external maintenance wakes ran before the 15 s watchdog"
+    );
+    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
+    assert_eq!(count(RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp), 0);
+
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Admitting a Welcome on a live running worker arms `Job::PostJoin` and
+/// re-reads session maintenance before the watchdog tick fires, so neither
+/// `WatchdogMissedWakePostJoin` nor `WatchdogMissedWakeSessionMaintenance`
+/// triggers (mdk#2923, mdk#3265).
+// Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
+#[tokio::test(flavor = "current_thread")]
+async fn live_welcome_admission_arms_post_join_without_watchdog() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let bob_dir = tempfile::tempdir().expect("bob tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config.clone())
+            .with_test_relay_client(relay.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let bob_account = bob_app
+        .account_home()
+        .create_account("bob")
+        .expect("create bob");
+    remember_test_member_inbox(
+        &alice_app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let plane = bob_runtime.shared_services().relay_plane().clone();
+    let mut bob_client = bob_app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .expect("open bob");
+    bob_client.sync().await.expect("bob publishes key package");
+    drop(bob_client);
+
+    bob_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("bob worker starts");
+    crate::worker_fences::worker_startup_finished(&bob_runtime, "bob")
+        .await
+        .expect("bob startup finished");
+
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+
+    let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob startup maintenance finished");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "bob WorkerMaintenanceNextDue settled before Welcome");
+
+    let post_join_before = count(RuntimeOp::WorkerMaintenancePostJoin);
+    let mut bob_events = bob_runtime.subscribe();
+    let group = alice_client
+        .create_group(
+            "live welcome post-join",
+            &[bob_account.account_id_hex.as_str()],
+        )
+        .await
+        .expect("alice creates group")
+        .operation
+        .expect("group id");
+
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            match bob_events.recv().await {
+                Ok(MarmotAppEvent::GroupJoined { group_id, .. }) if group_id == group => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("bob runtime events closed before GroupJoined");
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob admitted live Welcome");
+
+    // Step across a full watchdog interval: `Job::PostJoin` must run on its
+    // armed schedule without tripping `WatchdogMissedWakePostJoin` or
+    // `WatchdogMissedWakeSessionMaintenance`.
+    advance_held_clock(Duration::from_secs(16)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenancePostJoin) == post_join_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live Welcome admission ran Job::PostJoin on its armed schedule");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakePostJoin),
+        0,
+        "live Welcome admission must arm Job::PostJoin before the watchdog"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "live Welcome admission must not miss a session-maintenance wake"
+    );
+
+    drop(alice_client);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Another account's activity runs none of this account's passes; its own
 /// does (mdk#2923).
 #[tokio::test(start_paused = true)]

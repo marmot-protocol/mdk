@@ -1935,12 +1935,22 @@ impl AppClient {
                         Some(&tree_bytes),
                     )
                     .await?;
-                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                let joined = matches!(ingest.outcome, IngestOutcome::Processed);
+                if joined {
+                    // Arm `PostJoin` before subsequent fallible projection and
+                    // cleanup steps so a post-commit error cannot drop the wake
+                    // for durable post-join work (mdk#3265).
+                    self.post_join_wake_owed = true;
+                }
+                // Project the committed join into app state BEFORE deleting the
+                // held row so a failed delete cannot drop `ingest.effects` and
+                // strand the group out of `self.state.groups` (mdk#3265).
                 let summary = self.observe_drained_session_events(&ingest.effects).await?;
                 self.pending_applied_sync_summary.merge(summary);
                 self.observe_recovery_health(&ingest.effects)?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
-                Ok(matches!(ingest.outcome, IngestOutcome::Processed))
+                Ok(joined)
             }
             HeldRatchetTreePayload::Sibling {
                 message_id_hex,
@@ -1967,6 +1977,18 @@ impl AppClient {
                         Some(&tree_bytes),
                     )
                     .await;
+                if matches!(
+                    join,
+                    Ok(SiblingWelcomeJoin::Settled(IngestOutcome::Processed))
+                ) {
+                    // Project the committed join into app state and arm
+                    // `PostJoin` before fallible offer-reconcile and held-row
+                    // deletion so a post-commit error cannot strand the group
+                    // out of `self.state.groups` (mdk#3265).
+                    self.post_join_wake_owed = true;
+                    let summary = self.drain_pending_session_events().await?;
+                    self.pending_applied_sync_summary.merge(summary);
+                }
                 self.reconcile_rejoin_offer_changes(offers_before)?;
                 match join {
                     Ok(SiblingWelcomeJoin::Held { group_id }) => {
@@ -1982,13 +2004,9 @@ impl AppClient {
                         Ok(false)
                     }
                     Ok(SiblingWelcomeJoin::Settled(outcome)) => {
+                        let joined = matches!(outcome, IngestOutcome::Processed);
                         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        if matches!(outcome, IngestOutcome::Processed) {
-                            let summary = self.drain_pending_session_events().await?;
-                            self.pending_applied_sync_summary.merge(summary);
-                            return Ok(true);
-                        }
-                        Ok(false)
+                        Ok(joined)
                     }
                     Err(_) => Ok(false),
                 }
@@ -2005,15 +2023,18 @@ impl AppClient {
                         (&welcome_id, tree_bytes.as_slice()),
                     ))
                     .await;
+                if joined.as_ref().is_ok_and(|did_join| *did_join) {
+                    // Project the committed rejoin into app state and arm
+                    // `PostJoin` before fallible offer-reconcile and held-row
+                    // deletion (mdk#3265).
+                    self.post_join_wake_owed = true;
+                    let summary = self.drain_pending_session_events().await?;
+                    self.pending_applied_sync_summary.merge(summary);
+                }
                 self.reconcile_rejoin_offer_changes(offers)?;
                 let joined = joined?;
                 storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                if joined {
-                    let summary = self.drain_pending_session_events().await?;
-                    self.pending_applied_sync_summary.merge(summary);
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(joined)
             }
         }
     }
@@ -2119,7 +2140,7 @@ impl AppClient {
         let mut expired_notices: Vec<(String, String, u64)> = Vec::new();
         let mut to_hold: Vec<HeldRatchetTreeWelcome> = Vec::new();
 
-        let joined = self
+        let joined_result = self
             .runtime
             .retry_rejoins_after_trusted_removal_with_ratchet_trees(
                 |transport_message, peeled, inspection| {
@@ -2200,7 +2221,29 @@ impl AppClient {
                     Ok(RejoinRatchetTreeResolution::HoldPending)
                 },
             )
-            .await?;
+            .await;
+        let joined = match joined_result {
+            Ok(joined) => joined,
+            Err(err) => {
+                // An earlier offer in the same batch may have committed before
+                // a later offer errored: drain and preserve any committed join
+                // effects and arm `PostJoin` before surfacing the error
+                // (mdk#3265).
+                if let Ok(summary) = self.drain_pending_session_events().await {
+                    if !summary.joined_groups.is_empty() {
+                        self.post_join_wake_owed = true;
+                    }
+                    self.pending_applied_sync_summary.merge(summary);
+                }
+                if self.post_join_owed() {
+                    self.post_join_wake_owed = true;
+                }
+                return Err(err.into());
+            }
+        };
+        if joined {
+            self.post_join_wake_owed = true;
+        }
 
         for (delivery_id_hex, sender_hex, available_until) in expired_notices {
             storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;

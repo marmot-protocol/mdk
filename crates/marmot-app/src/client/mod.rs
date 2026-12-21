@@ -1695,11 +1695,21 @@ pub struct AppClient {
     /// Post-join collection advanced, from any path, since the account
     /// worker last looked (mdk#2923).
     pub(crate) post_join_advanced: bool,
+    /// A Welcome join committed without running an inline post-join advance
+    /// (for example via `applied_summary` or before a post-commit failure), so
+    /// the account worker must wake `Job::PostJoin` on its next turn
+    /// (mdk#2923, mdk#3265).
+    pub(crate) post_join_wake_owed: bool,
     /// Something that can make the KeyPackage catch-up due without time
     /// passing changed since the worker last looked: a maintenance pass (a
     /// capability or device-tag change), a sign-in check that found the
     /// slot superseded or emptied, or the slot's withdrawal (mdk#2923).
     pub(crate) key_package_lifecycle_changed: bool,
+    /// A client path that bypassed the worker's write-command dirty flag
+    /// (for example retained-projection retry, seeded device-group hydration,
+    /// or announcement-group synchronization) changed an input that
+    /// `maintenance_due` reads (mdk#3265).
+    pub(crate) maintenance_due_dirty_from_client: bool,
     /// A history delivery was owed or parked since the worker last looked
     /// (mdk#2923).
     pub(crate) history_dispatch_changed: std::sync::atomic::AtomicBool,
@@ -2616,9 +2626,10 @@ impl AppClient {
             );
         }
         // Maintenance may change what the KeyPackage catch-up owes: a
-        // publication, a device tag or capability change, or a sign-in check.
-        // Wake it only when that answer changed, so its own deadline decides
-        // otherwise (mdk#2923, mdk#3265).
+        // publication, a device tag or capability change, a dwell start/expiry,
+        // or a sign-in check. Wake it when that answer changed (or could not
+        // be read) without re-waking unchanged owed work on every 15 s retry
+        // while relays are unreachable (mdk#2923, mdk#3265).
         let key_package_after = self.key_package_catch_up_state();
         if key_package_before.is_none() || key_package_after != key_package_before {
             self.key_package_lifecycle_changed = true;
@@ -2684,6 +2695,7 @@ impl AppClient {
         &mut self,
     ) -> Result<(), AppError> {
         self.post_join_advanced = true;
+        self.post_join_wake_owed = false;
         if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
             || self.runtime.maintenance_is_paused()
         {
@@ -2712,6 +2724,9 @@ impl AppClient {
                     // publisher imports only the legacy JSON `d` slot, then performs the
                     // recorded upgrade replacement under that same slot.
                     let primary = self.publish_fresh_key_package_announced().await?;
+                    // Rotation establishes a fresh `refresh_at` / lifecycle
+                    // state; re-arm `KeyPackageCatchUp`'s schedule (mdk#3265).
+                    self.key_package_lifecycle_changed = true;
                     // Inviters consume the strongest suite's KeyPackage, so a
                     // rotation replaces each secondary one already out too.
                     self.rotate_published_secondary_key_packages().await;
@@ -2735,10 +2750,11 @@ impl AppClient {
         let sign_out_step = self.sign_out_step_permit()?;
         let withdrawn = sign_out_step
             .run(|| self.runtime.withdraw_key_package_slot())
-            .await?;
-        // A withdrawn slot makes the KeyPackage catch-up due (mdk#2923).
+            .await;
+        // A withdrawn slot (including partial multi-suite withdrawal before an
+        // error) changes KeyPackage catch-up eligibility (mdk#2923, mdk#3265).
         self.key_package_lifecycle_changed = true;
-        Ok(withdrawn)
+        Ok(withdrawn?)
     }
 
     /// Validate and encrypt a founding image, then durably stage its exact

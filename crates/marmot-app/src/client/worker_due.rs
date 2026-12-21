@@ -14,6 +14,10 @@ pub(crate) enum DeviceGroupWake {
     SignInNudged(String),
     /// This account label's user changed small state outside its worker.
     SmallStateEdited(String),
+    /// External onboarding, setup completion, or relay-list replication state
+    /// changed for this account label or account id hex, which can alter
+    /// `MaintenancePasses` or `maintenance_due` (mdk#3265).
+    MaintenanceStateChanged(String),
 }
 
 /// Changes made outside an account worker that can make its device-group
@@ -39,6 +43,12 @@ impl DeviceGroupWakes {
         let _ = self
             .0
             .send(DeviceGroupWake::SmallStateEdited(label.to_owned()));
+    }
+
+    pub(crate) fn maintenance_state_changed(&self, account_ref: &str) {
+        let _ = self.0.send(DeviceGroupWake::MaintenanceStateChanged(
+            account_ref.to_owned(),
+        ));
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<DeviceGroupWake> {
@@ -144,33 +154,23 @@ impl AppClient {
             .min()
     }
 
-    /// When the KeyPackage catch-up next comes due by time alone, in unix
-    /// seconds. A failed read gives none; the catch-up check itself still
-    /// runs on its wakes.
-    pub(crate) fn key_package_catch_up_next_at(&self) -> Option<u64> {
-        if !matches!(self.maintenance_passes(), Ok(super::MaintenancePasses::Run)) {
-            return None;
+    /// Evaluate KeyPackage catch-up readiness and its earliest timed deadline
+    /// from one snapshot and wall-clock sample, gated on
+    /// [`super::MaintenancePasses::Run`] (mdk#2923, mdk#3265).
+    pub(crate) fn key_package_catch_up_plan(&self) -> Result<(bool, Option<u64>), super::AppError> {
+        if self.maintenance_passes()? != super::MaintenancePasses::Run {
+            return Ok((false, None));
         }
-        self.runtime
-            .key_package_maintenance_next_due()
-            .ok()
-            .flatten()
-            .map(|at| at.0)
+        let (owed, next) = self.runtime.key_package_maintenance_catch_up_plan()?;
+        Ok((owed, next.map(|at| at.0)))
     }
 
     /// What the KeyPackage catch-up's schedule reads: whether a catch-up is
-    /// due now, and when it next comes due by time alone. `None` when a read
-    /// fails, which counts as a change.
+    /// due now, and when it next comes due by time alone (gated on
+    /// `MaintenancePasses::Run`). `None` when a read fails, which counts as a
+    /// change.
     pub(crate) fn key_package_catch_up_state(&self) -> Option<(bool, Option<u64>)> {
-        Some((
-            self.runtime
-                .key_package_maintenance_requires_catch_up()
-                .ok()?,
-            self.runtime
-                .key_package_maintenance_next_due()
-                .ok()?
-                .map(|at| at.0),
-        ))
+        self.key_package_catch_up_plan().ok()
     }
 
     /// When history dispatch next has work, in unix seconds: a restore
@@ -270,6 +270,7 @@ impl AppClient {
     /// they last. It reads every live group, so the worker runs it once per
     /// wake. A failed read counts as owed with no stored time: maintenance
     /// retries 15 s after its last run, never back to back.
+    #[cfg(test)]
     pub(crate) fn maintenance_due(&self) -> marmot_session::MaintenanceDue {
         self.try_maintenance_due()
             .unwrap_or(marmot_session::MaintenanceDue {
@@ -293,16 +294,17 @@ impl AppClient {
                 continue;
             };
             if let Some(since) = self.epoch_gap_open_since(&group_id, record.epoch)?
-                && super::self_update_waits_for_epoch_gap(since, now_ms)
+                && let Some(until_secs) = epoch_gap_hold_until_secs(since, now_ms)
             {
-                let until_ms = since.saturating_add(super::EPOCH_GAP_SELF_UPDATE_HOLD_MS);
-                held.push((group_id, cgka_traits::Timestamp(until_ms.div_ceil(1_000))));
+                held.push((group_id, cgka_traits::Timestamp(until_secs)));
             }
         }
         Ok(EpochGapHolds { held, group_unread })
     }
 
-    fn try_maintenance_due(&self) -> Result<marmot_session::MaintenanceDue, super::AppError> {
+    pub(crate) fn try_maintenance_due(
+        &self,
+    ) -> Result<marmot_session::MaintenanceDue, super::AppError> {
         let EpochGapHolds { held, group_unread } = self.epoch_gap_hold_ends()?;
         let mut due = self.runtime.maintenance_due(&held)?;
         let mut at = |at: u64| {
@@ -485,6 +487,56 @@ impl AppClient {
         }
         due.owed = owed;
         Ok(due)
+    }
+}
+
+/// Whole-second wall deadline for an open epoch-gap hold, or `None` once that
+/// rounded second has arrived. Keeping the hold active until `until_secs`
+/// prevents a fractional-second hold expiry from exposing an earlier underlying
+/// self-update deadline before the scheduled release turn (mdk#3265).
+fn epoch_gap_hold_until_secs(open_since_ms: u64, now_ms: u64) -> Option<u64> {
+    let until_ms = open_since_ms.saturating_add(super::EPOCH_GAP_SELF_UPDATE_HOLD_MS);
+    let until_secs = until_ms.div_ceil(1_000);
+    (now_ms / 1_000 < until_secs).then_some(until_secs)
+}
+
+#[cfg(test)]
+mod epoch_gap_hold_due_tests {
+    use super::epoch_gap_hold_until_secs;
+    use crate::client::EPOCH_GAP_SELF_UPDATE_HOLD_MS;
+
+    #[test]
+    fn epoch_gap_hold_stays_aligned_through_rounded_second_boundary() {
+        let fractional_since = 1_000_500;
+        let until_ms = fractional_since + EPOCH_GAP_SELF_UPDATE_HOLD_MS;
+        let until_secs = until_ms.div_ceil(1_000);
+        assert_eq!(until_ms % 1_000, 500);
+        assert_eq!(
+            epoch_gap_hold_until_secs(fractional_since, until_ms),
+            Some(until_secs),
+            "at fractional-ms expiry, the rounded wall second has not yet arrived"
+        );
+        assert_eq!(
+            epoch_gap_hold_until_secs(fractional_since, until_secs * 1_000 - 1),
+            Some(until_secs)
+        );
+        assert_eq!(
+            epoch_gap_hold_until_secs(fractional_since, until_secs * 1_000),
+            None,
+            "once the rounded wall second arrives, the hold releases"
+        );
+
+        let aligned_since = 1_000_000;
+        let aligned_until_ms = aligned_since + EPOCH_GAP_SELF_UPDATE_HOLD_MS;
+        let aligned_until_secs = aligned_until_ms / 1_000;
+        assert_eq!(
+            epoch_gap_hold_until_secs(aligned_since, aligned_until_ms - 1),
+            Some(aligned_until_secs)
+        );
+        assert_eq!(
+            epoch_gap_hold_until_secs(aligned_since, aligned_until_ms),
+            None
+        );
     }
 }
 

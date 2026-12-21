@@ -10027,6 +10027,10 @@ impl AccountManager {
                 self.app
                     .account_home()
                     .complete_account_setup(&account.label)?;
+                self.app
+                    .inner
+                    .device_group_wakes
+                    .maintenance_state_changed(&account.account_id_hex);
                 Ok(AccountSetupResult {
                     account,
                     relay_lists,

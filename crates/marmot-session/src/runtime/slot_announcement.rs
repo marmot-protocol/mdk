@@ -124,6 +124,32 @@ where
         group_id: &GroupId,
         ciphersuite: u16,
     ) -> Option<Timestamp> {
+        let lifecycle = self
+            .session
+            .key_package_lifecycle_for(ciphersuite)
+            .ok()
+            .flatten();
+        self.secondary_advertisement_dwell_status(
+            group_id,
+            ciphersuite,
+            lifecycle.as_ref(),
+            self.wall_clock.now(),
+        )
+        .1
+    }
+
+    /// Evaluate once whether this device's own leaf in `group_id` advertises
+    /// `ciphersuite` and, if so, when any first-publication dwell ends, using
+    /// an already-loaded `lifecycle` snapshot and single `now` sample so a
+    /// planner never re-reads storage or splits its clock across readiness and
+    /// deadline checks (mdk#3265).
+    pub(super) fn secondary_advertisement_dwell_status(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+        lifecycle: Option<&KeyPackageLifecycleState>,
+        now: Timestamp,
+    ) -> (bool, Option<Timestamp>) {
         let key = (group_id.clone(), ciphersuite);
         let mut seen = self
             .secondary_advertised_since
@@ -133,23 +159,16 @@ where
             .session
             .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)
             .unwrap_or(false);
-        // An unreadable lifecycle waits, as one never published does.
-        let published_before = self
-            .session
-            .key_package_lifecycle_for(ciphersuite)
-            .ok()
-            .flatten()
-            .is_some_and(|lifecycle| {
-                lifecycle.authored_event_id.is_some() || lifecycle.current_key_package_ref.is_some()
-            });
+        let published_before = lifecycle.is_some_and(|lifecycle| {
+            lifecycle.authored_event_id.is_some() || lifecycle.current_key_package_ref.is_some()
+        });
         if !advertised || published_before {
             seen.remove(&key);
-            return None;
+            return (advertised, None);
         }
-        let now = self.wall_clock.now();
         let since = *seen.entry(key).or_insert(now);
         let ends = Timestamp(since.0.saturating_add(SECONDARY_ADVERTISEMENT_DWELL_SECS));
-        (now < ends).then_some(ends)
+        (advertised, (now < ends).then_some(ends))
     }
 
     /// Maintenance's second KeyPackage step while a device group is set: ensure
