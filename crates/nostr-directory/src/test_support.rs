@@ -76,6 +76,17 @@ impl DirectoryCache {
         self.remember_search_graph_follows(account_id_hex, npub, follows, 0, false)?;
         Ok(())
     }
+
+    /// Install a SQLite statement/row trace for dependent-crate regression tests.
+    /// SQL and row identities must never be logged by production code.
+    pub fn trace_queries_for_test(
+        &self,
+        mask: rusqlite::trace::TraceEventCodes,
+        callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
+    ) -> Result<(), DirectoryError> {
+        self.lock()?.trace_v2(mask, callback)?;
+        Ok(())
+    }
 }
 
 impl DirectoryFreshness {

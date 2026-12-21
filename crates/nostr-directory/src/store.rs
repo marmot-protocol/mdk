@@ -13,7 +13,7 @@ use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST,
 };
 
-use super::cache::follow_recency_accepts;
+use super::cache::{PROFILE_QUERY_BATCH_SIZE, follow_recency_accepts};
 use super::error::{DirectoryError, blocking_directory_task};
 use super::ids::{
     normalize_account_ids, npub_for_account_id, npub_for_account_id_lossy, parse_account_id_hex,
@@ -25,10 +25,11 @@ use super::published_records::{
     relay_list_state_from_event,
 };
 use super::records::{
-    DirectoryKeyPackage, FetchedFollowList, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
-    LocalAccountNames, UserDirectoryLocalAccount, UserDirectoryRecord, UserProfileMetadata,
-    follow_list_from_record, profile_from_record, public_directory_user_record,
-    select_newer_directory_entry, source_relays_from_record, user_directory_record_from_public,
+    DirectoryKeyPackage, DirectoryProfileSummary, FetchedFollowList, KIND_NOSTR_CONTACT_LIST,
+    KIND_NOSTR_METADATA, LocalAccountNames, UserDirectoryLocalAccount, UserDirectoryRecord,
+    UserProfileMetadata, follow_list_from_record, profile_from_record,
+    public_directory_user_record, select_newer_directory_entry, source_relays_from_record,
+    user_directory_record_from_public,
 };
 use super::resources::DirectoryResources;
 use super::{Directory, DirectoryCache};
@@ -401,6 +402,83 @@ impl<R: DirectoryResources> Directory<R> {
             }
         }
         Ok(false)
+    }
+
+    /// Resolve compact cached kind:0 profile summaries (`name`, `display_name`,
+    /// `picture`, `created_at`) for a set of canonical account IDs using
+    /// chunked `O(stores * ceil(ids / 900))` per-store reads, preserving the
+    /// exact profile-selection semantics of
+    /// [`Self::directory_entry_for_account_id_with_handles`] without reading
+    /// follow edges, relay lists, key-package evidence, or retaining unused
+    /// profile metadata (such as `extra` JSON fields).
+    ///
+    /// Callers must pass canonical lowercase 64-character hex account IDs;
+    /// non-canonical IDs (such as uppercase hex or `npub...`) will miss SQLite
+    /// `IN (...)` lookups in both account caches and the shared tier.
+    ///
+    /// - The first account cache containing a `directory_users` row for an ID
+    ///   wins across account caches, even when that row has no profile (`NULL`),
+    ///   matching `directory_entry_from_caches`.
+    /// - A shared-storage profile replaces the cached profile only when the
+    ///   cached profile is absent or the shared profile has a strictly greater
+    ///   `created_at` (account-cache ties win, matching
+    ///   `select_newer_directory_entry`).
+    /// - Local-only: never triggers relay fetches or mutates any store.
+    pub fn profile_summaries_for_account_ids_with_handles(
+        &self,
+        account_ids: &[String],
+        caches: &[DirectoryCache],
+        shared_storage: &SqliteSharedStorage,
+    ) -> Result<HashMap<String, DirectoryProfileSummary>, DirectoryError> {
+        let mut unique_ids = account_ids.to_vec();
+        unique_ids.sort();
+        unique_ids.dedup();
+        if unique_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut profiles =
+            HashMap::<String, Option<DirectoryProfileSummary>>::with_capacity(unique_ids.len());
+        if let Some((first, rest)) = caches.split_first() {
+            profiles.extend(first.profiles_for_ids(&unique_ids)?);
+            if !rest.is_empty() {
+                let mut missing: Vec<String> = unique_ids
+                    .iter()
+                    .filter(|id| !profiles.contains_key(id.as_str()))
+                    .cloned()
+                    .collect();
+                for cache in rest {
+                    if missing.is_empty() {
+                        break;
+                    }
+                    profiles.extend(cache.profiles_for_ids(&missing)?);
+                    // The first cache row wins even when it contains no profile.
+                    missing.retain(|id| !profiles.contains_key(id));
+                }
+            }
+        }
+        // Chunk shared reads here so raw `profile_json` strings are decoded into
+        // compact summaries and dropped one chunk at a time.
+        for chunk in unique_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
+            for record in shared_storage.directory_profiles_for_ids(chunk)? {
+                let Some(json) = record.profile_json else {
+                    continue;
+                };
+                let candidate: DirectoryProfileSummary = serde_json::from_str(&json)?;
+                let profile = profiles.entry(record.account_id_hex).or_default();
+                // Match select_newer_directory_entry: account-cache ties win.
+                if profile
+                    .as_ref()
+                    .is_none_or(|current| candidate.created_at > current.created_at)
+                {
+                    *profile = Some(candidate);
+                }
+            }
+        }
+        Ok(profiles
+            .into_iter()
+            .filter_map(|(id, profile)| profile.map(|profile| (id, profile)))
+            .collect())
     }
 
     pub fn remember_directory_relay_lists(

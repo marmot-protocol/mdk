@@ -162,6 +162,13 @@ impl ConversationWindowPresentation {
     }
 }
 
+/// Outcome and elapsed time of the directory identity-hydration phase inside
+/// [`MarmotApp::conversation_window_presentation_with_timings`].
+pub(crate) struct PresentationHydrationTiming {
+    pub(crate) elapsed: std::time::Duration,
+    pub(crate) succeeded: bool,
+}
+
 impl MarmotApp {
     /// Build shared presentation from a captured header input and bounded
     /// timeline page using local caches only. The account worker must capture
@@ -179,153 +186,246 @@ impl MarmotApp {
         state: ConversationHeaderState,
         prepared: &ConversationPresentationPage,
     ) -> Result<ConversationWindowPresentation, ConversationPresentationError> {
-        let page = prepared.page();
-        if input
-            .avatar
-            .as_ref()
-            .and_then(|a| a.media_type.as_ref())
-            .is_some_and(|value| value.len() > MAX_IMAGE_MEDIA_TYPE_BYTES)
-        {
-            return Err(ConversationPresentationError::LimitExceeded);
-        }
-        if input.self_membership != state.authority.self_membership {
-            return Err(ConversationPresentationError::MembershipMismatch);
-        }
-        let account = self.account_home().account(label).map_err(AppError::from)?;
-        let storage = self.account_storage(label)?.app_storage();
-        if prepared.store_epoch() != input.source_version.store_epoch {
-            return Err(ConversationPresentationError::StoreMismatch);
-        }
-        if storage
-            .chat_presentation_version()
-            .map_err(AppError::from)?
-            .store_epoch
-            != input.source_version.store_epoch
-        {
-            return Err(ConversationPresentationError::StoreMismatch);
-        }
-        let mut ids = BTreeSet::new();
-        let peer = crate::chat_presentation::presentation_peer(input, &account.account_id_hex);
-        if let Some(peer) = &peer {
-            ids.insert(peer.clone());
-        }
-        let mut messages = Vec::with_capacity(page.messages.len());
-        for (index, message) in page.messages.iter().enumerate() {
-            if message.group_id_hex != input.group_id_hex {
-                return Err(ConversationPresentationError::GroupMismatch);
-            }
-            if message.message_id_hex.len() > MAX_REFERENCE_BYTES {
+        self.conversation_window_presentation_with_timings(label, input, state, prepared)
+            .0
+    }
+
+    pub(crate) fn conversation_window_presentation_with_timings(
+        &self,
+        label: &str,
+        input: &ChatPresentationInput,
+        state: ConversationHeaderState,
+        prepared: &ConversationPresentationPage,
+    ) -> (
+        Result<ConversationWindowPresentation, ConversationPresentationError>,
+        Option<PresentationHydrationTiming>,
+    ) {
+        let total_started = std::time::Instant::now();
+        let pre_hydration_result: Result<_, ConversationPresentationError> = (|| {
+            let page = prepared.page();
+            if input
+                .avatar
+                .as_ref()
+                .and_then(|a| a.media_type.as_ref())
+                .is_some_and(|value| value.len() > MAX_IMAGE_MEDIA_TYPE_BYTES)
+            {
                 return Err(ConversationPresentationError::LimitExceeded);
             }
-            let references = message_references(
-                message,
-                &account.account_id_hex,
-                prepared.authenticated_system_content(index),
-                prepared.original_plaintext(index),
-                &mut ids,
-            );
-            messages.push(references);
-        }
-        let mut identities = BTreeMap::new();
-        let mut peer_profile = None;
-        if !ids.is_empty() {
-            // Reuse one set of handles for the entire bounded window. The
-            // public 100-id API is for independent requests; calling it once
-            // per chunk would reacquire every account's directory handles.
-            let caches = self.directory_caches()?;
-            let shared = self.shared_storage()?;
-            let local_accounts = self.directory().local_accounts_by_id()?;
-            for id in ids {
-                let profile = self
-                    .directory()
-                    .directory_entry_for_account_id_with_handles(
-                        &id,
+            if input.self_membership != state.authority.self_membership {
+                return Err(ConversationPresentationError::MembershipMismatch);
+            }
+            let account = self.account_home().account(label).map_err(AppError::from)?;
+            let storage = self.account_storage(label)?.app_storage();
+            if prepared.store_epoch() != input.source_version.store_epoch {
+                return Err(ConversationPresentationError::StoreMismatch);
+            }
+            if storage
+                .chat_presentation_version()
+                .map_err(AppError::from)?
+                .store_epoch
+                != input.source_version.store_epoch
+            {
+                return Err(ConversationPresentationError::StoreMismatch);
+            }
+            let mut ids = BTreeSet::new();
+            let peer = crate::chat_presentation::presentation_peer(input, &account.account_id_hex);
+            if let Some(peer) = &peer {
+                ids.insert(peer.clone());
+            }
+            let mut messages = Vec::with_capacity(page.messages.len());
+            for (index, message) in page.messages.iter().enumerate() {
+                if message.group_id_hex != input.group_id_hex {
+                    return Err(ConversationPresentationError::GroupMismatch);
+                }
+                if message.message_id_hex.len() > MAX_REFERENCE_BYTES {
+                    return Err(ConversationPresentationError::LimitExceeded);
+                }
+                let references = message_references(
+                    message,
+                    &account.account_id_hex,
+                    prepared.authenticated_system_content(index),
+                    prepared.original_plaintext(index),
+                    &mut ids,
+                );
+                messages.push(references);
+            }
+            Ok((account, storage, peer, ids, messages))
+        })();
+        let pre_hydration_elapsed = total_started.elapsed();
+        let (account, storage, peer, ids, messages) = match pre_hydration_result {
+            Ok(extracted) => extracted,
+            Err(error) => return (Err(error), None),
+        };
+
+        let hydration_started = std::time::Instant::now();
+        let hydration_result: Result<_, ConversationPresentationError> = (|| {
+            let mut identities = BTreeMap::new();
+            let mut peer_profile: Option<nostr_directory::DirectoryProfileSummary> = None;
+            let mut cache_store_count = 0usize;
+            let mut hydrated_profile_count = 0usize;
+            if !ids.is_empty() {
+                // Reuse one set of handles for the entire bounded window, batch-read
+                // compact profile summaries per store, and release cache/shared handles
+                // before the remaining presentation work.
+                let (mut profiles, local_accounts) = {
+                    let caches = self.directory_caches()?;
+                    let shared = self.shared_storage()?;
+                    let directory = self.directory();
+                    let local_accounts = directory.local_accounts_by_id()?;
+                    cache_store_count = caches.len();
+                    let account_ids: Vec<String> = ids.iter().cloned().collect();
+                    let profiles = directory.profile_summaries_for_account_ids_with_handles(
+                        &account_ids,
                         &caches,
                         &shared,
-                        &local_accounts,
-                    )?
-                    .and_then(|entry| entry.profile);
-                if peer.as_ref() == Some(&id) {
-                    peer_profile = profile.clone();
+                    )?;
+                    (profiles, local_accounts)
+                };
+                hydrated_profile_count = profiles.len();
+                for id in ids {
+                    let profile = profiles.remove(&id);
+                    if peer.as_ref() == Some(&id) {
+                        peer_profile = profile.clone();
+                    }
+                    // Each canonical reference receives an entry, including a
+                    // stable fallback when no cached record exists.
+                    identities.insert(
+                        id.clone(),
+                        identity(
+                            &id,
+                            profile.as_ref(),
+                            local_accounts
+                                .get(&id)
+                                .map(|account| account.label.as_str()),
+                            input,
+                            &account.account_id_hex,
+                        ),
+                    );
                 }
-                // Each canonical reference receives an entry, including a
-                // stable fallback when no cached record exists.
-                identities.insert(
-                    id.clone(),
-                    identity(
-                        &id,
-                        profile.as_ref(),
-                        local_accounts
-                            .get(&id)
-                            .map(|account| account.label.as_str()),
-                        input,
-                        &account.account_id_hex,
-                    ),
-                );
             }
-        }
-        let selected = crate::chat_presentation::select_chat_presentation(
-            input,
-            &account.account_id_hex,
-            peer.as_deref().zip(peer_profile.as_ref()),
-        );
-        let mut capabilities = state.authority.capabilities();
-        if state.epoch.is_none() {
-            capabilities = ConversationCapabilities {
-                participation: capabilities.participation,
-                is_self_admin: false,
-                is_last_admin: false,
-                can_send: false,
-                can_invite: false,
-                can_edit_group: false,
-                can_leave: false,
-                requires_self_demote_before_leave: false,
-                can_cancel_leave: false,
-                can_enable_disbanding: false,
-                can_disband: false,
+            Ok((
+                identities,
+                peer_profile,
+                cache_store_count,
+                hydrated_profile_count,
+            ))
+        })();
+        let hydration_elapsed = hydration_started.elapsed();
+        let (mut identities, peer_profile, cache_store_count, hydrated_profile_count) =
+            match hydration_result {
+                Ok(hydrated) => hydrated,
+                Err(error) => {
+                    return (
+                        Err(error),
+                        Some(PresentationHydrationTiming {
+                            elapsed: hydration_elapsed,
+                            succeeded: false,
+                        }),
+                    );
+                }
             };
-        }
-        if let Some(peer) = peer.as_deref()
-            && storage.is_user_blocked(peer).map_err(AppError::from)?
-        {
-            capabilities.can_send = false;
-        }
-        let selections: Vec<_> = std::iter::once((None, &selected.avatar))
-            .chain(
-                identities
-                    .values()
-                    .map(|identity| (Some(identity.account_id_hex.as_str()), &identity.avatar)),
-            )
-            .collect();
-        let mut assets = storage
-            .avatar_target_presentations(
-                &input.group_id_hex,
-                &selections,
-                crate::unix_now_seconds(),
-            )
-            .map_err(AppError::from)?
-            .into_iter();
-        let avatar_asset = assets.next().flatten();
-        for (identity, asset) in identities.values_mut().zip(assets) {
-            identity.avatar_asset = asset;
-        }
-        let result = ConversationWindowPresentation {
-            header: ConversationHeader {
-                avatar_asset,
-                selected,
-                member_count: input.member_count,
-                archived: state.archived,
-                epoch: state.epoch,
-                lifecycle: state.authority.lifecycle,
-                disbanding: state.authority.disbanding,
-                unrecoverable: state.authority.unrecoverable
-                    || state.authority.lifecycle == AppGroupLifecycleState::Unrecoverable,
-                capabilities,
-            },
-            messages,
-            identities,
+        let hydration_timing = Some(PresentationHydrationTiming {
+            elapsed: hydration_elapsed,
+            succeeded: true,
+        });
+
+        let post_hydration_started = std::time::Instant::now();
+        let finish_result: Result<_, ConversationPresentationError> = (|| {
+            let peer_metadata = peer_profile.map(|summary| crate::UserProfileMetadata {
+                name: summary.name,
+                display_name: summary.display_name,
+                picture: summary.picture,
+                created_at: summary.created_at,
+                ..Default::default()
+            });
+            let selected = crate::chat_presentation::select_chat_presentation(
+                input,
+                &account.account_id_hex,
+                peer.as_deref().zip(peer_metadata.as_ref()),
+            );
+            let mut capabilities = state.authority.capabilities();
+            if state.epoch.is_none() {
+                capabilities = ConversationCapabilities {
+                    participation: capabilities.participation,
+                    is_self_admin: false,
+                    is_last_admin: false,
+                    can_send: false,
+                    can_invite: false,
+                    can_edit_group: false,
+                    can_leave: false,
+                    requires_self_demote_before_leave: false,
+                    can_cancel_leave: false,
+                    can_enable_disbanding: false,
+                    can_disband: false,
+                };
+            }
+            if let Some(peer) = peer.as_deref()
+                && storage.is_user_blocked(peer).map_err(AppError::from)?
+            {
+                capabilities.can_send = false;
+            }
+            let selections: Vec<_> = std::iter::once((None, &selected.avatar))
+                .chain(
+                    identities
+                        .values()
+                        .map(|identity| (Some(identity.account_id_hex.as_str()), &identity.avatar)),
+                )
+                .collect();
+            let mut assets = storage
+                .avatar_target_presentations(
+                    &input.group_id_hex,
+                    &selections,
+                    crate::unix_now_seconds(),
+                )
+                .map_err(AppError::from)?
+                .into_iter();
+            let avatar_asset = assets.next().flatten();
+            for (identity, asset) in identities.values_mut().zip(assets) {
+                identity.avatar_asset = asset;
+            }
+            Ok(ConversationWindowPresentation {
+                header: ConversationHeader {
+                    avatar_asset,
+                    selected,
+                    member_count: input.member_count,
+                    archived: state.archived,
+                    epoch: state.epoch,
+                    lifecycle: state.authority.lifecycle,
+                    disbanding: state.authority.disbanding,
+                    unrecoverable: state.authority.unrecoverable
+                        || state.authority.lifecycle == AppGroupLifecycleState::Unrecoverable,
+                    capabilities,
+                },
+                messages,
+                identities,
+            })
+        })();
+        let post_hydration_elapsed = post_hydration_started.elapsed();
+        let result = match finish_result {
+            Ok(result) => result,
+            Err(error) => return (Err(error), hydration_timing),
         };
-        Ok(result)
+
+        let reference_extraction_us =
+            u64::try_from(pre_hydration_elapsed.as_micros()).unwrap_or(u64::MAX);
+        let identity_hydration_us =
+            u64::try_from(hydration_elapsed.as_micros()).unwrap_or(u64::MAX);
+        let presentation_us = u64::try_from(post_hydration_elapsed.as_micros()).unwrap_or(u64::MAX);
+        let total_us = u64::try_from(total_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            target: "marmot_app::conversation_presentation",
+            method = "conversation_window_presentation",
+            message_count = result.messages.len(),
+            identity_count = result.identities.len(),
+            hydrated_profile_count,
+            cache_store_count,
+            reference_extraction_us,
+            identity_hydration_us,
+            presentation_us,
+            total_us,
+            "built conversation window presentation"
+        );
+        (Ok(result), hydration_timing)
     }
 }
 
@@ -337,32 +437,47 @@ fn bounded_text(text: &str, limit: usize) -> String {
     text[..end].to_owned()
 }
 
+fn identity_display_name_from_fields(
+    id: &str,
+    display_name: Option<&str>,
+    name: Option<&str>,
+    local_label: Option<&str>,
+) -> String {
+    let resolved = display_name
+        .and_then(safe_name)
+        .or_else(|| name.and_then(safe_name))
+        .or_else(|| local_label.and_then(safe_name))
+        .unwrap_or_else(|| crate::profile_pseudonyms::default_profile_pseudonym(id));
+    bounded_text(&resolved, MAX_NAME_BYTES)
+}
+
 /// Shared by conversation identities and text-only system preview attribution.
 pub(crate) fn identity_display_name(
     id: &str,
     profile: Option<&crate::UserProfileMetadata>,
     local_label: Option<&str>,
 ) -> String {
-    let name = profile.and_then(|p| {
-        p.display_name
-            .as_deref()
-            .and_then(safe_name)
-            .or_else(|| p.name.as_deref().and_then(safe_name))
-    });
-    let name = name
-        .or_else(|| local_label.and_then(safe_name))
-        .unwrap_or_else(|| crate::profile_pseudonyms::default_profile_pseudonym(id));
-    bounded_text(&name, MAX_NAME_BYTES)
+    identity_display_name_from_fields(
+        id,
+        profile.and_then(|p| p.display_name.as_deref()),
+        profile.and_then(|p| p.name.as_deref()),
+        local_label,
+    )
 }
 
 fn identity(
     id: &str,
-    profile: Option<&crate::UserProfileMetadata>,
+    profile: Option<&nostr_directory::DirectoryProfileSummary>,
     local_label: Option<&str>,
     input: &ChatPresentationInput,
     local_id: &str,
 ) -> ConversationIdentity {
-    let display_name = identity_display_name(id, profile, local_label);
+    let display_name = identity_display_name_from_fields(
+        id,
+        profile.and_then(|p| p.display_name.as_deref()),
+        profile.and_then(|p| p.name.as_deref()),
+        local_label,
+    );
     let avatar = profile
         .and_then(|p| p.picture.as_deref())
         .and_then(safe_image_url)

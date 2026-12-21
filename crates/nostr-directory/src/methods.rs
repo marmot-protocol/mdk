@@ -30,7 +30,7 @@ use crate::published_records::{
 use crate::records::{
     CachedIdentityProjection, CurrentFollowList, FetchedFollowList, MAX_CACHED_IDENTITY_PAGE_SIZE,
     UserDirectoryRecord, UserDirectoryRefresh, UserProfileMetadata, cached_identity_projection,
-    display_name_for_profile, latest_current_follow_list_from_records,
+    display_name_for_profile_summary, latest_current_follow_list_from_records,
     latest_follow_list_from_records, latest_fresh_profiles_from_records,
     upsert_newer_directory_entry, user_directory_record_from_public,
 };
@@ -62,36 +62,15 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let caches = self.resources.current_caches()?;
         let shared_storage = self.resources.shared_storage()?;
         let local_accounts = self.local_accounts_by_id()?;
-        let mut profiles = HashMap::<String, Option<UserProfileMetadata>>::new();
-        let mut missing = account_ids.clone();
-        for cache in caches {
-            profiles.extend(cache.profiles_for_ids(&missing)?);
-            // The first cache row wins even when it contains no profile.
-            missing.retain(|id| !profiles.contains_key(id));
-            if missing.is_empty() {
-                break;
-            }
-        }
-        for record in shared_storage.directory_profiles_for_ids(&account_ids)? {
-            let Some(json) = record.profile_json else {
-                continue;
-            };
-            let candidate: UserProfileMetadata = serde_json::from_str(&json)?;
-            let profile = profiles.entry(record.account_id_hex).or_default();
-            // Match select_newer_directory_entry: account-cache ties win.
-            if profile
-                .as_ref()
-                .is_none_or(|current| candidate.created_at > current.created_at)
-            {
-                *profile = Some(candidate);
-            }
-        }
+        let profiles = self.profile_summaries_for_account_ids_with_handles(
+            &account_ids,
+            &caches,
+            &shared_storage,
+        )?;
         let mut names = HashMap::new();
 
         for account_id in account_ids {
-            if let Some(name) =
-                display_name_for_profile(profiles.get(&account_id).and_then(Option::as_ref))
-            {
+            if let Some(name) = display_name_for_profile_summary(profiles.get(&account_id)) {
                 names.insert(account_id, name);
                 continue;
             }

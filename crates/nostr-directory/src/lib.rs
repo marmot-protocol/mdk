@@ -52,11 +52,13 @@ pub use published_records::{
     relay_list_state_from_event, sort_directory_records,
 };
 pub use records::{
-    CachedIdentityProjection, CurrentFollowList, DirectoryKeyPackage, FetchedFollowList,
-    KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, LocalAccountNames, MAX_CACHED_IDENTITY_PAGE_SIZE,
-    MUTE_LIST_KIND, MatchQuality, MatchedField, UserDirectoryLocalAccount, UserDirectoryRecord,
-    UserDirectoryRefresh, UserDirectorySearchResult, UserProfileMetadata, display_name_for_profile,
-    followed_account_id, follows_from_tags, profile_content_json, public_directory_user_record,
+    CachedIdentityProjection, CurrentFollowList, DirectoryKeyPackage, DirectoryProfileSummary,
+    FetchedFollowList, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, LocalAccountNames,
+    MAX_CACHED_IDENTITY_PAGE_SIZE, MUTE_LIST_KIND, MatchQuality, MatchedField,
+    UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh,
+    UserDirectorySearchResult, UserProfileMetadata, display_name_for_profile,
+    display_name_for_profile_summary, followed_account_id, follows_from_tags, profile_content_json,
+    public_directory_user_record,
 };
 pub use reference::{
     DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,

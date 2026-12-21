@@ -3306,3 +3306,354 @@ async fn read_local_repairs_dirty_unread_and_captures_atomically_in_one_transact
     );
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_window_records_identity_hydration_and_remaining_presentation_phases() {
+    let f = Fixture::new(4).await;
+    let telemetry = f.runtime.shared.app_performance_telemetry();
+    let read_ops = || {
+        let snapshot = telemetry.snapshot();
+        let find = |op: RuntimeOp| {
+            snapshot
+                .runtime_operations
+                .iter()
+                .find(|sample| sample.operation == op)
+                .cloned()
+                .expect("closed RuntimePerformanceOperation should be present in snapshot")
+        };
+        (
+            find(RuntimeOp::ConversationPresentation),
+            find(RuntimeOp::ConversationPresentationIdentityHydration),
+            find(RuntimeOp::ConversationPresentationRemaining),
+        )
+    };
+
+    let mut sub = f.open(ConversationOpenTarget::Latest, 4).await;
+    let sender = sub
+        .snapshot
+        .presentation
+        .identities
+        .keys()
+        .next()
+        .expect("window should reference at least one sender identity")
+        .clone();
+    let (presentation, hydration, remaining) = read_ops();
+    assert!(presentation.successes >= 1);
+    assert!(hydration.successes >= 1);
+    assert!(remaining.successes >= 1);
+    assert_eq!(hydration.failures, 0);
+    assert_eq!(remaining.failures, 0);
+    assert_eq!(hydration.in_flight, 0);
+    assert_eq!(remaining.in_flight, 0);
+
+    // Updating a referenced identity's profile triggers a re-presentation that records both phases.
+    let mut record = f.app.directory().empty_directory_record_for_test(&sender);
+    record.profile = Some(crate::UserProfileMetadata {
+        display_name: Some("Telemetry Peer".to_owned()),
+        created_at: 20,
+        ..Default::default()
+    });
+    f.app
+        .directory()
+        .save_directory_entry_for_test(&record)
+        .unwrap();
+    let refreshed = next(&mut sub).await;
+    assert_eq!(
+        refreshed.presentation.identities[&sender].display_name,
+        "Telemetry Peer"
+    );
+
+    let (after_presentation, after_hydration, after_remaining) = read_ops();
+    assert!(after_presentation.successes > presentation.successes);
+    assert!(after_hydration.successes > hydration.successes);
+    assert!(after_remaining.successes > remaining.successes);
+    assert_eq!(after_hydration.failures, 0);
+    assert_eq!(after_remaining.failures, 0);
+    assert_eq!(after_hydration.in_flight, 0);
+    assert_eq!(after_remaining.in_flight, 0);
+
+    drop(sub);
+
+    // Exercise direct `Reader::present` error/cancellation exits to prove phase
+    // telemetry aligns outcomes with the parent `ConversationPresentation` span
+    // and never drops `ConversationPresentationRemaining`.
+    let epoch = f
+        .store
+        .app_storage()
+        .chat_presentation_version()
+        .unwrap()
+        .store_epoch;
+    let position = ConversationWindowQuery {
+        opening: ConversationOpenQuery {
+            target: ConversationOpenTarget::Latest,
+            limit: 4,
+        },
+        before_anchor: None,
+    };
+    let (_ready, worker) = watch::channel(None);
+    let reader = Reader {
+        telemetry: f.runtime.shared.observer.performance().clone(),
+        authority_ready: None,
+        send_ready: None,
+        send_capture: Arc::new(SendCapture::new(
+            f.group.clone(),
+            epoch.clone(),
+            position.clone(),
+        )),
+        app: f.app.clone(),
+        label: "alice".to_owned(),
+        account_id: f.account.clone(),
+        group: f.group.clone(),
+        store_epoch: epoch,
+        worker,
+    };
+    let rev = |sequence: u64| ConversationWindowRevision {
+        generation: "telemetry".to_owned(),
+        sequence,
+    };
+    let account_snapshot = f
+        .store
+        .app_storage()
+        .conversation_account_snapshot(&f.group_hex(), position)
+        .unwrap();
+
+    // 1) Pre-hydration StoreMismatch -> Closed -> Cancelled on parent + remaining,
+    //    with no hydration record because hydration never started.
+    let (before_p, before_h, before_r) = read_ops();
+    let mut mismatch_account = account_snapshot.clone();
+    mismatch_account
+        .presentation_input
+        .source_version
+        .store_epoch = vec![0x99; 32];
+    let mismatch_err = reader
+        .present(
+            CapturedConversation {
+                account: mismatch_account,
+                authority: None,
+            },
+            rev(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, ConversationWindowError::Closed));
+    let (after_mismatch_p, after_mismatch_h, after_mismatch_r) = read_ops();
+    assert_eq!(after_mismatch_p.cancelled, before_p.cancelled + 1);
+    assert_eq!(after_mismatch_r.cancelled, before_r.cancelled + 1);
+    assert_eq!(after_mismatch_h.successes, before_h.successes);
+    assert_eq!(after_mismatch_h.failures, before_h.failures);
+    assert_eq!(after_mismatch_h.cancelled, before_h.cancelled);
+    assert_eq!(after_mismatch_h.not_ready, before_h.not_ready);
+    assert_eq!(after_mismatch_r.in_flight, 0);
+
+    // 2) Hydration failure (closed directory cache) -> Failure on parent,
+    //    hydration, AND remaining phases together.
+    let caches = f.app.directory_caches().unwrap();
+    caches[0].closer().close().unwrap();
+    let hydration_err = reader
+        .present(
+            CapturedConversation {
+                account: account_snapshot,
+                authority: None,
+            },
+            rev(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(hydration_err, ConversationWindowError::App(_)));
+    let (after_fail_p, after_fail_h, after_fail_r) = read_ops();
+    assert_eq!(after_fail_p.failures, after_mismatch_p.failures + 1);
+    assert_eq!(after_fail_h.failures, after_mismatch_h.failures + 1);
+    assert_eq!(after_fail_r.failures, after_mismatch_r.failures + 1);
+    assert_eq!(after_fail_h.in_flight, 0);
+    assert_eq!(after_fail_r.in_flight, 0);
+
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_window_drop_during_hydration_omits_phase_samples() {
+    type HydrationGate = (
+        oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        oneshot::Sender<()>,
+    );
+    static GATE: std::sync::Mutex<Option<HydrationGate>> = std::sync::Mutex::new(None);
+
+    fn pause_hydration(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(stmt, _) = event
+            && stmt.sql().contains("directory_users")
+            && let Some((entered_tx, release_rx, done_tx)) =
+                GATE.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_tx.send(());
+        }
+    }
+
+    struct TraceCleanup {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        cache: nostr_directory::DirectoryCache,
+    }
+    impl Drop for TraceCleanup {
+        fn drop(&mut self) {
+            // Release any waiting hydration callback first so clearing the
+            // trace cannot deadlock on the cache's SQLite mutex.
+            let _ = self.release.take();
+            let _ = GATE.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let _ = self
+                .cache
+                .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+
+    let f = Fixture::new(4).await;
+    f.app
+        .initialize_chat_read_state("alice", &f.group_hex())
+        .unwrap();
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(
+            &f.account,
+            &f.group_hex(),
+            &MarmotApp::chat_list_mention_classifier(&f.account),
+        )
+        .unwrap();
+    let telemetry = f.runtime.shared.app_performance_telemetry();
+    let read_ops = || {
+        let snapshot = telemetry.snapshot();
+        let find = |op: RuntimeOp| {
+            snapshot
+                .runtime_operations
+                .iter()
+                .find(|sample| sample.operation == op)
+                .cloned()
+                .expect("closed RuntimePerformanceOperation should be present in snapshot")
+        };
+        (
+            find(RuntimeOp::ConversationPresentation),
+            find(RuntimeOp::ConversationPresentationIdentityHydration),
+            find(RuntimeOp::ConversationPresentationRemaining),
+        )
+    };
+
+    let epoch = f
+        .store
+        .app_storage()
+        .chat_presentation_version()
+        .unwrap()
+        .store_epoch;
+    let position = ConversationWindowQuery {
+        opening: ConversationOpenQuery {
+            target: ConversationOpenTarget::Latest,
+            limit: 4,
+        },
+        before_anchor: None,
+    };
+    let (_ready, worker) = watch::channel(None);
+    let reader = Reader {
+        telemetry: f.runtime.shared.observer.performance().clone(),
+        authority_ready: None,
+        send_ready: None,
+        send_capture: Arc::new(SendCapture::new(
+            f.group.clone(),
+            epoch.clone(),
+            position.clone(),
+        )),
+        app: f.app.clone(),
+        label: "alice".to_owned(),
+        account_id: f.account.clone(),
+        group: f.group.clone(),
+        store_epoch: epoch,
+        worker,
+    };
+    let account_snapshot = f
+        .store
+        .app_storage()
+        .conversation_account_snapshot(&f.group_hex(), position)
+        .unwrap();
+
+    let caches = f.app.directory_caches().unwrap();
+    assert!(!caches.is_empty(), "fixture should have a directory cache");
+    let cache = caches[0].clone();
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    *GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((entered_tx, release_rx, done_tx));
+    cache
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(pause_hydration),
+        )
+        .unwrap();
+    let mut cleanup = TraceCleanup {
+        release: Some(release_tx),
+        cache: cache.clone(),
+    };
+
+    let (before_p, before_h, before_r) = read_ops();
+    {
+        let present = reader.present(
+            CapturedConversation {
+                account: account_snapshot,
+                authority: None,
+            },
+            ConversationWindowRevision {
+                generation: "drop-during-hydration".to_owned(),
+                sequence: 1,
+            },
+        );
+        tokio::pin!(present);
+        tokio::select! {
+            biased;
+            res = &mut present => panic!("present completed before hydration gate fired: {res:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                entered
+                    .expect("hydration query should start before timeout")
+                    .expect("hydration gate should notify entry");
+            }
+        }
+        // Dropping `present` here models switching conversations while the
+        // background read is blocked inside directory hydration.
+    }
+
+    // Parent `ConversationPresentation` records `Cancelled`, while both phase
+    // metrics omit the dropped sample instead of misattributing hydration time
+    // to `ConversationPresentationRemaining`.
+    let (after_drop_p, after_drop_h, after_drop_r) = read_ops();
+    assert_eq!(after_drop_p.cancelled, before_p.cancelled + 1);
+    assert_eq!(after_drop_p.successes, before_p.successes);
+    assert_eq!(after_drop_p.failures, before_p.failures);
+    assert_eq!(after_drop_p.in_flight, 0);
+    assert_eq!(after_drop_h.successes, before_h.successes);
+    assert_eq!(after_drop_h.failures, before_h.failures);
+    assert_eq!(after_drop_h.cancelled, before_h.cancelled);
+    assert_eq!(after_drop_h.not_ready, before_h.not_ready);
+    assert_eq!(after_drop_h.in_flight, 0);
+    assert_eq!(after_drop_r.successes, before_r.successes);
+    assert_eq!(after_drop_r.failures, before_r.failures);
+    assert_eq!(after_drop_r.cancelled, before_r.cancelled);
+    assert_eq!(after_drop_r.not_ready, before_r.not_ready);
+    assert_eq!(after_drop_r.in_flight, 0);
+
+    // Unblock the orphaned blocking hydration query and wait for its SQLite
+    // lock to release, confirming no delayed phase sample is recorded either.
+    let _ = cleanup.release.take();
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("hydration callback should finish after release")
+        .expect("hydration callback should signal completion");
+    drop(cleanup);
+
+    let (after_finish_p, after_finish_h, after_finish_r) = read_ops();
+    assert_eq!(after_finish_p.cancelled, before_p.cancelled + 1);
+    assert_eq!(after_finish_h.successes, before_h.successes);
+    assert_eq!(after_finish_h.failures, before_h.failures);
+    assert_eq!(after_finish_h.cancelled, before_h.cancelled);
+    assert_eq!(after_finish_r.successes, before_r.successes);
+    assert_eq!(after_finish_r.failures, before_r.failures);
+    assert_eq!(after_finish_r.cancelled, before_r.cancelled);
+
+    f.close().await;
+}
