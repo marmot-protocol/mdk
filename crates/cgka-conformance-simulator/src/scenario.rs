@@ -682,14 +682,8 @@ pub async fn run_scenario_report_with_storage_mode(
     expected_trace: Option<ScenarioTrace>,
     storage_mode: HarnessStorageMode,
 ) -> Result<ScenarioReport, ScenarioRunError> {
-    let mut subject = EngineHarnessSubject::new_with_topology(
-        &spec.clients,
-        &spec.topology,
-        ProtocolProfile::Legacy,
-        storage_mode,
-    )
-    .map_err(subject_setup_error)?;
-    run_scenario_report_inner(spec, expected_trace, vec![], None, &mut subject).await
+    run_scenario_report_with_outcomes_and_storage_mode(spec, expected_trace, vec![], storage_mode)
+        .await
 }
 
 pub async fn run_scenario_report_with_outcomes(
@@ -812,14 +806,27 @@ pub async fn run_vector_fixture_report_with_storage_mode(
     fixture: &VectorFixture,
     storage_mode: HarnessStorageMode,
 ) -> Result<ScenarioReport, ScenarioRunError> {
-    let protocol_profile = fixture_protocol_profile(fixture)?;
-    let mut subject = EngineHarnessSubject::new_with_topology(
+    let mut subject = fixture_subject(fixture, storage_mode)?;
+    run_fixture(fixture, &mut subject).await
+}
+
+fn fixture_subject(
+    fixture: &VectorFixture,
+    storage_mode: HarnessStorageMode,
+) -> Result<EngineHarnessSubject, ScenarioRunError> {
+    EngineHarnessSubject::new_with_topology(
         &fixture.scenario.clients,
         &fixture.scenario.topology,
-        protocol_profile,
+        fixture_protocol_profile(fixture)?,
         storage_mode,
     )
-    .map_err(subject_setup_error)?;
+    .map_err(subject_setup_error)
+}
+
+async fn run_fixture(
+    fixture: &VectorFixture,
+    subject: &mut EngineHarnessSubject,
+) -> Result<ScenarioReport, ScenarioRunError> {
     run_scenario_report_inner(
         &fixture.scenario,
         fixture.expected_trace.clone(),
@@ -830,7 +837,7 @@ pub async fn run_vector_fixture_report_with_storage_mode(
             conformance_version: fixture.conformance_version.clone(),
             seed: fixture.seed,
         }),
-        &mut subject,
+        subject,
     )
     .await
 }
@@ -842,32 +849,13 @@ pub async fn run_vector_fixture_report_with_capture(
     storage_mode: HarnessStorageMode,
     capture_sensitive_replay: bool,
 ) -> Result<(ScenarioReport, crate::ScenarioFailureCaptureV1), ScenarioRunError> {
-    let protocol_profile = fixture_protocol_profile(fixture)?;
-    let mut subject = EngineHarnessSubject::new_with_topology(
-        &fixture.scenario.clients,
-        &fixture.scenario.topology,
-        protocol_profile,
-        storage_mode,
-    )
-    .map_err(subject_setup_error)?;
+    let mut subject = fixture_subject(fixture, storage_mode)?;
     if capture_sensitive_replay
         && let Some(recipient_tick) = final_planned_recipient_tick(&fixture.scenario)
     {
         subject.capture_failure_replay_at_tick(recipient_tick);
     }
-    let report = run_scenario_report_inner(
-        &fixture.scenario,
-        fixture.expected_trace.clone(),
-        fixture.expected_outcomes.clone(),
-        Some(VectorFixtureMetadata {
-            scenario_name: fixture.scenario_name.clone(),
-            vector_version: fixture.vector_version.clone(),
-            conformance_version: fixture.conformance_version.clone(),
-            seed: fixture.seed,
-        }),
-        &mut subject,
-    )
-    .await?;
+    let report = run_fixture(fixture, &mut subject).await?;
     Ok((
         report,
         crate::ScenarioFailureCaptureV1 {
@@ -939,7 +927,37 @@ async fn execute_scenario_step(
         quiescence_observations,
         assertion_observations,
     } = outputs;
-    match step {
+    let mut expect_error =
+        |operation: &str, client: &str, expected: &str, result: Result<(), SubjectError>| {
+            let Err(actual) = result else {
+                return Err(err(
+                    step_index,
+                    format!("{operation} unexpectedly succeeded; expected {expected}"),
+                ));
+            };
+            if actual.code != expected {
+                return Err(err(
+                    step_index,
+                    format!(
+                        "{operation} failed with {}; expected {expected}",
+                        actual.code
+                    ),
+                ));
+            }
+            error_observations.push(ScenarioErrorObservation {
+                step_index,
+                client: client.into(),
+                operation: operation.into(),
+                error: actual.code,
+            });
+            Ok(())
+        };
+    let failure = |error| subject_step_error(step_index, error);
+    let unexpected = |mut error: SubjectError| {
+        error.message = format!("{} unexpectedly failed: {}", step.kind(), error.message);
+        error
+    };
+    let result = match step {
         ScenarioStep::InGroup { .. } => {
             unreachable!("in_group is lowered by the Scenario IR compiler")
         }
@@ -951,9 +969,14 @@ async fn execute_scenario_step(
             initial_admins,
             pending,
         } => {
-            let initial_admin_labels = initial_admins
-                .clone()
-                .unwrap_or_else(|| scenario_initial_admins(spec, step_index, invitees));
+            let inferred;
+            let initial_admin_labels = match initial_admins {
+                Some(admins) => admins,
+                None => {
+                    inferred = scenario_initial_admins(spec, step_index, invitees);
+                    &inferred
+                }
+            };
             subject
                 .create_group(SubjectCreateGroup {
                     action_id,
@@ -961,11 +984,10 @@ async fn execute_scenario_step(
                     name,
                     invitees,
                     required_features,
-                    initial_admins: &initial_admin_labels,
+                    initial_admins: initial_admin_labels,
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::InviteMembers {
             inviter,
@@ -980,47 +1002,21 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::ExpectInviteMembersError {
             inviter,
             invitees,
             error,
         } => {
-            let client_label = inviter.clone();
-            match subject
+            let result = subject
                 .invite_members(SubjectInviteMembers {
                     action_id,
                     inviter,
                     invitees,
                     pending: "__expected_invite_error__",
                 })
-                .await
-            {
-                Ok(()) => {
-                    return Err(err(
-                        step_index,
-                        format!("invite_members unexpectedly succeeded; expected {error}"),
-                    ));
-                }
-                Err(actual) => {
-                    if &actual.code != error {
-                        return Err(err(
-                            step_index,
-                            format!(
-                                "invite_members failed with {}; expected {error}",
-                                actual.code
-                            ),
-                        ));
-                    }
-                    error_observations.push(ScenarioErrorObservation {
-                        step_index,
-                        client: client_label,
-                        operation: "invite_members".into(),
-                        error: actual.code,
-                    });
-                }
-            }
+                .await;
+            return expect_error("invite_members", inviter, error, result);
         }
         ScenarioStep::RemoveMembers {
             remover,
@@ -1035,7 +1031,6 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::SelfUpdate { client, pending } => {
             subject
@@ -1045,7 +1040,6 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::UpdateGroupData {
             client,
@@ -1061,7 +1055,6 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::UpdateGroupProfile {
             client,
@@ -1078,90 +1071,46 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::UpdateAdminPolicy {
             client,
             admins,
             pending,
-        } => {
-            subject
-                .update_admin_policy(SubjectUpdateAdminPolicy {
-                    action_id: Some(action_id),
-                    client,
-                    admins,
-                    pending: Some(pending),
-                })
-                .await
-                .map_err(|error| {
-                    let mut failure = subject_step_error(step_index, error);
-                    failure.message = format!(
-                        "update_admin_policy unexpectedly failed: {}",
-                        failure.message
-                    );
-                    failure
-                })?;
-        }
+        } => subject
+            .update_admin_policy(SubjectUpdateAdminPolicy {
+                action_id: Some(action_id),
+                client,
+                admins,
+                pending: Some(pending),
+            })
+            .await
+            .map_err(unexpected),
         ScenarioStep::ExpectUpdateAdminPolicyError {
             client,
             admins,
             error,
         } => {
-            let client_label = client.clone();
-            match subject
+            let result = subject
                 .update_admin_policy(SubjectUpdateAdminPolicy {
                     action_id: None,
                     client,
                     admins,
                     pending: None,
                 })
-                .await
-            {
-                Ok(_) => {
-                    return Err(err(
-                        step_index,
-                        format!("update_admin_policy unexpectedly succeeded; expected {error}"),
-                    ));
-                }
-                Err(actual) => {
-                    if &actual.code != error {
-                        return Err(err(
-                            step_index,
-                            format!(
-                                "update_admin_policy failed with {}; expected {error}",
-                                actual.code
-                            ),
-                        ));
-                    }
-                    error_observations.push(ScenarioErrorObservation {
-                        step_index,
-                        client: client_label,
-                        operation: "update_admin_policy".into(),
-                        error: actual.code,
-                    });
-                }
-            }
+                .await;
+            return expect_error("update_admin_policy", client, error, result);
         }
-        ScenarioStep::SetAccountDevicesSupport { client, supported } => subject
-            .set_account_devices_support(client, *supported)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::RequireAccountDevices { client, pending } => {
-            subject
-                .require_account_devices(SubjectRequireAccountDevices {
-                    action_id: Some(action_id),
-                    client,
-                    pending: Some(pending),
-                })
-                .await
-                .map_err(|error| {
-                    let mut failure = subject_step_error(step_index, error);
-                    failure.message = format!(
-                        "require_account_devices unexpectedly failed: {}",
-                        failure.message
-                    );
-                    failure
-                })?;
+        ScenarioStep::SetAccountDevicesSupport { client, supported } => {
+            subject.set_account_devices_support(client, *supported)
         }
+        ScenarioStep::RequireAccountDevices { client, pending } => subject
+            .require_account_devices(SubjectRequireAccountDevices {
+                action_id: Some(action_id),
+                client,
+                pending: Some(pending),
+            })
+            .await
+            .map_err(unexpected),
         ScenarioStep::RemoveOwnAccountDevices {
             client,
             devices,
@@ -1175,7 +1124,6 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::ConfigureClientCapabilities {
             client,
@@ -1184,18 +1132,14 @@ async fn execute_scenario_step(
             reinit_supported,
             welcome_wrap_key_supported,
             account_identity_proof_v3_supported,
-        } => {
-            subject
-                .configure_client_capabilities(SubjectConfigureClientCapabilities {
-                    client,
-                    ciphersuite: *ciphersuite,
-                    supported_ciphersuites: supported_ciphersuites.as_deref(),
-                    reinit_supported: *reinit_supported,
-                    welcome_wrap_key_supported: *welcome_wrap_key_supported,
-                    account_identity_proof_v3_supported: *account_identity_proof_v3_supported,
-                })
-                .map_err(|error| subject_step_error(step_index, error))?;
-        }
+        } => subject.configure_client_capabilities(SubjectConfigureClientCapabilities {
+            client,
+            ciphersuite: *ciphersuite,
+            supported_ciphersuites: supported_ciphersuites.as_deref(),
+            reinit_supported: *reinit_supported,
+            welcome_wrap_key_supported: *welcome_wrap_key_supported,
+            account_identity_proof_v3_supported: *account_identity_proof_v3_supported,
+        }),
         ScenarioStep::ExchangeReinitOffers {
             requester,
             target_ciphersuite,
@@ -1209,7 +1153,6 @@ async fn execute_scenario_step(
                     peers,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::PrepareReinitCommit {
             initiator,
@@ -1224,7 +1167,6 @@ async fn execute_scenario_step(
                     pending,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::CompleteReinit {
             initiator,
@@ -1239,67 +1181,20 @@ async fn execute_scenario_step(
                     peers,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
         ScenarioStep::ExpectRequireAccountDevicesError { client, error } => {
-            let client_label = client.clone();
-            match subject
+            let result = subject
                 .require_account_devices(SubjectRequireAccountDevices {
                     action_id: None,
                     client,
                     pending: None,
                 })
-                .await
-            {
-                Ok(()) => {
-                    return Err(err(
-                        step_index,
-                        format!("require_account_devices unexpectedly succeeded; expected {error}"),
-                    ));
-                }
-                Err(actual) => {
-                    if &actual.code != error {
-                        return Err(err(
-                            step_index,
-                            format!(
-                                "require_account_devices failed with {}; expected {error}",
-                                actual.code
-                            ),
-                        ));
-                    }
-                    error_observations.push(ScenarioErrorObservation {
-                        step_index,
-                        client: client_label,
-                        operation: "require_account_devices".into(),
-                        error: actual.code,
-                    });
-                }
-            }
+                .await;
+            return expect_error("require_account_devices", client, error, result);
         }
         ScenarioStep::ExpectTickError { client, error } => {
-            let client_label = client.clone();
-            match subject.tick(std::slice::from_ref(client)).await {
-                Ok(()) => {
-                    return Err(err(
-                        step_index,
-                        format!("tick unexpectedly succeeded; expected {error}"),
-                    ));
-                }
-                Err(actual) => {
-                    if &actual.code != error {
-                        return Err(err(
-                            step_index,
-                            format!("tick failed with {}; expected {error}", actual.code),
-                        ));
-                    }
-                    error_observations.push(ScenarioErrorObservation {
-                        step_index,
-                        client: client_label,
-                        operation: "tick".into(),
-                        error: actual.code,
-                    });
-                }
-            }
+            let result = subject.tick(std::slice::from_ref(client)).await;
+            return expect_error("tick", client, error, result);
         }
         ScenarioStep::AcknowledgeOutbound {
             client,
@@ -1307,12 +1202,9 @@ async fn execute_scenario_step(
             selection,
             outcome,
         } => {
-            let client_label = client.clone();
-            let already_accepted = if let Some(publication) = publication {
+            let already_accepted = publication.as_ref().is_some_and(|publication| {
                 subject.scenario_publication_already_accepted(client, publication)
-            } else {
-                false
-            };
+            });
             if already_accepted {
                 if *outcome != SubjectOutboundOutcome::Accepted {
                     return Err(subject_step_error(
@@ -1327,17 +1219,17 @@ async fn execute_scenario_step(
                     ));
                 }
             } else {
-                let artifacts = subject
+                let mut artifacts = subject
                     .poll_outbound(client)
-                    .map_err(|error| subject_step_error(step_index, error))?
+                    .map_err(failure)?
                     .into_iter()
                     .filter(|artifact| {
                         publication.as_ref().is_none_or(|publication| {
                             artifact.publication.as_ref() == Some(publication)
                         }) && selection.matches(artifact)
                     })
-                    .collect::<Vec<_>>();
-                if artifacts.is_empty() && publication.is_some() {
+                    .peekable();
+                if publication.is_some() && artifacts.peek().is_none() {
                     return Err(subject_step_error(
                         step_index,
                         SubjectError::classified(
@@ -1353,13 +1245,13 @@ async fn execute_scenario_step(
                     subject
                         .acknowledge_outbound(client, &artifact.outbound_id, *outcome)
                         .await
-                        .map_err(|error| subject_step_error(step_index, error))?;
+                        .map_err(failure)?;
                 }
             }
             if let Some(publication) = publication {
                 pending_resolutions.push(PendingResolutionObservation {
                     step_index,
-                    client: client_label,
+                    client: client.clone(),
                     pending: publication.clone(),
                     resolution: match outcome {
                         SubjectOutboundOutcome::Accepted => "confirmed",
@@ -1368,6 +1260,7 @@ async fn execute_scenario_step(
                     .into(),
                 });
             }
+            Ok(())
         }
         ScenarioStep::SendAppMessage { sender, payload } => {
             subject
@@ -1377,188 +1270,113 @@ async fn execute_scenario_step(
                     payload,
                 })
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
         }
-        ScenarioStep::Leave { client } => {
-            subject
-                .leave(action_id, client)
-                .await
-                .map_err(|error| subject_step_error(step_index, error))?;
-        }
-        ScenarioStep::DeliverAll => subject
-            .deliver_all()
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::Tick { clients: labels } => {
-            subject
-                .tick(labels)
-                .await
-                .map_err(|error| subject_step_error(step_index, error))?;
-        }
-        ScenarioStep::AdvanceTime { delta_ms } => {
-            subject
-                .advance_time(*delta_ms)
-                .await
-                .map_err(|error| subject_step_error(step_index, error))?;
-        }
+        ScenarioStep::Leave { client } => subject.leave(action_id, client).await,
+        ScenarioStep::DeliverAll => subject.deliver_all(),
+        ScenarioStep::Tick { clients: labels } => subject.tick(labels).await,
+        ScenarioStep::AdvanceTime { delta_ms } => subject.advance_time(*delta_ms).await,
         ScenarioStep::AwaitQuiescence { policy } => {
-            quiescence_observations.push(
-                drive_subject_to_quiescence(subject, &spec.clients, policy, step_index)
-                    .await
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
+            drive_subject_to_quiescence(subject, &spec.clients, policy, step_index)
+                .await
+                .map(|result| quiescence_observations.push(result))
         }
-        ScenarioStep::Observe { clients: labels } => {
-            observations.extend(
-                subject
-                    .observe(labels)
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
-        }
-        ScenarioStep::ObserveExact { clients: labels } => {
-            observations.extend(
-                subject
-                    .observe_exact(labels)
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
-        }
-        ScenarioStep::ProbeBidirectionalDecryptability { clients: labels } => {
-            decryptability_probes.push(
-                subject
-                    .probe_bidirectional_decryptability(labels, step_index)
-                    .await
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
-        }
-        ScenarioStep::ObserveAdminPolicy { clients: labels } => {
-            admin_policy_observations.extend(
-                subject
-                    .observe_admin_policy(labels)
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
-        }
-        ScenarioStep::ObserveGroupCiphersuite { clients: labels } => {
-            group_ciphersuite_observations.extend(
-                subject
-                    .observe_group_ciphersuite(labels)
-                    .map_err(|error| subject_step_error(step_index, error))?,
-            );
-        }
-        ScenarioStep::ClearEvents { clients: labels } => {
-            subject
-                .clear_events(labels)
-                .map_err(|error| subject_step_error(step_index, error))?;
-        }
+        ScenarioStep::Observe { clients } => subject
+            .observe(clients)
+            .map(|result| observations.extend(result)),
+        ScenarioStep::ObserveExact { clients } => subject
+            .observe_exact(clients)
+            .map(|result| observations.extend(result)),
+        ScenarioStep::ProbeBidirectionalDecryptability { clients } => subject
+            .probe_bidirectional_decryptability(clients, step_index)
+            .await
+            .map(|result| decryptability_probes.push(result)),
+        ScenarioStep::ObserveAdminPolicy { clients } => subject
+            .observe_admin_policy(clients)
+            .map(|result| admin_policy_observations.extend(result)),
+        ScenarioStep::ObserveGroupCiphersuite { clients } => subject
+            .observe_group_ciphersuite(clients)
+            .map(|result| group_ciphersuite_observations.extend(result)),
+        ScenarioStep::ClearEvents { clients: labels } => subject.clear_events(labels),
         ScenarioStep::OmitMessage { selector } => {
-            subject_faults(subject, step_index)?
-                .omit_message(selector)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.omit_message(selector)
         }
         ScenarioStep::DuplicateMessage { selector } => {
-            subject_faults(subject, step_index)?
-                .duplicate_message(selector)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.duplicate_message(selector)
         }
         ScenarioStep::WithholdMessage { selector, label } => {
-            subject_faults(subject, step_index)?
-                .withhold_message(selector, label)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.withhold_message(selector, label)
         }
         ScenarioStep::ReleaseWithheld { label } => {
-            subject_faults(subject, step_index)?
-                .release_withheld(label)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.release_withheld(label)
         }
         ScenarioStep::ReorderMessages { order } => {
-            subject_faults(subject, step_index)?
-                .reorder_messages(order)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.reorder_messages(order)
         }
         ScenarioStep::SetPartition { allow } => {
-            subject_faults(subject, step_index)?
-                .set_partition(allow)
-                .map_err(|error| subject_step_error(step_index, error))?;
+            subject_faults(subject, step_index)?.set_partition(allow)
         }
-        ScenarioStep::ClearPartition => subject_faults(subject, step_index)?
-            .clear_partition()
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::InterruptRelay { relay, outage_ms } => subject
-            .interrupt_relay(action_id, relay, *outage_ms)
-            .await
-            .map_err(|error| subject_step_error(step_index, error))?,
+        ScenarioStep::ClearPartition => subject_faults(subject, step_index)?.clear_partition(),
+        ScenarioStep::InterruptRelay { relay, outage_ms } => {
+            subject.interrupt_relay(action_id, relay, *outage_ms).await
+        }
         ScenarioStep::RaceInviteProfile {
             actors,
             invitee,
             name,
             restart_at_offer,
-        } => subject
-            .race_invite_profile(action_id, actors, invitee, name, *restart_at_offer)
-            .await
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::RaceGroupProfiles { updates } => subject
-            .race_group_profiles(action_id, updates)
-            .await
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::RestartClient { client } => {
+        } => {
             subject
-                .restart(client)
-                .map_err(|error| subject_step_error(step_index, error))?;
+                .race_invite_profile(action_id, actors, invitee, name, *restart_at_offer)
+                .await
         }
-        ScenarioStep::SetClientOffline { client } => subject
-            .set_client_online(client, false)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::ReconnectClient { client } => subject
-            .set_client_online(client, true)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::SyncRelayHistory { clients, sync } => subject
-            .sync_relay_history(clients, sync)
-            .map_err(|error| subject_step_error(step_index, error))?,
+        ScenarioStep::RaceGroupProfiles { updates } => {
+            subject.race_group_profiles(action_id, updates).await
+        }
+        ScenarioStep::RestartClient { client } => subject.restart(client),
+        ScenarioStep::SetClientOffline { client } => subject.set_client_online(client, false),
+        ScenarioStep::ReconnectClient { client } => subject.set_client_online(client, true),
+        ScenarioStep::SyncRelayHistory { clients, sync } => {
+            subject.sync_relay_history(clients, sync)
+        }
         ScenarioStep::ConfigureRelay {
             relay,
             order,
             duplicate_copies,
-        } => subject
-            .configure_relay(relay, *order, *duplicate_copies)
-            .map_err(|error| subject_step_error(step_index, error))?,
+        } => subject.configure_relay(relay, *order, *duplicate_copies),
         ScenarioStep::SetRelayEventVisibility {
             relay,
             selector,
             clients,
             visible,
-        } => subject
-            .set_relay_event_visibility(relay, selector, clients, *visible)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::ReconcileRelayHistories { relays } => subject
-            .reconcile_relay_histories(relays)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::CrashProcess { process } => subject
-            .crash_process(process)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::RestartProcess { process } => subject
-            .restart_process(process)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::InjectStorageFault { fault } => subject
-            .inject_storage_fault(fault)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::ClearStorageFault { target } => subject
-            .clear_storage_fault(target)
-            .map_err(|error| subject_step_error(step_index, error))?,
-        ScenarioStep::Barrier { .. } => {}
+        } => subject.set_relay_event_visibility(relay, selector, clients, *visible),
+        ScenarioStep::ReconcileRelayHistories { relays } => {
+            subject.reconcile_relay_histories(relays)
+        }
+        ScenarioStep::CrashProcess { process } => subject.crash_process(process),
+        ScenarioStep::RestartProcess { process } => subject.restart_process(process),
+        ScenarioStep::InjectStorageFault { fault } => subject.inject_storage_fault(fault),
+        ScenarioStep::ClearStorageFault { target } => subject.clear_storage_fault(target),
+        ScenarioStep::Barrier { .. } => Ok(()),
         ScenarioStep::Assert { assertion } => {
             let observation = execute_assertion(assertion, subject, &spec.clients, step_index)
                 .await
-                .map_err(|error| subject_step_error(step_index, error))?;
-            let passed = observation.passed;
-            let final_actual = observation.final_actual.clone();
-            assertion_observations.push(observation);
-            if !passed {
-                return Err(err(
+                .map_err(failure)?;
+            if !observation.passed {
+                let error = err(
                     step_index,
-                    format!("scenario assertion failed; final actual {final_actual}"),
-                ));
+                    format!(
+                        "scenario assertion failed; final actual {}",
+                        observation.final_actual
+                    ),
+                );
+                assertion_observations.push(observation);
+                return Err(error);
             }
+            assertion_observations.push(observation);
+            Ok(())
         }
-    }
-    Ok::<(), ScenarioRunError>(())
+    };
+    result.map_err(failure)
 }
 
 async fn execute_assertion(
@@ -1613,49 +1431,25 @@ async fn execute_assertion(
             predicate,
             timeout_ms,
             poll_interval_ms,
+        }
+        | ScenarioAssertionV2::Never {
+            predicate,
+            duration_ms: timeout_ms,
+            poll_interval_ms,
         } => {
-            let mut matched = false;
+            let expect_match = matches!(assertion, ScenarioAssertionV2::Within { .. });
             loop {
                 let observation = subject.evaluate_predicate(predicate)?;
                 samples += 1;
                 final_actual = observation.actual;
-                if observation.matched {
-                    matched = true;
-                    break;
-                }
-                if elapsed_virtual_ms == *timeout_ms {
-                    break;
+                if observation.matched || elapsed_virtual_ms == *timeout_ms {
+                    break observation.matched == expect_match;
                 }
                 let delta = (*timeout_ms - elapsed_virtual_ms).min(*poll_interval_ms);
                 subject.advance_time(delta).await?;
                 elapsed_virtual_ms += delta;
                 subject.tick(clients).await?;
             }
-            matched
-        }
-        ScenarioAssertionV2::Never {
-            predicate,
-            duration_ms,
-            poll_interval_ms,
-        } => {
-            let mut never_matched = true;
-            loop {
-                let observation = subject.evaluate_predicate(predicate)?;
-                samples += 1;
-                final_actual = observation.actual;
-                if observation.matched {
-                    never_matched = false;
-                    break;
-                }
-                if elapsed_virtual_ms == *duration_ms {
-                    break;
-                }
-                let delta = (*duration_ms - elapsed_virtual_ms).min(*poll_interval_ms);
-                subject.advance_time(delta).await?;
-                elapsed_virtual_ms += delta;
-                subject.tick(clients).await?;
-            }
-            never_matched
         }
         ScenarioAssertionV2::Resource {
             metric,
@@ -2495,12 +2289,10 @@ mod tests {
             spec_version: "2".into(),
             topology: Default::default(),
             clients: vec!["alice".into()],
-            steps: vec![ScenarioStep::AcknowledgeOutbound {
-                client: "alice".into(),
-                publication: Some("missing-publication".into()),
-                selection: ScenarioOutboundSelection::All,
-                outcome: SubjectOutboundOutcome::Accepted,
-            }],
+            steps: vec![ScenarioStep::accept_publication(
+                "alice",
+                "missing-publication",
+            )],
         };
 
         let report = run_scenario_report(&spec, None)

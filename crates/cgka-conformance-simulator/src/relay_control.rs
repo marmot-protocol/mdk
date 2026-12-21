@@ -341,17 +341,13 @@ impl RelayControl {
                 self.record_action_events(action_events, action_id, before, include_welcomes)
                     .await?
             };
-            let observed_event_ids = action_events
-                .get(action_id)
-                .into_iter()
-                .flatten()
+            let observed_event_ids = action_events[action_id]
+                .iter()
                 .map(|event| event.event.id.to_hex())
                 .collect::<BTreeSet<_>>();
-            if mode != PublicationMatch::AtLeast
+            if mode == PublicationMatch::ExactCount
                 && expected_event_ids.len() == expected_publications
-                && observed_event_ids
-                    .iter()
-                    .any(|event_id| !expected_event_ids.contains(event_id))
+                && !observed_event_ids.is_subset(&expected_event_ids)
             {
                 return Err(RelayControlError {
                     code: "relay_action_publication_identity_mismatch",
@@ -454,6 +450,16 @@ mod tests {
 
     use super::*;
 
+    fn group_event(keys: &Keys, content: &str) -> Event {
+        EventBuilder::new(Kind::MlsGroupMessage, content)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    async fn assert_admitted(database: &RecordingRelayDatabase, event: &Event) {
+        assert!(database.save_event(event).await.unwrap().is_success());
+    }
+
     #[tokio::test]
     async fn harness_relay_admits_sustained_writes_on_one_connection() {
         let relay = harness_relay_builder().build();
@@ -495,8 +501,8 @@ mod tests {
             .finalize(&keys)
             .unwrap();
 
-        assert!(database.save_event(&first).await.unwrap().is_success());
-        assert!(database.save_event(&second).await.unwrap().is_success());
+        assert_admitted(&database, &first).await;
+        assert_admitted(&database, &second).await;
         assert!(!database.save_event(&first).await.unwrap().is_success());
 
         let recorded = control.publication_log.lock().await;
@@ -542,19 +548,11 @@ mod tests {
         let control = RelayControl::new();
         let database = Arc::new(control.recording_database());
         let keys = Keys::generate();
-        let group_message = EventBuilder::new(Kind::MlsGroupMessage, "commit")
-            .finalize(&keys)
-            .unwrap();
+        let group_message = group_event(&keys, "commit");
         let welcome = EventBuilder::new(Kind::GiftWrap, "welcome")
             .finalize(&keys)
             .unwrap();
-        assert!(
-            database
-                .save_event(&group_message)
-                .await
-                .unwrap()
-                .is_success()
-        );
+        assert_admitted(&database, &group_message).await;
 
         let mut action_events = RelayActionEvents::new();
         assert_eq!(
@@ -568,13 +566,7 @@ mod tests {
         let delayed_welcome = welcome.clone();
         let delayed_admission = tokio::spawn(async move {
             sleep(Duration::from_millis(25)).await;
-            assert!(
-                delayed_database
-                    .save_event(&delayed_welcome)
-                    .await
-                    .unwrap()
-                    .is_success()
-            );
+            assert_admitted(&delayed_database, &delayed_welcome).await;
         });
         control
             .wait_for_action_events(
@@ -621,12 +613,8 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let maintenance = EventBuilder::new(Kind::MlsGroupMessage, "queued maintenance")
-            .finalize(&keys)
-            .unwrap();
-        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
-            .finalize(&keys)
-            .unwrap();
+        let maintenance = group_event(&keys, "queued maintenance");
+        let current = group_event(&keys, "current action");
         database.save_event(&maintenance).await.unwrap();
         let expected_ids = [current.id.to_hex()];
         let expectation = || RelayActionExpectation {
@@ -694,19 +682,9 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let delayed_prior = EventBuilder::new(Kind::MlsGroupMessage, "prior action")
-            .finalize(&keys)
-            .unwrap();
-        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
-            .finalize(&keys)
-            .unwrap();
-        assert!(
-            database
-                .save_event(&delayed_prior)
-                .await
-                .unwrap()
-                .is_success()
-        );
+        let delayed_prior = group_event(&keys, "prior action");
+        let current = group_event(&keys, "current action");
+        assert_admitted(&database, &delayed_prior).await;
 
         let error = control
             .wait_for_action_events(
@@ -731,17 +709,13 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let accepted = EventBuilder::new(Kind::MlsGroupMessage, "accepted commit")
-            .finalize(&keys)
-            .unwrap();
-        let recovery = EventBuilder::new(Kind::MlsGroupMessage, "convergence recovery")
-            .finalize(&keys)
-            .unwrap();
+        let accepted = group_event(&keys, "accepted commit");
+        let recovery = group_event(&keys, "convergence recovery");
         let welcome = EventBuilder::new(Kind::GiftWrap, "early welcome")
             .finalize(&keys)
             .unwrap();
         for event in [&recovery, &welcome] {
-            assert!(database.save_event(event).await.unwrap().is_success());
+            assert_admitted(&database, event).await;
         }
         let accepted_ids = [accepted.id.to_hex()];
         let expectation = || RelayActionExpectation {
@@ -762,7 +736,7 @@ mod tests {
 
         // Once it does, the additional admissions are counted, not rejected,
         // where the exact waiter would report a count mismatch.
-        assert!(database.save_event(&accepted).await.unwrap().is_success());
+        assert_admitted(&database, &accepted).await;
         let admitted = control
             .wait_for_at_least_action_events(&mut action_events, "race", 0, expectation())
             .await
