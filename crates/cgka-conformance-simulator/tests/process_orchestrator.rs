@@ -1011,7 +1011,14 @@ async fn four_party_cross_route_process_restart_permutations_match_unified_route
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
-    let spec = build_cross_adapter_scenario(CrossAdapterRecovery::Restart);
+    let mut spec = build_cross_adapter_scenario(CrossAdapterRecovery::Restart);
+    for step in &mut spec.steps {
+        if let ScenarioStep::InGroup { action, .. } = step
+            && let ScenarioStep::UpdateGroupProfile { name, .. } = action.as_mut()
+        {
+            *name = Some("saved input rename".into());
+        }
+    }
     let input = GeneratedScenarioInputV1::new(GeneratedScenarioCase {
         family_name: "selectable-process/v1".into(),
         generator_version: "4".into(),
@@ -1022,7 +1029,7 @@ async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
         scenario: spec.clone(),
         expected_outcomes: vec![TraceExpectation::GroupProfile {
             client: "alice".into(),
-            name: "equivalent result".into(),
+            name: "saved input rename".into(),
             description: "equivalent description".into(),
         }],
     });
@@ -1035,6 +1042,31 @@ async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
     let report = process.run().await.unwrap();
     assert!(report.completed, "{report:#?}");
     assert_eq!(report.expected_outcomes, input.case.expected_outcomes);
+    for client in ["alice", "bob", "carol"] {
+        let observed = report
+            .observations
+            .iter()
+            .rev()
+            .find(|o| o.participant == client)
+            .unwrap();
+        assert_eq!(observed.protocol.group_name, "saved input rename");
+        assert_eq!(
+            observed.protocol.group_description,
+            "equivalent description"
+        );
+        let mut payloads = observed
+            .application
+            .visible_plaintexts
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        payloads.sort_unstable();
+        assert_eq!(
+            payloads,
+            ["sent after restart", "sent before restart"],
+            "{client}"
+        );
+    }
     assert_eq!(
         report.executed_scenario_ir_sha256.as_deref(),
         Some(resolved.provenance.canonical_ir_sha256.as_str())

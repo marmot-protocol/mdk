@@ -163,7 +163,10 @@ fn whole_history_assertion_requires_v3_and_known_client() {
     }];
     compile_scenario(&case.scenario).unwrap();
     case.scenario.spec_version = "2".into();
-    assert!(compile_scenario(&case.scenario).is_err());
+    let error = compile_scenario(&case.scenario).unwrap_err();
+    assert_eq!(error.kind, "scenario_compile_error");
+    assert_eq!(error.step_index, Some(0));
+    assert_eq!(error.message, "assert requires ScenarioSpec version 3");
     case.scenario.spec_version = "3".into();
     let ScenarioStep::Assert {
         assertion:
@@ -176,7 +179,13 @@ fn whole_history_assertion_requires_v3_and_known_client() {
         unreachable!()
     };
     *client = "unknown".into();
-    assert!(compile_scenario(&case.scenario).is_err());
+    let error = compile_scenario(&case.scenario).unwrap_err();
+    assert_eq!(error.kind, "scenario_compile_error");
+    assert_eq!(error.step_index, Some(0));
+    assert_eq!(
+        error.message,
+        "assertion predicate references unknown client unknown"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -113,6 +113,7 @@ pub(crate) const PASS_OPENING_STATES: [MessageState; 3] = [
 #[derive(Default)]
 pub(crate) struct ConvergenceInputContext {
     commit_edges_by_source_epoch: BTreeMap<u64, BTreeSet<[u8; 32]>>,
+    deferred_commit_epochs: BTreeSet<u64>,
 }
 
 impl ConvergenceInputContext {
@@ -122,6 +123,9 @@ impl ConvergenceInputContext {
         let mut context = Self::default();
         for input in inputs {
             if input.role == ConvergencePassMemberRole::CommitEdge {
+                if input.state == MessageState::ConvergenceDeferred {
+                    context.deferred_commit_epochs.insert(input.source_epoch);
+                }
                 context
                     .commit_edges_by_source_epoch
                     .entry(input.source_epoch)
@@ -189,7 +193,11 @@ impl ConvergenceInputContext {
     fn drives_convergence(&self, role: ConvergencePassMemberRole, source_epoch: u64) -> bool {
         match role {
             ConvergencePassMemberRole::CommitEdge => true,
-            ConvergencePassMemberRole::ProposalDependency => false,
+            // A fresh proposal can supply a reference missing from a parked
+            // commit. Replay still has to resolve the exact reference.
+            ConvergencePassMemberRole::ProposalDependency => {
+                self.deferred_commit_epochs.contains(&source_epoch)
+            }
             ConvergencePassMemberRole::AppWitnessCandidate => {
                 self.has_competing_commit_before(source_epoch)
             }
@@ -498,6 +506,32 @@ mod tests {
         assert!(!uncontested.gates_outbound(witness));
         assert!(context.opens_pass(witness));
         assert!(context.gates_outbound(witness));
+        let context = ConvergenceInputContext::from_inputs([deferred]);
+        let proposal = input(
+            ConvergencePassMemberRole::ProposalDependency,
+            3,
+            MessageState::Created,
+            3,
+        );
+        assert!(context.opens_pass(proposal));
+        assert!(context.gates_outbound(proposal));
+        for unrelated in [
+            ClassifiedConvergenceInput {
+                source_epoch: 4,
+                ..proposal
+            },
+            ClassifiedConvergenceInput {
+                state: MessageState::ConvergenceDeferred,
+                ..proposal
+            },
+            ClassifiedConvergenceInput {
+                state: MessageState::Processed,
+                ..proposal
+            },
+        ] {
+            assert!(!context.opens_pass(unrelated));
+            assert!(!context.gates_outbound(unrelated));
+        }
     }
 
     #[test]

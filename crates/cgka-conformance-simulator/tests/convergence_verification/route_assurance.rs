@@ -66,14 +66,17 @@ fn abstract_closed_input_model_is_deterministic_across_registered_route_labels()
         },
     ];
     for route in DecisionRouteId::ALL {
-        let uninterrupted = RouteLifecycleStateV1::new(branches.clone())
-            .observe_route(route, Some(1))
-            .settle();
-        let restarted = RouteLifecycleStateV1::new(branches.clone())
-            .observe_route(route, Some(1))
-            .crash()
-            .restart()
-            .settle();
+        let observed = RouteLifecycleStateV1::new(branches.clone()).observe_route(route, Some(1));
+        assert_eq!(observed.volatile_route, Some(route));
+        assert_eq!(observed.volatile_provisional_winner, Some(1));
+        assert_eq!(observed.canonical_winner, None);
+        let uninterrupted = observed.clone().settle();
+        let crashed = observed.crash();
+        assert!(crashed.crashed);
+        assert_eq!(crashed.volatile_route, None);
+        assert_eq!(crashed.volatile_provisional_winner, None);
+        assert_eq!(crashed.durable_branches, branches);
+        let restarted = crashed.restart().settle();
         assert_eq!(uninterrupted.canonical_winner, Some(2));
         assert_eq!(restarted.canonical_winner, Some(2));
         assert_eq!(restarted.volatile_route, None);

@@ -1674,29 +1674,27 @@ async fn drive_intents(
                     continue;
                 };
                 let same_account = clients[sender].member_id() == clients[target].member_id();
-                if !same_account {
-                    // Cross-account RemoveOwnAccountDevices must be rejected.
-                    let res = clients[sender]
-                        .try_remove_own_account_devices(vec![target_leaf_key])
-                        .await;
-                    assert!(
-                        res.is_err(),
-                        "cross-account RemoveOwnAccountDevices from client-{sender} to client-{target} must fail"
-                    );
-                    continue;
-                }
                 let target_leaf_hex = hex::encode(&target_leaf_key);
                 let sender_sees_leaf = clients[sender]
                     .canonical_group_snapshot()
                     .leaves
                     .iter()
                     .any(|leaf| leaf.signature_public_key_hex == target_leaf_hex);
-                if !sender_sees_leaf {
-                    continue;
-                }
                 let res = clients[sender]
                     .try_remove_own_account_devices(vec![target_leaf_key])
                     .await;
+                if !sender_sees_leaf || !same_account {
+                    let expected = if sender_sees_leaf {
+                        "a leaf to remove belongs to another account"
+                    } else {
+                        "no current leaf has a device's signature key"
+                    };
+                    assert!(
+                        matches!(&res, Err(EngineError::Other(reason)) if reason == expected),
+                        "{sender} -> {target}: {res:?}"
+                    );
+                    continue;
+                }
                 if let Ok(pending) = res {
                     clients[sender].confirm(pending).await;
                     still_member[target] = false;
@@ -1951,6 +1949,16 @@ async fn assert_live_clients_converged(
         clients[sender_idx].send_app(probe.clone()).await;
         probes.push((sender_idx, probe));
     }
+    bus.deliver_all();
+    for (idx, client) in clients.iter().enumerate() {
+        if !live.contains(&idx) {
+            assert_eq!(
+                bus.mailbox_snapshot(client.bus_id).len(),
+                probes.len(),
+                "client-{idx} must receive every probe envelope"
+            );
+        }
+    }
     drain_quiescence(clients, bus).await;
     for &receiver_idx in &probe_clients {
         let received = clients[receiver_idx].received_app_payloads();
@@ -1964,8 +1972,11 @@ async fn assert_live_clients_converged(
             );
         }
     }
-    for &displaced_idx in &displaced {
-        let received = clients[displaced_idx].received_app_payloads();
+    for (displaced_idx, client) in clients.iter_mut().enumerate() {
+        if live.contains(&displaced_idx) {
+            continue;
+        }
+        let received = client.received_app_payloads();
         for (sender_idx, probe) in &probes {
             assert!(
                 !received.contains(probe),
@@ -2161,17 +2172,41 @@ fn pq_multi_device_account_devices_convergence(
 ) {
     rt().block_on(async {
         let bus = TransportBus::with_policy(profile.into_policy());
-        // N:1 devices-per-account: alice (2 devices), bob (2 devices), carol (1 device).
         let mut clients = setup_pq_group_with_accounts(
-            &["pq-alice", "pq-alice", "pq-bob", "pq-bob", "pq-carol"],
-            5,
+            &[
+                "pq-alice", "pq-alice", "pq-bob", "pq-bob", "pq-carol", "pq-carol",
+            ],
+            6,
             &bus,
             &[2],
             true,
         )
         .await;
-        let outcome = drive_to_convergence(&mut clients, &bus, &intents, false).await;
-        assert_pq_group_invariants(&clients, &outcome, true);
+        let evicted_key = hex::encode(clients[5].own_leaf_signature_key().unwrap());
+        let removal = |target_idx| HarnessIntent::RemoveOwnAccountDevices {
+            sender_idx: 4,
+            target_idx,
+        };
+        let prefix =
+            drive_to_convergence(&mut clients, &bus, &[removal(0), removal(5)], true).await;
+        assert_eq!(prefix.commits_authored, 1);
+        assert!(prefix.ever_removed[5]);
+        for survivor in &clients[..5] {
+            let group = survivor.canonical_group_snapshot();
+            assert_eq!(group.leaves.len(), 5);
+            assert!(
+                !group
+                    .leaves
+                    .iter()
+                    .any(|leaf| leaf.signature_public_key_hex == evicted_key)
+            );
+        }
+        let clients = &mut clients[..5];
+        for client in clients.iter_mut() {
+            client.drain_events();
+        }
+        let outcome = drive_to_convergence(clients, &bus, &intents, false).await;
+        assert_pq_group_invariants(clients, &outcome, true);
     });
 }
 
@@ -2211,11 +2246,62 @@ fn witness(sender_idx: usize) -> HarnessIntent {
 #[test]
 fn regression_reverse_invite_then_followup_commit_converges() {
     for followup in [HarnessIntent::SelfUpdate { sender_idx: 0 }, remove(1)] {
-        let invite = HarnessIntent::Invite {
-            inviter_idx: 0,
-            invitee_idx: 3,
-        };
-        convergence_under_profile(vec![invite, followup], DeliveryProfile::Reverse, false);
+        let intents = [
+            HarnessIntent::Invite {
+                inviter_idx: 0,
+                invitee_idx: 3,
+            },
+            followup,
+        ];
+        rt().block_on(async {
+            let bus = TransportBus::with_policy(DeliveryProfile::Reverse.into_policy());
+            let mut clients = setup_group(3, 4, &bus, &[]).await;
+            let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+            assert!(outcome.ever_invited[3]);
+            assert_eq!(outcome.commits_authored, 2);
+            let removed = matches!(intents[1], HarnessIntent::Remove { .. });
+            assert_eq!(outcome.ever_removed[1], removed);
+            let queued = bus.queued_messages();
+            assert_eq!(queued.len(), 3);
+            assert!(matches!(
+                queued[0].envelope,
+                TransportEnvelope::Welcome { .. }
+            ));
+            bus.deliver_all();
+            let inbound = bus.mailbox_snapshot(clients[3].bus_id);
+            assert!(
+                inbound
+                    .iter()
+                    .map(|m| &m.id)
+                    .eq(queued.iter().rev().map(|m| &m.id))
+            );
+            drain_quiescence(&mut clients, &bus).await;
+            let ledger = clients[3].scenario_input_ledger();
+            let commits: Vec<_> = ledger
+                .iter()
+                .filter(|e| e.kind == cgka_conformance_simulator::ScenarioInputKind::Commit)
+                .collect();
+            assert_eq!(commits.len(), 2);
+            for commit in &commits {
+                assert_eq!(
+                    (commit.ignored, commit.ingest_attempts),
+                    (1, 2),
+                    "{commit:?}"
+                );
+            }
+            assert_eq!(commits.iter().filter(|c| c.ingest_accepted == 1).count(), 1);
+            assert_eq!(clients[3].epoch().0, 3);
+            assert_eq!(clients[3].members().len(), if removed { 3 } else { 4 });
+            assert_eq!(
+                client_sees_member(&clients[3], &clients[1].member_id()),
+                !removed
+            );
+            assert_eq!(
+                clients[3].canonical_group_snapshot(),
+                clients[0].canonical_group_snapshot()
+            );
+            assert_live_clients_converged(&mut clients, &bus, &outcome, false).await;
+        });
     }
 }
 
@@ -2225,7 +2311,7 @@ fn regression_reverse_invite_then_followup_commit_converges() {
 /// freezing a branch so all live clients converge on the witnessed branch.
 #[test]
 fn regression_contested_remove_vs_witnessed_self_update_converges() {
-    for (target, sender_idx, profile) in [
+    for (target, sender, profile) in [
         (2, 1, DeliveryProfile::Ordered),
         (
             1,
@@ -2235,12 +2321,30 @@ fn regression_contested_remove_vs_witnessed_self_update_converges() {
             },
         ),
     ] {
-        let update = HarnessIntent::SelfUpdate { sender_idx };
-        convergence_under_profile(
-            vec![remove(target), update, witness(sender_idx)],
-            profile,
-            false,
-        );
+        rt().block_on(async {
+            let bus = TransportBus::with_policy(profile.into_policy());
+            let mut clients = setup_group(3, 4, &bus, &[]).await;
+            let intents = [
+                remove(target),
+                HarnessIntent::SelfUpdate { sender_idx: sender },
+                witness(sender),
+            ];
+            let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+            assert_eq!(outcome.commits_authored, 2);
+            assert!(outcome.ever_removed[target]);
+            assert_eq!(outcome.own_sent_payloads[sender], [vec![0]]);
+            let witnessed = clients[sender].canonical_group_snapshot();
+            drain_quiescence(&mut clients, &bus).await;
+            for (idx, client) in clients[..3].iter_mut().enumerate() {
+                assert_eq!(client.epoch().0, 2);
+                assert_eq!(client.members().len(), 3);
+                assert_eq!(client.canonical_group_snapshot(), witnessed);
+                if idx != sender {
+                    assert_eq!(client.received_app_payloads(), [vec![0]], "client-{idx}");
+                }
+            }
+            assert_live_clients_converged(&mut clients, &bus, &outcome, false).await;
+        });
     }
 }
 
@@ -2254,31 +2358,41 @@ fn regression_contested_remove_vs_witnessed_self_update_converges() {
 /// the losing branch with zero canonical decryptability.
 #[test]
 fn regression_removed_member_stranded_on_losing_branch_converges_live_roster() {
-    // Run 48289502528 (Dec 9): post-removal app witness breaks the witness tie
-    // so Privileged Remove beats Ordinary SelfUpdate on surviving members.
-    convergence_under_profile(
-        vec![
-            HarnessIntent::SelfUpdate { sender_idx: 1 },
-            remove(2),
-            witness(1),
-            witness(0),
-        ],
-        DeliveryProfile::Ordered,
-        false,
-    );
-    // Run 48044405400 (Dec 8): post-removal follow-up commit gives the Remove
-    // branch depth 2 on surviving members while the evicted target cannot peel
-    // the depth-2 commit.
-    convergence_under_profile(
-        vec![
-            remove(2),
-            HarnessIntent::SelfUpdate { sender_idx: 1 },
-            witness(1),
-            HarnessIntent::SelfUpdate { sender_idx: 0 },
-        ],
-        DeliveryProfile::Ordered,
-        false,
-    );
+    let remove = remove(2);
+    let update = HarnessIntent::SelfUpdate { sender_idx: 1 };
+    for (intents, depth) in [
+        ([update.clone(), remove.clone(), witness(1), witness(0)], 1),
+        (
+            [
+                remove,
+                update,
+                witness(1),
+                HarnessIntent::SelfUpdate { sender_idx: 0 },
+            ],
+            2,
+        ),
+    ] {
+        rt().block_on(async {
+            let bus = TransportBus::with_policy(DeliveryProfile::Ordered.into_policy());
+            let mut clients = setup_group(3, 4, &bus, &[]).await;
+            let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+            assert!(outcome.ever_removed[2]);
+            assert_eq!(outcome.commits_authored, 1 + depth);
+            assert_eq!(outcome.own_sent_payloads[1], [vec![0]]);
+            if depth == 1 {
+                assert_eq!(outcome.own_sent_payloads[0], [vec![0]]);
+            }
+            let removal = clients[0].canonical_group_snapshot();
+            drain_quiescence(&mut clients, &bus).await;
+            for survivor in &clients[..2] {
+                assert_eq!(survivor.epoch().0, 1 + depth as u64);
+                assert_eq!(survivor.members().len(), 2);
+                assert!(!client_sees_member(survivor, &clients[2].member_id()));
+                assert_eq!(survivor.canonical_group_snapshot(), removal);
+            }
+            assert_live_clients_converged(&mut clients, &bus, &outcome, false).await;
+        });
+    }
 }
 
 // ── Property (k) — restart equivalence for stored convergence input ───────

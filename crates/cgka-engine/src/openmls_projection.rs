@@ -23,6 +23,7 @@ use openmls::group::{
     MlsGroup, MlsGroupStateError, ProcessMessageError, ResolveAppDataCommitError, StageCommitError,
     ValidationError,
 };
+use openmls::messages::proposals_in::{ProposalIn, ProposalOrRefIn};
 use openmls::prelude::{
     BasicCredential, ContentType, MlsMessageBodyIn, MlsMessageIn, ProcessedMessage,
     ProcessedMessageContent, Proposal, ProtocolMessage, Sender, WireFormat,
@@ -245,8 +246,23 @@ impl ReplayBudget {
     }
 }
 
+struct ReplayFeedback<'a> {
+    rejected_proposals: &'a mut Vec<DroppedMessage>,
+    missing_proposal: bool,
+}
+
+impl<'a> ReplayFeedback<'a> {
+    fn new(rejected_proposals: &'a mut Vec<DroppedMessage>) -> Self {
+        Self {
+            rejected_proposals,
+            missing_proposal: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum CandidatePathProbeResult {
+    MissingProposal,
     Materialized(Option<OpenMlsMaterializedCandidate>),
     RejectedProposal {
         message_id: String,
@@ -1044,7 +1060,7 @@ fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
     messages: &[TransportMessage],
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
-    rejected_proposals: Option<&mut Vec<DroppedMessage>>,
+    feedback: Option<&mut ReplayFeedback<'_>>,
     late_enrichment: LateApplicationEnrichment,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let output = crate::snapshot_guard::contained_speculative!(
@@ -1060,7 +1076,7 @@ fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
                 messages,
                 own_commits,
                 profile_policy,
-                rejected_proposals,
+                feedback,
             )
             .map_err(ReplayWindowError)?;
             if late_enrichment == LateApplicationEnrichment::FromRetainedAnchors {
@@ -1098,7 +1114,7 @@ fn replay_openmls_messages_window<S: StorageProvider>(
     messages: &[TransportMessage],
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
-    rejected_proposals: Option<&mut Vec<DroppedMessage>>,
+    feedback: Option<&mut ReplayFeedback<'_>>,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let result = process_openmls_messages_inner(
         storage,
@@ -1107,7 +1123,7 @@ fn replay_openmls_messages_window<S: StorageProvider>(
         own_commits,
         profile_policy,
         None,
-        rejected_proposals,
+        feedback,
     );
     #[cfg(test)]
     candidate_branch_peel_halt_tests::panic_after_replay_if_requested();
@@ -1183,7 +1199,7 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
     profile_policy: ReplayProfilePolicy,
-    mut rejected_proposals: Option<&mut Vec<DroppedMessage>>,
+    mut feedback: Option<&mut ReplayFeedback<'_>>,
     late_enrichment: LateApplicationEnrichment,
 ) -> Result<Vec<OpenMlsMaterializedCandidate>, OpenMlsProjectionError> {
     let mut candidates = Vec::with_capacity(paths.len());
@@ -1205,7 +1221,7 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
             &path.messages,
             own_commits,
             profile_policy,
-            rejected_proposals.as_deref_mut(),
+            feedback.as_deref_mut(),
             late_enrichment,
         );
         #[cfg(test)]
@@ -1337,7 +1353,7 @@ fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
         own_commits,
         replay_budget,
         profile_policy,
-        Some(&mut rejected_proposals),
+        Some(&mut ReplayFeedback::new(&mut rejected_proposals)),
         LateApplicationEnrichment::Skip,
     )?;
     let mut result = canonicalize_openmls_batch_with_materialized(
@@ -1559,13 +1575,9 @@ pub(crate) fn effective_retained_anchor_epoch(
     retained_anchor_epoch.max(copy_history_floor(group))
 }
 
-/// Extract inline `Remove` / `SelfRemove` leaf indices from an already-authenticated
-/// public Commit wire payload so own-checkpoint replay detects same-slot,
-/// same-signer removals (e.g., `RecoverMembers`) without diffing signature keys.
-fn decode_authenticated_public_commit_inline_removed_leaf_indices(
+fn decode_public_commit_proposals(
     wire_payload: &[u8],
-) -> Result<BTreeSet<u32>, OpenMlsProjectionError> {
-    use openmls::messages::proposals_in::{ProposalIn, ProposalOrRefIn};
+) -> Result<(Sender, Vec<ProposalOrRefIn>), OpenMlsProjectionError> {
     use openmls::versions::ProtocolVersion;
     use tls_codec::VLBytes;
 
@@ -1604,6 +1616,76 @@ fn decode_authenticated_public_commit_inline_removed_leaf_indices(
     }
     let proposals = Vec::<ProposalOrRefIn>::tls_deserialize(&mut cursor)
         .map_err(|error| OpenMlsProjectionError::Replay(format!("commit proposals: {error:?}")))?;
+    Ok((sender, proposals))
+}
+
+// OpenMLS reports MissingProposal both before delivery and after a terminal
+// proposal rejection. Authenticate public proposals against this parent only
+// to recover their references. Never put a rejected proposal in the queue.
+fn references_terminal_proposal<S: StorageProvider>(
+    storage: &S,
+    provider: &EngineOpenMlsProvider<'_, S>,
+    group: &mut MlsGroup,
+    group_id: &GroupId,
+    commit: &[u8],
+    rejected: &[openmls::ciphersuite::hash_ref::ProposalRef],
+) -> Result<bool, OpenMlsProjectionError> {
+    let (_, proposals) = decode_public_commit_proposals(commit)?;
+    if proposals.iter().any(|proposal| matches!(proposal, ProposalOrRefIn::Reference(reference) if rejected.contains(reference.as_ref()))) {
+        return Ok(true);
+    }
+    let epoch = EpochId(group.epoch().as_u64());
+    let terminal = storage.list_openmls_messages_in_states(
+        group_id,
+        &[MessageState::Failed, MessageState::EpochInvalidated],
+        epoch,
+        cgka_traits::storage::OpenMlsContentFilter::CommitsAndProposalsBetween {
+            from: epoch,
+            through: epoch,
+        },
+    )?;
+    for record in terminal {
+        if record.epoch != epoch {
+            continue;
+        }
+        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+            continue;
+        };
+        let Some(wire) = payload.as_openmls_wire() else {
+            continue;
+        };
+        let Ok(Some(ProtocolMessage::PublicMessage(public))) =
+            protocol_message_from_bytes(&wire.payload)
+        else {
+            continue;
+        };
+        if public.content_type() != ContentType::Proposal || public.epoch().as_u64() != epoch.0 {
+            continue;
+        }
+        let processed =
+            match group.process_message(provider, ProtocolMessage::PublicMessage(public)) {
+                Ok(processed) => processed,
+                Err(error @ ProcessMessageError::StorageError(_)) => {
+                    return Err(replay_error("terminal proposal", error));
+                }
+                Err(_) => continue,
+            };
+        if let ProcessedMessageContent::ProposalMessage(queued) = processed.content()
+            && proposals.iter().any(|proposal| matches!(proposal, ProposalOrRefIn::Reference(reference) if reference.as_ref() == queued.proposal_reference_ref()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Extract inline `Remove` / `SelfRemove` leaf indices from an already-authenticated
+/// public Commit wire payload so own-checkpoint replay detects same-slot,
+/// same-signer removals (e.g., `RecoverMembers`) without diffing signature keys.
+fn decode_authenticated_public_commit_inline_removed_leaf_indices(
+    wire_payload: &[u8],
+) -> Result<BTreeSet<u32>, OpenMlsProjectionError> {
+    let (sender, proposals) = decode_public_commit_proposals(wire_payload)?;
     let mut removed = BTreeSet::new();
     for proposal_or_ref in proposals {
         let ProposalOrRefIn::Proposal(proposal) = proposal_or_ref else {
@@ -2966,7 +3048,7 @@ fn capture_candidate_tip_context<S: StorageProvider>(
         own_commits,
         profile_policy,
         None,
-        Some(&mut rejected_proposals),
+        Some(&mut ReplayFeedback::new(&mut rejected_proposals)),
     ) {
         return match error {
             error @ (OpenMlsProjectionError::Storage(_) | OpenMlsProjectionError::Snapshot(_)) => {
@@ -3076,6 +3158,7 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
     // commits that materialize on at least one branch: only the former are
     // terminal once the BFS has exhausted every reachable parent (#962).
     let mut replay_rejected_commit_ids = BTreeSet::new();
+    let mut waiting_for_proposal = BTreeSet::new();
     let mut materialized_commit_ids = BTreeSet::new();
     let mut seen_paths = BTreeSet::from([Vec::<[u8; 32]>::new()]);
 
@@ -3112,6 +3195,10 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     CandidatePathProbeResult::Materialized(Some(candidate)) => {
                         materialized_commit_ids.insert(commit.message.id.to_string());
                         candidate
+                    }
+                    CandidatePathProbeResult::MissingProposal => {
+                        waiting_for_proposal.insert(commit.message.id.to_string());
+                        continue;
                     }
                     CandidatePathProbeResult::Materialized(None) => {
                         replay_rejected_commit_ids.insert(commit.message.id.to_string());
@@ -3190,6 +3277,9 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
     }
 
     for message_id in replay_rejected_commit_ids.difference(&materialized_commit_ids) {
+        if waiting_for_proposal.contains(message_id) {
+            continue;
+        }
         invalid_commit_drops.push(DroppedMessage {
             message_id: message_id.clone(),
             kind: MessageKind::Commit,
@@ -3322,7 +3412,7 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
                     own_commits,
                     profile_policy,
                     None,
-                    Some(&mut collected),
+                    Some(&mut ReplayFeedback::new(&mut collected)),
                 ) {
                     Ok(_) => {}
                     Err(
@@ -3363,6 +3453,7 @@ fn probe_candidate_path<S: StorageProvider>(
         messages,
     };
     let replay_paths = [pending.fold_into(&path)?];
+    let mut feedback = ReplayFeedback::new(rejected_proposals);
     match materialize_openmls_candidate_paths_budgeted(
         storage,
         rewinds,
@@ -3371,7 +3462,7 @@ fn probe_candidate_path<S: StorageProvider>(
         own_commits,
         budget,
         profile_policy,
-        Some(rejected_proposals),
+        Some(&mut feedback),
         LateApplicationEnrichment::Skip,
     ) {
         Ok(mut candidates) => Ok(CandidatePathProbeResult::Materialized(candidates.pop())),
@@ -3402,6 +3493,9 @@ fn probe_candidate_path<S: StorageProvider>(
             message_id,
             rejection_category,
         }),
+        Err(OpenMlsProjectionError::Replay(_)) if feedback.missing_proposal => {
+            Ok(CandidatePathProbeResult::MissingProposal)
+        }
         Err(OpenMlsProjectionError::Replay(_)) => Ok(CandidatePathProbeResult::Materialized(None)),
         Err(err) => Err(err),
     }
@@ -4650,7 +4744,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
     accepted: Option<ReplayAcceptance<'_>>,
-    mut rejected_proposals: Option<&mut Vec<DroppedMessage>>,
+    mut feedback: Option<&mut ReplayFeedback<'_>>,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let retention = accepted.and_then(|accepted| accepted.retain_anchors);
     let retain_replayed_anchors = retention.map(|retention| retention.max_rewind);
@@ -4672,6 +4766,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
         .and_then(|accepted| accepted.known_departures)
         .cloned()
         .unwrap_or_default();
+    let mut rejected_refs = Vec::new();
     let mut observations = Vec::new();
     let mut group_changes = Vec::new();
     let mut roster_tag_keys = Vec::new();
@@ -4903,6 +4998,20 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         rejection_category: Some(category),
                     });
                 }
+                if matches!(
+                    err,
+                    ProcessMessageError::InvalidCommit(StageCommitError::MissingProposal)
+                ) && let Some(feedback) = feedback
+                {
+                    feedback.missing_proposal = !references_terminal_proposal(
+                        storage,
+                        &provider,
+                        &mut mls_group,
+                        group_id,
+                        &message.payload,
+                        &rejected_refs,
+                    )?;
+                }
                 return Err(replay_error("process_message", err));
             }
             Err(err) if projection.kind == OpenMlsContentKind::Proposal => {
@@ -4980,10 +5089,15 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 }
                 OpenMlsContentKind::Proposal => {
                     if accepted.is_none()
-                        && let Some(rejected) = rejected_proposals.as_deref_mut()
+                        && let Some(feedback) = feedback.as_deref_mut()
                     {
+                        if let ProcessedMessageContent::ProposalMessage(queued) =
+                            processed.content()
+                        {
+                            rejected_refs.push(queued.proposal_reference_ref().clone());
+                        }
                         push_unique_dropped_message(
-                            rejected,
+                            feedback.rejected_proposals,
                             DroppedMessage {
                                 message_id: message_id.clone(),
                                 kind: MessageKind::Proposal,
@@ -5019,10 +5133,11 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             ProcessedMessageContent::ProposalMessage(queued) => {
                 if reject_legacy_group_additions && matches!(queued.proposal(), Proposal::Add(_)) {
                     if accepted.is_none()
-                        && let Some(rejected) = rejected_proposals.as_deref_mut()
+                        && let Some(feedback) = feedback.as_deref_mut()
                     {
+                        rejected_refs.push(queued.proposal_reference_ref().clone());
                         push_unique_dropped_message(
-                            rejected,
+                            feedback.rejected_proposals,
                             strict_cutover_legacy_add_drop(message_id.clone()),
                         );
                         observations.push(ignored(message_id));
