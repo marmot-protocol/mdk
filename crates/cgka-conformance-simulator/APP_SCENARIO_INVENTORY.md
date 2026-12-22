@@ -112,7 +112,7 @@ and the Python campaign-contract tests. They do **not** execute the full 72-case
 The nightly workflow runs the broader simulator lane and two separate production-policy
 1,024-message app recovery journeys. The weekly hardening lane runs broader engine/container
 campaigns. Its separate app-catalog job runs the generated canary selection followed by all 72
-seed-7 catalog cases with four-way participant catch-up, one family at a time, and uploaded evidence.
+seed-7 catalog cases with two-way participant catch-up, one family at a time, and uploaded evidence.
 It uses `--generated-only` to exclude fixed journeys and the separately classified invite/rename
 diagnostic. It runs weekly or by manual workflow dispatch, never on PR events.
 

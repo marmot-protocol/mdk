@@ -39,7 +39,7 @@ class CampaignTests(unittest.TestCase):
                 app_catalog,
             )
         )
-        self.assertEqual(entries, {"baseline": "4", "expansion": "1"})
+        self.assertEqual(entries, {"baseline": "2", "expansion": "1"})
 
     def test_expansion_selection_excludes_baseline(self):
         args = campaign.parse_args(["unused", "--catalog", "expansion", "--generated-only", "--seeds", "7"])

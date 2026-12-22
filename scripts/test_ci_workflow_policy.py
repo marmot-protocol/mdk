@@ -774,6 +774,18 @@ class MergeGatePolicyTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertNotIn("--profile precheck", workflow)
 
+    def test_pq_multi_device_journeys_reserve_full_nextest_worker_budget(self):
+        overrides = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]["default"]["overrides"]
+        matched = [
+            override
+            for override in overrides
+            if override.get("filter")
+            == "package(cgka-conformance-simulator) & binary(app_runtime_journeys) & test(/^pq_multi_device_journeys::pq_md_/)"
+        ]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].get("threads-required"), "num-cpus")
+        self.assertEqual(matched[0].get("priority"), 90)
+
     def test_ci_has_no_dead_merge_group_triggers_or_write_permissions(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertNotIn("merge_group", workflow)
