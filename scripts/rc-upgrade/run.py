@@ -20,6 +20,11 @@ from zipfile import ZipFile
 
 from relay import DEFAULT_MAX_MESSAGE_LENGTH, Relay
 
+# v0.23.0 predates 0x8014. Newer peers can bypass the NIP-46 signer
+# even with a classical MLS suite because Welcome wrapping is independent.
+LEGACY_PEER_SHA = "64d29df981a28d20c9280ecf49edb779ec225d73"
+LEGACY_PEER_DIGEST = "4850633bf852fd53aad6d49d2b806a098dd1a5b1c4c9f5e955ce369fe22a7afa"
+
 CORE_CASES = ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
 EXTENDED_CASES = ("two-peer-upgrade", "linked-device-upgrade")
 ALL_CASES = CORE_CASES + EXTENDED_CASES
@@ -97,10 +102,12 @@ def compile_driver_from_dir(include_dir: Path, lib_dir: Path, directory: Path, i
     })
 
 
-def compile_driver(bundle, expected_sha, directory):
+def compile_driver(bundle, expected_sha, directory, *, expected_digest=None):
     directory.mkdir(mode=0o700)
     with bundle.open("rb") as snapshot:
         digest = hashlib.file_digest(snapshot, "sha256").hexdigest()
+        if expected_digest is not None:
+            require(digest == expected_digest, "legacy peer checksum mismatch")
         snapshot.seek(0)
         version = extract_driver_inputs(snapshot, directory, expected_sha)
     return compile_driver_from_dir(directory, directory, directory, {
@@ -970,7 +977,7 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, 
     result["status"] = "passed"
 
 
-async def run_case(case, mode, stable, candidate, relay_bin, root, result, *, reinit_wait_secs=0):
+async def run_case(case, mode, stable, candidate, relay_bin, root, result, *, peer_bundle, reinit_wait_secs=0):
     if case == "two-peer-upgrade":
         await run_two_peer_upgrade(
             stable, candidate, relay_bin, root, result, mode=mode, reinit_wait_secs=reinit_wait_secs
@@ -992,7 +999,7 @@ async def run_case(case, mode, stable, candidate, relay_bin, root, result, *, re
             signer = await stack.enter_async_context(Signer(relay.url))
         else:
             signer = None
-        peer = await stack.enter_async_context(client(stable, peer_root, relay))
+        peer = await stack.enter_async_context(client(peer_bundle, peer_root, relay))
         result["phase"] = "prepare-peer"
         await peer.call("start")
         (peer_id,) = await peer.call("setup")
@@ -1132,6 +1139,13 @@ async def verify(args, report, root):
     require(stable.identity["sha"] != candidate.identity["sha"] and "-rc." not in stable.identity["version"]
             and "-rc." in candidate.identity["version"], "expected distinct stable and candidate releases")
     jobs = select_jobs(args.case, args.suite)
+    legacy_peer = None
+    if any(case == "owed-unsealed-welcome" for case, _ in jobs):
+        legacy_peer = compile_driver(
+            args.stable_bundle.with_name("marmot-c-linux-x86_64-0.23.0.zip"),
+            LEGACY_PEER_SHA, root / "legacy-peer", expected_digest=LEGACY_PEER_DIGEST,
+        )
+        report["legacy_peer"] = legacy_peer.identity
     for case, mode in jobs:
         case_root = root / f"{case}-{mode}"
         case_root.mkdir(mode=0o700)
@@ -1143,6 +1157,7 @@ async def verify(args, report, root):
                 await run_case(
                     case, mode, stable, stable if mode == "same-version" else candidate,
                     args.relay_bin, case_root, result, reinit_wait_secs=args.reinit_wait_secs,
+                    peer_bundle=legacy_peer if case == "owed-unsealed-welcome" else stable,
                 )
         except ScenarioFailure as error:
             result.update(status="failed", error=str(error))

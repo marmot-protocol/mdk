@@ -254,6 +254,13 @@ jobs:
           gh release download "marmotc-v$STABLE_VERSION" --repo "$GITHUB_REPOSITORY" \
             --pattern "$stable_asset" --pattern "$stable_asset.sha256" --dir "$RUNNER_TEMP/rc-stable"
 
+      - name: Download pre-PQ recipient for the unsealed Welcome case
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download marmotc-v0.23.0 --repo "$GITHUB_REPOSITORY" \
+            --pattern marmot-c-linux-x86_64-0.23.0.zip --dir "$RUNNER_TEMP/rc-stable"
+
       - name: Verify upgrade bundle checksums and manifests
         env:
           STABLE_VERSION: ${{ steps.stable.outputs.stable_version }}

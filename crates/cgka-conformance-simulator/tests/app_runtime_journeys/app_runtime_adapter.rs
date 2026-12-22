@@ -381,9 +381,24 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         .unwrap();
     subject.set_online("bob", true).await.unwrap();
     subject.repair_full_history(&bob).await.unwrap();
-    let rename_restored = subject.observations(&bob).await.unwrap();
-    assert_eq!(rename_restored[0].protocol.group_name, "renamed");
-    assert!(rename_restored[0].application.visible_plaintexts.is_empty());
+    // History repair admits the commit before the worker applies it. Observe
+    // that one repair without fetching again or exposing the hidden send.
+    tokio::time::timeout(super::SETTLEMENT, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            let observed = subject.observations(&bob).await.unwrap();
+            assert!(observed[0].application.visible_plaintexts.is_empty());
+            match observed[0].protocol.group_name.as_str() {
+                "renamed" => break,
+                "relay action ids" => continue,
+                unexpected => panic!("unexpected group name: {unexpected}"),
+            }
+        }
+    })
+    .await
+    .expect("Bob did not apply the restored rename");
 
     subject.set_online("bob", false).await.unwrap();
     subject
