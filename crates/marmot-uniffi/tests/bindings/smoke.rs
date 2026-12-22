@@ -71,6 +71,18 @@ fn create_account(tmp: &tempfile::TempDir) -> marmot_account::AccountSummary {
     .expect("create local account")
 }
 
+/// Crate-root re-exports are public API for Rust consumers. Each type
+/// named here must stay importable from the root, not only through
+/// `conversions`, so an additive export list change cannot drop one.
+#[test]
+fn crate_root_keeps_pre_existing_public_exports() {
+    fn importable<T>() {}
+    importable::<marmot_uniffi::RuntimeProjectionUpdateFfi>();
+    importable::<marmot_uniffi::TimelineProjectionUpdateFfi>();
+    importable::<marmot_uniffi::TimelineSubscriptionUpdateFfi>();
+    importable::<marmot_uniffi::StickerPackFfi>();
+}
+
 #[tokio::test]
 async fn empty_kit_lifecycle() {
     let (_tmp, kit) = fresh_kit();
@@ -1353,17 +1365,33 @@ async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed()
 
     // Invalid KEM lengths fail closed without persisting.
     for bad_len in [0_usize, 32, 1_215, 1_217] {
-        assert!(
+        let check_rejection = |error: MarmotKitError| {
+            assert!(
+                matches!(error, MarmotKitError::Runtime { ref details }
+                if details == "invalid push notification server"),
+                "unexpected error for KEM length {bad_len}: {error:?}"
+            );
+            assert!(
+                kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                kit.push_registration(account.label.clone())
+                    .unwrap()
+                    .is_none()
+            );
+        };
+        check_rejection(
             kit.set_push_server_kem_public_key(
                 account.label.clone(),
                 server_pubkey.clone(),
                 vec![0x11_u8; bad_len],
             )
             .await
-            .is_err(),
-            "KEM length {bad_len} must fail closed"
+            .expect_err("invalid KEM length"),
         );
-        assert!(
+        check_rejection(
             kit.upsert_push_registration_v2(
                 account.label.clone(),
                 PushPlatformFfi::Apns,
@@ -1373,15 +1401,9 @@ async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed()
                 Some("wss://relay.example".into()),
             )
             .await
-            .is_err(),
-            "inline KEM length {bad_len} must fail closed"
+            .expect_err("invalid inline KEM length"),
         );
     }
-    assert!(
-        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
-            .unwrap()
-            .is_none()
-    );
 
     // Register without inline KEM (server_kem_pk = None), then set + read + clear KEM.
     let reg_no_kem = kit
@@ -1436,6 +1458,12 @@ async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed()
         .await
         .expect("registration with inline KEM");
     assert_eq!(reg_with_kem.registration.server_pubkey_hex, server_pubkey);
+    let stored = kit
+        .push_registration(account.label.clone())
+        .unwrap()
+        .expect("inline registration persisted");
+    assert!(matches!(stored.platform, PushPlatformFfi::Apns));
+    assert_eq!(stored.server_pubkey_hex, server_pubkey);
     let after_inline = kit
         .push_server_kem_config(account.label, server_pubkey)
         .unwrap()
@@ -1855,55 +1883,49 @@ async fn relay_warning_dismissal_exports_survive_cancellation_and_emit_event() {
         },
     )
     .expect("open marmot kit");
-    let events = kit.subscribe_events();
-    kit.start().await.expect("start marmot kit");
 
-    let wait_for_health = |require_event: bool, predicate: fn(&AccountRelayHealthFfi) -> bool| {
-        let kit = &kit;
-        let events = &events;
-        let account_id_hex = &account_id_hex;
-        async move {
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                if !require_event {
-                    let health = kit
-                        .account_relay_health(account_id_hex.clone())
-                        .await
-                        .expect("read relay health");
-                    if predicate(&health) {
-                        return health;
-                    }
-                }
-                loop {
-                    match events.next().await {
-                        Some(MarmotEventFfi::RelayHealthChanged {
-                            account_id_hex: id, ..
-                        }) if id == *account_id_hex => {
-                            let health = kit
-                                .account_relay_health(account_id_hex.clone())
-                                .await
-                                .expect("read relay health after RelayHealthChanged");
-                            if predicate(&health) {
-                                return health;
+    let wait_for_health =
+        |events: Arc<marmot_uniffi::subscriptions::EventsSubscription>,
+         predicate: fn(&AccountRelayHealthFfi) -> bool| {
+            let kit = &kit;
+            let account_id_hex = &account_id_hex;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        match events.next().await {
+                            Some(MarmotEventFfi::RelayHealthChanged {
+                                account_id_hex: id, ..
+                            }) if id == *account_id_hex => {
+                                let health = kit
+                                    .account_relay_health(account_id_hex.clone())
+                                    .await
+                                    .expect("read relay health after RelayHealthChanged");
+                                if predicate(&health) {
+                                    return health;
+                                }
+                            }
+                            Some(_) => {}
+                            None => {
+                                panic!("event stream closed while waiting for RelayHealthChanged")
                             }
                         }
-                        Some(_) => {}
-                        None => panic!("event stream closed while waiting for RelayHealthChanged"),
                     }
-                }
-            })
-            .await
-            .expect("expected relay health state via RelayHealthChanged")
-        }
-    };
+                })
+                .await
+                .expect("expected relay health state via RelayHealthChanged")
+            }
+        };
 
-    // Wait for the initial SingleInboxRelay warning to be visible.
-    let initial = wait_for_health(false, |health| {
-        health
+    let initial = kit
+        .account_relay_health(account_id_hex.clone())
+        .await
+        .expect("read persisted relay health before startup");
+    assert!(
+        initial
             .warnings
             .iter()
             .any(|w| w.kind == RelayWarningKindFfi::SingleInboxRelay && !w.dismissed)
-    })
-    .await;
+    );
     assert_eq!(
         initial.active_highest_severity,
         Some(RelayWarningSeverityFfi::Notice)
@@ -1929,18 +1951,17 @@ async fn relay_warning_dismissal_exports_survive_cancellation_and_emit_event() {
         assert!(matches!(err, MarmotKitError::RelayWarningNotDismissible));
     }
 
+    let events = kit.subscribe_events();
     // Poll dismiss_relay_warning once and immediately cancel (drop) the caller future.
     {
-        let mut call = Box::pin(kit.dismiss_relay_warning(
+        let mut call = Box::pin(kit.__ffi_dismiss_relay_warning(
             account_id_hex.clone(),
             RelayWarningKindFfi::SingleInboxRelay,
             single_fp,
         ));
-        let waker = futures::task::noop_waker();
-        let _ =
-            std::future::Future::poll(call.as_mut(), &mut std::task::Context::from_waker(&waker));
+        assert!(futures::poll!(&mut call).is_pending());
     }
-    let after_dismiss = wait_for_health(true, |health| {
+    let after_dismiss = wait_for_health(events, |health| {
         health
             .warnings
             .iter()
@@ -1949,14 +1970,13 @@ async fn relay_warning_dismissal_exports_survive_cancellation_and_emit_event() {
     .await;
     assert_eq!(after_dismiss.active_highest_severity, None);
 
+    let events = kit.subscribe_events();
     // Poll clear_dismissed_relay_warnings once and immediately cancel (drop) the caller future.
     {
-        let mut call = Box::pin(kit.clear_dismissed_relay_warnings(account_id_hex.clone()));
-        let waker = futures::task::noop_waker();
-        let _ =
-            std::future::Future::poll(call.as_mut(), &mut std::task::Context::from_waker(&waker));
+        let mut call = Box::pin(kit.__ffi_clear_dismissed_relay_warnings(account_id_hex.clone()));
+        assert!(futures::poll!(&mut call).is_pending());
     }
-    let after_clear = wait_for_health(true, |health| {
+    let after_clear = wait_for_health(events, |health| {
         health
             .warnings
             .iter()

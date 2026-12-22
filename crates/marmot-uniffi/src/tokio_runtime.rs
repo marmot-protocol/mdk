@@ -294,23 +294,33 @@ mod tests {
     /// never learns of, so both stay on the caller's thread.
     #[test]
     fn subscription_receives_poll_on_the_caller() {
+        let mut methods = [
+            ("next", false),
+            ("next_update", false),
+            ("next_event", false),
+            ("open_attachment_handoff", false),
+            ("open_message_draft_attachment_handoff", false),
+        ];
         let mut unmarked = Vec::new();
         visit_sources(|path, source| {
-            let lines: Vec<&str> = source.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                let line = line.trim();
-                // Subscription receives, and exports whose result owns
-                // something the host must release (a handoff lease).
-                let receive = line.starts_with("pub async fn next(")
-                    || line.starts_with("pub async fn next_update(")
-                    || line.starts_with("pub async fn open_attachment_handoff(");
-                if receive
-                    && (index == 0 || lines[index - 1].trim() != "#[marmot_uniffi_macros::receive]")
+            let mut marked = false;
+            for (index, line) in source.lines().map(str::trim).enumerate() {
+                if let Some((name, _)) = line
+                    .strip_prefix("pub async fn ")
+                    .and_then(|s| s.split_once('('))
+                    && let Some((_, seen)) = methods.iter_mut().find(|(method, _)| *method == name)
                 {
-                    unmarked.push(format!("{}:{}", path.display(), index + 1));
+                    *seen = true;
+                    if !marked {
+                        unmarked.push(format!("{}:{} {name}", path.display(), index + 1));
+                    }
                 }
+                marked = line == "#[marmot_uniffi_macros::receive]";
             }
         });
+        for (name, seen) in methods {
+            assert!(seen, "no public async method found for {name}");
+        }
         assert!(
             unmarked.is_empty(),
             "receives and lease-returning exports without #[receive]: {unmarked:#?}"
