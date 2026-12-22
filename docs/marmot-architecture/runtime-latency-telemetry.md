@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-12-08
+updated: 2026-12-21
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -64,6 +64,8 @@ Names below omit `app_runtime_` and the suffix. Durations nest and overlap: **do
 | `conversation_capture_queue` | Capture channel admission through worker dispatch/rejection/drop; a timed-out caller can leave a cancelled request queued until dispatch |
 | `conversation_capture` | Worker-side authority/account capture; excludes response transport and presentation |
 | `conversation_presentation` | Preparation of header, messages, identities and draft for a snapshot, including blocking-task scheduling |
+| `conversation_presentation_identity_hydration` | Completed-only phase inside `conversation_presentation`: batched local directory profile hydration and identity map construction for the window's canonical references (records a successful phase with no directory reads when the window references no identities; skipped if `present` exits before hydration, and omitted if the presentation future is dropped before the blocking task reports timing). Uses the same outcome classification as `conversation_presentation` when hydration fails |
+| `conversation_presentation_remaining` | Completed-only phase inside `conversation_presentation`: everything in `conversation_presentation` outside `conversation_presentation_identity_hydration` (blocking-task scheduling, account lookup, header state construction, input validation, reference extraction, header/capability/block selection and avatar target lookups), recorded with the same outcome classification as `conversation_presentation` whenever the blocking task returns timing (including pre-hydration cancellations and hydration errors). When the presentation future is dropped before the blocking task reports timing, `conversation_presentation` still records `cancelled` and both phase samples are omitted so in-flight hydration time is not misattributed to `remaining` |
 | `conversation_authority_ready` | After open admission checks to the first prepared snapshot carrying live authority; stays active across retries; rejected opens do not start this wait |
 | `conversation_send_ready` | Same start, successful when the first authoritative snapshot permits sending; finishes not-ready if that authority disables sending (membership/lifecycle), rather than reporting an indefinitely stuck open |
 | `draft_send_caller`, `direct_send_caller` | Account-manager send entry through worker response, including acquisition and queueing |

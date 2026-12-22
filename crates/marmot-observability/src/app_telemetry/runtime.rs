@@ -46,6 +46,8 @@ operations! {
     ConversationCaptureQueue => "conversation_capture_queue",
     ConversationCapture => "conversation_capture",
     ConversationPresentation => "conversation_presentation",
+    ConversationPresentationIdentityHydration => "conversation_presentation_identity_hydration",
+    ConversationPresentationRemaining => "conversation_presentation_remaining",
     ConversationAuthorityReady => "conversation_authority_ready",
     ConversationSendReady => "conversation_send_ready",
     DraftSendCaller => "draft_send_caller",

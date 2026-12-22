@@ -18,7 +18,9 @@ use storage_sqlite::{
     configure_statement_cache, open_hardened_sqlcipher,
 };
 
-use crate::{AccountRelayListStatus, UserDirectoryRecord, UserProfileMetadata};
+use crate::{
+    AccountRelayListStatus, DirectoryProfileSummary, UserDirectoryRecord, UserProfileMetadata,
+};
 
 /// How long a `kind:0` profile resolved by web-of-trust search stays usable
 /// before search re-fetches it.
@@ -35,7 +37,7 @@ pub const SEARCH_GRAPH_PROFILE_TTL_SECONDS: i64 = 24 * 60 * 60;
 /// Message carried by every storage error this cache raises after a close.
 const CLOSED_DETAIL: &str = "directory cache is closed";
 // Stay below SQLite's historical 999-variable limit.
-const PROFILE_QUERY_BATCH_SIZE: usize = 900;
+pub(crate) const PROFILE_QUERY_BATCH_SIZE: usize = 900;
 
 type SearchProfile = (
     storage_sqlite::PublicDirectoryProfileRecord,
@@ -241,22 +243,34 @@ impl DirectoryCache {
     pub(crate) fn profiles_for_ids(
         &self,
         account_ids: &[String],
-    ) -> Result<Vec<(String, Option<UserProfileMetadata>)>, DirectoryError> {
-        let conn = self.lock()?;
+    ) -> Result<Vec<(String, Option<DirectoryProfileSummary>)>, DirectoryError> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut profiles = Vec::new();
         for ids in account_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut statement = conn.prepare_cached(&format!(
-                "SELECT account_id_hex, profile_json FROM directory_users
-                 WHERE account_id_hex IN ({placeholders})"
-            ))?;
-            let rows = statement.query_map(params_from_iter(ids), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })?;
-            for row in rows {
-                let (id, json) = row?;
+            let chunk_rows = {
+                let conn = self.lock()?;
+                let placeholders = std::iter::repeat_n("?", ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                // Varying IN-list lengths must not evict cached hot queries.
+                let mut statement = conn.prepare(&format!(
+                    "SELECT account_id_hex, profile_json FROM directory_users
+                     WHERE account_id_hex IN ({placeholders})"
+                ))?;
+                let rows = statement.query_map(params_from_iter(ids), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                let mut chunk_rows = Vec::new();
+                for row in rows {
+                    chunk_rows.push(row?);
+                }
+                chunk_rows
+            };
+            // Connection lock released before decoding this chunk; raw JSON strings
+            // drop per chunk and only compact display/avatar fields are retained.
+            for (id, json) in chunk_rows {
                 profiles.push((id, optional_value(json)?));
             }
         }

@@ -1,7 +1,7 @@
 ---
 title: "Shared conversation presentation"
 created: 2026-09-15
-updated: 2026-09-15
+updated: 2026-12-21
 status: implementation
 ---
 
@@ -17,7 +17,7 @@ not another stored transcript. M4 attaches it to the combined live window; M5 ad
 | --- | --- |
 | Title/avatar, peer, member count | Existing keyed `ChatPresentationInput` and shared title/avatar selector. Custom group names win; encrypted group images precede URL images. No new selection cache. |
 | Lifecycle and capabilities | `ConversationHeaderState` carries scalar worker inputs: epoch, membership, self role/admin count, pending confirmation/leave, lifecycle/disbanding gates and support-blocker presence. No roster in the selector or output. |
-| Visible identities | Cached directory records using one acquisition of the directory handles per window, keyed by canonical account id, including former members. Names are sanitized; missing profiles get stable pseudonyms and avatar placeholders. Header and identity avatars share the existing store-scoped cache-key framing. |
+| Visible identities | Batched cached directory profile summaries (`Directory::profile_summaries_for_account_ids_with_handles`) using one acquisition of the directory handles per window, keyed by canonical account id, including former members. Names are sanitized; missing profiles get stable pseudonyms and avatar placeholders. Header and identity avatars share the existing store-scoped cache-key framing. |
 | System actors/subjects | Existing system parser, only after one bounded storage join verifies supplied/stored synthesized direction, absent inner source id, origin commit attribution and matching visible content/source epoch. Member-authored kind-1210 JSON and legacy rows without attribution do not become trusted transitions. |
 | Reactions and mentions | Existing timeline aggregate and Markdown/NIP-27 parser. Explicit limited reference collections, separate total reaction counts, and explicit omission/truncation indicators. |
 
@@ -37,7 +37,7 @@ The existing full-roster management screen continues to use its separate query.
 A presentation accepts at most 200 timeline rows. Per row it exposes a sender, reply author, at most eight main-body
 and eight reply mentions, two authenticated system references, and up to eight reaction kinds with two reactor
 previews each, ordered by count then emoji as in the existing native projection. Reaction totals count all aggregate entries, including omitted kinds. The dictionary includes every
-explicit reference, plus the header peer: at most 7,201 identities. Hydration reuses the existing per-identity directory reader with one set of handles for the whole window.
+explicit reference, plus the header peer: at most 7,201 identities. Hydration batches lookups per store via `Directory::profile_summaries_for_account_ids_with_handles` with one acquisition of the directory handles for the whole window (`O(stores * ceil(ids / 900))` chunked `directory_users` queries), decoding only compact display/avatar fields (`DirectoryProfileSummary`) while skipping follow edges, relay lists, key-package evidence, and unused `extra` JSON metadata, preserving first-cache precedence and shared-storage `created_at` tie-breaking, and releasing cache and shared handles before remaining header/avatar presentation work.
 Each identity name is at most 256 UTF-8 bytes. Avatar URLs reuse the existing bounded safety validator.
 
 Only explicit returned references request profile-resolved rendering. Other content remains literal or uses its

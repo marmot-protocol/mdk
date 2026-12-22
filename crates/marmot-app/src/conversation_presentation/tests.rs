@@ -976,3 +976,746 @@ fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts
         .count() as u64;
     assert_eq!(counted, chat_row.unread_mention_count);
 }
+
+struct DirectorySqlTraceGuard {
+    caches: Vec<nostr_directory::DirectoryCache>,
+    shared: storage_sqlite::SqliteSharedStorage,
+}
+
+impl Drop for DirectorySqlTraceGuard {
+    fn drop(&mut self) {
+        for cache in &self.caches {
+            let _ = cache.trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+        let _ = self
+            .shared
+            .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+    }
+}
+
+fn trace_directory_sql<T>(app: &MarmotApp, f: impl FnOnce() -> T) -> (T, Vec<String>, usize) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DIR_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let caches = app.directory_caches().unwrap();
+    let shared = app.shared_storage().unwrap();
+    DIR_SQL.with(|stmts| stmts.borrow_mut().clear());
+    let guard = DirectorySqlTraceGuard { caches, shared };
+    for cache in &guard.caches {
+        cache
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        DIR_SQL.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    guard
+        .shared
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    DIR_SQL.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                }
+            }),
+        )
+        .unwrap();
+
+    let handles_before = app.directory_handle_acquire_count_for_test();
+    let output = f();
+    let handles_acquired = app.directory_handle_acquire_count_for_test() - handles_before;
+    drop(guard);
+    (output, DIR_SQL.with(|stmts| stmts.take()), handles_acquired)
+}
+
+fn multi_account_setup() -> (
+    tempfile::TempDir,
+    MarmotApp,
+    ChatPresentationInput,
+    AccountSummary,
+    AccountSummary,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    app.ensure_account_state("alice").unwrap();
+    let store = app.account_storage("alice").unwrap();
+    let peer = nostr::prelude::Keys::generate().public_key().to_hex();
+    let input = ChatPresentationInput {
+        group_id_hex: "11".repeat(16),
+        source_version: store.app_storage().chat_presentation_version().unwrap(),
+        row_epoch: vec![1; 16],
+        group_name: String::new(),
+        member_count: Some(2),
+        self_membership: SelfMembership::Member,
+        members: vec![alice.account_id_hex.clone(), peer],
+        avatar_url: None,
+        avatar: None,
+        group_description: String::new(),
+        search_peer_names: Vec::new(),
+    };
+    (dir, app, input, alice, bob)
+}
+
+fn synthetic_rich_row(
+    group_id_hex: &str,
+    row_index: usize,
+    ids_per_row: usize,
+    reply_mention_hex: Option<&str>,
+) -> TimelineMessageRecord {
+    let base = 10_000 + row_index * 16;
+    let sender = format!("{:064x}", base);
+    let mut row = message(group_id_hex, &sender);
+    row.message_id_hex = format!("{:064x}", 1_000_000 + row_index);
+    if ids_per_row >= 2 {
+        let reply_author = format!("{:064x}", base + 1);
+        let mut reply_preview = row_reply_preview(&reply_author);
+        reply_preview.message_id_hex = format!("{:064x}", 2_000_000 + row_index);
+        if let Some(mention_hex) = reply_mention_hex {
+            reply_preview.plaintext = format!("@{}", npub_for_account_id(mention_hex).unwrap());
+        }
+        row.reply_preview = Some(reply_preview);
+    }
+    if ids_per_row >= 3 {
+        row.tags
+            .push(vec!["p".into(), format!("{:064x}", base + 2)]);
+    }
+    if ids_per_row >= 4 {
+        row.reactions
+            .by_emoji
+            .insert("👍".into(), vec![format!("{:064x}", base + 3)]);
+    }
+    if ids_per_row >= 5 && reply_mention_hex.is_none() {
+        row.tags
+            .push(vec!["p".into(), format!("{:064x}", base + 4)]);
+    }
+    if ids_per_row >= 6 {
+        row.reactions.by_emoji.insert(
+            "🔥".into(),
+            vec![format!("{:064x}", base + 5), format!("{:064x}", base + 6)],
+        );
+    }
+    row
+}
+
+#[test]
+fn conversation_window_batches_identity_hydration_in_o_stores_sql_statements() {
+    use nostr_directory::public_directory_user_record;
+
+    let (_dir, app, input, _alice, _bob) = multi_account_setup();
+    let caches = app.directory_caches().unwrap();
+    let shared = app.shared_storage().unwrap();
+    assert_eq!(caches.len(), 2, "fixture requires two account caches");
+    let store_count = caches.len() + 1; // 2 account caches + 1 shared directory
+
+    // Seed representative profiles across cache0, cache1, and shared storage so
+    // all three directory stores serve live hits during both small and large windows.
+    let seeded_peer = input.members[1].clone();
+    let seeded_cache1_id = format!("{:064x}", 10_000);
+    let seeded_shared_id = format!("{:064x}", 10_001);
+    let make_seed = |id: &str, name: &str| UserDirectoryRecord {
+        account_id_hex: id.to_owned(),
+        npub: nostr_directory::npub_for_account_id_lossy(id),
+        local_account: None,
+        profile: Some(UserProfileMetadata {
+            display_name: Some(name.to_owned()),
+            created_at: 10,
+            ..Default::default()
+        }),
+        follows: Vec::new(),
+        follow_source_relays: Vec::new(),
+        follows_created_at: 0,
+        relay_lists: AccountRelayListStatus::empty(),
+        key_package: None,
+    };
+    caches[0]
+        .put(&make_seed(&seeded_peer, "Cache0 Peer"))
+        .unwrap();
+    caches[1]
+        .put(&make_seed(&seeded_cache1_id, "Cache1 Author"))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_seed(&seeded_shared_id, "Shared Reply")).unwrap(),
+        )
+        .unwrap();
+
+    // Small window: 2 messages -> 9 unique identities (peer + 2 * 4).
+    let small_rows: Vec<_> = (0..2)
+        .map(|i| synthetic_rich_row(&input.group_id_hex, i, 4, None))
+        .collect();
+    let small_prepared = prepare(&app, page(small_rows));
+    let (small_result, small_sql, small_handles) = trace_directory_sql(&app, || {
+        app.conversation_window_presentation("alice", &input, state(), &small_prepared)
+            .unwrap()
+    });
+    assert_eq!(small_result.identities.len(), 9);
+    assert_eq!(
+        small_result.identities[&seeded_peer].display_name,
+        "Cache0 Peer"
+    );
+    assert_eq!(
+        small_result.identities[&seeded_cache1_id].display_name,
+        "Cache1 Author"
+    );
+    assert_eq!(
+        small_result.identities[&seeded_shared_id].display_name,
+        "Shared Reply"
+    );
+    assert_eq!(small_handles, 1);
+
+    // Large max-size bounded window (200 messages, 4 unique IDs/msg -> 801 unique IDs, within 1 chunk).
+    let large_rows: Vec<_> = (0..MAX_TIMELINE_LIMIT)
+        .map(|i| synthetic_rich_row(&input.group_id_hex, i, 4, None))
+        .collect();
+    let large_prepared = prepare(&app, page(large_rows));
+    let (large_result, large_sql, large_handles) = trace_directory_sql(&app, || {
+        app.conversation_window_presentation("alice", &input, state(), &large_prepared)
+            .unwrap()
+    });
+    assert_eq!(large_result.messages.len(), MAX_TIMELINE_LIMIT);
+    assert_eq!(large_result.identities.len(), MAX_TIMELINE_LIMIT * 4 + 1);
+    assert_eq!(large_handles, 1);
+
+    let directory_user_queries = |sqls: &[String]| {
+        sqls.iter()
+            .filter(|sql| sql.contains("directory_users"))
+            .count()
+    };
+
+    // Single-chunk windows scale strictly O(stores), independent of identity count (9 vs 801).
+    assert_eq!(
+        directory_user_queries(&small_sql),
+        store_count,
+        "small window should run 1 directory_users SQL statement per directory store: {small_sql:?}"
+    );
+    assert_eq!(
+        directory_user_queries(&large_sql),
+        store_count,
+        "801-identity max window should run the exact same O(stores) directory_users SQL statements as 9-identity window: {large_sql:?}"
+    );
+
+    // Max-size bounded window exceeding one SQLite IN(...) chunk (200 messages * 7 IDs + peer = 1,401 IDs -> 2 chunks).
+    // Row 0 carries an inline reply mention and all rows carry unique authors, reply authors,
+    // p-tag mentions, and multi-emoji reactors.
+    let row0_reply_mention = nostr::prelude::Keys::generate().public_key().to_hex();
+    let multi_chunk_rows: Vec<_> = (0..MAX_TIMELINE_LIMIT)
+        .map(|i| {
+            let reply_mention = (i == 0).then_some(row0_reply_mention.as_str());
+            synthetic_rich_row(&input.group_id_hex, i, 6, reply_mention)
+        })
+        .collect();
+    let multi_chunk_prepared = prepare(&app, page(multi_chunk_rows));
+    let (multi_chunk_result, multi_chunk_sql, multi_chunk_handles) =
+        trace_directory_sql(&app, || {
+            app.conversation_window_presentation("alice", &input, state(), &multi_chunk_prepared)
+                .unwrap()
+        });
+    assert_eq!(multi_chunk_handles, 1);
+    assert_eq!(multi_chunk_result.messages.len(), MAX_TIMELINE_LIMIT);
+    assert!(
+        multi_chunk_result.identities.len() > 1_200,
+        "expected > 1,200 unique identities across authors/replies/mentions/reactors, got {}",
+        multi_chunk_result.identities.len()
+    );
+    // 1,200+ IDs chunked at 900 -> 2 SELECT statements per directory store (6 total), NOT 1,200+ * 3.
+    assert_eq!(
+        directory_user_queries(&multi_chunk_sql),
+        store_count * 2,
+        "multi-chunk max window should run O(stores * ceil(ids/900)) directory_users statements: {multi_chunk_sql:?}"
+    );
+
+    for sql in small_sql.iter().chain(&large_sql).chain(&multi_chunk_sql) {
+        for forbidden in [
+            "directory_user_follows",
+            "directory_follow_source_relays",
+            "directory_key_package_replacements",
+            "public_key_package_barriers",
+            "relay_lists_json",
+            "key_package_json",
+        ] {
+            assert!(
+                !sql.contains(forbidden),
+                "conversation hydration SQL must not touch {forbidden}: {sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conversation_window_batched_hydration_preserves_precedence_and_rendering() {
+    use nostr_directory::public_directory_user_record;
+    use std::collections::BTreeMap;
+    let (_dir, app, mut input, alice, bob) = multi_account_setup();
+    let caches = app.directory_caches().unwrap();
+    let shared = app.shared_storage().unwrap();
+    assert_eq!(caches.len(), 2);
+
+    // Populate large `extra` JSON blobs plus non-display profile fields so this
+    // test proves compact summary decoding discards them while keeping exact
+    // display name, pseudonym, and avatar rendering.
+    let large_extra: BTreeMap<String, serde_json::Value> = (0..8)
+        .map(|i| {
+            (
+                format!("ext_{i}"),
+                serde_json::Value::String("x".repeat(2048)),
+            )
+        })
+        .collect();
+    let make_record = |id: &str, display_name: Option<&str>, picture: Option<&str>, at: u64| {
+        UserDirectoryRecord {
+            account_id_hex: id.to_owned(),
+            npub: npub_for_account_id(id).unwrap(),
+            local_account: None,
+            profile: display_name.map(|name| UserProfileMetadata {
+                display_name: Some(name.to_owned()),
+                about: Some("long bio ignored by window hydration".to_owned()),
+                picture: picture.map(str::to_owned),
+                banner: Some("https://example.com/banner.png".to_owned()),
+                nip05: Some("user@example.com".to_owned()),
+                lud16: Some("user@wallet.example.com".to_owned()),
+                created_at: at,
+                source_relays: vec!["wss://relay.example".to_owned()],
+                extra: large_extra.clone(),
+                ..Default::default()
+            }),
+            follows: vec![],
+            follow_source_relays: vec![],
+            follows_created_at: 0,
+            relay_lists: AccountRelayListStatus::empty(),
+            key_package: None,
+        }
+    };
+
+    let peer = input.members[1].clone();
+    let id_c0_newer = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_c0_tie = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_shared_newer = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_c0_empty_shadows_c1 = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_c0_empty_shared_fills = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_c1_only = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_shared_only = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_missing = nostr::prelude::Keys::generate().public_key().to_hex();
+    let id_unsafe_avatar = nostr::prelude::Keys::generate().public_key().to_hex();
+
+    // Peer in DM header: cache0 older than shared -> shared wins for header & identities.
+    caches[0]
+        .put(&make_record(
+            &peer,
+            Some("Peer Old"),
+            Some("https://example.com/peer-old.png"),
+            10,
+        ))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(
+                &peer,
+                Some("Peer Shared New"),
+                Some("https://example.com/peer-new.png"),
+                25,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Cache0 newer than shared (and cache1 even newer -> cache0 still wins per first-cache rule).
+    caches[0]
+        .put(&make_record(
+            &id_c0_newer,
+            Some("Cache0 Newer"),
+            Some("https://example.com/c0.png"),
+            20,
+        ))
+        .unwrap();
+    caches[1]
+        .put(&make_record(&id_c0_newer, Some("Cache1 Ignored"), None, 99))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&id_c0_newer, Some("Shared Old"), None, 10))
+                .unwrap(),
+        )
+        .unwrap();
+
+    // Exact timestamp tie between cache0 and shared -> cache0 wins tie.
+    caches[0]
+        .put(&make_record(
+            &id_c0_tie,
+            Some("Cache0 Tie Winner"),
+            Some("https://example.com/tie.png"),
+            30,
+        ))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(
+                &id_c0_tie,
+                Some("Shared Tie Loser"),
+                Some("https://example.com/shared-tie.png"),
+                30,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Shared strictly newer than cache0 -> shared wins.
+    caches[0]
+        .put(&make_record(
+            &id_shared_newer,
+            Some("Cache0 Stale"),
+            None,
+            40,
+        ))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(
+                &id_shared_newer,
+                Some("Shared Fresh"),
+                Some("https://example.com/fresh.png"),
+                41,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Cache0 row with profile=None shadows cache1 profile; no shared -> pseudonym fallback.
+    caches[0]
+        .put(&make_record(&id_c0_empty_shadows_c1, None, None, 0))
+        .unwrap();
+    caches[1]
+        .put(&make_record(
+            &id_c0_empty_shadows_c1,
+            Some("Cache1 Shadowed"),
+            None,
+            50,
+        ))
+        .unwrap();
+
+    // Cache0 row with profile=None shadows cache1; shared profile fills in.
+    caches[0]
+        .put(&make_record(&id_c0_empty_shared_fills, None, None, 0))
+        .unwrap();
+    caches[1]
+        .put(&make_record(
+            &id_c0_empty_shared_fills,
+            Some("Cache1 Shadowed"),
+            None,
+            50,
+        ))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(
+                &id_c0_empty_shared_fills,
+                Some("Shared Fill"),
+                Some("https://example.com/fill.png"),
+                1,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Cache1-only profile.
+    caches[1]
+        .put(&make_record(
+            &id_c1_only,
+            Some("Cache1 Only"),
+            Some("https://example.com/c1.png"),
+            12,
+        ))
+        .unwrap();
+
+    // Shared-only fallback profile.
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(
+                &id_shared_only,
+                Some("Shared Only"),
+                Some("https://example.com/sh.png"),
+                7,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Unsafe avatar URL must fall back to placeholder.
+    caches[0]
+        .put(&make_record(
+            &id_unsafe_avatar,
+            Some("Unsafe Pic"),
+            Some("http://127.0.0.1/avatar.png"),
+            15,
+        ))
+        .unwrap();
+
+    // Build messages referencing every test identity + local account `bob` (local fallback).
+    let mut row_a = message(&input.group_id_hex, &id_c0_newer);
+    row_a.message_id_hex = "a1".repeat(32);
+    row_a.reply_preview = Some(row_reply_preview(&id_c0_tie));
+    row_a.tags = vec![
+        vec!["p".into(), id_shared_newer.clone()],
+        vec!["p".into(), id_c0_empty_shadows_c1.clone()],
+        vec!["p".into(), id_c0_empty_shared_fills.clone()],
+    ];
+    row_a.reactions.by_emoji.insert(
+        "🎉".into(),
+        vec![id_c1_only.clone(), id_shared_only.clone()],
+    );
+
+    let mut row_b = message(&input.group_id_hex, &bob.account_id_hex);
+    row_b.message_id_hex = "a2".repeat(32);
+    row_b.reply_preview = Some(row_reply_preview(&id_missing));
+    row_b.tags = vec![vec!["p".into(), id_unsafe_avatar.clone()]];
+
+    let store = app.account_storage("alice").unwrap().app_storage();
+    let classifier = MarmotApp::chat_list_mention_classifier(&alice.account_id_hex);
+    store
+        .save_account_projection_state(
+            &storage_sqlite::StoredAccountState {
+                label: "alice".into(),
+                groups: vec![storage_sqlite::StoredAccountGroup {
+                    group_id_hex: input.group_id_hex.clone(),
+                    endpoint: "wss://relay.example".into(),
+                    profile_name: String::new(),
+                    profile_description: String::new(),
+                    image_hash_hex: String::new(),
+                    image_key_hex: String::new(),
+                    image_nonce_hex: String::new(),
+                    image_upload_key_hex: String::new(),
+                    image_media_type: None,
+                    admin_keys_hex: String::new(),
+                    archived: false,
+                    pending_confirmation: false,
+                    member_count: Some(2),
+                    direct_member_ids_hex: Some(vec![alice.account_id_hex.clone(), peer.clone()]),
+                    presentation_member_ids_hex: Some(vec![
+                        alice.account_id_hex.clone(),
+                        peer.clone(),
+                    ]),
+                    welcomer_account_id_hex: None,
+                    via_welcome_message_id_hex: None,
+                    nostr_routing_last_epoch: 0,
+                    prior_nostr_routes: Vec::new(),
+                    self_membership: SelfMembership::Member,
+                    reinitialized: false,
+                    components: Vec::new(),
+                }],
+                ..storage_sqlite::StoredAccountState::default()
+            },
+            256,
+            300,
+        )
+        .unwrap();
+    store
+        .refresh_chat_list_row(&alice.account_id_hex, &input.group_id_hex, &classifier)
+        .unwrap();
+    input.source_version = store.chat_presentation_version().unwrap();
+
+    let prepared = prepare(&app, page(vec![row_a, row_b]));
+    let batched = app
+        .conversation_window_presentation("alice", &input, state(), &prepared)
+        .unwrap();
+
+    // Verify exact precedence, local fallback, stable pseudonym, avatar safety,
+    // and DM header selection directly against literal expectations.
+    assert!(batched.header.selected.title == PresentationText::Literal("Peer Shared New".into()));
+    assert!(batched.header.capabilities.can_send);
+    assert!(matches!(
+        &batched.header.selected.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/peer-new.png"
+    ));
+    assert!(batched.header.avatar_asset.is_some());
+
+    let peer_identity = &batched.identities[&peer];
+    assert_eq!(peer_identity.display_name, "Peer Shared New");
+    assert!(peer_identity.has_cached_profile);
+    assert!(matches!(
+        &peer_identity.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/peer-new.png"
+    ));
+    assert!(peer_identity.avatar_asset.is_some());
+
+    let c0_newer = &batched.identities[&id_c0_newer];
+    assert_eq!(c0_newer.display_name, "Cache0 Newer");
+    assert!(c0_newer.has_cached_profile);
+    assert!(matches!(
+        &c0_newer.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/c0.png"
+    ));
+
+    let c0_tie = &batched.identities[&id_c0_tie];
+    assert_eq!(c0_tie.display_name, "Cache0 Tie Winner");
+    assert!(c0_tie.has_cached_profile);
+    assert!(matches!(
+        &c0_tie.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/tie.png"
+    ));
+
+    let shared_newer = &batched.identities[&id_shared_newer];
+    assert_eq!(shared_newer.display_name, "Shared Fresh");
+    assert!(shared_newer.has_cached_profile);
+    assert!(matches!(
+        &shared_newer.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/fresh.png"
+    ));
+
+    let shadowed = &batched.identities[&id_c0_empty_shadows_c1];
+    assert_eq!(
+        shadowed.display_name,
+        crate::profile_pseudonyms::default_profile_pseudonym(&id_c0_empty_shadows_c1)
+    );
+    assert!(!shadowed.has_cached_profile);
+    assert!(matches!(
+        shadowed.avatar,
+        SelectedAvatar::Placeholder { .. }
+    ));
+
+    let shared_fill = &batched.identities[&id_c0_empty_shared_fills];
+    assert_eq!(shared_fill.display_name, "Shared Fill");
+    assert!(shared_fill.has_cached_profile);
+    assert!(matches!(
+        &shared_fill.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/fill.png"
+    ));
+
+    let c1_only = &batched.identities[&id_c1_only];
+    assert_eq!(c1_only.display_name, "Cache1 Only");
+    assert!(c1_only.has_cached_profile);
+    assert!(matches!(
+        &c1_only.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/c1.png"
+    ));
+
+    let shared_only = &batched.identities[&id_shared_only];
+    assert_eq!(shared_only.display_name, "Shared Only");
+    assert!(shared_only.has_cached_profile);
+    assert!(matches!(
+        &shared_only.avatar,
+        SelectedAvatar::RemoteImage { url, .. } if url == "https://example.com/sh.png"
+    ));
+
+    let local_bob = &batched.identities[&bob.account_id_hex];
+    assert_eq!(local_bob.display_name, "bob");
+    assert!(!local_bob.has_cached_profile);
+    assert!(matches!(
+        local_bob.avatar,
+        SelectedAvatar::Placeholder { .. }
+    ));
+
+    let missing = &batched.identities[&id_missing];
+    assert_eq!(
+        missing.display_name,
+        crate::profile_pseudonyms::default_profile_pseudonym(&id_missing)
+    );
+    assert!(!missing.has_cached_profile);
+    assert!(matches!(missing.avatar, SelectedAvatar::Placeholder { .. }));
+
+    let unsafe_avatar = &batched.identities[&id_unsafe_avatar];
+    assert_eq!(unsafe_avatar.display_name, "Unsafe Pic");
+    assert!(unsafe_avatar.has_cached_profile);
+    assert!(matches!(
+        unsafe_avatar.avatar,
+        SelectedAvatar::Placeholder { .. }
+    ));
+    assert!(unsafe_avatar.avatar_asset.is_none());
+
+    // Blocked peer suppresses `can_send` while retaining hydrated identities.
+    store
+        .adopt_block_list(
+            &storage_sqlite::StoredBlockList {
+                event_id: "cc".repeat(32),
+                event_created_at: 100,
+                public_tags: vec![vec!["p".into(), peer.clone()]],
+                private_tags: Vec::new(),
+            },
+            &[(peer.clone(), false)],
+            100_000,
+            &alice.account_id_hex,
+            &classifier,
+        )
+        .unwrap();
+    let batched_blocked = app
+        .conversation_window_presentation("alice", &input, state(), &prepared)
+        .unwrap();
+    assert!(!batched_blocked.header.capabilities.can_send);
+    assert_eq!(batched_blocked.identities.len(), batched.identities.len());
+    for (id, before) in &batched.identities {
+        let after = &batched_blocked.identities[id];
+        assert_eq!(after.display_name, before.display_name);
+        assert_eq!(after.has_cached_profile, before.has_cached_profile);
+        assert!(after.avatar == before.avatar);
+    }
+
+    // Store-epoch mismatch still fails closed before hydration.
+    input.source_version.store_epoch = vec![0x99; 32];
+    assert!(matches!(
+        app.conversation_window_presentation("alice", &input, state(), &prepared),
+        Err(ConversationPresentationError::StoreMismatch)
+    ));
+}
+
+#[test]
+fn conversation_window_profile_invalidation_refreshes_without_sql_fanout() {
+    let (_dir, app, input, _alice, _bob) = multi_account_setup();
+    let store_count = app.directory_caches().unwrap().len() + 1;
+    let target = nostr::prelude::Keys::generate().public_key().to_hex();
+    let other_senders: Vec<String> = (0..49).map(|i| format!("{:064x}", 50_000 + i)).collect();
+    let mut rows = vec![message(&input.group_id_hex, &target)];
+    for (idx, sender) in other_senders.iter().enumerate() {
+        let mut row = message(&input.group_id_hex, sender);
+        row.message_id_hex = format!("{:064x}", 3_000_000 + idx);
+        rows.push(row);
+    }
+    let prepared = prepare(&app, page(rows));
+
+    let directory_user_queries = |sqls: &[String]| {
+        sqls.iter()
+            .filter(|sql| sql.contains("directory_users"))
+            .count()
+    };
+
+    let (before, before_sql, before_handles) = trace_directory_sql(&app, || {
+        app.conversation_window_presentation("alice", &input, state(), &prepared)
+            .unwrap()
+    });
+    assert_eq!(before.identities.len(), 51);
+    assert!(!before.identities[&target].has_cached_profile);
+    assert_eq!(directory_user_queries(&before_sql), store_count);
+    assert_eq!(before_handles, 1);
+
+    let mut signals = app.inner.presentation_signals.profile_updates.subscribe();
+    profile(&app, &target, "Refreshed Author", 42);
+    let changed = signals.try_recv().unwrap();
+    assert_eq!(changed, target);
+    assert!(before.depends_on_profile(&changed));
+
+    let (after, after_sql, after_handles) = trace_directory_sql(&app, || {
+        app.conversation_window_presentation("alice", &input, state(), &prepared)
+            .unwrap()
+    });
+    assert_eq!(after.identities[&target].display_name, "Refreshed Author");
+    assert!(after.identities[&target].has_cached_profile);
+    assert_eq!(
+        directory_user_queries(&after_sql),
+        store_count,
+        "refresh after profile invalidation must keep O(stores) directory_users SQL statements: {after_sql:?}"
+    );
+    assert_eq!(after_handles, 1);
+    for sender in &other_senders {
+        assert!(after.identities[sender] == before.identities[sender]);
+    }
+    assert!(after.header == before.header);
+    assert!(after.messages == before.messages);
+}

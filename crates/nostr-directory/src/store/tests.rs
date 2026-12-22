@@ -2086,3 +2086,304 @@ async fn clock_correction_hides_future_cached_relay_lists_and_allows_eligible_re
     shared.close().unwrap();
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn profiles_for_account_ids_with_handles_matches_unbatched_and_bounds_sql_statements() {
+    use nostr::prelude::Keys;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CACHE0_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static CACHE1_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static SHARED_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_author = "10".repeat(32);
+    let cache0 = DirectoryCache::open(
+        temp.path().join("cache0.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x41; 32]),
+    )
+    .unwrap();
+    let cache1 = DirectoryCache::open(
+        temp.path().join("cache1.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x42; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Resources::new(&local_author, &cache0, &shared).directory(&plane);
+
+    let make_record = |id: &str, name: Option<&str>, created_at: u64| UserDirectoryRecord {
+        account_id_hex: id.to_owned(),
+        npub: npub_for_account_id_lossy(id),
+        local_account: None,
+        profile: name.map(|name| {
+            // Attach large attacker-controlled `extra` JSON fields to verify compact
+            // batch hydration parses and discards them without retaining unused bytes.
+            let extra = (0..16)
+                .map(|idx| {
+                    (
+                        format!("extra_{idx:02}"),
+                        serde_json::Value::String("x".repeat(2048)),
+                    )
+                })
+                .collect();
+            UserProfileMetadata {
+                name: Some(format!("handle-{name}")),
+                display_name: Some(name.to_owned()),
+                about: Some("a".repeat(2048)),
+                picture: Some(format!("https://example.com/{name}.png")),
+                banner: Some("https://example.com/banner.png".to_owned()),
+                nip05: Some(format!("{name}@example.com")),
+                lud16: Some(format!("{name}@pay.example.com")),
+                created_at,
+                source_relays: vec!["wss://relay.example".to_owned()],
+                extra,
+            }
+        }),
+        follows: vec!["99".repeat(32)],
+        follow_source_relays: vec!["wss://relay.example".to_owned()],
+        follows_created_at: created_at,
+        relay_lists: AccountRelayListStatus::empty(),
+        key_package: None,
+    };
+
+    // Valid secp256k1 pubkeys so unbatched `hydrate_directory_record` succeeds for every row.
+    let ids: Vec<String> = (0..10)
+        .map(|_| Keys::generate().public_key().to_hex())
+        .collect();
+    // 0: cache0 newer than shared (cache0 wins)
+    cache0
+        .put(&make_record(&ids[0], Some("c0-new"), 20))
+        .unwrap();
+    cache1
+        .put(&make_record(&ids[0], Some("c1-newer"), 50))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[0], Some("sh-old"), 10)).unwrap(),
+        )
+        .unwrap();
+    // 1: cache0 equal timestamp with shared (cache0 wins tie)
+    cache0
+        .put(&make_record(&ids[1], Some("c0-tie"), 30))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[1], Some("sh-tie"), 30)).unwrap(),
+        )
+        .unwrap();
+    // 2: shared strictly newer than cache0 (shared wins)
+    cache0
+        .put(&make_record(&ids[2], Some("c0-old"), 30))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[2], Some("sh-new"), 31)).unwrap(),
+        )
+        .unwrap();
+    // 3: cache0 row with profile=None shadows cache1 profile; no shared -> None
+    cache0.put(&make_record(&ids[3], None, 0)).unwrap();
+    cache1
+        .put(&make_record(&ids[3], Some("c1-shadowed"), 50))
+        .unwrap();
+    // 4: cache0 row with profile=None shadows cache1; shared profile fills in
+    cache0.put(&make_record(&ids[4], None, 0)).unwrap();
+    cache1
+        .put(&make_record(&ids[4], Some("c1-shadowed"), 50))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[4], Some("sh-fill"), 1)).unwrap(),
+        )
+        .unwrap();
+    // 5: absent in cache0, present in cache1 (tie with shared -> cache1 wins)
+    cache1
+        .put(&make_record(&ids[5], Some("c1-tie"), 40))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[5], Some("sh-tie"), 40)).unwrap(),
+        )
+        .unwrap();
+    // 6: absent in cache0, present in cache1, shared strictly newer -> shared wins
+    cache1
+        .put(&make_record(&ids[6], Some("c1-old"), 40))
+        .unwrap();
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[6], Some("sh-newer"), 41)).unwrap(),
+        )
+        .unwrap();
+    // 7: shared-only profile
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[7], Some("sh-only"), 15)).unwrap(),
+        )
+        .unwrap();
+    // 8: shared row with profile=None -> None
+    shared
+        .put_public_directory_user(
+            &public_directory_user_record(&make_record(&ids[8], None, 0)).unwrap(),
+        )
+        .unwrap();
+    // 9: missing everywhere -> None
+
+    let caches = [cache0.clone(), cache1.clone()];
+    let local_accounts = HashMap::new();
+
+    // Compare batched result against unbatched per-identity oracle (including duplicates & unsorted).
+    let mut query_ids = ids.clone();
+    query_ids.reverse();
+    query_ids.push(ids[0].clone());
+    query_ids.push(ids[5].clone());
+
+    assert!(
+        directory
+            .profile_summaries_for_account_ids_with_handles(&[], &caches, &shared)
+            .unwrap()
+            .is_empty()
+    );
+
+    let batched = directory
+        .profile_summaries_for_account_ids_with_handles(&query_ids, &caches, &shared)
+        .unwrap();
+    for id in &ids {
+        let expected = directory
+            .directory_entry_for_account_id_with_handles(id, &caches, &shared, &local_accounts)
+            .unwrap()
+            .and_then(|entry| entry.profile)
+            .map(|profile| DirectoryProfileSummary::from(&profile));
+        assert_eq!(
+            batched.get(id),
+            expected.as_ref(),
+            "profile summary mismatch for {id}"
+        );
+    }
+    // Compact summaries never retain `about`, `banner`, `nip05`, `lud16`, `source_relays`, or `extra`.
+    assert!(
+        std::mem::size_of::<DirectoryProfileSummary>() < std::mem::size_of::<UserProfileMetadata>()
+    );
+    assert_eq!(
+        batched[&ids[0]],
+        DirectoryProfileSummary {
+            name: Some("handle-c0-new".to_owned()),
+            display_name: Some("c0-new".to_owned()),
+            picture: Some("https://example.com/c0-new.png".to_owned()),
+            created_at: 20,
+        }
+    );
+
+    // Corrupt unrelated columns to prove batched profile hydration never decodes them.
+    cache0
+        .lock()
+        .unwrap()
+        .execute("UPDATE directory_users SET relay_lists_json = 'broken'", [])
+        .unwrap();
+    let mut broken_shared =
+        public_directory_user_record(&make_record(&ids[7], Some("sh-only"), 15)).unwrap();
+    broken_shared.relay_lists_json = "broken".to_owned();
+    shared.put_public_directory_user(&broken_shared).unwrap();
+
+    // Trace SQL statements across both caches and shared storage for 10 IDs vs 1,000 IDs (2 chunks).
+    let trace_batch = |batch_ids: &[String]| -> (Vec<String>, Vec<String>, Vec<String>) {
+        CACHE0_STMTS.with(|s| s.borrow_mut().clear());
+        CACHE1_STMTS.with(|s| s.borrow_mut().clear());
+        SHARED_STMTS.with(|s| s.borrow_mut().clear());
+        cache0
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        CACHE0_STMTS.with(|s| s.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        cache1
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        CACHE1_STMTS.with(|s| s.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        shared
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        SHARED_STMTS.with(|s| s.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+
+        let result = directory
+            .profile_summaries_for_account_ids_with_handles(batch_ids, &caches, &shared)
+            .unwrap();
+        assert_eq!(result.len(), batched.len());
+
+        cache0
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        cache1
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        shared
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        (
+            CACHE0_STMTS.with(|s| s.take()),
+            CACHE1_STMTS.with(|s| s.take()),
+            SHARED_STMTS.with(|s| s.take()),
+        )
+    };
+
+    let (c0_small, c1_small, sh_small) = trace_batch(&ids);
+    assert_eq!(c0_small.len(), 1, "cache0 small batch: {c0_small:?}");
+    assert_eq!(c1_small.len(), 1, "cache1 small batch: {c1_small:?}");
+    assert_eq!(sh_small.len(), 1, "shared small batch: {sh_small:?}");
+
+    let mut large_ids = ids.clone();
+    large_ids.extend((1..=990).map(|i| format!("{i:064x}")));
+    assert_eq!(large_ids.len(), 1000);
+    let (c0_large, c1_large, sh_large) = trace_batch(&large_ids);
+    // 1,000 IDs split into 2 SQLite IN(...) chunks (900 + 100), not 1,000 queries.
+    assert_eq!(c0_large.len(), 2, "cache0 large batch: {c0_large:?}");
+    assert_eq!(c1_large.len(), 2, "cache1 large batch: {c1_large:?}");
+    assert_eq!(sh_large.len(), 2, "shared large batch: {sh_large:?}");
+
+    for sql in c0_small
+        .iter()
+        .chain(&c1_small)
+        .chain(&sh_small)
+        .chain(&c0_large)
+        .chain(&c1_large)
+        .chain(&sh_large)
+    {
+        for forbidden in [
+            "directory_user_follows",
+            "directory_follow_source_relays",
+            "directory_key_package_replacements",
+            "public_key_package_barriers",
+            "relay_lists_json",
+            "key_package_json",
+        ] {
+            assert!(
+                !sql.contains(forbidden),
+                "batched profile query must not reference {forbidden}: {sql}"
+            );
+        }
+    }
+
+    cache0.close().unwrap();
+    cache1.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}

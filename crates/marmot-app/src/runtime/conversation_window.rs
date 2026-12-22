@@ -863,10 +863,11 @@ impl Reader {
     ) -> Result<ConversationWindowSnapshot, ConversationWindowError> {
         let telemetry = self.telemetry.clone();
         measured(&telemetry, RuntimeOp::ConversationPresentation, async {
+            let started = std::time::Instant::now();
             let app = self.app.clone();
             let label = self.label.clone();
             let account_id = self.account_id.clone();
-            let presentation = blocking_app_task(move || {
+            let blocking_result = blocking_app_task(move || {
                 if app.account_home().account(&label)?.account_id_hex != account_id {
                     return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
                 }
@@ -923,25 +924,62 @@ impl Reader {
                         },
                     }
                 };
-                let presentation = app.conversation_window_presentation(
-                    &label,
-                    &account.presentation_input,
-                    state,
-                    &account.page,
-                );
-                Ok(presentation.map(|presentation| ConversationWindowSnapshot {
-                    revision,
-                    page: account.page,
-                    presentation,
-                    read_state: account.read_state,
-                    draft: account.draft,
-                    pending_confirmation: account.pending_confirmation,
-                    anchor: account.anchor,
-                    anchors: account.anchors,
-                }))
+                let (presentation, hydration_timing) = app
+                    .conversation_window_presentation_with_timings(
+                        &label,
+                        &account.presentation_input,
+                        state,
+                        &account.page,
+                    );
+                Ok((
+                    presentation.map(|presentation| ConversationWindowSnapshot {
+                        revision,
+                        page: account.page,
+                        presentation,
+                        read_state: account.read_state,
+                        draft: account.draft,
+                        pending_confirmation: account.pending_confirmation,
+                        anchor: account.anchor,
+                        anchors: account.anchors,
+                    }),
+                    hydration_timing,
+                ))
             })
-            .await?;
-            presentation.map_err(Into::into)
+            .await;
+            let (result, hydration_timing) = match blocking_result {
+                Ok((presentation, hydration_timing)) => {
+                    (presentation.map_err(Into::into), hydration_timing)
+                }
+                Err(error) => (Err(error.into()), None),
+            };
+            // Only record phase metrics once the blocking task reports timing;
+            // if the future is dropped while awaiting presentation (e.g. during
+            // conversation navigation), the parent `ConversationPresentation`
+            // observation records `Cancelled` and both phase samples are omitted
+            // so in-flight hydration time is never misattributed to `remaining`.
+            let total_elapsed = started.elapsed();
+            let overall_outcome = telemetry_outcome(&result);
+            let hydration_elapsed = if let Some(timing) = hydration_timing {
+                let hydration_outcome = if timing.succeeded {
+                    TelemetryOutcome::Success
+                } else {
+                    overall_outcome
+                };
+                telemetry.record_runtime(
+                    RuntimeOp::ConversationPresentationIdentityHydration,
+                    timing.elapsed,
+                    hydration_outcome,
+                );
+                timing.elapsed
+            } else {
+                Duration::ZERO
+            };
+            telemetry.record_runtime(
+                RuntimeOp::ConversationPresentationRemaining,
+                total_elapsed.saturating_sub(hydration_elapsed),
+                overall_outcome,
+            );
+            result
         })
         .await
     }

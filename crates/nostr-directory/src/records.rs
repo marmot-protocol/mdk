@@ -83,6 +83,35 @@ pub struct UserProfileMetadata {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Compact display/avatar subset of [`UserProfileMetadata`] for bounded
+/// batched hydration (conversation windows and display-name lookups).
+///
+/// Deserializing directly into this projection skips `about`, `banner`,
+/// `nip05`, `lud16`, `source_relays`, and attacker-controlled `extra` JSON
+/// fields so hydrating a full conversation window bounds peak memory.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct DirectoryProfileSummary {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub picture: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+impl From<&UserProfileMetadata> for DirectoryProfileSummary {
+    fn from(profile: &UserProfileMetadata) -> Self {
+        Self {
+            name: profile.name.clone(),
+            display_name: profile.display_name.clone(),
+            picture: profile.picture.clone(),
+            created_at: profile.created_at,
+        }
+    }
+}
+
 /// Maximum number of account IDs accepted by one cached-identity page read.
 ///
 /// Hosts hydrating profile caches should page larger sets. The bound keeps a
@@ -109,15 +138,27 @@ pub struct CachedIdentityProjection {
     pub resolved_name: Option<String>,
 }
 
-pub fn display_name_for_profile(profile: Option<&UserProfileMetadata>) -> Option<String> {
-    let profile = profile?;
-    profile
-        .display_name
-        .as_deref()
-        .or(profile.name.as_deref())
+fn preferred_profile_display_name(
+    display_name: Option<&str>,
+    name: Option<&str>,
+) -> Option<String> {
+    display_name
+        .or(name)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+pub fn display_name_for_profile(profile: Option<&UserProfileMetadata>) -> Option<String> {
+    let profile = profile?;
+    preferred_profile_display_name(profile.display_name.as_deref(), profile.name.as_deref())
+}
+
+pub fn display_name_for_profile_summary(
+    profile: Option<&DirectoryProfileSummary>,
+) -> Option<String> {
+    let profile = profile?;
+    preferred_profile_display_name(profile.display_name.as_deref(), profile.name.as_deref())
 }
 
 pub(crate) fn cached_identity_projection(
