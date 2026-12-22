@@ -115,6 +115,20 @@ pub struct AttachmentTransferFrame {
     pub next_expiry: Option<u64>,
 }
 
+/// Eligible `UntrustedHost`-parked rows that switching to `AllowSenderLocators`
+/// (or startup healing while already on `AllowSenderLocators`) may re-admit.
+const RESUMABLE_UNTRUSTED_HOST: &str = "untrusted_host_blocked=1 AND state=4 AND cancelled=0
+    AND explicit_request=0 AND body_completed=0
+    AND storage_blocked_headroom IS NULL AND size_blocked_max IS NULL
+    AND (automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))";
+
+struct PolicyBlockSettlement {
+    automatic_requeue_allowed: bool,
+    explicit_requeue_allowed: bool,
+    park_size_blocked_max: Option<i64>,
+    park_untrusted_host_blocked: bool,
+}
+
 impl SqliteAppStorage {
     /// Pause automatic network work without invalidating verified publication.
     /// A live claim stays charged until its interrupted owner settles; promotion
@@ -799,21 +813,11 @@ impl SqliteAppStorage {
         partial::valid_attempt(&conn, job, now)
     }
 
-    /// Settle a live acquisition attempt that exceeded its transfer size bound
-    /// `max` (clamped at [`MAX_RETAINED_FILE_ATTACHMENT_BYTES`]).
-    ///
-    /// Requeues at `max(now, retry_not_before)` when `body_completed = 0` and
-    /// retry budget remains (after refunding a policy-paused
-    /// `permission_paused = 1` claim on an automatic mid-flight cap raise) and
-    /// either the row was promoted to an explicit request mid-flight (with
-    /// `max < MAX_RETAINED_FILE_ATTACHMENT_BYTES`) or an automatic row already
-    /// has a persisted `transfer_limit` raised above `max`; otherwise parks the
-    /// row in state 4 (`due = NULL`).
-    pub fn block_attachment_size_policy(
+    fn settle_policy_blocked_attachment(
         &self,
         job: &AttachmentAcquisition,
-        max: u64,
         now: u64,
+        policy: impl FnOnce(&rusqlite::Connection, bool) -> StorageResult<PolicyBlockSettlement>,
     ) -> StorageResult<()> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
@@ -848,19 +852,9 @@ impl SqliteAppStorage {
             else {
                 return Ok(());
             };
-            let recorded_max = max.min(MAX_RETAINED_FILE_ATTACHMENT_BYTES);
-            let current_transfer_limit: Option<i64> = conn
-                .query_row(
-                    "SELECT transfer_limit FROM attachment_download_policy WHERE id=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .storage()?;
-            let automatic_cap_raised = current_transfer_limit
-                .is_some_and(|limit| u64::try_from(limit).is_ok_and(|limit| recorded_max < limit));
+            let settlement = policy(&conn, explicit_request)?;
             let refund_claim = !explicit_request
-                && automatic_cap_raised
+                && settlement.automatic_requeue_allowed
                 && permission_paused
                 && !body_completed
                 && automatic_history
@@ -875,8 +869,11 @@ impl SqliteAppStorage {
                 !automatic_history || (effective_acquisitions < 4 && network_attempts < 64);
             let requeue = !body_completed
                 && budget_remains
-                && ((explicit_request && recorded_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES)
-                    || (!explicit_request && automatic_cap_raised));
+                && if explicit_request {
+                    settlement.explicit_requeue_allowed
+                } else {
+                    settlement.automatic_requeue_allowed
+                };
             if requeue {
                 conn.execute(
                     "UPDATE attachment_acquisition SET
@@ -897,27 +894,21 @@ impl SqliteAppStorage {
                 )
                 .storage()?;
             } else {
-                // An explicit-promoted row hitting a sub-ceiling automatic cap
-                // only lands here when its budget is spent or body is completed;
-                // leave size_blocked_max NULL so projection stays RetryExhausted
-                // or CompletedUnretained rather than hard-ceiling Failed.
-                let park_size_blocked_max = if explicit_request
-                    && recorded_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES
-                {
-                    None
-                } else {
-                    Some(u64_to_i64(recorded_max)?)
-                };
                 conn.execute(
                     "UPDATE attachment_acquisition SET
                     state=4,
                     due=NULL,
                     attempt=NULL,
                     permission_paused=0,
-                    untrusted_host_blocked=0,
-                    size_blocked_max=?3
+                    untrusted_host_blocked=?3,
+                    size_blocked_max=?4
                     WHERE token=?1 AND state=1 AND attempt=?2",
-                    params![job.reference.token, job.attempt, park_size_blocked_max],
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        settlement.park_untrusted_host_blocked,
+                        settlement.park_size_blocked_max,
+                    ],
                 )
                 .storage()?;
             }
@@ -925,42 +916,126 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Park an automatic attachment whose blob was not found on any trusted
-    /// deployment endpoint while untrusted group/sender locators exist. An
-    /// explicit tap or switching host policy to `AllowSenderLocators` clears
-    /// the marker and re-admits the download.
+    /// Settle a live acquisition attempt that exceeded its transfer size bound
+    /// `max` (clamped at [`MAX_RETAINED_FILE_ATTACHMENT_BYTES`]).
+    ///
+    /// Requeues at `max(now, retry_not_before)` when `body_completed = 0` and
+    /// retry budget remains (after refunding a policy-paused
+    /// `permission_paused = 1` claim on an automatic mid-flight cap raise) and
+    /// either the row was promoted to an explicit request mid-flight (with
+    /// `max < MAX_RETAINED_FILE_ATTACHMENT_BYTES`) or an automatic row already
+    /// has a persisted `transfer_limit` raised above `max`; otherwise parks the
+    /// row in state 4 (`due = NULL`).
+    pub fn block_attachment_size_policy(
+        &self,
+        job: &AttachmentAcquisition,
+        max: u64,
+        now: u64,
+    ) -> StorageResult<()> {
+        let recorded_max = max.min(MAX_RETAINED_FILE_ATTACHMENT_BYTES);
+        self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
+            let current_transfer_limit: Option<i64> = conn
+                .query_row(
+                    "SELECT transfer_limit FROM attachment_download_policy WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .storage()?;
+            let automatic_cap_raised = current_transfer_limit
+                .is_some_and(|limit| u64::try_from(limit).is_ok_and(|limit| recorded_max < limit));
+            let below_hard_ceiling = recorded_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES;
+            // An explicit-promoted row hitting a sub-ceiling automatic cap
+            // only lands here when its budget is spent or body is completed;
+            // leave size_blocked_max NULL so projection stays RetryExhausted
+            // or CompletedUnretained rather than hard-ceiling Failed.
+            let park_size_blocked_max = if explicit_request && below_hard_ceiling {
+                None
+            } else {
+                Some(u64_to_i64(recorded_max)?)
+            };
+            Ok(PolicyBlockSettlement {
+                automatic_requeue_allowed: automatic_cap_raised,
+                explicit_requeue_allowed: below_hard_ceiling,
+                park_size_blocked_max,
+                park_untrusted_host_blocked: false,
+            })
+        })
+    }
+
+    /// Settle a live acquisition attempt whose blob was not found on any
+    /// trusted deployment endpoint while untrusted group/sender locators exist.
+    ///
+    /// Requeues at `max(now, retry_not_before)` when `body_completed = 0` and
+    /// retry budget remains (after refunding a policy-paused
+    /// `permission_paused = 1` claim on an automatic mid-flight switch to
+    /// `AllowSenderLocators`) and either the row was promoted to an explicit
+    /// request mid-flight or the persisted host policy already allows sender
+    /// locators; otherwise parks the row in state 4 (`due = NULL`,
+    /// `permission_paused = 0`), marking `untrusted_host_blocked = 1` only for
+    /// automatic rows under `TrustedServersOnly`. Exhausted automatic-history
+    /// rows remain parked as `RetryExhausted` until deliberate explicit retry.
     pub fn block_attachment_untrusted_host(
         &self,
         job: &AttachmentAcquisition,
         now: u64,
     ) -> StorageResult<()> {
-        let conn = self.lock()?;
-        if !matches_store(&conn, &job.reference)? {
-            return Ok(());
-        }
-        conn.execute(
-            "UPDATE attachment_acquisition SET
-            state=CASE WHEN explicit_request=1 THEN 0 ELSE 4 END,
-            due=CASE WHEN explicit_request=1 THEN ?3 ELSE NULL END,
-            attempt=NULL,
-            untrusted_host_blocked=CASE WHEN explicit_request=1 THEN 0 ELSE 1 END
-            WHERE token=?1 AND state=1 AND attempt=?2",
-            params![job.reference.token, job.attempt, u64_to_i64(now)?],
-        )
-        .storage()?;
-        Ok(())
+        self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
+            let current_host_policy: Option<i64> = conn
+                .query_row(
+                    "SELECT host_policy FROM automatic_fetch_policy WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .storage()?;
+            let allow_sender_locators =
+                current_host_policy == Some(crate::AutoFetchHostPolicy::AllowSenderLocators as i64);
+            // Only automatic rows settled under TrustedServersOnly carry
+            // untrusted_host_blocked = 1; explicit-promoted or already-allowed
+            // rows only land here when budget is spent or body is completed.
+            Ok(PolicyBlockSettlement {
+                automatic_requeue_allowed: allow_sender_locators,
+                explicit_requeue_allowed: true,
+                park_size_blocked_max: None,
+                park_untrusted_host_blocked: !(explicit_request || allow_sender_locators),
+            })
+        })
     }
 
     /// Re-admit automatic rows parked for `UntrustedHost` after the account
-    /// switches to `AutoFetchHostPolicy::AllowSenderLocators`.
+    /// switches to `AutoFetchHostPolicy::AllowSenderLocators`, skipping
+    /// cancelled, explicit, completed, storage-blocked, size-blocked, and
+    /// budget-exhausted automatic-history rows.
     pub fn resume_untrusted_host_attachments(&self, now: u64) -> StorageResult<usize> {
         let conn = self.lock()?;
         conn.execute(
-            "UPDATE attachment_acquisition SET
-            untrusted_host_blocked=0,state=0,due=max(?1,retry_not_before)
-            WHERE untrusted_host_blocked=1 AND state=4 AND cancelled=0
-            AND body_completed=0 AND size_blocked_max IS NULL",
+            &format!(
+                "UPDATE attachment_acquisition SET
+                untrusted_host_blocked=0,state=0,due=max(?1,retry_not_before),permission_paused=0
+                WHERE {RESUMABLE_UNTRUSTED_HOST}"
+            ),
             [u64_to_i64(now)?],
+        )
+        .storage()
+    }
+
+    /// Re-admit eligible `UntrustedHost`-parked rows in a single autocommit
+    /// statement only when the persisted host policy is already
+    /// `AutoFetchHostPolicy::AllowSenderLocators`.
+    pub fn resume_untrusted_host_attachments_if_allowed(&self, now: u64) -> StorageResult<usize> {
+        let conn = self.lock()?;
+        conn.execute(
+            &format!(
+                "UPDATE attachment_acquisition SET
+                untrusted_host_blocked=0,state=0,due=max(?1,retry_not_before),permission_paused=0
+                WHERE {RESUMABLE_UNTRUSTED_HOST}
+                AND EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?2)"
+            ),
+            params![
+                u64_to_i64(now)?,
+                crate::AutoFetchHostPolicy::AllowSenderLocators as i64,
+            ],
         )
         .storage()
     }
@@ -1348,7 +1423,7 @@ fn transfer_status_with_sender(
                     4 if hard_size_blocked => AttachmentTransferState::Failed,
                     _ if r.get::<_,bool>(14)? && (nonnegative(r,11)? >= 64 || nonnegative(r,13)? >= 4) && stored_state!=1 => AttachmentTransferState::RetryExhausted,
                     4 if automatic_size_blocked => AttachmentTransferState::PolicyBlocked,
-                    _ if untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
+                    4 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
                     _ if !automatic && !explicit => AttachmentTransferState::Paused,

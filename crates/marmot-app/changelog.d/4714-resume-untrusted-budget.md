@@ -1,0 +1,4 @@
+### Fixed
+
+- Persist `AutomaticFetchPolicy`, pause active automatic attachment work, and resume eligible `UntrustedHost`-parked rows atomically inside `SqliteAppStorage::set_automatic_fetch_policy`, holding the `attachment_permissions` lock across the storage transaction and publishing the bumped runtime revocation epoch only after the transaction commits so rolled-back writes keep live leases valid, stale worker passes cannot lease resumed rows, and concurrent settlement cannot miss a paused-claim refund (`#4714`).
+- Heal pre-upgrade automatic attachment rows stranded in `PolicyBlocked(UntrustedHost)` (including with stale `permission_paused = 1`) at each worker start when the account is already configured for `AllowSenderLocators`, while leaving exhausted automatic-history rows in `RetryExhausted` (`#4714`).
