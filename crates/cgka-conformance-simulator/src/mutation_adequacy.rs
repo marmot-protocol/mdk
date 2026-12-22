@@ -2,7 +2,7 @@
 //!
 //! Each sentinel pairs real production behavior (`cgka_engine::convergence`
 //! selectors, `EngineHarnessSubject` outbound acknowledgement state, or the
-//! executable Stateright `LifecycleModel`) against a single-rule semantic
+//! executable `LifecycleModel`) against a single-rule semantic
 //! mutant over a minimal input and checks that the adopted observation
 //! differs. Production code is never compiled with a mutation feature; a
 //! standalone scheduled `cargo-mutants` workflow is defined in

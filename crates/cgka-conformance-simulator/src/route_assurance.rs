@@ -255,7 +255,7 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
         ),
         mutation_sentinel: AssuranceOwnerV1::partial(
             "selector_comparison_order, witness_sender_epoch_deduplication, app_witness_admission_removal, cutoff_boundary_admission, and frozen_member_persistence",
-            "Selector rules exercise cgka_engine::convergence::select_canonical_branch and lifecycle rules exercise Stateright LifecycleModel; distributed_convergence.rs pass orchestration relies on integration suites and does not yet have a verified direct code-mutation gate.",
+            "Selector rules exercise cgka_engine::convergence::select_canonical_branch and lifecycle rules exercise LifecycleModel; distributed_convergence.rs pass orchestration relies on integration suites and does not yet have a verified direct code-mutation gate.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, stored convergence restart properties, convergence-chaos/v1, incumbent_committer_defers_to_deeper_convergence_branch, and rival_win_leaves_displaced_own_commit_reconsiderable",
@@ -272,7 +272,7 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
         ),
         mutation_sentinel: AssuranceOwnerV1::partial(
             "frozen_member_persistence",
-            "Covers durable frozen-revision persistence in Stateright LifecycleModel; openmls_projection.rs checkpoint and materialization branches do not have a local mutation sentinel.",
+            "Covers durable frozen-revision persistence in LifecycleModel; openmls_projection.rs checkpoint and materialization branches do not have a local mutation sentinel.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, openmls_replay_probe, and replay-budget repair tests",
@@ -303,7 +303,7 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
         reference_model: AssuranceOwnerV1::covered("lifecycle_model crash and restart transitions"),
         mutation_sentinel: AssuranceOwnerV1::partial(
             "frozen_member_persistence, scheduler_deadline_rearm, and publication_acknowledgement",
-            "Lifecycle sentinels exercise Stateright LifecycleModel and publication acknowledgement exercises EngineHarnessSubject; production restart paths in engine.rs and distributed_convergence.rs are tested directly rather than mutated in-crate.",
+            "Lifecycle sentinels exercise LifecycleModel and publication acknowledgement exercises EngineHarnessSubject; production restart paths in engine.rs and distributed_convergence.rs are tested directly rather than mutated in-crate.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, durable-phase kill matrix, and stored convergence restart properties",

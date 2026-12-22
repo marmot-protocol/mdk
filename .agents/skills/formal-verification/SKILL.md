@@ -5,7 +5,7 @@ description: >-
   crash recovery, and eventual progress. Use when asked to prove an invariant,
   model-check a race or crash/restart sequence, find gaps in formal coverage,
   check whether a model still matches changed Rust, or choose a verification
-  tool or language. Extend MDK's Tamarin, TLA+/TLC, and Stateright work where
+  tool or language. Extend MDK's Tamarin, TLA+/TLC, and bounded Rust checks where
   suitable; evaluate current alternatives when they can establish a missing
   guarantee. Connect each claim to production code, state its bounds and
   assumptions, and demonstrate that its check detects a relevant defect.

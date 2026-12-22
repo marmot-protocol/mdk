@@ -2,7 +2,7 @@
 
 The surviving sentinels pair real production selectors
 (`cgka_engine::convergence`), real `EngineHarnessSubject` outbound
-acknowledgement transitions, or executable Stateright `LifecycleModel`
+acknowledgement transitions, or executable `LifecycleModel`
 transitions against single-rule semantic mutants over minimal deterministic
 witnesses. `tests/convergence_verification/mutation_adequacy.rs` requires every
 row to change the adopted observation and keeps this table aligned with the
@@ -17,8 +17,8 @@ verified green.
 | `witness_sender_epoch_deduplication` | Repeated messages count as distinct senders | Real `cgka_engine::convergence::select_canonical_branch` + reference differential | Witness scoring properties and same-sender duplicate campaigns |
 | `app_witness_admission_removal` | Valid app witnesses are ignored | Real `cgka_engine::convergence::select_canonical_branch` A/B + reference differential | Adversarial reliability witness-policy campaign and `witness_mode_is_a_first_class_input_not_a_policy_rewrite` |
 | `cutoff_boundary_admission` | Exact rewind boundary is excluded | Real `cgka_engine::convergence::{is_branch_eligible, select_canonical_branch}` boundary + reference differential | Retained-anchor and rollback-horizon canonicalization tests |
-| `frozen_member_persistence` | Crash discards the durable frozen revision together with volatile staged state | Executable Rust Stateright `LifecycleModel` mutation transition | TLC/Stateright durable/volatile recovery checks and durable convergence-phase kill matrix |
-| `scheduler_deadline_rearm` | New input after settlement does not re-arm | Executable Rust Stateright `LifecycleModel` mutation transition | Virtual-time re-arm and deferred-input scheduler regressions |
+| `frozen_member_persistence` | Crash discards the durable frozen revision together with volatile staged state | Executable Rust `LifecycleModel` mutation transition | TLC and Rust durable/volatile recovery checks and durable convergence-phase kill matrix |
+| `scheduler_deadline_rearm` | New input after settlement does not re-arm | Executable Rust `LifecycleModel` mutation transition | Virtual-time re-arm and deferred-input scheduler regressions |
 | `publication_acknowledgement` | Accepted publication remains pending | Real `EngineHarnessSubject` acknowledgement plus structural pending-work observation | Lost/duplicate acknowledgement and no-pending-work checks |
 
 Retired synthetic sentinels (previously false assurance over hardcoded literals, post-run projection rewrites, or simulator-only state):
