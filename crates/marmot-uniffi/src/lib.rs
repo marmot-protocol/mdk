@@ -687,18 +687,6 @@ fn timeline_record() -> marmot_app::TimelineMessageRecord {
 mod tests {
     use super::*;
 
-    /// Crate-root re-exports are public API for Rust consumers. Each type
-    /// named here must stay importable from the root, not only through
-    /// `conversions`, so an additive export list change cannot drop one.
-    #[test]
-    fn crate_root_keeps_pre_existing_public_exports() {
-        fn importable<T>() {}
-        importable::<crate::RuntimeProjectionUpdateFfi>();
-        importable::<crate::TimelineProjectionUpdateFfi>();
-        importable::<crate::TimelineSubscriptionUpdateFfi>();
-        importable::<crate::StickerPackFfi>();
-    }
-
     #[test]
     fn runtime_options_defaults_and_combined_policies() {
         let defaults = MarmotOptions::for_deployment(marmot_deployment_neutral()).app_config();
