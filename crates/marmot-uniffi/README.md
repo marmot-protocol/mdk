@@ -1061,8 +1061,9 @@ serve the lists: with `DirectoryLookupIncomplete` when a relay did not finish
 answering, or a `Runtime` error naming the missing lists when all did. An `npub` login that only tracks an
 identity publishes nothing and succeeds. Interactive onboarding shows its normal repair proposal and waits for
 approval, even with `create_missing_inbox_list`. Publishing or rotating a
-KeyPackage also fails with the missing-lists error instead of publishing the
-app's own relays as the account's lists. Offer the user another discovery
+KeyPackage while this device has no copy of the lists also fails with the
+missing-lists error, without asking the app's own relays or publishing them as
+the account's lists. Offer the user another discovery
 relay, or `set_account_selected_relays_only(account_ref, false)` and a retry,
 before they approve a new list.
 

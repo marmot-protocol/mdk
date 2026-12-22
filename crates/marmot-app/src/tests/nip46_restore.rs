@@ -1055,7 +1055,13 @@ async fn nip46_login_retains_retry() {
     restored.connect_async().await.unwrap();
     assert_eq!(
         runtime
-            .nip46_login(restored.clone(), endpoints(), endpoints(), Vec::new(), false)
+            .nip46_login(
+                restored.clone(),
+                endpoints(),
+                endpoints(),
+                Vec::new(),
+                false
+            )
             .await
             .unwrap()
             .account_id_hex,
@@ -1671,7 +1677,7 @@ async fn nip46_replacement_is_atomic() {
     b.connect_async().await.unwrap();
     assert!(matches!(
         runtime
-            .nip46_login(a.clone(), endpoints(), endpoints(), Vec::new())
+            .nip46_login(a.clone(), endpoints(), endpoints(), Vec::new(), false)
             .await,
         Err(AppError::Nip46(Nip46Error::AccountBound))
     ));

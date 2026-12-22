@@ -219,21 +219,49 @@ async fn key_package_publish_publishes_app_relay_lists_once_their_absence_is_rea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn key_package_publish_leaves_missing_lists_to_the_user_of_a_restricted_account() {
+async fn key_package_publish_never_asks_app_relays_about_a_restricted_account() {
+    // The app's relay serves the lists, so a lookup there would adopt them. A
+    // restricted account's user did not select that relay.
+    let (_relay, relay_url) = mock_relay().await;
+    let relay = TransportEndpoint(relay_url.clone());
+    let source = SourceDevice::new(&relay_url);
+    source
+        .publish(
+            &relay,
+            vec![relay.clone()],
+            vec![relay.clone()],
+            vec![relay.clone()],
+        )
+        .await;
+    let (_directory, app, label) = import_offline(&source.secret, &relay_url);
+    app.set_account_selected_relays_only(&label, true).unwrap();
+
+    let mut client = app.client(&label).await.unwrap();
+    let error = client.publish_key_package().await.unwrap_err();
+    assert!(
+        matches!(error, AppError::MissingRelayLists(ref kinds) if kinds.len() == 2),
+        "{error:?}"
+    );
+    assert!(!app.account_relay_list_status(&label).unwrap().complete);
+
+    app.set_account_selected_relays_only(&label, false).unwrap();
+    client.publish_key_package().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricting_an_account_during_the_lookup_stops_its_first_relay_lists() {
     let (_relay, relay_url) = mock_relay().await;
     let secret = nostr::prelude::Keys::generate()
         .secret_key()
         .to_secret_hex();
     let (_directory, app, label) = import_offline(&secret, &relay_url);
-    app.set_account_selected_relays_only(&label, true).unwrap();
+    let mut client = app.client(&label).await.unwrap();
 
-    let error = app
-        .client(&label)
-        .await
-        .unwrap()
-        .publish_key_package()
-        .await
-        .unwrap_err();
+    let publish = client.publish_key_package();
+    tokio::pin!(publish);
+    assert!(futures::poll!(publish.as_mut()).is_pending());
+    app.set_account_selected_relays_only(&label, true).unwrap();
+    let error = publish.await.unwrap_err();
     assert!(
         matches!(error, AppError::MissingRelayLists(ref kinds) if kinds.len() == 2),
         "{error:?}"
