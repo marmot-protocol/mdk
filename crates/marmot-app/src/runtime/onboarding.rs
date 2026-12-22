@@ -284,6 +284,7 @@ struct OnboardingTestHolds {
     pub setup_cleanup: StdMutex<Option<Arc<OnboardingTestHold>>>,
     pub worker_reap: StdMutex<Option<Arc<OnboardingTestHold>>>,
     pub cancellation_recovery: StdMutex<Option<Arc<OnboardingTestHold>>>,
+    pub auto_inbox_send: StdMutex<Option<Arc<OnboardingTestHold>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -664,6 +665,12 @@ pub struct OnboardingOptions {
     /// keeping `single_device_notice` in the snapshot for display.
     #[serde(default)]
     pub pass_device_notice_when_none_found: bool,
+    /// Keep this account off public indexers, now and after setup, and never
+    /// create a missing inbox list automatically. `false` leaves an existing
+    /// account's saved choice, which the checkpoint does not copy
+    /// (see [`crate::MarmotApp::set_account_selected_relays_only`]).
+    #[serde(skip)]
+    pub selected_relays_only: bool,
 }
 impl OnboardingOptions {
     /// The recommended relays for a relay-list step.
@@ -1515,6 +1522,37 @@ pub(crate) fn onboarding_defers_key_package_maintenance(
     try_onboarding_defers_key_package_maintenance(app, account_ref).unwrap_or(true)
 }
 
+impl MarmotApp {
+    /// Relays an earlier setup call saved for this account, which a resumed
+    /// setup uses whatever its caller passes.
+    pub(crate) fn saved_setup_relays(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::selected_relays::SavedSetupRelays, AppError> {
+        let records = SetupRecords::new(self);
+        let account = records.resolve(account_ref)?;
+        let mut relays = crate::selected_relays::SavedSetupRelays::default();
+        if let Some(bytes) = self.account_home().account_setup_context(&account.label)? {
+            let saved = serde_json::from_slice::<super::GeneratedAccountSetupContext>(&bytes)?;
+            relays.declared.extend(saved.default_relays);
+            relays.declared.extend(saved.inbox_relays);
+            relays.selected.extend(saved.bootstrap_relays);
+            relays.indexers.extend(saved.discovery_relays);
+        }
+        if let Some(checkpoint) = records.read_onboarding_checkpoint_for(&account)? {
+            relays.declared.extend(checkpoint.options.default_relays);
+            relays.declared.extend(checkpoint.options.inbox_relays);
+            relays.selected.extend(checkpoint.options.discovery_relays);
+            // An approved repair publishes to the relays it names.
+            if let Some(proposal) = checkpoint.snapshot.proposal {
+                relays.declared.extend(proposal.read_relays);
+                relays.declared.extend(proposal.write_relays);
+            }
+        }
+        Ok(relays)
+    }
+}
+
 impl<'a> SetupRecords<'a> {
     pub(super) fn new(app: &'a MarmotApp) -> Self {
         Self { app }
@@ -2261,6 +2299,10 @@ impl AccountSetup<'_> {
             {
                 return Err(onboarding_error());
             }
+            self.app().restrict_account_to_selected_relays(
+                &account.label,
+                options.selected_relays_only,
+            )?;
             if account.signed_out && existing.snapshot.ready {
                 // A completed checkpoint can carry an optional unsigned cleanup.
                 // Fresh checks must not stop at its now-stale preview revision.
@@ -2329,6 +2371,8 @@ impl AccountSetup<'_> {
             .map(OnboardingCheckpoint::high_water)
             .unwrap_or(0);
         let attempt = high_water.checked_add(1).ok_or_else(onboarding_error)?;
+        self.app()
+            .restrict_account_to_selected_relays(&account.label, options.selected_relays_only)?;
         let mut checkpoint =
             OnboardingCheckpoint::new_attempt(account, options, attempt, high_water);
         checkpoint.snapshot.recovery_epoch = cancelled
@@ -2716,6 +2760,22 @@ impl AccountSetup<'_> {
                 self.finish_live_onboarding_setup_cleanup(c)?;
             }
             return Ok(());
+        }
+        // An automatic list no relay received needs approval once the account is
+        // restricted. One that may be out is finished with its exact bytes.
+        if c.auto_inbox
+            .as_ref()
+            .is_some_and(|pending| pending.may_have_published == Some(false))
+            && !self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex)
+        {
+            c.auto_inbox = None;
+            c.set(
+                OnboardingStep::InboxRelays,
+                OnboardingStatus::Pending,
+                Vec::new(),
+            );
         }
         if !c.approved && c.snapshot.proposal.is_none() && c.auto_inbox.is_none() {
             self.refresh_stale_prerequisites(c, true)?;
@@ -3783,16 +3843,28 @@ impl AccountSetup<'_> {
             .authoritative_completed_keys(c, sources, completed)
             .is_empty()
     }
+    /// Public indexers this onboarding may ask: none once the host selected
+    /// the discovery relays or restricted the account to its own.
+    fn onboarding_indexers(&self, c: &OnboardingCheckpoint) -> Vec<TransportEndpoint> {
+        if c.explicit_discovery
+            || !self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex)
+        {
+            return Vec::new();
+        }
+        self.app().discovery_indexer_relays()
+    }
     async fn onboarding_sources(
         &self,
         c: &OnboardingCheckpoint,
         step: OnboardingStep,
     ) -> Vec<String> {
         // KeyPackages live on the account's own relays, not on indexers.
-        let indexers = if step == OnboardingStep::SingleDevice || c.explicit_discovery {
+        let indexers = if step == OnboardingStep::SingleDevice {
             Vec::new()
         } else {
-            self.app().discovery_indexer_relays()
+            self.onboarding_indexers(c)
         };
         self.onboarding_sources_with(c, step, &indexers).await
     }
@@ -3865,7 +3937,11 @@ impl AccountSetup<'_> {
     ) -> Result<StepCheckOutcome, AppError> {
         let auto_inbox_enabled = step == OnboardingStep::InboxRelays
             && c.options.create_missing_inbox_list
-            && !c.auto_inbox_declined;
+            && !c.auto_inbox_declined
+            // Too few places are asked to create a list without approval.
+            && self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex);
         let recommended_inbox = auto_inbox_enabled
             .then(|| self.recommended_inbox_relay(c))
             .flatten();

@@ -1840,6 +1840,7 @@ async fn import_with_stalled_discovery_endpoint_completes_within_the_advisory_ca
             discovery_relays: vec![endpoint(&url), endpoint(&stall_url)],
             publish_missing_relay_lists: true,
             publish_initial_key_package: true,
+            selected_relays_only: false,
         }),
     )
     .await

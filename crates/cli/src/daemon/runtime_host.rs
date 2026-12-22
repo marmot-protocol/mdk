@@ -649,6 +649,7 @@ pub(crate) fn app_runtime_account_setup_request(
                 discovery_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
                 publish_missing_relay_lists: false,
                 publish_initial_key_package: true,
+                selected_relays_only: false,
             }))
         }
         crate::Command::Login {
@@ -672,6 +673,7 @@ pub(crate) fn app_runtime_account_setup_request(
                 discovery_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
                 publish_missing_relay_lists: true,
                 publish_initial_key_package: true,
+                selected_relays_only: false,
             }))
         }
         crate::Command::Account {
@@ -704,6 +706,7 @@ pub(crate) fn app_runtime_account_setup_request(
                 discovery_relays: crate::relay_endpoints(bootstrap_relays.clone())?,
                 publish_missing_relay_lists: *publish_missing_relay_lists,
                 publish_initial_key_package: false,
+                selected_relays_only: false,
             }))
         }
         _ => Ok(None),

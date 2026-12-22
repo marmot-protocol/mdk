@@ -1132,6 +1132,31 @@ impl AccountHome {
         write_optional_bytes(path, bytes)
     }
 
+    /// Whether the app keeps this account's setup and public records off public
+    /// indexers. It outlives setup and sign-out, and is removed with the account.
+    pub fn selected_relays_only(&self, account_ref: &str) -> AccountHomeResult<bool> {
+        let account = self.account(account_ref)?;
+        Ok(read_optional_bytes(self.selected_relays_only_path(&account.label))?.is_some())
+    }
+
+    /// Save the choice durably. The file's presence is the setting, so no
+    /// damaged content can read as unrestricted.
+    pub fn set_selected_relays_only(
+        &self,
+        account_ref: &str,
+        selected_relays_only: bool,
+    ) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
+        let account = self.account(account_ref)?;
+        let path = self.selected_relays_only_path(&account.label);
+        // On Windows a rewrite moves the file away first, and a reader in
+        // between would see an unrestricted account.
+        if selected_relays_only && path.try_exists()? {
+            return Ok(());
+        }
+        write_optional_bytes(path, selected_relays_only.then_some(b"{}".as_slice()))
+    }
+
     /// Retain the last cancelled checkpoint while removing its active gate.
     /// The caller must first durably sign out and retain any setup journal.
     /// A later cancellation replaces this evidence even if publication is uncertain.
@@ -1218,10 +1243,12 @@ impl AccountHome {
 
     /// Remove an explicitly-authorized legacy incomplete setup while retaining
     /// the matching account-id-keyed credential for the immediate retry.
+    /// Returns the removed account's [`Self::selected_relays_only`] choice, read
+    /// under the lock that removes it, for the retry to keep.
     pub fn reset_incomplete_setup_preserving_credential(
         &self,
         account_ref: &str,
-    ) -> AccountHomeResult<()> {
+    ) -> AccountHomeResult<bool> {
         let account = self.account(account_ref)?;
         let preserve = self
             .secret_store
@@ -1972,6 +1999,7 @@ impl AccountHome {
     /// propagated after local cleanup finishes.
     pub fn remove_account(&self, account_ref: &str) -> AccountHomeResult<()> {
         self.remove_account_inner(account_ref, None, false)
+            .map(|_| ())
     }
 
     /// Remove an unchanged, signed-in account whose setup is still in
@@ -2028,7 +2056,7 @@ impl AccountHome {
         account_ref: &str,
         expected: Option<&AccountSummary>,
         preserve_account_id_credential: bool,
-    ) -> AccountHomeResult<()> {
+    ) -> AccountHomeResult<bool> {
         // Hold the shared handle mutation lock across reconciliation, the
         // shared-credential check, the pre-commit journal, the rename commit
         // point, and secret deletion. Independently opened `AccountHome`
@@ -2040,7 +2068,10 @@ impl AccountHome {
         if expected.is_some_and(|expected| expected != &account) {
             return Err(AccountHomeError::AccountExists(account.label));
         }
-        self.remove_account_locked(account, preserve_account_id_credential)
+        // An unreadable choice counts as restricted and must not block removal.
+        let selected_relays_only = self.selected_relays_only(&account.label).unwrap_or(true);
+        self.remove_account_locked(account, preserve_account_id_credential)?;
+        Ok(selected_relays_only)
     }
 
     fn remove_account_locked(
@@ -2830,6 +2861,10 @@ impl AccountHome {
 
     fn relay_list_replication_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join("relay-list-replication.json")
+    }
+
+    fn selected_relays_only_path(&self, label: &str) -> PathBuf {
+        self.account_dir(label).join("selected-relays-only.json")
     }
 
     fn account_setup_state_path(&self, label: &str) -> PathBuf {

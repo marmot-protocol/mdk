@@ -118,19 +118,37 @@ Non-destructive sign-out: deactivate the account on this device and, when `delet
 
 **Current.**
 
-Compatibility entry point for creating a brand-new Nostr identity. This retains the historical terminal-success contract: relay lists and the initial KeyPackage are published when it returns. New callers may use `create_identity_with_profile` for the earlier local-ready boundary and an explicit readiness state. Public indexers receive best-effort copies of both relay lists and kind-0 metadata; KeyPackages remain on the advertised write relays. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists.
+Compatibility entry point for creating a brand-new Nostr identity. This retains the historical terminal-success contract: relay lists and the initial KeyPackage are published when it returns. New callers may use `create_identity_with_profile` for the earlier local-ready boundary and an explicit readiness state. Public indexers receive best-effort copies of both relay lists and kind-0 metadata; KeyPackages remain on the advertised write relays. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards.
 
 ### `Marmot::create_identity_with_profile`
 
 **Current.**
 
-Create a generated identity and return at durable local readiness with the exact locally persisted default profile. `readiness` remains the authority for whether relay publication has completed; `LocalReady` must not be presented as invite-receivable. Account setup sends best-effort copies of both relay lists and the default kind-0 profile to public indexers. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists.
+Create a generated identity and return at durable local readiness with the exact locally persisted default profile. `readiness` remains the authority for whether relay publication has completed; `LocalReady` must not be presented as invite-receivable. Account setup sends best-effort copies of both relay lists and the default kind-0 profile to public indexers. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards.
 
 ### `Marmot::create_identity_with_initial_profile`
 
 **Current.**
 
-Create a generated identity whose first public kind-0 is the caller's `profile`, returning at durable local readiness like `create_identity_with_profile`. Use it whenever onboarding collects a name: creating with the generated default and then calling `publish_user_profile` exposes the default to relays first, and contacts can keep seeing it. The returned `profile` is the stamped copy that setup publishes and caches; `readiness` remains the authority for relay publication. A setup resumed past its first local step ignores `profile` and returns the profile its bootstrap publishes; change it afterwards with `publish_user_profile`. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists.
+Create a generated identity whose first public kind-0 is the caller's `profile`, returning at durable local readiness like `create_identity_with_profile`. Use it whenever onboarding collects a name: creating with the generated default and then calling `publish_user_profile` exposes the default to relays first, and contacts can keep seeing it. The returned `profile` is the stamped copy that setup publishes and caches; `readiness` remains the authority for relay publication. A setup resumed past its first local step ignores `profile` and returns the profile its bootstrap publishes; change it afterwards with `publish_user_profile`. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards.
+
+### `Marmot::account_setup_destinations`
+
+**Current.**
+
+List every relay account setup may contact for these choices, with every reason it may do so, without any network I/O. Show it before the first setup request. Pass the `default_relays` and `inbox_relays` setup will use as `declared_relays`, and its bootstrap or onboarding discovery relays as `selected_relays`. Relays the safety policy refuses are left out. An imported account's own published relay lists can add relays once setup has found them. For an account that already exists, pass `account_ref`: a resumed setup uses the relays and restriction its earlier call saved, so they are added. See [keeping an account off public indexers](README.md#keeping-an-account-off-public-indexers).
+
+### `Marmot::account_selected_relays_only`
+
+**Current.**
+
+Whether the account's setup and public records stay off the deployment's public indexers. Reads the saved choice without network I/O.
+
+### `Marmot::set_account_selected_relays_only`
+
+**Current.**
+
+Restrict the account to its selected and declared relays, or let it use public indexers again. Saved with the account on this device; it covers later setup retries, relay-list and profile edits, and relay repair. It contacts nothing and withdraws nothing already published. A lookup, copy or one-shot setup call already under way may still finish.
 
 ### `Marmot::account_setup_readiness`
 
@@ -142,7 +160,7 @@ Read setup readiness without performing network I/O.
 
 **Compatibility.** Prefer begin_onboarding for an interactive imported-account workflow.
 
-Log in with an existing identity. `identity` can be an `nsec` (private key) for a local-signing account, or an `npub` to track a public identity without local signing. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+Log in with an existing identity. `identity` can be an `nsec` (private key) for a local-signing account, or an `npub` to track a public identity without local signing. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards. The call keeps running when it is cancelled (mdk#3670).
 
 ### `Marmot::reset_incomplete_account_setup`
 
@@ -154,13 +172,13 @@ Remove only the legacy ambiguous partial-account shape so a subsequent `login` w
 
 **Current.**
 
-Consent-gated one-call recovery for installations stranded before MDK had durable account-setup journals. This validates the same nsec, removes only the recognized ambiguous partial shape, preserves an existing account-id Keychain credential, and immediately retries login. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+Consent-gated one-call recovery for installations stranded before MDK had durable account-setup journals. This validates the same nsec, removes only the recognized ambiguous partial shape, preserves an existing account-id Keychain credential, and immediately retries login. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards. The call keeps running when it is cancelled (mdk#3670).
 
 ### `Marmot::login_external_signer`
 
 **Compatibility.** Prefer begin_external_signer_onboarding for an interactive imported-account workflow. **C:** not exposed; external-signer callback vtable is not implemented.
 
-Log in with an external account signer such as Amber/NIP-55. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled, so it can still ask the signer to sign; declining rolls the setup back (mdk#3670).
+Log in with an external account signer such as Amber/NIP-55. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards. The call keeps running when it is cancelled, so it can still ask the signer to sign; declining rolls the setup back (mdk#3670).
 
 ### `Marmot::register_external_signer`
 
@@ -246,13 +264,13 @@ Publish a NIP-09 deletion for a KeyPackage event.
 
 **Current.**
 
-Publish the account read/write relay selection to its operational relays and copy it to public indexers.
+Publish the account read/write relay selection to its operational relays and copy it to public indexers unless the account is restricted to its selected relays.
 
 ### `Marmot::set_account_inbox_relays`
 
 **Current.**
 
-Publish the account inbox relay selection to its operational relays and copy it to public indexers.
+Publish the account inbox relay selection to its operational relays and copy it to public indexers unless the account is restricted to its selected relays.
 
 ### `Marmot::account_follows`
 
@@ -300,7 +318,7 @@ Publish Nostr kind:0 metadata with explicit caller-supplied relay overrides. Mos
 
 **Current.**
 
-Publish Nostr kind:0 metadata using one coherent snapshot of the selected account's MDK-owned relay configuration. Public indexers receive a best-effort copy of the same event.
+Publish Nostr kind:0 metadata using one coherent snapshot of the selected account's MDK-owned relay configuration. Public indexers receive a best-effort copy of the same event unless the account is restricted to its selected relays.
 
 ### `Marmot::upload_profile_image`
 
@@ -2104,7 +2122,7 @@ Record Continue anyway for the displayed notice, then resume setup.
 
 **Current.**
 
-Persist the identity and return before any network preflight or publication.
+Persist the identity and return before any network preflight or publication. `options.selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers).
 
 ### `Marmot::begin_external_signer_onboarding`
 
@@ -3636,7 +3654,7 @@ Adopt an already-verified `Ready` MDK-owned NIP-46 session into MDK's durable in
 
 **Compatibility.** Prefer `begin_nip46_onboarding` for an interactive imported-account workflow.
 
-Create or reopen the external account using the verified shared signer and persist its communication credentials through MDK's configured secret store. Requires a successful explicit `connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Messaging relay-list discovery and default publication follow external-signer login. Empty inbox relays reuse defaults. A session from another Marmot object returns `ExternalSignerMismatch` before network work.
+Create or reopen the external account using the verified shared signer and persist its communication credentials through MDK's configured secret store. Requires a successful explicit `connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Messaging relay-list discovery and default publication follow external-signer login. Empty inbox relays reuse defaults. `selected_relays_only` (default `false`) [keeps the account off public indexers](README.md#keeping-an-account-off-public-indexers), during setup and afterwards. A session from another Marmot object returns `ExternalSignerMismatch` before network work.
 
 Once Native adoption is admitted, caller cancellation only stops waiting; runtime-owned work continues. Pairing is a separate bounded, caller-cancellable `connect` call and makes no account changes while unbound. Explicit session cancel, disconnect, or logout interrupts adoption; shutdown interrupts and settles owned work before returning.
 

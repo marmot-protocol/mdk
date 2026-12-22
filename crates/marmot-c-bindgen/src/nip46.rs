@@ -189,6 +189,10 @@ fn arguments(method: &Method, handle: &str, client: bool) -> Result<Call> {
                 )?;
             }
             Type::UInt32 => write!(params, ", {field}: u32")?,
+            Type::Boolean => {
+                write!(params, ", {field}: u8")?;
+                writeln!(reads, "let {field} = crate::memory::c_bool({field});")?;
+            }
             other => bail!("unsupported argument {field}: {other:?}"),
         }
         write!(values, "{field},")?;

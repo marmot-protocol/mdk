@@ -306,6 +306,7 @@ pub(crate) async fn nip46_login_with_runtime<'a>(
             default_relays,
             bootstrap_relays,
             Vec::new(),
+            false,
         )
         .await
     {

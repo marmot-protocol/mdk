@@ -157,6 +157,7 @@ impl MarmotAppRuntime {
             "local_ready",
             crate::ProductUnit::Attempt,
         );
+        let selected_relays_only = request.selected_relays_only;
         let selection = (|| {
             self.shared.lifecycle().ensure_running()?;
             validate_account_setup_request(&request, AccountSetupOperation::CreateOrImport)?;
@@ -234,6 +235,10 @@ impl MarmotAppRuntime {
                     identity_result.is_ok(),
                 );
                 let account = identity_result?;
+                // Before the saved context makes this setup resumable.
+                self.accounts
+                    .app
+                    .restrict_account_to_selected_relays(&account.label, selected_relays_only)?;
                 if self
                     .accounts
                     .app

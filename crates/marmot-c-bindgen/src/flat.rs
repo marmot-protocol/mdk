@@ -38,6 +38,7 @@ impl Reader {
                     let bit = match n {
                         "create_missing_inbox_list" => 1,
                         "pass_device_notice_when_none_found" => 2,
+                        "selected_relays_only" => 4,
                         _ => bail!("assign a C onboarding flag for {n}"),
                     };
                     header::docs(&mut source, field.docstring());

@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use marmot_c::commands::marmot_notification_subscription_event_free;
 use marmot_c::commands::{
-    marmot_begin_onboarding, marmot_begin_onboarding_with_options, marmot_catch_up_accounts,
+    marmot_account_selected_relays_only, marmot_begin_onboarding,
+    marmot_begin_onboarding_with_options, marmot_catch_up_accounts,
     marmot_catch_up_accounts_with_id, marmot_group_app_component,
     marmot_pending_welcome_deliveries, marmot_send_prepared_media_reply_with_client_token,
     marmot_send_prepared_media_with_client_token, marmot_set_group_archived,
@@ -24,7 +25,8 @@ use marmot_c::subscriptions::{
 use marmot_c::types::notification::MarmotNotificationSubscriptionEvent;
 use marmot_c::types::onboarding::{
     MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,
-    MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND, marmot_onboarding_snapshot_free,
+    MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND, MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY,
+    marmot_onboarding_snapshot_free,
 };
 use marmot_c::{MarmotClient, MarmotStatus, marmot_client_free, marmot_client_shutdown};
 
@@ -221,6 +223,7 @@ impl ClientFixture {
                     relays.as_ptr(),
                     1,
                     std::ptr::null(),
+                    0,
                     0,
                     &mut account,
                 )
@@ -654,8 +657,8 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
 
     // Unknown flag bits are rejected before touching inputs and clear out-pointer.
     for bad_flags in [
-        4u32,
-        MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST | 4,
+        8u32,
+        MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST | 8,
         u32::MAX,
     ] {
         let mut out = std::ptr::dangling_mut();
@@ -677,7 +680,19 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
         assert!(out.is_null());
     }
 
-    let read_checkpoint_options = |account_id: &str| -> (bool, bool) {
+    let read_checkpoint_options = |account_id: &str| -> (bool, bool, bool) {
+        let account_ref = CString::new(account_id).unwrap();
+        let mut selected_relays_only = false;
+        assert_eq!(
+            unsafe {
+                marmot_account_selected_relays_only(
+                    fixture.client,
+                    account_ref.as_ptr(),
+                    &raw mut selected_relays_only,
+                )
+            },
+            MarmotStatus::Ok
+        );
         let path = fixture
             ._home
             .path()
@@ -693,6 +708,7 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
             value["options"]["pass_device_notice_when_none_found"]
                 .as_bool()
                 .expect("pass_device_notice_when_none_found bool"),
+            selected_relays_only,
         )
     };
 
@@ -718,19 +734,23 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
     assert!(!snapshot.is_null());
     assert!(unsafe { (*snapshot).created_inbox_list.is_null() });
     unsafe { marmot_onboarding_snapshot_free(snapshot) };
-    assert_eq!(read_checkpoint_options(&default_id), (false, false));
+    assert_eq!(read_checkpoint_options(&default_id), (false, false, false));
 
     // marmot_begin_onboarding_with_options forwards each bitmask combination accurately.
     for (flags, expected) in [
-        (MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST, (true, false)),
+        (
+            MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,
+            (true, false, false),
+        ),
+        (MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY, (false, false, true)),
         (
             MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND,
-            (false, true),
+            (false, true, false),
         ),
         (
             MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST
                 | MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND,
-            (true, true),
+            (true, true, false),
         ),
     ] {
         let keys = nostr::prelude::Keys::generate();

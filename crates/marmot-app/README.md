@@ -220,7 +220,10 @@ findings no longer declare all multi-device use unsupported. Hosts may opt in vi
 automatically after complete empty discovery (while keeping `single_device_notice`
 populated) and `OnboardingOptions::create_missing_inbox_list` to publish the
 recommended kind `10050` inbox list automatically after complete discovery confirms
-none exists (reported in `OnboardingSnapshot::created_inbox_list`). See the shared
+none exists (reported in `OnboardingSnapshot::created_inbox_list`).
+`OnboardingOptions::selected_relays_only`, `AccountSetupRequest::selected_relays_only` and
+`MarmotApp::set_account_selected_relays_only` keep an account
+[off public indexers](../marmot-uniffi/README.md#keeping-an-account-off-public-indexers). See the shared
 [notice copy and advisory discovery limits](../marmot-uniffi/README.md#single-device-notice).
 Hosts adopt that presentation through localization; MDK owns the pause, discovery
 and publication gate.

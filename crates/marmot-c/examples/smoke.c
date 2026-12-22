@@ -52,6 +52,7 @@ _Static_assert(MARMOT_BACKGROUND_BACKUP_OUTCOME_NOT_STARTED == 0, "backup not-st
 _Static_assert(MARMOT_BACKGROUND_BACKUP_OUTCOME_FINISHED_ATTEMPT == 1, "backup attempt ABI value");
 _Static_assert(MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST == 1, "auto-inbox onboarding flag ABI value");
 _Static_assert(MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND == 2, "device-notice onboarding flag ABI value");
+_Static_assert(MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY == 4, "selected-relays onboarding flag ABI value");
 _Static_assert(MARMOT_REFERENCE_DECODE_ERROR_MALFORMED == 0, "malformed reference reason ABI value");
 _Static_assert(MARMOT_REFERENCE_CONTEXT_IDENTITY == 0, "identity context ABI value");
 _Static_assert(MARMOT_REFERENCE_CONTEXT_EVENT == 1, "event context ABI value");
@@ -232,7 +233,7 @@ int main(int argc, char **argv) {
           "experimental constructor symbol and output preflight");
     MarmotOnboardingSnapshot *onboarding = (MarmotOnboardingSnapshot *)0x1;
     check(marmot_begin_onboarding_with_options(
-              NULL, NULL, NULL, 0, NULL, 0, NULL, 0, 4, &onboarding) ==
+              NULL, NULL, NULL, 0, NULL, 0, NULL, 0, 8, &onboarding) ==
                   MARMOT_STATUS_INVALID_ARGUMENT &&
               onboarding == NULL,
           "begin onboarding with options rejects unknown flags and clears output");
@@ -602,7 +603,7 @@ int main(int argc, char **argv) {
 
     /* ---- best-effort identity (needs a relay) ------------------------- */
     MarmotAccountSummary *summary = NULL;
-    st = marmot_create_identity(client, relays, 1, relays, 1, NULL, 0, &summary);
+    st = marmot_create_identity(client, relays, 1, relays, 1, NULL, 0, 0, &summary);
     if (st == MARMOT_STATUS_OK && summary != NULL) {
         printf("smoke: ok: identity created: %s\n", summary->account_id_hex);
         marmot_account_summary_free(summary);

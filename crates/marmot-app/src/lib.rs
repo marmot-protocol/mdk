@@ -154,6 +154,8 @@ mod relay_repair;
 mod root_closers;
 mod root_runtime_lease;
 mod runtime;
+mod selected_relays;
+pub use selected_relays::AccountSetupDestination;
 mod small_state;
 mod sqlcipher;
 mod startup_diagnostics;
@@ -3740,7 +3742,8 @@ impl MarmotApp {
     /// read finds (it caches them). Publish the app's relays only for a list
     /// that a complete read of those relays, and of the outboxes they
     /// advertise, proves absent. An incomplete read or a published list with
-    /// no usable relay publishes nothing and fails (mdk#2550).
+    /// no usable relay publishes nothing and fails (mdk#2550). An account
+    /// restricted to its selected relays fails without the read.
     async fn ensure_local_account_relay_lists(
         &self,
         label: &str,
@@ -3768,7 +3771,9 @@ impl MarmotApp {
             return Ok(status);
         }
         let default_relays = self.relay_endpoints();
-        if default_relays.is_empty() {
+        // The user of a restricted account selected none of the app's relays,
+        // for a lookup or for a new list.
+        if default_relays.is_empty() || self.account_selected_relays_only(label)? {
             return Err(AppError::MissingRelayLists(status.missing));
         }
         // Fails with `DirectoryLookupIncomplete` or `MissingRelayLists` rather
@@ -3780,6 +3785,10 @@ impl MarmotApp {
                 default_relays.clone(),
             )
             .await?;
+        // The user can restrict the account while the read runs.
+        if !published.complete && self.account_selected_relays_only(label)? {
+            return Err(AppError::MissingRelayLists(published.missing));
+        }
         self.publish_missing_account_relay_lists_from_status(
             label,
             AccountRelayListBootstrap::new(default_relays.clone(), default_relays),
@@ -4340,7 +4349,15 @@ impl MarmotApp {
 
     pub(crate) fn spawn_public_indexer_copy(&self, copy: PublicIndexerCopy) {
         let account_id_hex = hex::encode(copy.account_id.as_slice());
-        self.spawn_account_publication_copy(account_id_hex, copy.run());
+        let app = self.clone();
+        self.spawn_account_publication_copy(account_id_hex.clone(), async move {
+            // Read when the copy starts: the choice can change while it waits.
+            let allowed = app.account_allows_public_indexers(&account_id_hex);
+            drop(app);
+            if allowed {
+                copy.run().await;
+            }
+        });
     }
 
     /// Return the current cached or persisted replaceable-record timestamp

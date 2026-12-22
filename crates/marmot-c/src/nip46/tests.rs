@@ -398,6 +398,7 @@ fn nip46_owner_and_review() {
                 0,
                 std::ptr::null(),
                 0,
+                0,
                 &mut summary,
             )
         },
@@ -687,6 +688,7 @@ fn nip46_live_lifecycle() {
                 1,
                 relays.as_ptr(),
                 1,
+                0,
                 &mut summary,
             )
         },

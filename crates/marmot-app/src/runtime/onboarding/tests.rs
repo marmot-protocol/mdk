@@ -3,6 +3,8 @@
     reason = "test fixtures create files, directories and sockets under temporary directories"
 )]
 
+mod selected_relays;
+
 use super::*;
 use async_trait::async_trait;
 use cgka_traits::{MemberId, TransportAdapterError};
@@ -124,6 +126,10 @@ struct Network {
     attempts: FixtureMutex<Vec<NostrTransportEvent>>,
     published_endpoints: FixtureMutex<Vec<Vec<String>>>,
     fail_reads: AtomicBool,
+    /// Runs once, while a relay serves the first inbox-list lookup.
+    during_inbox_lookup: FixtureMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Batched reads report that every relay finished its reply.
+    complete_reads: AtomicBool,
     return_off_filter_events: AtomicBool,
     fail_index_only: AtomicBool,
     inspection_errors: FixtureMutex<HashMap<String, transport_nostr::DirectoryInspectionError>>,
@@ -132,6 +138,8 @@ struct Network {
     kind_inspection_errors:
         FixtureMutex<HashMap<(u64, String), transport_nostr::DirectoryInspectionError>>,
     inspected_endpoints: FixtureMutex<Vec<String>>,
+    /// Every relay a directory read or inspection asked, answered or not.
+    read_endpoints: FixtureMutex<Vec<String>>,
     inspection_signers: FixtureMutex<Vec<(u64, bool)>>,
     inbox_authentication:
         FixtureMutex<HashMap<String, Result<(), transport_nostr::DirectoryInspectionError>>>,
@@ -149,12 +157,20 @@ struct Network {
     /// relay.
     messages: Arc<transport_nostr::test_support::ScriptedRelayMessages>,
 }
+impl Network {
+    fn record_read(&self, request: &DirectoryFetchRequest) {
+        self.read_endpoints
+            .lock()
+            .extend(request.endpoints.iter().map(|endpoint| endpoint.0.clone()));
+    }
+}
 #[async_trait]
 impl DirectoryRelayFetcher for Network {
     async fn fetch_directory_events(
         &self,
         request: DirectoryFetchRequest,
     ) -> Result<Vec<DirectoryRelayEventRecord>, String> {
+        self.record_read(&request);
         assert!(
             transport_nostr::RelaySafetyPolicy::default()
                 .classify_endpoints(request.endpoints.iter().map(|e| e.0.clone()).collect())
@@ -217,12 +233,28 @@ impl DirectoryRelayFetcher for Network {
             })
             .collect())
     }
+    async fn fetch_directory_events_with_completion(
+        &self,
+        request: DirectoryFetchRequest,
+    ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+        Ok(transport_nostr::DirectoryFetchOutcome {
+            records: self.fetch_directory_events(request).await?,
+            complete: self.complete_reads.load(Ordering::SeqCst),
+            ..Default::default()
+        })
+    }
     async fn inspect_directory_events(
         &self,
         request: DirectoryFetchRequest,
         signer: Option<Arc<dyn transport_nostr_peeler::MarmotNostrSigner>>,
     ) -> Result<Vec<DirectoryRelayEventRecord>, transport_nostr::DirectoryInspectionError> {
         let kind = request.queries[0].kind;
+        self.record_read(&request);
+        if kind == 10050
+            && let Some(during) = self.during_inbox_lookup.lock().take()
+        {
+            during();
+        }
         self.inspection_signers
             .lock()
             .push((kind, signer.is_some()));
@@ -1587,6 +1619,7 @@ fn options() -> OnboardingOptions {
         inbox_relays: Vec::new(),
         create_missing_inbox_list: false,
         pass_device_notice_when_none_found: false,
+        selected_relays_only: false,
     }
 }
 fn runtime(path: &std::path::Path, network: Arc<Network>) -> MarmotAppRuntime {

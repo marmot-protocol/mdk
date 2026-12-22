@@ -272,6 +272,11 @@ free nested fields separately. Use `marmot_begin_onboarding_with_options` with
 automatic missing-inbox creation or passing the `SingleDevice` step on complete
 `NoneFound` discovery (`marmot_begin_onboarding` passes `0`, and unknown flag
 bits return `MARMOT_STATUS_INVALID_ARGUMENT`).
+`MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY` (`4`) and the `selected_relays_only`
+argument of the identity-creation and login calls (`0` keeps the usual behavior)
+keep an account off public indexers. Preview the relays with
+`marmot_account_setup_destinations`; see
+[keeping an account off public indexers](../marmot-uniffi/README.md#keeping-an-account-off-public-indexers).
 See the shared [diagnostic evidence limits](../marmot-uniffi/README.md#interactive-account-onboarding)
 before interpreting query success as relay capability or publication evidence.
 

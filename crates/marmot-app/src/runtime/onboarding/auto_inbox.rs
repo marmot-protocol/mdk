@@ -108,11 +108,7 @@ impl AccountSetup<'_> {
         c: &OnboardingCheckpoint,
         recommended: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
-        let indexers = if c.explicit_discovery {
-            Vec::new()
-        } else {
-            self.app().discovery_indexer_relays()
-        };
+        let indexers = self.onboarding_indexers(c);
         let mut non_indexers = self
             .onboarding_sources_with(c, OnboardingStep::InboxRelays, &[])
             .await;
@@ -457,6 +453,16 @@ impl AccountSetup<'_> {
                         OnboardingCheckPurpose::EventPublication,
                     )],
                 );
+            }
+            #[cfg(test)]
+            self.await_onboarding_test_hold(&self.state.onboarding_test_holds.auto_inbox_send)
+                .await;
+            // The account can be restricted at any point up to here. A list no
+            // relay can have needs approval then; one that may be out is
+            // finished with its exact bytes.
+            if !prior_exposed && !self.app().account_allows_public_indexers(&account_id) {
+                c.auto_inbox = None;
+                return self.request_manual_inbox(c);
             }
             let Some(outcome) = self
                 .publish_onboarding_event(c, &account, signer, &endpoints, &event)

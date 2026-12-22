@@ -66,7 +66,7 @@ fn spawn_login(
     let session = session.clone();
     tokio::spawn(async move {
         runtime
-            .nip46_login(session, endpoints(), endpoints(), Vec::new())
+            .nip46_login(session, endpoints(), endpoints(), Vec::new(), false)
             .await
     })
 }
@@ -885,7 +885,7 @@ async fn nip46_login_needs_pairing() {
             session.disconnect();
         }
         let result = runtime
-            .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
+            .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new(), false)
             .await;
         *refused = matches!(result, Err(AppError::Nip46(Nip46Error::Unavailable)));
         *unpaired = session.status().state != crate::Nip46State::Ready;
@@ -996,7 +996,7 @@ async fn nip46_login_retains_retry() {
     let communication_key = session.client_public_key().unwrap();
     session.connect_async().await.unwrap();
     runtime
-        .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
+        .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new(), false)
         .await
         .unwrap_err();
     let failed = progress(&session);
@@ -1055,7 +1055,13 @@ async fn nip46_login_retains_retry() {
     restored.connect_async().await.unwrap();
     assert_eq!(
         runtime
-            .nip46_login(restored.clone(), endpoints(), endpoints(), Vec::new())
+            .nip46_login(
+                restored.clone(),
+                endpoints(),
+                endpoints(),
+                Vec::new(),
+                false
+            )
             .await
             .unwrap()
             .account_id_hex,
@@ -1184,7 +1190,7 @@ async fn nip46_login_restores_host() {
         relay.fail_publishes_of_kind(KEY_PACKAGE_KIND);
         assert!(matches!(
             runtime
-                .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
+                .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new(), false)
                 .await,
             Err(AppError::Account(marmot_session::AccountError::KeyPackage(
                 _
@@ -1276,7 +1282,7 @@ async fn nip46_cold_rebind_failure() {
     session.connect_async().await.unwrap();
     assert!(matches!(
         runtime
-            .nip46_login(session.clone(), Vec::new(), Vec::new(), Vec::new())
+            .nip46_login(session.clone(), Vec::new(), Vec::new(), Vec::new(), false)
             .await,
         Err(AppError::MissingDefaultRelays)
     ));
@@ -1340,7 +1346,7 @@ async fn nip46_cold_rebind_failure() {
     session.connect_async().await.unwrap();
     assert!(matches!(
         runtime
-            .nip46_login(session.clone(), Vec::new(), Vec::new(), Vec::new())
+            .nip46_login(session.clone(), Vec::new(), Vec::new(), Vec::new(), false)
             .await,
         Err(AppError::MissingDefaultRelays)
     ));
@@ -1387,7 +1393,7 @@ async fn nip46_post_commit_failure() {
     session.connect_async().await.unwrap();
     *peer.completion_fault.lock().unwrap() = Some(home.clone());
     runtime
-        .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
+        .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new(), false)
         .await
         .unwrap_err();
     let id = peer.user.public_key().to_hex();
@@ -1410,7 +1416,7 @@ async fn nip46_post_commit_failure() {
     .unwrap();
     assert_eq!(
         runtime
-            .nip46_login(session, endpoints(), endpoints(), Vec::new())
+            .nip46_login(session, endpoints(), endpoints(), Vec::new(), false)
             .await
             .unwrap()
             .account_id_hex,
@@ -1671,7 +1677,7 @@ async fn nip46_replacement_is_atomic() {
     b.connect_async().await.unwrap();
     assert!(matches!(
         runtime
-            .nip46_login(a.clone(), endpoints(), endpoints(), Vec::new())
+            .nip46_login(a.clone(), endpoints(), endpoints(), Vec::new(), false)
             .await,
         Err(AppError::Nip46(Nip46Error::AccountBound))
     ));
