@@ -1158,9 +1158,13 @@ impl ProcessOrchestrator {
                     break expected_tokens.clone();
                 }
             } else if expect_anonymous_welcomes {
-                if admitted_welcomes.len() > expected_welcomes
-                    || (!has_shared_accounts && admitted.len() > expected_publications)
-                {
+                // Match anonymous founding Welcomes strictly as GiftWrap events
+                // alongside the exact expected commit ids on both single-device
+                // and multi-device topologies, so background MlsGroupMessage
+                // traffic (such as kind-447 push announces or device-group
+                // upkeep) neither trips a count mismatch nor gets attributed
+                // to the create action.
+                if admitted_welcomes.len() > expected_welcomes {
                     return Err(ProcessOrchestratorError::new(
                         "relay_action_publication_count_mismatch",
                         "the process action published more retained relay events than expected",
@@ -3256,6 +3260,58 @@ mod tests {
         relay_b.admit("extra_w2", true);
         let overflow = orchestrator
             .record_relay_action_events("overflow", cursors(5, 1), true, 1, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_device_create_group_attribution_excludes_background_group_messages_and_rejects_extra_welcomes()
+     {
+        let relay_a = Arc::new(FakeRelayControl::default());
+        let relay_b = Arc::new(FakeRelayControl::default());
+        let mut orchestrator = relay_attribution_orchestrator(&[
+            ("relay:a", Arc::clone(&relay_a)),
+            ("relay:b", Arc::clone(&relay_b)),
+        ]);
+        orchestrator
+            .account_ids
+            .insert("alice".into(), "acct_alice".into());
+        orchestrator
+            .account_ids
+            .insert("bob".into(), "acct_bob".into());
+        orchestrator
+            .account_ids
+            .insert("carol".into(), "acct_carol".into());
+        assert!(!orchestrator.has_shared_accounts());
+
+        // Creating a group with two single-device invitees plus one admin
+        // promotion expects 2 Welcomes + 1 exact commit id. Background group
+        // traffic (such as an existing group's kind-447 push announce) admitted
+        // in the same window must neither trip a count mismatch nor be
+        // attributed to `create`.
+        relay_a.admit("welcome_bob", true);
+        relay_b.admit("welcome_carol", true);
+        relay_a.admit("background_push_announce", false);
+        relay_a.admit("admin_commit", false);
+
+        let cursors = |a: usize, b: usize| {
+            BTreeMap::from([("relay:a".to_owned(), a), ("relay:b".to_owned(), b)])
+        };
+        orchestrator
+            .record_relay_action_events("create", cursors(0, 0), true, 3, &["admin_commit".into()])
+            .await
+            .unwrap();
+
+        assert_eq!(relay_a.recorded("create"), ["welcome_bob", "admin_commit"]);
+        assert_eq!(relay_b.recorded("create"), ["welcome_carol"]);
+
+        // An extra GiftWrap Welcome beyond the expected founding Welcome count
+        // is still rejected on single-device topologies.
+        relay_a.admit("extra_w1", true);
+        relay_b.admit("extra_w2", true);
+        let overflow = orchestrator
+            .record_relay_action_events("overflow", cursors(3, 1), true, 1, &[])
             .await
             .unwrap_err();
         assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
