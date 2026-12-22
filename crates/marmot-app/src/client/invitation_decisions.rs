@@ -235,11 +235,13 @@ impl AppClient {
     }
 
     /// Clear `pending_confirmation` on the in-memory row so the enclosing
-    /// projection batch persists it settled.
+    /// projection batch persists it settled, and wake the worker for the push
+    /// share the invitation held.
     fn clear_pending_confirmation_in_batch(&mut self, group_id: &GroupId, chat: &str) {
         if let Some(group) = self.state.groups.get_hex_mut(chat) {
             group.pending_confirmation = false;
             self.mark_group_projection_dirty(group_id);
+            self.push_registration_share_queued = true;
         }
     }
 

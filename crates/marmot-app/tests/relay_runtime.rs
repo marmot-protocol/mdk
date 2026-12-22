@@ -5158,23 +5158,12 @@ async fn push_registration_settings_accept_apns_fcm_and_redact_tokens() {
     runtime.shutdown().await;
 }
 
-/// Wait for the durable Welcome projection before a lifecycle share targets it.
-async fn wait_for_push_group_member(app: &MarmotApp, account: &str, group: &GroupId) {
-    let group_hex = hex::encode(group.as_slice());
-    timeout(Duration::from_secs(20), async {
-        loop {
-            if app
-                .group(account, &group_hex)
-                .unwrap()
-                .is_some_and(|group| group.self_membership == SelfMembership::Member)
-            {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the recipient must install the Welcome before explicit token gossip");
+/// The member accepts the invitation: an unanswered one shares no push token
+/// (mdk#4672).
+async fn accept_push_group(runtime: &MarmotAppRuntime, account: &str, group: &GroupId) {
+    accept_group_invite_retrying_busy(runtime, account, group)
+        .await
+        .expect("the recipient must install the Welcome and accept it");
 }
 
 /// Catch-up completion is not a push publication or recipient-ingestion fence.
@@ -5310,7 +5299,7 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = create_pair_group(&runtime, "push lifecycle", &alice, &bob).await;
-    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
 
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
@@ -5432,9 +5421,9 @@ async fn push_registration_before_join_is_automatically_shared_without_catch_up(
     );
 
     let group = create_pair_group(&runtime, "automatic push after join", &alice, &bob).await;
-    // No host retry/share/catch-up follows creation: the worker-owned receive
-    // tail must discover and drain the new group's durable push outbox itself.
-    wait_for_push_group_member(&app, &bob.account.label, &group).await;
+    // No host retry/share/catch-up follows the accept: the worker must drain
+    // the new group's durable push outbox itself.
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group).await;
     let expected_group_fp = marmot_app::push_token_fingerprint(
         group.as_slice(),
         &bob.account.account_id_hex,
@@ -5526,6 +5515,7 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         .unwrap();
     }
     let group_id = create_pair_group(&runtime, "removal cleanup", &alice, &bob).await;
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group_id).await;
     // Bob's token reaches Alice before Carol is added, so only Bob's re-share
     // after the add can bring it to Carol (mdk#2604).
     wait_for_member_push_token(
@@ -5542,6 +5532,7 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         &carol.account.account_id_hex,
     )
     .await;
+    accept_push_group(&runtime, &carol.account.account_id_hex, &group_id).await;
     wait_for_member_push_token(
         &runtime,
         &carol.account.account_id_hex,
@@ -5656,8 +5647,10 @@ async fn push_debug_info_reads_real_leaves_after_a_removal() {
     }
     // Bob joins in the founding Commit (leaf 1) and Carol after him (leaf 2).
     let group_id = create_pair_group(&runtime, "leaf positions", &alice, &bob).await;
+    accept_push_group(&runtime, bob_id, &group_id).await;
     wait_for_member_push_token(&runtime, alice_id, &group_id, bob_id).await;
     invite_member(&runtime, alice_id, &group_id, carol_id).await;
+    accept_push_group(&runtime, carol_id, &group_id).await;
     wait_for_member_push_token(&runtime, carol_id, &group_id, bob_id).await;
     wait_for_member_push_token(&runtime, carol_id, &group_id, carol_id).await;
     wait_for_member_push_token(&runtime, alice_id, &group_id, carol_id).await;
@@ -5812,8 +5805,8 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         ],
     )
     .await;
-    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
-    wait_for_push_group_member(&app, &carol.account.label, &group_id).await;
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group_id).await;
+    accept_push_group(&runtime, &carol.account.account_id_hex, &group_id).await;
     share_wake_token(
         &app,
         &runtime,
@@ -5860,7 +5853,7 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = create_pair_group(&runtime, "wake failure", &alice, &bob).await;
-    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group_id).await;
     share_wake_token(
         &app,
         &runtime,
@@ -5892,7 +5885,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = create_pair_group(&runtime, "no wake", &alice, &bob).await;
-    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
+    accept_push_group(&runtime, &bob.account.account_id_hex, &group_id).await;
     let wraps_before = gate.count();
     let unauthorized = runtime
         .remove_members(

@@ -569,6 +569,11 @@ impl AppClient {
         let (group_id, announcer_leaf, version) = &peer;
         let group_id = group_id.clone();
         let group_id_hex = hex::encode(group_id.as_slice());
+        // A device whose user has not accepted the group answers nobody there
+        // (mdk#4672); the other ranked members reply.
+        if self.invitation_unanswered(&group_id_hex) {
+            return;
+        }
         let announcer_leaf = *announcer_leaf;
         let version_u8 = push_gossip_version_to_u8(*version);
         if self.push_repairs.asks.remove(&peer).is_some()

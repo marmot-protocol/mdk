@@ -3279,6 +3279,9 @@ impl SqliteAppStorage {
         })
     }
 
+    /// The groups owed a share of this registration revision. A share queued
+    /// for an unanswered invitation is not owed until the user accepts it
+    /// (mdk#4672).
     pub fn pending_push_registration_shares(
         &self,
         token_fingerprint: &str,
@@ -3289,8 +3292,10 @@ impl SqliteAppStorage {
             &conn,
             "SELECT group_id_hex
                  FROM pending_push_registration_shares
+                 JOIN account_groups USING (group_id_hex)
                  WHERE token_fingerprint = ?1
                    AND registration_updated_at_ms = ?2
+                   AND pending_confirmation = 0
                  ORDER BY group_id_hex",
             params![token_fingerprint, registration_updated_at_ms],
             |row| row.get(0),
@@ -3362,6 +3367,8 @@ impl SqliteAppStorage {
                    AND updated_at_ms = ?3
                    AND NOT EXISTS (
                        SELECT 1 FROM pending_push_registration_shares
+                       JOIN account_groups USING (group_id_hex)
+                       WHERE pending_confirmation = 0
                    )",
                 params![
                     account_label,
@@ -3516,11 +3523,16 @@ impl SqliteAppStorage {
         tx.commit().storage()
     }
 
+    /// Whether a share or removal is owed now. As in
+    /// [`Self::pending_push_registration_shares`], one queued for an
+    /// unanswered invitation is not, so nothing polls until the user answers.
     pub fn has_pending_push_registration_work(&self) -> StorageResult<bool> {
         self.lock()?
             .query_row_cached(
                 "SELECT EXISTS(
                     SELECT 1 FROM pending_push_registration_shares
+                    JOIN account_groups USING (group_id_hex)
+                    WHERE pending_confirmation = 0
                     UNION ALL
                     SELECT 1 FROM pending_push_registration_removals
                  )",

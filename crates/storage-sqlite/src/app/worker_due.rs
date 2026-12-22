@@ -64,17 +64,25 @@ impl SqliteAppStorage {
 
     /// Whether a push join window is open, an announce is owed, or a bounded
     /// unresponded-announce retry is already due at `now_ms`. All three use
-    /// their partial indexes.
+    /// their partial indexes. A group whose invitation the user has not
+    /// answered sends no announce (mdk#4672), so its window and debts wait
+    /// without being polled.
     pub fn push_gossip_timing_pending(&self, now_ms: i64) -> StorageResult<bool> {
         self.lock()?
             .query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM group_push_gossip_state
-                                WHERE joining_since_ms IS NOT NULL)
+                                JOIN account_groups USING (group_id_hex)
+                                WHERE joining_since_ms IS NOT NULL
+                                  AND pending_confirmation = 0)
                      OR EXISTS(SELECT 1 FROM group_push_gossip_state
-                                WHERE announce_owed_at_ms IS NOT NULL)
+                                JOIN account_groups USING (group_id_hex)
+                                WHERE announce_owed_at_ms IS NOT NULL
+                                  AND pending_confirmation = 0)
                      OR EXISTS(SELECT 1 FROM group_push_gossip_state
+                                JOIN account_groups USING (group_id_hex)
                                 WHERE announce_retry_after_ms IS NOT NULL
-                                  AND announce_retry_after_ms <= ?1)",
+                                  AND announce_retry_after_ms <= ?1
+                                  AND pending_confirmation = 0)",
                 [now_ms],
                 |row| row.get(0),
             )

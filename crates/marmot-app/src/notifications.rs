@@ -288,7 +288,8 @@ pub struct PushRegistrationShareOutcome {
     pub succeeded_groups: u32,
     /// Selected groups whose preparation, publish, or conditional completion failed.
     pub failed_groups: u32,
-    /// Groups still durably queued after the attempt.
+    /// Groups still owed an update or removal after the attempt. A group whose
+    /// invitation the user has not answered is owed none.
     pub pending_groups: u32,
 }
 

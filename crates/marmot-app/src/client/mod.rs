@@ -1469,8 +1469,9 @@ pub struct AppClient {
     pub(super) pending_push_leaf_reconciliations: std::collections::HashSet<GroupId>,
     /// Hydrated groups whose `marmot-push-v2` canonical push cleanup needs a bounded retry.
     pub(super) pending_push_v2_leaf_reconciliations: std::collections::HashSet<GroupId>,
-    /// Set when an observed member add queued a push-token share, so the
-    /// account worker arms its push retry timer.
+    /// Set when an observed member add queued a push-token share, or an
+    /// accepted invitation released one, so the account worker arms its push
+    /// retry timer.
     pub(super) push_registration_share_queued: bool,
     /// Groups grown by an own command whose push-token share failed to queue;
     /// the account worker retries them.
@@ -9076,6 +9077,10 @@ impl AppClient {
             }
             return Err(err);
         }
+        // The push share the unanswered invitation held is owed now. The
+        // worker keeps retrying it if the first attempt cannot publish.
+        self.push_registration_share_queued |=
+            previous_pending_confirmation && !pending_confirmation;
         Ok(updated)
     }
 
