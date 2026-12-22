@@ -20,6 +20,31 @@ fn add(s: &storage_sqlite::SqliteAppStorage, group: &str, id: u64) {
     })
     .unwrap();
 }
+
+async fn read_page(
+    runtime: &MarmotAppRuntime,
+    account: &str,
+    limit: usize,
+    cursor: Option<AccountAttachmentCursor>,
+) -> AccountAttachmentPageRead {
+    runtime
+        .account_attachment_history_page(account, AccountAttachmentQuery::default(), limit, cursor)
+        .await
+        .unwrap()
+}
+
+async fn first_page(
+    runtime: &MarmotAppRuntime,
+    account: &str,
+    limit: usize,
+) -> Box<AccountAttachmentPage> {
+    let AccountAttachmentPageRead::Page(page) = read_page(runtime, account, limit, None).await
+    else {
+        panic!("page")
+    };
+    page
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_pages_are_local_account_isolated_and_keep_typed_rejections() {
     let dir = tempfile::tempdir().unwrap();
@@ -32,13 +57,7 @@ async fn account_pages_are_local_account_isolated_and_keep_typed_rejections() {
     for id in 1..=3 {
         add(&s, if id == 2 { "bb" } else { "aa" }, id);
     }
-    let AccountAttachmentPageRead::Page(first) = runtime
-        .account_attachment_history_page("alice", AccountAttachmentQuery::default(), 1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let first = first_page(&runtime, "alice", 1).await;
     assert_eq!(first.entries[0].group_id_hex, "aa");
     assert!(matches!(
         first.entries[0].entry.attachment,
@@ -49,36 +68,14 @@ async fn account_pages_are_local_account_isolated_and_keep_typed_rejections() {
     ));
     assert!(s.due_attachment_acquisitions(1_000, 64).unwrap().is_empty());
     assert!(matches!(
-        runtime
-            .account_attachment_history_page(
-                "bob",
-                AccountAttachmentQuery::default(),
-                1,
-                first.next_cursor.clone()
-            )
-            .await
-            .unwrap(),
+        read_page(&runtime, "bob", 1, first.next_cursor.clone()).await,
         AccountAttachmentPageRead::CursorMismatch
     ));
-    let AccountAttachmentPageRead::Page(empty) = runtime
-        .account_attachment_history_page("bob", AccountAttachmentQuery::default(), 1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let empty = first_page(&runtime, "bob", 1).await;
     assert!(empty.entries.is_empty());
     add(&s, "cc", 4);
     assert!(matches!(
-        runtime
-            .account_attachment_history_page(
-                "alice",
-                AccountAttachmentQuery::default(),
-                1,
-                first.next_cursor
-            )
-            .await
-            .unwrap(),
+        read_page(&runtime, "alice", 1, first.next_cursor).await,
         AccountAttachmentPageRead::Page(_)
     ));
     runtime.shutdown_and_close().await.unwrap();
@@ -101,13 +98,7 @@ async fn native_block_policy_fences_global_pages_and_never_returns_hidden_sender
     let runtime = app.runtime();
     add(&s, "aa", 1);
     add(&s, "bb", 2);
-    let AccountAttachmentPageRead::Page(first) = runtime
-        .account_attachment_history_page("alice", AccountAttachmentQuery::default(), 1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let first = first_page(&runtime, "alice", 1).await;
     let list = storage_sqlite::StoredBlockList {
         event_id: "01".repeat(32),
         event_created_at: 1,
@@ -122,24 +113,10 @@ async fn native_block_policy_fences_global_pages_and_never_returns_hidden_sender
     )
     .unwrap();
     assert!(matches!(
-        runtime
-            .account_attachment_history_page(
-                "alice",
-                AccountAttachmentQuery::default(),
-                1,
-                first.next_cursor
-            )
-            .await
-            .unwrap(),
+        read_page(&runtime, "alice", 1, first.next_cursor).await,
         AccountAttachmentPageRead::RestartRequired
     ));
-    let AccountAttachmentPageRead::Page(page) = runtime
-        .account_attachment_history_page("alice", AccountAttachmentQuery::default(), 100, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let page = first_page(&runtime, "alice", 100).await;
     assert!(page.entries.is_empty());
     runtime.shutdown_and_close().await.unwrap();
 }

@@ -100,11 +100,12 @@ enum AccountValueSlot {
     Psk,
 }
 
-type SecretBytes = Zeroizing<Vec<u8>>;
-type ProposalOverlayEntry = (Vec<u8>, Vec<u8>, SecretBytes);
+type SecretBytes = Arc<Zeroizing<Vec<u8>>>;
+type ProposalOverlayEntry = (Vec<u8>, SecretBytes, SecretBytes);
+type GroupSlotMap = HashMap<GroupValueSlot, Option<SecretBytes>>;
 type SliceEpochKeyPairMap = HashMap<(Vec<u8>, u32), Option<SecretBytes>>;
-type GroupValueMap = HashMap<(GroupValueSlot, Vec<u8>), Option<SecretBytes>>;
-type EpochKeyPairMap = HashMap<(Vec<u8>, Vec<u8>, u32), Option<SecretBytes>>;
+type GroupValueMap = HashMap<Vec<u8>, GroupSlotMap>;
+type EpochKeyPairMap = HashMap<Vec<u8>, SliceEpochKeyPairMap>;
 type AccountValueMap = HashMap<(AccountValueSlot, Vec<u8>), Option<SecretBytes>>;
 
 #[derive(Clone, Default)]
@@ -122,7 +123,7 @@ struct ProposalQueueOverlay {
 struct OverlayMlsGroupSlice<Store> {
     override_store: Option<Store>,
     deleted: bool,
-    group_values: HashMap<GroupValueSlot, Option<SecretBytes>>,
+    group_values: GroupSlotMap,
     own_leaf_nodes: Option<Vec<SecretBytes>>,
     proposal_queue: Option<ProposalQueueOverlay>,
     epoch_key_pairs: SliceEpochKeyPairMap,
@@ -188,12 +189,10 @@ impl<M> OverlayMlsState<M> {
     }
 
     fn clear_group_deltas(&mut self, group_key: &[u8]) {
-        self.group_values
-            .retain(|(_, gk), _| gk.as_slice() != group_key);
+        self.group_values.remove(group_key);
         self.own_leaf_nodes.remove(group_key);
         self.proposal_queues.remove(group_key);
-        self.epoch_key_pairs
-            .retain(|(gk, _, _), _| gk.as_slice() != group_key);
+        self.epoch_key_pairs.remove(group_key);
     }
 
     fn install_group_override(&mut self, group_key: Vec<u8>, store: Arc<M>) {
@@ -209,25 +208,21 @@ impl<M> OverlayMlsState<M> {
     }
 
     fn capture_group_slice(&self, group_key: &[u8]) -> OverlayMlsGroupSlice<Arc<M>> {
-        let group_values = self
-            .group_values
-            .iter()
-            .filter(|((_, gk), _)| gk.as_slice() == group_key)
-            .map(|((slot, _), val)| (*slot, val.clone()))
-            .collect();
-        let epoch_key_pairs = self
-            .epoch_key_pairs
-            .iter()
-            .filter(|((gk, _, _), _)| gk.as_slice() == group_key)
-            .map(|((_, ek, leaf), val)| ((ek.clone(), *leaf), val.clone()))
-            .collect();
         OverlayMlsGroupSlice {
             override_store: self.group_overrides.get(group_key).cloned(),
             deleted: self.deleted_groups.contains(group_key),
-            group_values,
+            group_values: self
+                .group_values
+                .get(group_key)
+                .cloned()
+                .unwrap_or_default(),
             own_leaf_nodes: self.own_leaf_nodes.get(group_key).cloned(),
             proposal_queue: self.proposal_queues.get(group_key).cloned(),
-            epoch_key_pairs,
+            epoch_key_pairs: self
+                .epoch_key_pairs
+                .get(group_key)
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -244,9 +239,9 @@ impl<M> OverlayMlsState<M> {
         } else {
             self.deleted_groups.remove(&group_key);
         }
-        for (slot, val) in &slice.group_values {
+        if !slice.group_values.is_empty() {
             self.group_values
-                .insert((*slot, group_key.clone()), val.clone());
+                .insert(group_key.clone(), slice.group_values.clone());
         }
         if let Some(leaves) = &slice.own_leaf_nodes {
             self.own_leaf_nodes
@@ -256,9 +251,9 @@ impl<M> OverlayMlsState<M> {
             self.proposal_queues
                 .insert(group_key.clone(), queue.clone());
         }
-        for ((ek, leaf), val) in &slice.epoch_key_pairs {
+        if !slice.epoch_key_pairs.is_empty() {
             self.epoch_key_pairs
-                .insert((group_key.clone(), ek.clone(), *leaf), val.clone());
+                .insert(group_key, slice.epoch_key_pairs.clone());
         }
     }
 }
@@ -298,11 +293,11 @@ impl<'a, M> OverlayMlsStorage<'a, M> {
 
     fn encode_val<V: Serialize + ?Sized, E>(
         value: &V,
-    ) -> Result<Zeroizing<Vec<u8>>, OverlayMlsStorageError<E>> {
+    ) -> Result<SecretBytes, OverlayMlsStorageError<E>> {
         let mut out = Zeroizing::new(Vec::with_capacity(256));
         rmp_serde::encode::write(&mut *out, value)
             .map_err(|e| OverlayMlsStorageError::Serialization(e.to_string()))?;
-        Ok(out)
+        Ok(Arc::new(out))
     }
 
     fn decode_val<V: DeserializeOwned, E>(bytes: &[u8]) -> Result<V, OverlayMlsStorageError<E>> {
@@ -322,7 +317,11 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
         let bytes = Self::encode_val(value)?;
         let mut state = self.lock_state();
         state.deleted_groups.remove(&gk);
-        state.group_values.insert((slot, gk), Some(bytes));
+        state
+            .group_values
+            .entry(gk)
+            .or_default()
+            .insert(slot, Some(bytes));
         self.bump_gen();
         Ok(())
     }
@@ -334,7 +333,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
     ) -> Result<(), OverlayMlsStorageError<M::Error>> {
         let gk = Self::encode_key(group_id)?;
         let mut state = self.lock_state();
-        state.group_values.insert((slot, gk), None);
+        state.group_values.entry(gk).or_default().insert(slot, None);
         self.bump_gen();
         Ok(())
     }
@@ -348,7 +347,11 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
         let gk = Self::encode_key(group_id)?;
         let (overlay_hit, override_store, deleted) = {
             let state = self.lock_state();
-            if let Some(entry) = state.group_values.get(&(slot, gk.clone())) {
+            if let Some(entry) = state
+                .group_values
+                .get(&gk)
+                .and_then(|slots| slots.get(&slot))
+            {
                 (Some(entry.clone()), None, false)
             } else {
                 (
@@ -361,7 +364,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
         if let Some(entry) = overlay_hit {
             return entry
                 .as_deref()
-                .map(|bytes| Self::decode_val(bytes))
+                .map(|bytes| Self::decode_val(bytes.as_slice()))
                 .transpose();
         }
         if deleted {
@@ -411,7 +414,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
         if let Some(entry) = overlay_hit {
             return entry
                 .as_deref()
-                .map(|bytes| Self::decode_val(bytes))
+                .map(|bytes| Self::decode_val(bytes.as_slice()))
                 .transpose();
         }
         fallback(self.base).map_err(OverlayMlsStorageError::Base)
@@ -520,7 +523,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
     ) -> Result<(), Self::Error> {
         let gk = Self::encode_key(group_id)?;
         let ref_key = Self::encode_key(proposal_ref)?;
-        let ref_bytes = Self::encode_val(proposal_ref)?.to_vec();
+        let ref_bytes = Self::encode_val(proposal_ref)?;
         let prop_bytes = Self::encode_val(proposal)?;
         let mut state = self.lock_state();
         state.deleted_groups.remove(&gk);
@@ -695,7 +698,9 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         state.deleted_groups.remove(&gk);
         state
             .epoch_key_pairs
-            .insert((gk, ek, leaf_index), Some(bytes));
+            .entry(gk)
+            .or_default()
+            .insert((ek, leaf_index), Some(bytes));
         self.bump_gen();
         Ok(())
     }
@@ -755,7 +760,10 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
             }
         };
         if let Some(list) = overlay_hit {
-            return list.iter().map(|bytes| Self::decode_val(bytes)).collect();
+            return list
+                .iter()
+                .map(|bytes| Self::decode_val(bytes.as_slice()))
+                .collect();
         }
         if deleted {
             return Ok(Vec::new());
@@ -777,7 +785,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
             &Self::encode_key(group_id)?,
             |store| store.queued_proposal_refs(group_id),
             |reference| reference,
-            |(_, bytes, _)| Self::decode_val(bytes),
+            |(_, bytes, _)| Self::decode_val(bytes.as_slice()),
         )
     }
 
@@ -794,7 +802,10 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
             |store| store.queued_proposals(group_id),
             |(reference, _)| reference,
             |(_, reference, proposal)| {
-                Ok((Self::decode_val(reference)?, Self::decode_val(proposal)?))
+                Ok((
+                    Self::decode_val(reference.as_slice())?,
+                    Self::decode_val(proposal.as_slice())?,
+                ))
             },
         )
     }
@@ -943,7 +954,11 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         let ek = Self::encode_key(epoch)?;
         let (overlay_hit, override_store, deleted) = {
             let state = self.lock_state();
-            if let Some(entry) = state.epoch_key_pairs.get(&(gk.clone(), ek, leaf_index)) {
+            if let Some(entry) = state
+                .epoch_key_pairs
+                .get(&gk)
+                .and_then(|pairs| pairs.get(&(ek, leaf_index)))
+            {
                 (Some(entry.clone()), None, false)
             } else {
                 (
@@ -955,7 +970,7 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         };
         if let Some(entry) = overlay_hit {
             return match entry {
-                Some(bytes) => Self::decode_val(&bytes),
+                Some(bytes) => Self::decode_val(bytes.as_slice()),
                 None => Ok(Vec::new()),
             };
         }
@@ -1137,7 +1152,11 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         let gk = Self::encode_key(group_id)?;
         let ek = Self::encode_key(epoch)?;
         let mut state = self.lock_state();
-        state.epoch_key_pairs.insert((gk, ek, leaf_index), None);
+        state
+            .epoch_key_pairs
+            .entry(gk)
+            .or_default()
+            .insert((ek, leaf_index), None);
         self.bump_gen();
         Ok(())
     }
@@ -3882,5 +3901,99 @@ fn matches_openmls_content_filter(record: &MessageRecord, filter: OpenMlsContent
             ) && (from.0..=through.0).contains(&epoch)
         }
         OpenMlsContentFilter::NoOpenMlsMessage => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_mls_state_shares_secret_blobs_across_slices_and_isolates_groups() {
+        let mut state: OverlayMlsState<()> = OverlayMlsState::default();
+        let group_a = b"group-a".to_vec();
+        let group_b = b"group-b".to_vec();
+        let tree_a: SecretBytes = Arc::new(Zeroizing::new(vec![0xaa; 4096]));
+        let tree_b: SecretBytes = Arc::new(Zeroizing::new(vec![0xbb; 4096]));
+        let pair_a: SecretBytes = Arc::new(Zeroizing::new(vec![0xcc; 256]));
+        let epoch_key = b"epoch-1".to_vec();
+
+        state
+            .group_values
+            .entry(group_a.clone())
+            .or_default()
+            .insert(GroupValueSlot::Tree, Some(Arc::clone(&tree_a)));
+        state
+            .group_values
+            .entry(group_b.clone())
+            .or_default()
+            .insert(GroupValueSlot::Tree, Some(Arc::clone(&tree_b)));
+        state
+            .epoch_key_pairs
+            .entry(group_a.clone())
+            .or_default()
+            .insert((epoch_key.clone(), 0), Some(Arc::clone(&pair_a)));
+
+        let slice = state.capture_group_slice(&group_a);
+        let cloned = state.clone();
+
+        // Capturing a slice and cloning the full overlay state share the exact
+        // underlying secret buffer allocation rather than deep-copying it.
+        assert!(Arc::ptr_eq(
+            slice.group_values[&GroupValueSlot::Tree].as_ref().unwrap(),
+            &tree_a
+        ));
+        assert!(Arc::ptr_eq(
+            slice.epoch_key_pairs[&(epoch_key.clone(), 0)]
+                .as_ref()
+                .unwrap(),
+            &pair_a
+        ));
+        assert!(Arc::ptr_eq(
+            cloned.group_values[&group_a][&GroupValueSlot::Tree]
+                .as_ref()
+                .unwrap(),
+            &tree_a
+        ));
+
+        // Mutating and tombstoning group A must not disturb group B or the
+        // captured slice, and restoring group A reinstates the shared blobs.
+        let replacement_a: SecretBytes = Arc::new(Zeroizing::new(vec![0xdd; 4096]));
+        state
+            .group_values
+            .entry(group_a.clone())
+            .or_default()
+            .insert(GroupValueSlot::Tree, Some(Arc::clone(&replacement_a)));
+        state
+            .epoch_key_pairs
+            .entry(group_a.clone())
+            .or_default()
+            .insert((epoch_key.clone(), 0), None);
+        assert!(Arc::ptr_eq(
+            state.group_values[&group_b][&GroupValueSlot::Tree]
+                .as_ref()
+                .unwrap(),
+            &tree_b
+        ));
+
+        state.restore_group_slice(group_a.clone(), &slice);
+        assert!(Arc::ptr_eq(
+            state.group_values[&group_a][&GroupValueSlot::Tree]
+                .as_ref()
+                .unwrap(),
+            &tree_a
+        ));
+        assert!(Arc::ptr_eq(
+            state.epoch_key_pairs[&group_a][&(epoch_key, 0)]
+                .as_ref()
+                .unwrap(),
+            &pair_a
+        ));
+        assert!(Arc::ptr_eq(
+            state.group_values[&group_b][&GroupValueSlot::Tree]
+                .as_ref()
+                .unwrap(),
+            &tree_b
+        ));
     }
 }

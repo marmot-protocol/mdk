@@ -11,10 +11,12 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
     let key_text = "marmot interrupted attempt key";
     let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-interrupted");
-    let mut bob = session(
+    let bob_clock = manual_convergence_clock();
+    let mut bob = session_with_convergence_clock(
         dir.path().join("bob-interrupted.sqlite"),
         &key,
         b"bob-interrupted",
+        bob_clock.clone(),
     );
     let group_id = joined_fanout_group(&mut alice, &mut bob, "interrupted attempt").await;
 
@@ -57,7 +59,7 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
         .prepare_convergence_cutoff_delay_ms(&group_id)
         .unwrap()
         .expect("buffered commit must open a convergence pass");
-    tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
+    bob_clock.advance_ms(convergence_delay.saturating_add(1));
     bob.advance_convergence(&group_id).await.unwrap();
     assert_eq!(bob.epoch(&group_id).unwrap().0, 2);
 

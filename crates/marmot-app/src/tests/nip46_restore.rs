@@ -1022,10 +1022,7 @@ async fn nip46_login_restores_host() {
             )
             .await
             .unwrap();
-        assert_eq!(
-            runtime.account_setup_readiness(&account.label).unwrap(),
-            AccountSetupReadiness::NetworkReady
-        );
+        assert_network_ready(&runtime, &account.label);
         assert!(home.account_setup_state(&account.label).unwrap().is_none());
         let cached = app
             .account_signer_for_summary(&account)
@@ -1074,10 +1071,7 @@ async fn nip46_login_restores_host() {
             serde_json::from_str(&serde_json::to_string(&rejected).unwrap()).unwrap();
         rejected.verify().unwrap();
         assert_eq!(rejected.pubkey, peer.user.public_key());
-        assert_eq!(
-            runtime.account_setup_readiness(&account.label).unwrap(),
-            AccountSetupReadiness::NetworkReady
-        );
+        assert_network_ready(&runtime, &account.label);
         assert!(home.account_setup_state(&account.label).unwrap().is_none());
         let mut unsigned = EventBuilder::new(Kind::Metadata, "{\"name\":\"retained callback\"}")
             .finalize_unsigned(peer.user.public_key());
@@ -1110,10 +1104,7 @@ async fn nip46_login_restores_host() {
         drop(app);
         let restarted = open_app();
         let runtime = restarted.runtime();
-        assert_eq!(
-            runtime.account_setup_readiness(&account.label).unwrap(),
-            AccountSetupReadiness::NetworkReady
-        );
+        assert_network_ready(&runtime, &account.label);
         assert!(home.account_setup_state(&account.label).unwrap().is_none());
         runtime.shutdown_and_close().await.unwrap();
     }
@@ -1149,10 +1140,7 @@ async fn nip46_cold_rebind_failure() {
     let app = open_app();
     let runtime = app.runtime();
     assert!(!app.has_external_signer(&id));
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     let session = peer.session(&app);
     session.connect_async().await.unwrap();
     assert!(matches!(
@@ -1161,10 +1149,7 @@ async fn nip46_cold_rebind_failure() {
             .await,
         Err(AppError::MissingDefaultRelays)
     ));
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     assert!(home.account_setup_state(&id).unwrap().is_none());
     assert!(home.load_nip46_session(&id).unwrap().is_none());
     let account = home.account(&id).unwrap();
@@ -1181,10 +1166,7 @@ async fn nip46_cold_rebind_failure() {
 
     let app = open_app();
     let runtime = app.runtime();
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     assert!(home.account_setup_state(&id).unwrap().is_none());
     app.register_external_signer(&id, TestExternalAccountSigner::new(peer.user.clone()))
         .await
@@ -1210,10 +1192,7 @@ async fn nip46_cold_rebind_failure() {
     signed.verify().unwrap();
     assert_eq!(signed.id, expected);
     assert_eq!(signed.pubkey, peer.user.public_key());
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     assert!(home.account_setup_state(&id).unwrap().is_none());
     drop(signer);
     let signed_out = runtime
@@ -1247,10 +1226,7 @@ async fn nip46_cold_rebind_failure() {
                 account.account_id_hex == id && account.signed_out && !account.running
             })
     );
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     runtime.shutdown_and_close().await.unwrap();
     drop(session);
     drop(runtime);
@@ -1259,10 +1235,7 @@ async fn nip46_cold_rebind_failure() {
     let runtime = app.runtime();
     assert!(home.account(&id).unwrap().signed_out);
     assert!(home.account_setup_state(&id).unwrap().is_none());
-    assert_eq!(
-        runtime.account_setup_readiness(&id).unwrap(),
-        AccountSetupReadiness::NetworkReady
-    );
+    assert_network_ready(&runtime, &id);
     runtime.shutdown_and_close().await.unwrap();
     peer.close().await;
 }
@@ -1631,5 +1604,11 @@ async fn nip46_disconnect_during_bind() {
             .iter()
             .all(|(_, retired, absent, transport)| *retired && *absent && *transport),
         "disconnect retires the old adoption without blocking a new explicit connection: {observations:?}"
+    );
+}
+fn assert_network_ready(runtime: &MarmotAppRuntime, id: &str) {
+    assert_eq!(
+        runtime.account_setup_readiness(id).unwrap(),
+        AccountSetupReadiness::NetworkReady
     );
 }

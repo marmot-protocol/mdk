@@ -155,8 +155,18 @@ async fn a_refused_second_withdrawal_keeps_the_first_one() {
     runtime.withdraw_key_package_slot().await.unwrap();
     let withdrawn = slot_lifecycle(&runtime);
 
+    let first = withdrawn.slot_withdrawn_at.unwrap();
+    account.wall.set(first.0 + 60);
     publisher.refuse.store(true, Ordering::Relaxed);
-    runtime.withdraw_key_package_slot().await.unwrap_err();
+    let error = runtime.withdraw_key_package_slot().await.unwrap_err();
+    assert!(matches!(error, AccountError::KeyPackage(ref failure)
+        if failure.message == "no KeyPackage relay accepted the slot withdrawal"
+            && !failure.externally_exposed), "{error:?}");
+    let attempts = publisher.withdrawals();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].created_at, first);
+    assert_eq!(attempts[1].created_at, account.wall.now());
+    assert_eq!(attempts[1].slot_id, withdrawn.stable_slot_id);
     assert_eq!(slot_lifecycle(&runtime), withdrawn);
 
     // The first withdrawal still stands: this runtime publishes nothing.
@@ -176,15 +186,23 @@ async fn a_restart_while_withdrawing_the_slot_republishes_it() {
     runtime.publish_fresh_key_package().await.unwrap();
 
     // The process stops while the request is out.
-    publisher.hang.store(true, Ordering::Relaxed);
-    tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        runtime.withdraw_key_package_slot(),
-    )
-    .await
-    .unwrap_err();
+    publisher.hang.store(true, Ordering::Release);
+    let started = publisher.started.notified();
+    {
+        let mut withdraw = Box::pin(runtime.withdraw_key_package_slot());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = started => {}
+                result = &mut withdraw => {
+                    panic!("withdrawal must remain in flight: {result:?}");
+                }
+            }
+        })
+        .await
+        .expect("withdrawal must reach the publisher");
+    }
     drop(runtime);
-    publisher.hang.store(false, Ordering::Relaxed);
+    publisher.hang.store(false, Ordering::Release);
 
     // The withdrawal was recorded before it went out, so a relay may have
     // dropped the slot: the next run republishes into it.

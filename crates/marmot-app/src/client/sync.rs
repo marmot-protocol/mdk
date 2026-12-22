@@ -2263,262 +2263,6 @@ impl AppClient {
         }
     }
 
-    /// Replay the projection half of a drain without repeating recovery or
-    /// publication bookkeeping. Keep its successful prefix available on failure.
-    fn project_drained_effects(
-        &mut self,
-        effects: &marmot_session::AccountDeviceEffects,
-        source_received_at: u64,
-        summary: &mut SyncSummary,
-        progress: &mut EffectProjectionProgress,
-    ) -> Result<(), AppError> {
-        let display_names = self.display_names_for_events(&effects.events);
-        // Hydration replays a stored group's `GroupDisbanded` once ever
-        // (`restore_disband_tombstone`), as the belt-and-braces reconciler for a
-        // disband whose live-session projection never completed — a crash, or a
-        // batch that failed after the engine had already drained the event. So
-        // this seam owes the same terminal sweep as the inbound one, which it
-        // discharges by running the shared `observe_event_projection_effects`
-        // below rather than a copy of it. The durable writes that must not
-        // depend on that one replay arriving are reconciled from the guard rows
-        // instead, by `sweep_terminal_groups_from_guards` at account open.
-        if progress.frontiers.is_none() {
-            progress.frontiers = Some(self.local_group_deletion_frontiers_at_batch_start(effects)?);
-        }
-        let local_group_deletion_frontiers =
-            progress.frontiers.as_ref().expect("captured frontier");
-        progress
-            .events
-            .resize_with(effects.events.len(), EventProjectionProgress::default);
-        for (event, event_progress) in effects.events.iter().zip(&mut progress.events) {
-            if event_progress.completed {
-                continue;
-            }
-            if defer_event_projection(
-                event,
-                &progress.deferred_groups,
-                event_progress.projected,
-                summary,
-                |group_id| self.host_may_see_group(group_id),
-            ) {
-                event_progress.completed = true;
-                continue;
-            }
-            // A replayed application event has no outer relay envelope, but its
-            // durable engine outbox key is stable and unique. Use that key as
-            // the synthetic source so a crash can replay several pending
-            // events in one drain without colliding on an empty source id.
-            let source_message_id_hex = event_source_message_id_hex(event, "");
-            let batch_start_frontier = event_group_id(event)
-                .and_then(|group_id| {
-                    local_group_deletion_frontiers.get(&hex::encode(group_id.as_slice()))
-                })
-                .copied();
-            let crosses_frontier = if let Some(crosses) = event_progress.crosses_frontier {
-                crosses
-            } else {
-                match batch_start_frontier {
-                    Some(frontier) => self.local_deleted_group_event_crosses_frontier(
-                        event,
-                        frontier,
-                        &source_message_id_hex,
-                        source_received_at,
-                    )?,
-                    None => false,
-                }
-            };
-            event_progress.crosses_frontier = Some(crosses_frontier);
-            if !event_progress.projected {
-                let mut event_summary = SyncSummary::default();
-                if !crosses_frontier
-                    && let Some(changed) =
-                        self.suppress_local_deleted_group_event(event, batch_start_frontier)?
-                {
-                    progress.routes_dirty |= changed;
-                    self.prepare_pending_application_event_ack(event);
-                    event_progress.completed = true;
-                    continue;
-                }
-                let before = self.state.groups.len();
-                let plain_message = plain_message_on_mirrored_group(
-                    event,
-                    &self.state.groups,
-                    &self.stale_projection_groups,
-                );
-                let previous_group = event_group_id(event)
-                    .filter(|_| !plain_message)
-                    .and_then(|group_id| self.state_group_record(group_id));
-                // Best-effort projection: a quarantined group is not live, so its
-                // routing/metadata components may be unavailable. Skip projection
-                // rather than propagate — the event must still reach subscribers.
-                let group_metadata = event_group_id(event)
-                    .and_then(|group_id| self.runtime.group_record(group_id).ok());
-                let group_projection =
-                    event_group_id(event)
-                        .filter(|_| !plain_message)
-                        .and_then(|group_id| {
-                            self.event_group_projection_best_effort(
-                                group_id,
-                                group_metadata.as_ref(),
-                            )
-                        });
-                let projection_started = Instant::now();
-                let observed_message = observe_event(
-                    &mut self.state,
-                    &display_names,
-                    &mut event_summary,
-                    event,
-                    group_projection.as_ref(),
-                    &source_message_id_hex,
-                    source_received_at,
-                    None,
-                    self.app.allow_loopback_blob_endpoints(),
-                );
-                // A mirrored group whose projection failed (or whose admin
-                // policy lookup was incomplete, including on initial join)
-                // keeps taking the full projection, its messages included,
-                // until one succeeds and refreshes its record (mdk#3805).
-                if !plain_message
-                    && let Some(group_id) = event_group_id(event)
-                    && self.state.groups.contains(group_id)
-                {
-                    if group_projection
-                        .as_ref()
-                        .is_some_and(|projection| !projection.admin_policy_incomplete)
-                    {
-                        self.stale_projection_groups.remove(group_id);
-                    } else {
-                        self.stale_projection_groups.insert(group_id.clone());
-                    }
-                }
-                if let Some(message) = observed_message
-                    && let Err(error) = self.project_received_message_unpruned(
-                        message,
-                        event_sender_leaf(event),
-                        event_encrypted_media_secret(event),
-                        group_metadata.as_ref(),
-                        &mut event_summary,
-                        &mut progress.retention_prunes,
-                        &mut progress.scrub_groups,
-                    )
-                {
-                    self.record_v5_event_projection_failure(
-                        std::slice::from_ref(event),
-                        &error,
-                        projection_started.elapsed(),
-                    );
-                    return Err(error);
-                }
-                match event {
-                    cgka_traits::engine::GroupEvent::GroupJoined {
-                        group_id,
-                        via_welcome,
-                        forwarded,
-                        ..
-                    } => self.note_invitation_admission(group_id, Some(via_welcome), forwarded)?,
-                    cgka_traits::engine::GroupEvent::GroupCreated { group_id } => {
-                        self.note_invitation_admission(group_id, None, &Default::default())?
-                    }
-                    _ => {}
-                }
-                let reinit_origin = self.reinit_origin_for_event(event)?;
-                self.apply_reinit_auto_accept_if_eligible(
-                    event,
-                    previous_group.as_ref(),
-                    reinit_origin.as_ref(),
-                )?;
-                let updated_group = event_group_id(event)
-                    .filter(|_| !plain_message)
-                    .and_then(|group_id| self.state_group_record(group_id));
-                if previous_group != updated_group
-                    && let Some(group_id) = event_group_id(event)
-                {
-                    self.mark_group_projection_dirty(group_id);
-                }
-                self.audit_observed_group_event(
-                    event,
-                    previous_group.as_ref(),
-                    updated_group.as_ref(),
-                    &source_message_id_hex,
-                );
-                #[cfg(test)]
-                if previous_group != updated_group
-                    && let Some(probe) = &mut self.audit_v5_probe
-                {
-                    probe.projected(
-                        event,
-                        marmot_forensics::v5::UpdateCause::RetainedEventReplay,
-                    );
-                }
-                let projected = self.observe_event_projection_effects_with_cleanup(
-                    event,
-                    &mut event_summary,
-                    &mut event_progress.terminal_cleanup,
-                    reinit_origin.as_ref(),
-                    &mut progress.scrub_groups,
-                );
-                match projected {
-                    Ok(dirty) => progress.routes_dirty |= dirty,
-                    Err(error) => {
-                        self.record_v5_event_projection_failure(
-                            std::slice::from_ref(event),
-                            &error,
-                            projection_started.elapsed(),
-                        );
-                        return Err(error);
-                    }
-                }
-                if self.state.groups.len() != before {
-                    progress.routes_dirty = true;
-                    // A group gone from the mirror owes no projection repair.
-                    let groups = &self.state.groups;
-                    self.stale_projection_groups
-                        .retain(|group_id| groups.contains(group_id));
-                }
-                summary.merge(event_summary);
-                event_progress.projected = true;
-            }
-            let can_ack_application_event = if crosses_frontier {
-                self.prepare_local_group_deletion_frontier_clear(
-                    event,
-                    batch_start_frontier.expect("crossing event has a frontier"),
-                )?
-            } else {
-                true
-            };
-            if can_ack_application_event {
-                self.prepare_pending_application_event_ack(event);
-            }
-            event_progress.completed = true;
-        }
-        // Each group the batch recorded messages for prunes its expired
-        // plaintext once, after the last of them (mdk#3805). A failed prune
-        // keeps the rest owed to the batch's retry.
-        while let Some(group_id) = progress.retention_prunes.last().cloned() {
-            self.prune_plaintext_retention_for_group(&group_id)?;
-            progress.retention_prunes.pop();
-        }
-        if !progress.terminal_frontiers_cleared {
-            self.clear_terminal_local_group_deletion_frontiers(effects)?;
-            progress.terminal_frontiers_cleared = true;
-        }
-        // Synthesize durable kind-1210 system rows from the replayed
-        // authenticated state changes, the same tail the live seam runs. A
-        // replayed event carries no envelope of its own — that is why this seam
-        // derives a synthetic source id from the durable outbox key above — so
-        // the rows are stamped with `source_received_at`, this drain's
-        // observation time, exactly like every other projection in the loop.
-        // The row id is derived from the change and its epoch, never from the
-        // stamp, so a crash that replays the batch re-upserts the same row.
-        self.try_project_group_system_rows(
-            &effects.events,
-            source_received_at,
-            &mut summary.projection_updates,
-            &mut progress.system_row_cursor,
-        )?;
-        Ok(())
-    }
-
     /// Finish a projected drain while its event progress remains queued.
     async fn checkpoint_drained_effects(&mut self, routes_dirty: bool) -> Result<(), AppError> {
         #[cfg(test)]
@@ -2908,19 +2652,11 @@ impl AppClient {
                     &mut pending.progress.system_row_cursor,
                 )
                 .map(|()| false)
-            } else if pending.drained {
-                self.project_drained_effects(
-                    &projected_effects,
-                    pending.received_at,
-                    &mut batch_summary,
-                    &mut pending.progress,
-                )
-                .map(|()| false)
             } else {
-                self.observe_account_device_effects_inner(
+                self.project_retained_events(
                     &projected_effects,
                     &mut batch_summary,
-                    &pending.source_message_id_hex,
+                    (!pending.drained).then_some(pending.source_message_id_hex.as_str()),
                     pending.received_at,
                     &mut pending.progress,
                     deferred_retention_prunes.as_deref_mut(),
@@ -3814,6 +3550,16 @@ impl AppClient {
         Ok(())
     }
 
+    fn save_live_projection(&mut self, promote: bool) -> Result<(), AppError> {
+        let sealed = promote.then(|| self.seal_transport_cursor());
+        let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
+        self.finish_transport_cursor(
+            sealed,
+            marmot_forensics::TransportCursorTrigger::LivePromotion,
+            saved,
+        )
+    }
+
     /// Ingest one delivery and optionally checkpoint it. A live delivery
     /// (`live_cursor`) always flushes and may promote the transport cursor; see
     /// [`Self::seal_transport_cursor`]. A [`DeliveryFlush::Deferred`] plain
@@ -3838,36 +3584,20 @@ impl AppClient {
         let cursor_before_secs = self.state.last_transport_timestamp;
         let mut summary = SyncSummary::default();
         let message_id = delivery.message.id.clone();
-        let event_id = hex::encode(message_id.as_slice());
-        let mut receipts = self.transport_receipts().map_err(|error| {
+        let receipt_failure = |error| {
             (
-                Box::default(),
+                Box::<SyncSummary>::default(),
                 false,
                 false,
                 error,
                 SyncFailureStage::StatePersist,
             )
-        })?;
-        if skip_already_held {
-            let skipped = receipts.skips(delivery).map_err(|error| {
-                (
-                    Box::default(),
-                    false,
-                    false,
-                    error,
-                    SyncFailureStage::StatePersist,
-                )
-            })?;
-            if skipped {
-                self.record_durable_transport_reconciliation_delivery(delivery);
-                self.adapter.release_account_delivery(&message_id);
-                return Ok((
-                    SyncSummary::default(),
-                    RecoveredDelivery::AlreadyHeld,
-                    None,
-                    false,
-                ));
-            }
+        };
+        let mut receipts = self.transport_receipts().map_err(receipt_failure)?;
+        if skip_already_held && receipts.skips(delivery).map_err(receipt_failure)? {
+            self.record_durable_transport_reconciliation_delivery(delivery);
+            self.adapter.release_account_delivery(&message_id);
+            return Ok((summary, RecoveredDelivery::AlreadyHeld, None, false));
         }
         let ingested = Self::ingest_delivery(receipts, delivery, &mut summary, inventory_write)
             .await
@@ -3889,7 +3619,7 @@ impl AppClient {
         self.adapter.release_account_delivery(&message_id);
         let settled = RecoveredDelivery::Ingested {
             unpersisted: ingested.must_stay_fetchable,
-            refused_group: ingested.refused_group.clone(),
+            refused_group: ingested.refused_group,
         };
         if self.delivery_loss_blocks_cursor() {
             // `record_drop` publishes this process-local fence at the exact
@@ -3905,7 +3635,7 @@ impl AppClient {
         // redelivered event — and an `Ok` the engine refused unpersisted is
         // just as much a not-durable ingest as an `Err` is.
         if !ingested.must_stay_fetchable {
-            self.remember_seen_event(event_id);
+            self.remember_seen_event(hex::encode(message_id.as_slice()));
         }
         let routes_dirty = ingested.routes_dirty;
         let flush_now = flush == DeliveryFlush::Immediate
@@ -3916,52 +3646,28 @@ impl AppClient {
             || self.device_unlinked()
             || self.has_pending_effect_projections();
         if flush_now {
-            let promote = if live_cursor {
-                self.live_cursor_promotion_ready().await.map_err(|error| {
-                    (
-                        Box::new(std::mem::take(&mut summary)),
-                        true,
-                        routes_dirty,
-                        error,
-                        SyncFailureStage::StatePersist,
-                    )
-                })?
-            } else {
-                false
+            let mut persist_failure = |error| {
+                (
+                    Box::new(std::mem::take(&mut summary)),
+                    true,
+                    routes_dirty,
+                    error,
+                    SyncFailureStage::StatePersist,
+                )
             };
+            let promote = live_cursor
+                && self
+                    .live_cursor_promotion_ready()
+                    .await
+                    .map_err(&mut persist_failure)?;
             // A membership-changing ingest is already durable. Persist its app
             // projection before route reconciliation or subscription refresh can
             // fail, matching the catch-up checkpoint below.
             if routes_dirty {
-                let sealed = promote.then(|| self.seal_transport_cursor());
-                let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
-                self.finish_transport_cursor(
-                    sealed,
-                    marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    saved,
-                )
-                .map_err(|error| {
-                    (
-                        Box::new(std::mem::take(&mut summary)),
-                        true,
-                        routes_dirty,
-                        error,
-                        SyncFailureStage::StatePersist,
-                    )
-                })?;
+                self.save_live_projection(promote)
+                    .map_err(&mut persist_failure)?;
             }
-            let refresh = match self.refresh_group_routes() {
-                Ok(refresh) => refresh,
-                Err(error) => {
-                    return Err((
-                        Box::new(summary),
-                        true,
-                        routes_dirty,
-                        error,
-                        SyncFailureStage::StatePersist,
-                    ));
-                }
-            };
+            let refresh = self.refresh_group_routes().map_err(&mut persist_failure)?;
             // The routes-dirty save above already persisted this delivery's app
             // projection; save again only when that first save did not run, or
             // when route retirement just mutated persisted group state. The
@@ -3969,22 +3675,8 @@ impl AppClient {
             // refresh, not a second identical state write.
             if !routes_dirty || refresh.state_pruned {
                 // With dirty routes the first save already persisted it.
-                let sealed = (promote && !routes_dirty).then(|| self.seal_transport_cursor());
-                let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
-                self.finish_transport_cursor(
-                    sealed,
-                    marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    saved,
-                )
-                .map_err(|error| {
-                    (
-                        Box::new(std::mem::take(&mut summary)),
-                        true,
-                        routes_dirty,
-                        error,
-                        SyncFailureStage::StatePersist,
-                    )
-                })?;
+                self.save_live_projection(promote && !routes_dirty)
+                    .map_err(persist_failure)?;
             }
             self.pending_runtime_group_subscription_refresh |=
                 routes_dirty || refresh.routing_changed;
@@ -4081,13 +3773,15 @@ impl AppClient {
         let mut slice_items: u64 = 0;
         let checkpointed_before_secs = self.checkpointed_transport_timestamp;
         let mut routes_dirty = false;
-        let mut completion = loop {
-            if quantum.is_some_and(|q| {
+        let should_yield = |slice_items| {
+            quantum.is_some_and(|q| {
                 slice_items >= q.max_items
                     || (slice_items > 0 && slice_started.elapsed() >= q.max_elapsed)
             }) || yield_signal.is_some_and(|signal| signal.is_triggered_for(slice_items))
-            {
-                break DrainCompletion::Yielded;
+        };
+        let mut completion = loop {
+            if should_yield(slice_items) {
+                break Ok(DrainCompletion::Yielded);
             }
             let mut native_changes = self.adapter.replay_changes().await;
             let remaining_items = quantum
@@ -4115,16 +3809,7 @@ impl AppClient {
                 Err(error) => {
                     let committed = self.take_pending_applied_sync_summary();
                     self.pending_native_sync_summary.merge(committed);
-                    return Err(self
-                        .finish_failed_sync_drain(
-                            summary,
-                            routes_dirty,
-                            counts,
-                            StagedSyncError::new(error, SyncFailureStage::Unknown),
-                            drain_started,
-                            checkpointed_before_secs,
-                        )
-                        .await);
+                    break Err(StagedSyncError::new(error, SyncFailureStage::Unknown));
                 }
             };
             if native_frames > 0 {
@@ -4151,17 +3836,13 @@ impl AppClient {
             // An unlinked account receives nothing more; the drain ends as a
             // quiet relay ends it (mdk#2628 D67).
             if self.device_unlinked {
-                break DrainCompletion::Quiet;
+                break Ok(DrainCompletion::Quiet);
             }
             // Enforce the total work quantum (delivery/skip count and elapsed
             // cap) and early foreground/shutdown yield on every loop path
             // before awaiting another delivery.
-            if quantum.is_some_and(|q| {
-                slice_items >= q.max_items
-                    || (slice_items > 0 && slice_started.elapsed() >= q.max_elapsed)
-            }) || yield_signal.is_some_and(|signal| signal.is_triggered_for(slice_items))
-            {
-                break DrainCompletion::Yielded;
+            if should_yield(slice_items) {
+                break Ok(DrainCompletion::Yielded);
             }
             let wait = if first_wait {
                 SDK_FIRST_SYNC_WAIT
@@ -4243,36 +3924,21 @@ impl AppClient {
                         // first. Engine/app projection work remains retryable;
                         // the older floor is the safe subscription authority.
                         self.state.last_transport_timestamp = checkpointed_before_secs;
-                        return Err(self
-                            .finish_failed_sync_drain(
-                                summary,
-                                routes_dirty,
-                                counts,
-                                StagedSyncError::new(error, SyncFailureStage::StatePersist),
-                                drain_started,
-                                checkpointed_before_secs,
-                            )
-                            .await);
+                        break Err(StagedSyncError::new(error, SyncFailureStage::StatePersist));
                     }
-                    break DrainCompletion::Overflow;
+                    break Ok(DrainCompletion::Overflow);
                 }
                 // A quiet relay is a finished drain.
                 WaitOutcome::NativeWake => continue,
-                WaitOutcome::Yielded => break DrainCompletion::Yielded,
+                WaitOutcome::Yielded => break Ok(DrainCompletion::Yielded),
                 WaitOutcome::Received(Ok(None)) | WaitOutcome::Quiet => {
-                    break DrainCompletion::Quiet;
+                    break Ok(DrainCompletion::Quiet);
                 }
                 WaitOutcome::Received(Err(error)) => {
-                    return Err(self
-                        .finish_failed_sync_drain(
-                            summary,
-                            routes_dirty,
-                            counts,
-                            StagedSyncError::new(error.into(), SyncFailureStage::RelayReceive),
-                            drain_started,
-                            checkpointed_before_secs,
-                        )
-                        .await);
+                    break Err(StagedSyncError::new(
+                        error.into(),
+                        SyncFailureStage::RelayReceive,
+                    ));
                 }
             };
             // Evaluate before the exclusive receipt borrow; counts.deliveries
@@ -4292,16 +3958,7 @@ impl AppClient {
                 Ok(checked) => checked,
                 Err(error) => {
                     self.prepend_pending_applied_summary(&mut summary);
-                    return Err(self
-                        .finish_failed_sync_drain(
-                            summary,
-                            routes_dirty,
-                            counts,
-                            StagedSyncError::new(error, SyncFailureStage::StatePersist),
-                            drain_started,
-                            checkpointed_before_secs,
-                        )
-                        .await);
+                    break Err(StagedSyncError::new(error, SyncFailureStage::StatePersist));
                 }
             };
             if skipped {
@@ -4316,19 +3973,10 @@ impl AppClient {
             }
             if fail_before_delivery {
                 self.prepend_pending_applied_summary(&mut summary);
-                return Err(self
-                    .finish_failed_sync_drain(
-                        summary,
-                        routes_dirty,
-                        counts,
-                        StagedSyncError::new(
-                            AppError::BlockingTask("injected catch-up delivery failure".to_owned()),
-                            SyncFailureStage::Unknown,
-                        ),
-                        drain_started,
-                        checkpointed_before_secs,
-                    )
-                    .await);
+                break Err(StagedSyncError::new(
+                    AppError::BlockingTask("injected catch-up delivery failure".to_owned()),
+                    SyncFailureStage::Unknown,
+                ));
             }
             let mut delivery_summary = SyncSummary::default();
             let message_id = delivery.message.id.clone();
@@ -4348,16 +3996,7 @@ impl AppClient {
                     // checkpoint stops where a restart fetches it again,
                     // though newest-first replay already remembered a
                     // newer cursor.
-                    return Err(self
-                        .finish_failed_sync_drain(
-                            summary,
-                            routes_dirty,
-                            counts,
-                            StagedSyncError::new(error, SyncFailureStage::CgkaIngest),
-                            drain_started,
-                            checkpointed_before_secs,
-                        )
-                        .await);
+                    break Err(StagedSyncError::new(error, SyncFailureStage::CgkaIngest));
                 }
             };
             self.adapter.release_account_delivery(&message_id);
@@ -4397,44 +4036,43 @@ impl AppClient {
                 let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
                 self.pending_application_event_acks = pending_acks;
                 if let Err(error) = saved {
-                    return Err(self
-                        .finish_failed_sync_drain(
-                            summary,
-                            routes_dirty,
-                            counts,
-                            StagedSyncError::new(error, SyncFailureStage::StatePersist),
-                            drain_started,
-                            checkpointed_before_secs,
-                        )
-                        .await);
+                    break Err(StagedSyncError::new(error, SyncFailureStage::StatePersist));
                 }
             }
         };
 
-        if completion != DrainCompletion::Overflow
-            && let Some(overflow) = self
-                .adapter
-                .unpersisted_notification_loss()
-                .or_else(|| self.adapter.pending_delivery_overflow())
+        if matches!(
+            completion,
+            Ok(DrainCompletion::Quiet | DrainCompletion::Yielded)
+        ) && let Some(overflow) = self
+            .adapter
+            .unpersisted_notification_loss()
+            .or_else(|| self.adapter.pending_delivery_overflow())
         {
             // The queue signal intentionally trails marker persistence, so a
             // quiescence timeout can win while that signal is still pending.
             // Consult the immediate process-local fence before checkpointing.
             self.state.last_transport_timestamp = checkpointed_before_secs;
-            if let Err(error) = self.observe_delivery_overflow(overflow) {
+            completion = self
+                .observe_delivery_overflow(overflow)
+                .map(|_| DrainCompletion::Overflow)
+                .map_err(|error| StagedSyncError::new(error, SyncFailureStage::StatePersist));
+        }
+        let completion = match completion {
+            Ok(completion) => completion,
+            Err(error) => {
                 return Err(self
                     .finish_failed_sync_drain(
                         summary,
                         routes_dirty,
                         counts,
-                        StagedSyncError::new(error, SyncFailureStage::StatePersist),
+                        error,
                         drain_started,
                         checkpointed_before_secs,
                     )
                     .await);
             }
-            completion = DrainCompletion::Overflow;
-        }
+        };
 
         let settle_cursor = completion != DrainCompletion::Yielded;
         if let Err(error) = self
@@ -6907,15 +6545,23 @@ impl AppClient {
         result
     }
 
-    fn observe_account_device_effects_inner(
+    fn project_retained_events(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
         summary: &mut SyncSummary,
-        source_message_id_hex: &str,
+        source_message_id_hex: Option<&str>,
         source_received_at: u64,
         progress: &mut EffectProjectionProgress,
         deferred_retention_prunes: Option<&mut Vec<GroupId>>,
     ) -> Result<bool, AppError> {
+        // A crash or batch failure can interrupt live projection after the
+        // engine drains a disband. During hydration, `restore_disband_tombstone`
+        // replays the stored group's `GroupDisbanded` once. Drained batches
+        // must run the same terminal sweep as live batches in
+        // `observe_event_projection_effects`. At account open,
+        // `sweep_terminal_groups_from_guards` reconciles the durable writes
+        // that cannot depend on that one replay.
+        let drained = source_message_id_hex.is_none();
         let display_names = self.display_names_for_events(&effects.events);
         if progress.frontiers.is_none() {
             progress.frontiers = Some(self.local_group_deletion_frontiers_at_batch_start(effects)?);
@@ -6939,7 +6585,12 @@ impl AppClient {
                 event_progress.completed = true;
                 continue;
             }
-            let event_source = event_source_message_id_hex(event, source_message_id_hex);
+            // A replayed application event has no outer relay envelope, but its
+            // durable engine outbox key is stable and unique. Use that key as
+            // the synthetic source so a crash can replay several pending
+            // events in one drain without colliding on an empty source id.
+            let event_source =
+                event_source_message_id_hex(event, source_message_id_hex.unwrap_or_default());
             // Effects identify authenticated content, not its enclosing relay
             // event. Even a single event can have been released by a later
             // envelope. Skip the optional skew diagnostic without an explicit
@@ -6989,9 +6640,11 @@ impl AppClient {
                 // A Welcome and terminal commit can be released together before
                 // this app has ever projected the group. There are no retained
                 // display components to load, and terminal MLS state is gone.
-                let terminal_without_projection = group_metadata.as_ref().is_some_and(|group| {
-                    group.disbanded.is_some() || group.reinitialized.is_some()
-                }) && previous_group.is_none()
+                let terminal_without_projection = !drained
+                    && group_metadata.as_ref().is_some_and(|group| {
+                        group.disbanded.is_some() || group.reinitialized.is_some()
+                    })
+                    && previous_group.is_none()
                     && match event_group_id(event) {
                         Some(group_id) => self
                             .app
@@ -7002,7 +6655,7 @@ impl AppClient {
                 let group_projection = if terminal_without_projection || plain_message {
                     None
                 } else if let Some(group_id) = event_group_id(event)
-                    && self.skips_quarantined_group_reads(group_id)
+                    && (drained || self.skips_quarantined_group_reads(group_id))
                 {
                     // A quarantined group's components are unreadable until it
                     // rehydrates. A strict read would retain this batch at the
@@ -7015,6 +6668,7 @@ impl AppClient {
                         })
                         .transpose()?
                 };
+                let projection_started = drained.then(Instant::now);
                 let observed_message = observe_event(
                     &mut self.state,
                     &display_names,
@@ -7052,7 +6706,16 @@ impl AppClient {
                         &mut event_summary,
                         &mut progress.retention_prunes,
                         &mut progress.scrub_groups,
-                    )?;
+                    )
+                    .inspect_err(|error| {
+                        if let Some(started) = projection_started {
+                            self.record_v5_event_projection_failure(
+                                std::slice::from_ref(event),
+                                error,
+                                started.elapsed(),
+                            );
+                        }
+                    })?;
                 }
                 match event {
                     cgka_traits::engine::GroupEvent::GroupJoined {
@@ -7088,17 +6751,35 @@ impl AppClient {
                 );
                 if previous_group != updated_group
                     && let Some(probe) = &mut self.audit_v5_probe
-                    && (self.audit.records_v5() || cfg!(test))
+                    && (cfg!(test) || (!drained && self.audit.records_v5()))
                 {
-                    probe.projected(event, marmot_forensics::v5::UpdateCause::WelcomeJoin);
+                    use marmot_forensics::v5::UpdateCause;
+                    probe.projected(
+                        event,
+                        if drained {
+                            UpdateCause::RetainedEventReplay
+                        } else {
+                            UpdateCause::WelcomeJoin
+                        },
+                    );
                 }
-                progress.routes_dirty |= self.observe_event_projection_effects_with_cleanup(
-                    event,
-                    &mut event_summary,
-                    &mut event_progress.terminal_cleanup,
-                    reinit_origin.as_ref(),
-                    &mut progress.scrub_groups,
-                )?;
+                progress.routes_dirty |= self
+                    .observe_event_projection_effects_with_cleanup(
+                        event,
+                        &mut event_summary,
+                        &mut event_progress.terminal_cleanup,
+                        reinit_origin.as_ref(),
+                        &mut progress.scrub_groups,
+                    )
+                    .inspect_err(|error| {
+                        if let Some(started) = projection_started {
+                            self.record_v5_event_projection_failure(
+                                std::slice::from_ref(event),
+                                error,
+                                started.elapsed(),
+                            );
+                        }
+                    })?;
                 if self.state.groups.len() != before {
                     progress.routes_dirty = true;
                     // A group gone from the mirror owes no projection repair.
@@ -7119,7 +6800,8 @@ impl AppClient {
             };
             if can_ack_application_event {
                 self.prepare_pending_application_event_ack(event);
-                if cfg!(feature = "test-policy-overrides")
+                if !drained
+                    && cfg!(feature = "test-policy-overrides")
                     && self
                         .app
                         .inner
@@ -7139,7 +6821,7 @@ impl AppClient {
         // batched `app_storage` transaction, defer secure-delete pruning until
         // right after commit so `PRAGMA secure_delete = ON` + WAL truncation
         // run outside any enclosing transaction.
-        if let Some(deferred) = deferred_retention_prunes {
+        if !drained && let Some(deferred) = deferred_retention_prunes {
             while let Some(group_id) = progress.retention_prunes.pop() {
                 owe_retention_prune(deferred, &group_id);
             }
@@ -7153,15 +6835,18 @@ impl AppClient {
             self.clear_terminal_local_group_deletion_frontiers(effects)?;
             progress.terminal_frontiers_cleared = true;
         }
-        // Synthesize durable kind-1210 system rows from authenticated state
-        // changes (peer commits, auto-commits, and scheduled convergence).
+        // Both paths write kind-1210 system rows for authenticated changes.
+        // Drained events have no envelope, so `source_received_at` records
+        // when the drain observed them.
+        // The row id is derived from the change and its epoch, never from the
+        // stamp, so a crash that replays the batch re-upserts the same row.
         self.try_project_group_system_rows(
             &effects.events,
             source_received_at,
             &mut summary.projection_updates,
             &mut progress.system_row_cursor,
         )?;
-        Ok(progress.routes_dirty)
+        Ok(!drained && progress.routes_dirty)
     }
 
     /// Advance the persisted transport cursor from an inbound message unless
@@ -7538,6 +7223,41 @@ mod live_cursor_checkpoint_tests {
         });
     }
 
+    async fn assert_checkpoint_spills_late(mut fixture: LiveCursorFixture, floor_message: &str) {
+        let cursor_before = fixture.cursor_before;
+        let late_at = cursor_before + 1_000;
+        let late = fixture.probe(late_at, "late");
+        let delivery = fixture.delivery(late.clone()).await;
+        fixture.land_during_seal(crate::client::CursorSeal::After, delivery);
+        fixture
+            .client
+            .checkpoint_sync_prefix(&mut SyncSummary::default(), false, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the checkpoint saves"));
+
+        let persisted = fixture.persisted();
+        assert_eq!(persisted, Some(cursor_before + 4_000));
+        assert!(
+            fixture
+                .app
+                .inner
+                .relay_plane
+                .subscription_rebuild_since(persisted)
+                .is_some_and(|since| since.0 > late_at),
+            "the regression needs a restart floor above the late delivery"
+        );
+        assert!(
+            fixture
+                .client
+                .adapter
+                .try_receive_account_delivery()
+                .is_none(),
+            "{floor_message}"
+        );
+        fixture.wait_for_spilled(&late.id).await;
+        fixture.reopen_and_admit_spilled(&late.id).await;
+    }
+
     /// A drain checkpoint moves the cursor as far as a live promotion does.
     /// A delivery that arrives while its save runs, older than the floor that
     /// save commits, must not wait in the queue: a stop before its ingest
@@ -7568,37 +7288,11 @@ mod live_cursor_checkpoint_tests {
                 );
                 assert_eq!(fixture.persisted(), Some(cursor_before));
 
-                let late_at = cursor_before + 1_000;
-                let late = fixture.probe(late_at, "late");
-                let delivery = fixture.delivery(late.clone()).await;
-                fixture.land_during_seal(crate::client::CursorSeal::After, delivery);
-                fixture
-                    .client
-                    .checkpoint_sync_prefix(&mut SyncSummary::default(), false, 1)
-                    .await
-                    .unwrap_or_else(|_| panic!("the checkpoint saves"));
-
-                let persisted = fixture.persisted();
-                assert_eq!(persisted, Some(cursor_before + 4_000));
-                assert!(
-                    fixture
-                        .app
-                        .inner
-                        .relay_plane
-                        .subscription_rebuild_since(persisted)
-                        .is_some_and(|since| since.0 > late_at),
-                    "the regression needs a restart floor above the late delivery"
-                );
-                assert!(
-                    fixture
-                        .client
-                        .adapter
-                        .try_receive_account_delivery()
-                        .is_none(),
-                    "the queue never holds a delivery below the checkpoint's floor"
-                );
-                fixture.wait_for_spilled(&late.id).await;
-                fixture.reopen_and_admit_spilled(&late.id).await;
+                assert_checkpoint_spills_late(
+                    fixture,
+                    "the queue never holds a delivery below the checkpoint's floor",
+                )
+                .await;
             },
         );
     }
@@ -7623,37 +7317,11 @@ mod live_cursor_checkpoint_tests {
                 .unwrap();
             assert_eq!(fixture.persisted(), None);
 
-            let late_at = cursor_before + 1_000;
-            let late = fixture.probe(late_at, "late");
-            let delivery = fixture.delivery(late.clone()).await;
-            fixture.land_during_seal(crate::client::CursorSeal::After, delivery);
-            fixture
-                .client
-                .checkpoint_sync_prefix(&mut SyncSummary::default(), false, 1)
-                .await
-                .unwrap_or_else(|_| panic!("the checkpoint saves"));
-
-            let persisted = fixture.persisted();
-            assert_eq!(persisted, Some(cursor_before + 4_000));
-            assert!(
-                fixture
-                    .app
-                    .inner
-                    .relay_plane
-                    .subscription_rebuild_since(persisted)
-                    .is_some_and(|since| since.0 > late_at),
-                "the regression needs a restart floor above the late delivery"
-            );
-            assert!(
-                fixture
-                    .client
-                    .adapter
-                    .try_receive_account_delivery()
-                    .is_none(),
-                "the queue never holds a delivery below the first cursor's floor"
-            );
-            fixture.wait_for_spilled(&late.id).await;
-            fixture.reopen_and_admit_spilled(&late.id).await;
+            assert_checkpoint_spills_late(
+                fixture,
+                "the queue never holds a delivery below the first cursor's floor",
+            )
+            .await;
         });
     }
 
@@ -7695,13 +7363,66 @@ mod live_cursor_checkpoint_tests {
 }
 
 #[cfg(test)]
-mod runtime_group_subscription_refresh_tests {
+mod fixtures {
+    use super::{AppClient, GroupId, PerformanceRecorder};
+    use crate::MarmotApp;
+    use crate::client::boxed;
+    use crate::tests::ScriptedPushRelayClient;
+    use marmot_account::{AccountHome, AccountSummary};
     use std::sync::Arc;
 
+    pub(super) fn scripted_account(
+        url: &str,
+    ) -> (
+        tempfile::TempDir,
+        AccountSummary,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), url).with_test_relay_client(relay.clone());
+        (dir, account, relay, app)
+    }
+
+    pub(super) fn solo_group<'a>(
+        client: &'a mut AppClient,
+        name: &'a str,
+    ) -> impl Future<Output = GroupId> + 'a {
+        boxed(|| async move {
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members")
+        })
+    }
+
+    pub(super) fn pending_route<'a>(
+        client: &'a mut AppClient,
+        name: &'a str,
+        telemetry: &'a PerformanceRecorder,
+    ) -> impl Future<Output = GroupId> + 'a {
+        boxed(|| async move {
+            client
+                .create_group_with_options_and_telemetry(name, &[], Default::default(), telemetry)
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members")
+                .group_id
+        })
+    }
+}
+
+#[cfg(test)]
+mod runtime_group_subscription_refresh_tests {
+    use super::fixtures::{pending_route, scripted_account, solo_group};
     use super::{SyncCheckpointError, SyncSummary};
-    use crate::MarmotApp;
-    use crate::tests::ScriptedPushRelayClient;
-    use marmot_account::AccountHome;
     use marmot_observability::PerformanceRecorder;
 
     /// A send can release a peer's route update without changing membership.
@@ -7715,20 +7436,9 @@ mod runtime_group_subscription_refresh_tests {
         use cgka_traits::engine::SendIntent;
 
         for fail_subscription in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            let app = MarmotApp::with_relay(dir.path(), "wss://old.example")
-                .with_test_relay_client(relay.clone());
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
             let mut client = app.client("alice").await.unwrap();
-            let group_id = client
-                .create_group("retained routing", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let group_id = solo_group(&mut client, "retained routing").await;
             let routes_before = client.routing.snapshot().group_routes;
             let subscriptions_before = relay.subscription_count();
             let next_route =
@@ -7791,25 +7501,10 @@ mod runtime_group_subscription_refresh_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forget_group_local_preserves_other_groups_in_retained_batches() {
         use cgka_traits::engine::GroupEvent;
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
-        let forgotten = client
-            .create_group("forgotten", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let kept = client
-            .create_group("kept", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let forgotten = solo_group(&mut client, "forgotten").await;
+        let kept = solo_group(&mut client, "kept").await;
         let kept_hex = hex::encode(kept.as_slice());
         let connection = crate::tests::fault_connection(&app);
         connection.execute_batch(&format!("CREATE TRIGGER fail_kept_removal BEFORE UPDATE OF self_membership ON account_groups
@@ -7920,40 +7615,13 @@ mod runtime_group_subscription_refresh_tests {
         use cgka_traits::engine::{GroupEvent, GroupStateChange};
         for manual in [false, true] {
             for fault in ["routes", "retention", "checkpoint"] {
-                let dir = tempfile::tempdir().unwrap();
-                let account = AccountHome::open(dir.path())
-                    .create_account("alice")
-                    .unwrap();
-                let relay = Arc::new(ScriptedPushRelayClient::default());
-                let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                    .with_test_relay_client(relay.clone());
+                let (_dir, account, relay, app) = scripted_account("wss://relay.example");
                 let mut client = app.client("alice").await.unwrap();
                 client.prepare_transport().await.unwrap();
                 let telemetry = PerformanceRecorder::default();
-                let group = client
-                    .create_group_with_options_and_telemetry(
-                        "retry",
-                        &[],
-                        crate::AppCreateGroupOptions::default(),
-                        &telemetry,
-                    )
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members")
-                    .group_id;
+                let group = pending_route(&mut client, "retry", &telemetry).await;
                 // Leave the second route pending so this observer must install it.
-                client
-                    .create_group_with_options_and_telemetry(
-                        "survivor",
-                        &[],
-                        crate::AppCreateGroupOptions::default(),
-                        &telemetry,
-                    )
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members");
+                pending_route(&mut client, "survivor", &telemetry).await;
                 let group_hex = hex::encode(group.as_slice());
                 for (id, retention) in [
                     ("published-before-tail", None),
@@ -8091,42 +7759,14 @@ mod runtime_group_subscription_refresh_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retained_termination_cannot_overtake_later_welcome() {
         use cgka_traits::engine::GroupEvent;
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app =
-            MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
-        let group = client
-            .create_group("rejoined", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let blocked = client
-            .create_group("blocked", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = solo_group(&mut client, "rejoined").await;
+        let blocked = solo_group(&mut client, "blocked").await;
         let group_hex = hex::encode(group.as_slice());
         let blocked_hex = hex::encode(blocked.as_slice());
-        let path = app.account_storage_path("alice");
-        let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let key = app
-            .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-            .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let connection = rusqlite::Connection::open(path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &connection,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
+        let connection = crate::tests::fault_connection(&app);
         connection.execute_batch(&format!("CREATE TRIGGER fail_second_termination BEFORE UPDATE OF self_membership ON account_groups
             WHEN NEW.group_id_hex = '{blocked_hex}' AND NEW.self_membership = 'removed'
             BEGIN SELECT RAISE(FAIL, 'injected second termination failure'); END;")).unwrap();
@@ -8228,27 +7868,11 @@ mod runtime_group_subscription_refresh_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn catch_up_checkpoint_arms_refresh_after_durable_subscription_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
+        let (_dir, _, relay, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
         let telemetry = PerformanceRecorder::default();
-        client
-            .create_group_with_options_and_telemetry(
-                "catch-up retry intent",
-                &[],
-                crate::AppCreateGroupOptions::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        pending_route(&mut client, "catch-up retry intent", &telemetry).await;
 
         relay.fail_next_subscribe();
         let mut summary = SyncSummary::default();
@@ -8274,26 +7898,15 @@ mod runtime_group_subscription_refresh_tests {
     /// not the runner out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_runner_preparation_waits_only_for_the_next_preparation() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
+        let (_dir, _, relay, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
-        client
-            .create_group_with_options_and_telemetry(
-                "runner preparation retry",
-                &[],
-                crate::AppCreateGroupOptions::default(),
-                &PerformanceRecorder::default(),
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        pending_route(
+            &mut client,
+            "runner preparation retry",
+            &PerformanceRecorder::default(),
+        )
+        .await;
         assert!(client.recovery_runner_due());
 
         client.fail_next_runner_preparation = true;
@@ -8335,39 +7948,12 @@ mod runtime_group_subscription_refresh_tests {
             (Seam::Drain, true),
             (Seam::Retry, true),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let account = AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                .with_test_relay_client(relay.clone());
+            let (_dir, account, relay, app) = scripted_account("wss://relay.example");
             let mut client = app.client("alice").await.unwrap();
             client.prepare_transport().await.unwrap();
             let telemetry = PerformanceRecorder::default();
-            let created = client
-                .create_group_with_options_and_telemetry(
-                    "command observation",
-                    &[],
-                    crate::AppCreateGroupOptions::default(),
-                    &telemetry,
-                )
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
-            client
-                .create_group_with_options_and_telemetry(
-                    "pending install",
-                    &[],
-                    crate::AppCreateGroupOptions::default(),
-                    &telemetry,
-                )
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
-            let group = created.group_id;
+            let group = pending_route(&mut client, "command observation", &telemetry).await;
+            pending_route(&mut client, "pending install", &telemetry).await;
             let group_hex = hex::encode(group.as_slice());
             // Explicit projection fixture: force the post-canonical observer's
             // rebuild, independently of the requested command's publication.
@@ -8480,13 +8066,7 @@ mod runtime_group_subscription_refresh_tests {
     /// those deliveries from arriving.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drained_epilogue_arms_refresh_after_failed_subscription_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
+        let (_dir, account, relay, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
         let telemetry = PerformanceRecorder::default();
@@ -8495,32 +8075,12 @@ mod runtime_group_subscription_refresh_tests {
         // The second group is that outstanding install: the drained disband
         // below dirties the routes, and the rebuild it triggers is the one the
         // relay refuses.
-        let created = client
-            .create_group_with_options_and_telemetry(
-                "drained retry intent",
-                &[],
-                crate::AppCreateGroupOptions::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        client
-            .create_group_with_options_and_telemetry(
-                "drained retry bystander",
-                &[],
-                crate::AppCreateGroupOptions::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = pending_route(&mut client, "drained retry intent", &telemetry).await;
+        pending_route(&mut client, "drained retry bystander", &telemetry).await;
 
         let effects = marmot_session::AccountDeviceEffects {
             events: vec![cgka_traits::engine::GroupEvent::GroupStateChanged {
-                group_id: created.group_id,
+                group_id,
                 epoch: cgka_traits::EpochId(2),
                 actor: Some(cgka_traits::MemberId::new(
                     hex::decode(&account.account_id_hex).unwrap(),
@@ -8725,6 +8285,7 @@ fn ingest_outcome_already_observed_as_capacity_refusal(
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{scripted_account, solo_group};
     use super::{incomplete_full_history_repair, transport_reconciliation_record};
     use crate::tests::{
         ScriptedPushRelayClient, armed_group_ids, client_on_app_relay_plane, make_group_terminal,
@@ -8738,23 +8299,32 @@ mod tests {
     #[cfg(feature = "test-policy-overrides")]
     mod epoch_gap_retirement_tests;
 
+    fn recovery_client(
+        url: &str,
+    ) -> impl Future<Output = (tempfile::TempDir, MarmotApp, crate::AppClient)> {
+        crate::client::boxed(|| async move {
+            let dir = tempfile::tempdir().unwrap();
+            AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let app = MarmotApp::with_relay_and_config(
+                dir.path(),
+                url,
+                crate::MarmotAppConfig::white_noise(),
+            )
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            let client = client_on_app_relay_plane(&app, "alice").await;
+            (dir, app, client)
+        })
+    }
+
     /// #2151: the projection must preserve the source key carried by an
     /// authenticated reaction after retention retired the previous cached key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn received_reaction_preserves_its_carried_media_source_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://reaction-projection.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, account, _, app) = scripted_account("wss://reaction-projection.example");
         let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("reaction key", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = solo_group(&mut client, "reaction key").await;
         let (source, secret) = client.encrypted_media_secret(&group).unwrap();
         let carried = cgka_traits::EncryptedMediaSecret::new(secret);
         let reference = crate::MediaAttachmentReference {
@@ -8867,23 +8437,8 @@ mod tests {
         use crate::client::history_recovery::epoch_stall::BackfillDecision;
         use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
         use marmot_forensics::EpochStallBackfillTrigger;
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise(),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group = client
-            .create_group("evidence policy", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_dir, app, mut client) = recovery_client("wss://relay.example").await;
+        let group = solo_group(&mut client, "evidence policy").await;
         let epoch = client.runtime.group_record(&group).unwrap().epoch.0;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let fork = IngestOutcome::TransportDeferred {
@@ -8931,23 +8486,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resource_refusal_arms_one_ordinary_runner_visit() {
         use cgka_traits::ingest::{InboundResourceLimit, IngestOutcome};
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise(),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group = client
-            .create_group("refused", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_dir, app, mut client) = recovery_client("wss://relay.example").await;
+        let group = solo_group(&mut client, "refused").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let refused = IngestOutcome::ResourceRefused {
             group_id: group.clone(),
@@ -9035,23 +8575,8 @@ mod tests {
     async fn a_refusal_near_this_copys_welcome_still_arms_an_epoch_gap() {
         use cgka_traits::ingest::{InboundResourceLimit, IngestOutcome};
         use cgka_traits::storage::GroupStorage;
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise(),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group = client
-            .create_group("refused", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_dir, app, mut client) = recovery_client("wss://relay.example").await;
+        let group = solo_group(&mut client, "refused").await;
         // Model a Welcome-installed copy; one this device created has no
         // Welcome time to compare against.
         let storage = app.account_storage("alice").unwrap();
@@ -9085,19 +8610,9 @@ mod tests {
         use crate::messages::{AppMessageIntent, build_inner_event};
         use crate::{TimelineMessageQuery, unix_now_seconds};
         use cgka_traits::MemberId;
-        let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://batch-projection.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, account, _, app) = scripted_account("wss://batch-projection.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("batch projection", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = solo_group(&mut client, "batch projection").await;
         let mut effects = marmot_session::AccountDeviceEffects::default();
         let mut sources = HashMap::new();
         for index in 0..3 {
@@ -9286,19 +8801,9 @@ mod tests {
             (2, vec![3, 4], 0),
             (5, vec![0, 3], 3),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            let (_dir, _, _, app) = scripted_account("wss://backfill.example");
             let mut client = app.client("alice").await.unwrap();
-            let group = client
-                .create_group("seen tail", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let group = solo_group(&mut client, "seen tail").await;
             let storage = app.account_storage("alice").unwrap();
             let ids = (0..5)
                 .map(|i| MessageId::new(vec![i; 32]))
@@ -9337,29 +8842,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn released_backfill_restore_preserves_buffered_demand_for_the_next_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://backfill.example",
-            crate::MarmotAppConfig::white_noise(),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let durable = client
-            .create_group("durable demand", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let buffered = client
-            .create_group("failed persistence", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_dir, app, mut client) = recovery_client("wss://backfill.example").await;
+        let durable = solo_group(&mut client, "durable demand").await;
+        let buffered = solo_group(&mut client, "failed persistence").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         storage
             .arm_epoch_backfill_intents(&armed_backfill(&durable, 5))
@@ -9416,19 +8901,9 @@ mod tests {
         use cgka_traits::storage::MessageStorage;
         use cgka_traits::{EpochId, MessageId, MessageRecord, MessageState};
 
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
         let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("reload failure", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = solo_group(&mut client, "reload failure").await;
         let storage = app.account_storage("alice").unwrap();
         let raw = MessageRecord {
             id: MessageId::new(vec![0xfd; 32]),
@@ -9646,31 +9121,11 @@ mod tests {
     /// live group survives the pass and stays owed to the recovery runner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_backfill_run_drops_every_group_that_became_terminal() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
         let mut client = app.client("alice").await.unwrap();
-        let live = client
-            .create_group("still a member", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let departed = client
-            .create_group("departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let queued_departed = client
-            .create_group("queued departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let live = solo_group(&mut client, "still a member").await;
+        let departed = solo_group(&mut client, "departed").await;
+        let queued_departed = solo_group(&mut client, "queued departed").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let epoch = client.group_mls_state(&live).unwrap().epoch;
 
@@ -9713,19 +9168,9 @@ mod tests {
         use cgka_traits::storage::MessageStorage;
         use cgka_traits::{EpochId, MessageId, MessageRecord, MessageState};
 
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
         let mut client = app.client("alice").await.unwrap();
-        let departed = client
-            .create_group("departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let departed = solo_group(&mut client, "departed").await;
         let storage = app.account_storage("alice").unwrap();
         let epoch = client.group_mls_state(&departed).unwrap().epoch;
         client
@@ -9763,19 +9208,9 @@ mod tests {
     /// the group's row retires it whatever epoch storage holds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_group_row_clears_whatever_epoch_storage_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
         let mut client = app.client("alice").await.unwrap();
-        let departed = client
-            .create_group("departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let departed = solo_group(&mut client, "departed").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
 
         client
@@ -9804,30 +9239,8 @@ mod tests {
         );
     }
 
-    /// Dropping the intent and retiring the recovery run are two invariants. A
-    /// group this device is terminal in must keep neither: an orphaned run goes
-    /// on accumulating fruitless-completion evidence, and its durable evidence
-    /// row is retired by nothing else.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_a_terminal_intent_also_retires_its_recovery_run() {
+    fn arm_refusal(client: &mut crate::AppClient, departed: &cgka_traits::GroupId, epoch: u64) {
         use marmot_forensics::EpochStallBackfillTrigger;
-
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let departed = client
-            .create_group("departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let storage = app.account_storage("alice").unwrap().app_storage();
-        let epoch = client.group_mls_state(&departed).unwrap().epoch;
-
         // The detector opens the run; `apply_backfill_decision` only consumes
         // the decision it returns.
         let decision = client
@@ -9840,11 +9253,26 @@ mod tests {
                 crate::client::sync::epoch_stall_now_ms(),
             );
         client.apply_backfill_decision(
-            &departed,
+            departed,
             epoch,
             decision,
             EpochStallBackfillTrigger::ResourceRefusal,
         );
+    }
+
+    /// Dropping the intent and retiring the recovery run are two invariants. A
+    /// group this device is terminal in must keep neither: an orphaned run goes
+    /// on accumulating fruitless-completion evidence, and its durable evidence
+    /// row is retired by nothing else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_terminal_intent_also_retires_its_recovery_run() {
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
+        let mut client = app.client("alice").await.unwrap();
+        let departed = solo_group(&mut client, "departed").await;
+        let storage = app.account_storage("alice").unwrap().app_storage();
+        let epoch = client.group_mls_state(&departed).unwrap().epoch;
+
+        arm_refusal(&mut client, &departed, epoch);
         assert!(
             client
                 .history_recovery
@@ -9955,39 +9383,13 @@ mod tests {
     /// brings the group back through restore into the drop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_retire_keeps_the_intent_row_so_the_next_restore_retries() {
-        use marmot_forensics::EpochStallBackfillTrigger;
-
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://backfill.example");
         let mut client = app.client("alice").await.unwrap();
-        let departed = client
-            .create_group("departed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let departed = solo_group(&mut client, "departed").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let epoch = client.group_mls_state(&departed).unwrap().epoch;
 
-        let decision = client
-            .history_recovery
-            .test_state()
-            .epoch_stall
-            .observe_resource_refusal(
-                departed.clone(),
-                cgka_traits::EpochId(epoch),
-                crate::client::sync::epoch_stall_now_ms(),
-            );
-        client.apply_backfill_decision(
-            &departed,
-            epoch,
-            decision,
-            EpochStallBackfillTrigger::ResourceRefusal,
-        );
+        arm_refusal(&mut client, &departed, epoch);
         assert_eq!(storage.pending_epoch_backfill_intents().unwrap().len(), 1);
         make_group_terminal(&client, &departed, false);
 
@@ -10159,21 +9561,35 @@ mod tests {
         assert_eq!(transport_reconciliation_record(&delivery), None);
     }
 
+    fn held_subscriptions() -> impl Future<
+        Output = (
+            tempfile::TempDir,
+            MarmotApp,
+            Arc<ScriptedPushRelayClient>,
+            crate::AppClient,
+        ),
+    > {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            relay.hold_replies(Some(crate::tests::every_reply));
+            let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+                .with_test_relay_client(relay.clone());
+            relay.connect_relays(&["wss://relay.example"]).await;
+            let mut client = client_on_app_relay_plane(&app, "alice").await;
+            client.sync_runtime_groups().await.unwrap();
+            (dir, app, relay, client)
+        })
+    }
+
     // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn eose_shortens_quiet_drain() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
         // The first drain runs before any relay has answered.
-        relay.hold_replies(Some(crate::tests::every_reply));
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        relay.connect_relays(&["wss://relay.example"]).await;
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        client.sync_runtime_groups().await.unwrap();
+        let (_dir, _app, relay, mut client) = held_subscriptions().await;
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         client.sync_sdk_relay(None).await.unwrap();
@@ -10195,18 +9611,8 @@ mod tests {
     // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn dropped_refusal_shortens_quiet_drain_without_completing_replay() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
         // One REQ is refused instead of answered.
-        relay.hold_replies(Some(crate::tests::every_reply));
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        relay.connect_relays(&["wss://relay.example"]).await;
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
-        client.sync_runtime_groups().await.unwrap();
+        let (_dir, _app, relay, mut client) = held_subscriptions().await;
         tokio::time::pause();
         client.sync_sdk_relay(None).await.unwrap();
         let subscriptions = relay.accepted_subscriptions();
@@ -10237,16 +9643,16 @@ mod tests {
         assert!(started.elapsed() <= super::EOSE_QUIET_WAIT + Duration::from_millis(1));
     }
 
-    async fn build_two_party_drain_fixture(
-        message_count: usize,
-    ) -> (
+    type DrainFixture = (
         tempfile::TempDir,
         MarmotApp,
         crate::AppClient,
         u64,
         Vec<cgka_traits::TransportDelivery>,
         Vec<String>,
-    ) {
+    );
+
+    async fn build_two_party_drain_fixture(message_count: usize) -> DrainFixture {
         build_two_party_drain_fixture_with_config(
             message_count,
             crate::MarmotAppConfig::default(),
@@ -10259,14 +9665,7 @@ mod tests {
         message_count: usize,
         config: crate::MarmotAppConfig,
         audited: bool,
-    ) -> (
-        tempfile::TempDir,
-        MarmotApp,
-        crate::AppClient,
-        u64,
-        Vec<cgka_traits::TransportDelivery>,
-        Vec<String>,
-    ) {
+    ) -> DrainFixture {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
@@ -10347,11 +9746,7 @@ mod tests {
         );
         alice.synchronize_native_replay().await.unwrap();
         assert_eq!(
-            app.inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth,
+            queue_depth(&app).await,
             0,
             "alice queue must start empty before controlled injection"
         );
@@ -10373,6 +9768,61 @@ mod tests {
         (dir, app, alice, cursor_before, deliveries, texts)
     }
 
+    async fn queue_depth(app: &MarmotApp) -> usize {
+        app.inner
+            .relay_plane
+            .relay_health()
+            .await
+            .account_delivery_queue_depth
+    }
+
+    async fn queue_and_wait<'a>(
+        app: &MarmotApp,
+        deliveries: impl IntoIterator<Item = &'a cgka_traits::TransportDelivery>,
+        expected: usize,
+        reason: &str,
+    ) {
+        for delivery in deliveries {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue_depth(app).await < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(reason);
+    }
+
+    fn assert_cursor_advanced(app: &MarmotApp, cursor_before: u64) {
+        assert!(
+            app.load_state("alice")
+                .unwrap()
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before),
+            "final quiet slice must advance and settle the durable cursor"
+        );
+    }
+
+    async fn assert_first_slice_yields(alice: &mut crate::AppClient) {
+        let slice1 = crate::client::boxed(|| {
+            alice.sync_sdk_relay_bounded(
+                None,
+                super::OrdinaryDrainQuantum {
+                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
+                    max_items: 2,
+                    first_wait: true,
+                },
+                None,
+            )
+        })
+        .await
+        .expect("slice 1 yields cleanly");
+        assert_eq!(slice1.completion, super::DrainCompletion::Yielded);
+    }
+
     // Pauses the clock so CPU load cannot trip the elapsed cap before the
     // item-count cap under test.
     #[tokio::test(flavor = "current_thread")]
@@ -10385,25 +9835,7 @@ mod tests {
         // 1. Continuous novel input (20 queued > ORDINARY_DRAIN_MAX_ITEMS=16):
         //    first slice must bound work without settling/advancing the
         //    persisted cursor or dropping input.
-        for delivery in novel_20 {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(delivery.clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 20
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("20 novel deliveries queued");
+        queue_and_wait(&app, novel_20, 20, "20 novel deliveries queued").await;
         tokio::time::pause();
 
         let first_slice = alice.sync_sdk_relay(None).await.unwrap();
@@ -10413,12 +9845,7 @@ mod tests {
             "first slice must stop at ORDINARY_DRAIN_MAX_ITEMS"
         );
         assert!(
-            app.inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                > 0,
+            queue_depth(&app).await > 0,
             "remaining novel deliveries must stay queued for the next slice"
         );
         assert_eq!(
@@ -10433,13 +9860,7 @@ mod tests {
             .map(|msg| msg.plaintext)
             .collect();
         let mut slices = 1usize;
-        while app
-            .inner
-            .relay_plane
-            .relay_health()
-            .await
-            .account_delivery_queue_depth
-            > 0
+        while queue_depth(&app).await > 0
             || app.load_state("alice").unwrap().last_transport_timestamp == Some(cursor_before)
         {
             slices += 1;
@@ -10453,84 +9874,31 @@ mod tests {
                 "every novel delivery must be applied across slices: missing {expected}"
             );
         }
-        assert!(
-            app.load_state("alice")
-                .unwrap()
-                .last_transport_timestamp
-                .is_some_and(|ts| ts > cursor_before),
-            "final quiet slice must advance and settle the durable cursor"
-        );
+        assert_cursor_advanced(&app, cursor_before);
 
         // 2. Continuous already-received (skipped) input (20 queued): skip loop
         //    path must also obey the work quantum.
         tokio::time::resume();
-        for delivery in novel_20 {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(delivery.clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 20
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("20 skipped deliveries queued");
+        queue_and_wait(&app, novel_20, 20, "20 skipped deliveries queued").await;
         tokio::time::pause();
 
         let skipped_slice = alice.sync_sdk_relay(None).await.unwrap();
         assert!(skipped_slice.messages.is_empty());
         assert!(
-            app.inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                > 0,
+            queue_depth(&app).await > 0,
             "skip-only loop path must also be bounded by the work quantum"
         );
-        while app
-            .inner
-            .relay_plane
-            .relay_health()
-            .await
-            .account_delivery_queue_depth
-            > 0
-        {
+        while queue_depth(&app).await > 0 {
             let _ = alice.sync_sdk_relay(None).await.unwrap();
         }
 
         // 3. Mixed novel (12) + already-received (12) input interleaved (24 total).
         tokio::time::resume();
-        for index in 0..12 {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(novel_20[index].clone());
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(extra_12[index].clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 24
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("24 mixed deliveries queued");
+        let mixed = novel_20
+            .iter()
+            .zip(extra_12)
+            .flat_map(|(old, new)| [old, new]);
+        queue_and_wait(&app, mixed, 24, "24 mixed deliveries queued").await;
         tokio::time::pause();
 
         let mixed_first = alice.sync_sdk_relay(None).await.unwrap();
@@ -10540,12 +9908,7 @@ mod tests {
             mixed_first.messages.len()
         );
         assert!(
-            app.inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                > 0,
+            queue_depth(&app).await > 0,
             "mixed traffic must leave remaining deliveries queued"
         );
         let mut mixed_texts: std::collections::HashSet<String> = mixed_first
@@ -10553,14 +9916,7 @@ mod tests {
             .into_iter()
             .map(|msg| msg.plaintext)
             .collect();
-        while app
-            .inner
-            .relay_plane
-            .relay_health()
-            .await
-            .account_delivery_queue_depth
-            > 0
-        {
+        while queue_depth(&app).await > 0 {
             let next = alice.sync_sdk_relay(None).await.unwrap();
             mixed_texts.extend(next.messages.into_iter().map(|msg| msg.plaintext));
         }
@@ -10612,13 +9968,7 @@ mod tests {
             .map(|msg| msg.plaintext)
             .collect();
         while !producer.is_finished()
-            || app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                > 0
+            || queue_depth(&app).await > 0
             || app.load_state("alice").unwrap().last_transport_timestamp == Some(cursor_before)
         {
             let next = alice.sync_sdk_relay(None).await.unwrap();
@@ -10631,13 +9981,7 @@ mod tests {
                 "every steady-stream delivery must be applied: missing {expected}"
             );
         }
-        assert!(
-            app.load_state("alice")
-                .unwrap()
-                .last_transport_timestamp
-                .is_some_and(|ts| ts > cursor_before),
-            "final quiet slice must advance and settle the durable cursor"
-        );
+        assert_cursor_advanced(&app, cursor_before);
     }
 
     // Pauses the clock, which needs the current-thread runtime.
@@ -10645,25 +9989,7 @@ mod tests {
     async fn one_shot_drain_cancellation_preserves_ingested_summary_on_client() {
         let (_dir, app, mut alice, _cursor_before, deliveries, texts) =
             build_two_party_drain_fixture(20).await;
-        for delivery in &deliveries {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(delivery.clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 20
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("20 deliveries queued");
+        queue_and_wait(&app, &deliveries, 20, "20 deliveries queued").await;
         tokio::time::pause();
 
         // Cancel the one-shot drain that `run_key_package_catch_up` wraps in
@@ -10695,49 +10021,20 @@ mod tests {
     }
 
     #[cfg(feature = "test-policy-overrides")]
+    // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn failed_checkpoint_after_yielded_slice_audits_durable_cursor_bounds() {
         let config = crate::MarmotAppConfig::default().with_dev_fail_sync_before_boundary_save(2);
         let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
             build_two_party_drain_fixture_with_config(6, config, true).await;
 
-        for delivery in &deliveries {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(delivery.clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 6
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("6 deliveries queued");
+        queue_and_wait(&app, &deliveries, 6, "6 deliveries queued").await;
         tokio::time::pause();
 
         // Slice 1 yields at 2 deliveries (`2 > 2` is false, so its non-settling
         // checkpoint succeeds). In-memory `last_transport_timestamp` advances
         // while durable `checkpointed_transport_timestamp` remains `cursor_before`.
-        let slice1 = alice
-            .sync_sdk_relay_bounded(
-                None,
-                super::OrdinaryDrainQuantum {
-                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
-                    max_items: 2,
-                    first_wait: true,
-                },
-                None,
-            )
-            .await
-            .expect("slice 1 yields cleanly");
-        assert_eq!(slice1.completion, super::DrainCompletion::Yielded);
+        assert_first_slice_yields(&mut alice).await;
         assert!(
             alice
                 .state
@@ -10789,48 +10086,19 @@ mod tests {
         }
     }
 
+    // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn native_turn_between_yielded_slices_cannot_promote_unsettled_ordinary_cursor() {
         let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
             build_two_party_drain_fixture(2).await;
 
-        for delivery in &deliveries {
-            app.inner
-                .relay_plane
-                .route_account_delivery_for_test(delivery.clone());
-        }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while app
-                .inner
-                .relay_plane
-                .relay_health()
-                .await
-                .account_delivery_queue_depth
-                < 2
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("2 deliveries queued");
+        queue_and_wait(&app, &deliveries, 2, "2 deliveries queued").await;
         tokio::time::pause();
 
         // Slice 1 yields at 2 deliveries, emptying the ordinary queue while
         // raising in-memory `state.last_transport_timestamp` above the durable
         // cursor `cursor_before` without settling it.
-        let slice1 = alice
-            .sync_sdk_relay_bounded(
-                None,
-                super::OrdinaryDrainQuantum {
-                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
-                    max_items: 2,
-                    first_wait: true,
-                },
-                None,
-            )
-            .await
-            .expect("slice 1 yields cleanly");
-        assert_eq!(slice1.completion, super::DrainCompletion::Yielded);
+        assert_first_slice_yields(&mut alice).await;
         assert!(alice.ordinary_drain_yielded_cursor_fence);
         assert!(
             alice
@@ -10924,12 +10192,7 @@ mod tests {
     // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn idle_drain_skips_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         app.shared_storage()
             .unwrap()
@@ -11017,13 +10280,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn uncertified_full_history_repair_keeps_the_buffered_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example".to_owned())
-            .with_test_relay_client(relay);
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let ingested = SyncSummary {
             joined_groups: vec![cgka_traits::GroupId::new(vec![0x42])],
@@ -11172,19 +10429,14 @@ mod ingest_product_outcome_tests {
 
 #[cfg(test)]
 mod idle_checkpoint_tests {
+    use super::fixtures::scripted_account;
+
     /// An idle sync prefix (no delivery, nothing pending) still checks for a
     /// commit another connection made: the chat list a foreign archive changed
     /// is rebuilt, never served stale (mdk#3805 review).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_idle_sync_checkpoint_still_sees_a_foreign_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(std::sync::Arc::new(
-                crate::tests::ScriptedPushRelayClient::default(),
-            ));
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         let group = client
             .create_group("archived elsewhere", &[])
@@ -11192,22 +10444,7 @@ mod idle_checkpoint_tests {
             .unwrap()
             .operation
             .unwrap();
-        let probe = {
-            let path = app.account_storage_path("alice");
-            let keys = app.account_home().load_signing_keys("alice").unwrap();
-            let key = app
-                .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-                .unwrap();
-            storage_sqlite::expect_uncounted_writes_for_test(&path);
-            let connection = rusqlite::Connection::open(path).unwrap();
-            storage_sqlite::open_hardened_sqlcipher(
-                &connection,
-                &key,
-                storage_sqlite::SqlCipherHardening::cipher_only(),
-            )
-            .unwrap();
-            connection
-        };
+        let probe = crate::tests::fault_connection(&app);
         async fn idle_checkpoint(app: &crate::MarmotApp, client: &mut crate::AppClient) -> bool {
             {
                 let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
@@ -11251,6 +10488,7 @@ mod idle_checkpoint_tests {
 
 #[cfg(test)]
 mod stale_projection_tests {
+    use super::fixtures::scripted_account;
     use cgka_traits::engine::GroupEvent;
     use cgka_traits::types::MemberId;
 
@@ -11267,14 +10505,7 @@ mod stale_projection_tests {
     /// messages never keeps a stale record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_projection_heals_on_the_next_message() {
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(std::sync::Arc::new(
-                crate::tests::ScriptedPushRelayClient::default(),
-            ));
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
         let group = client
             .create_group("current", &[])

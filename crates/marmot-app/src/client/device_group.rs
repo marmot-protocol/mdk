@@ -956,7 +956,7 @@ impl AppClient {
     }
 
     async fn announce_and_publish_fresh_key_package(&mut self) -> Result<KeyPackage, AppError> {
-        self.announce_key_package(true).await?;
+        self.announce_key_package(true).await;
         let result = self.runtime.publish_fresh_key_package().await;
         // Publication may persist a lifecycle promotion or staged replacement
         // even when relay fanout fails; re-arm `KeyPackageCatchUp` (mdk#3265).
@@ -977,7 +977,7 @@ impl AppClient {
         {
             return self.announce_and_publish_fresh_key_package().await;
         }
-        self.announce_key_package(false).await?;
+        self.announce_key_package(false).await;
         let result = self.runtime.republish_key_package().await;
         self.key_package_lifecycle_changed = true;
         Ok(result?)
@@ -988,9 +988,9 @@ impl AppClient {
     /// group refuses the publication, since the runtime treats no group as
     /// nothing to announce. A failed announcement leaves the runtime's gate to
     /// refuse it. The caller has named both groups.
-    async fn announce_key_package(&mut self, fresh: bool) -> Result<(), AppError> {
+    async fn announce_key_package(&mut self, fresh: bool) {
         if self.runtime.key_package_announcement_group().is_none() {
-            return Ok(());
+            return;
         }
         let result = async {
             let held = self.epoch_gap_held_groups()?;
@@ -1014,7 +1014,6 @@ impl AppClient {
                 "could not announce this device's key package; maintenance retries"
             );
         }
-        Ok(())
     }
 
     /// Set this device's tag signature key in its roster entry if it is due,
@@ -1422,13 +1421,10 @@ impl AppClient {
         &self,
         expected_group_id: Option<&GroupId>,
     ) -> Result<(), AppError> {
-        if let Some(expected) = expected_group_id {
-            let Some(stored) = self.read_device_link_cancel_marker()? else {
-                return Ok(());
-            };
-            if &stored != expected {
-                return Ok(());
-            }
+        if let Some(expected) = expected_group_id
+            && self.read_device_link_cancel_marker()?.as_ref() != Some(expected)
+        {
+            return Ok(());
         }
         let account_dir = self.device_link_cancel_marker_dir()?;
         let path = account_dir.join(DEVICE_LINK_CANCEL_FILE);
@@ -1477,16 +1473,12 @@ impl AppClient {
         let Some(group_id) = self.read_device_link_cancel_marker()? else {
             return Ok(());
         };
-        if self.device_link_already_admitted(&group_id)? {
-            self.clear_device_link_cancel_marker(Some(&group_id))?;
-            return Ok(());
-        }
-        let withdrew = self.withdraw_confirmed_device_link(&group_id)?;
-        if withdrew {
+        if !self.device_link_already_admitted(&group_id)?
+            && self.withdraw_confirmed_device_link(&group_id)?
+        {
             self.note_durable_cancel_withdrawn(&group_id);
         }
-        self.clear_device_link_cancel_marker(Some(&group_id))?;
-        Ok(())
+        self.clear_device_link_cancel_marker(Some(&group_id))
     }
 }
 
@@ -1689,6 +1681,7 @@ mod tests {
 
     #[test]
     fn resolve_canonical_roster_slot_resolves_primary_and_rejects_missing_or_unadvertised() {
+        use cgka_traits::DEFAULT_CIPHERSUITE_ID as PRIMARY;
         const PQ_SUITE: u16 = 0x0020;
         let account = "aa".repeat(32);
         let other_account = "bb".repeat(32);
@@ -1696,56 +1689,28 @@ mod tests {
         let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
 
         assert_eq!(
-            resolve_canonical_roster_slot(
-                &account,
-                d_primary,
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                &[],
-            ),
+            resolve_canonical_roster_slot(&account, d_primary, PRIMARY, &[]),
             CanonicalSlotResolution::Resolved(d_primary)
         );
-        assert_eq!(
-            resolve_canonical_roster_slot(&account, d_s, PQ_SUITE, &[]),
-            CanonicalSlotResolution::MissingPrimary
-        );
+        let resolve_suite = |packages: &[nostr_directory::SlotKeyPackage]| {
+            resolve_canonical_roster_slot(&account, d_s, PQ_SUITE, packages)
+        };
+        assert_eq!(resolve_suite(&[]), CanonicalSlotResolution::MissingPrimary);
 
-        let wrong_account = slot_key_package(
-            &other_account,
-            d_primary,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
-        );
-        let unadvertised = slot_key_package(
-            &account,
-            d_primary,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID],
-        );
+        let advertised =
+            |owner: &str| slot_key_package(owner, d_primary, PRIMARY, vec![PRIMARY, PQ_SUITE]);
+        let wrong_account = advertised(&other_account);
+        let unadvertised = slot_key_package(&account, d_primary, PRIMARY, vec![PRIMARY]);
         let non_primary_suite = slot_key_package(&account, d_primary, PQ_SUITE, vec![PQ_SUITE]);
         assert_eq!(
-            resolve_canonical_roster_slot(
-                &account,
-                d_s,
-                PQ_SUITE,
-                &[wrong_account, unadvertised, non_primary_suite],
-            ),
+            resolve_suite(&[wrong_account, unadvertised, non_primary_suite]),
             CanonicalSlotResolution::MissingPrimary
         );
 
-        let valid_primary = slot_key_package(
-            &account,
-            d_primary,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
-        );
+        let valid_primary = advertised(&account);
         let secondary = slot_key_package(&account, d_s, PQ_SUITE, vec![PQ_SUITE]);
         assert_eq!(
-            resolve_canonical_roster_slot(
-                &account,
-                d_s,
-                PQ_SUITE,
-                &[valid_primary.clone(), valid_primary, secondary],
-            ),
+            resolve_suite(&[valid_primary.clone(), valid_primary, secondary]),
             CanonicalSlotResolution::Resolved(d_primary)
         );
     }

@@ -10,32 +10,26 @@ fn cursor_rows_record_settled_advances_and_only_large_live_promotions() {
     crate::tests::run_composed_app_runtime_test_on_one_thread("recovery-audit-cursor", || async {
         let mut fixture = crate::tests::LiveCursorFixture::open_audited().await;
         let cursor_before = fixture.cursor_before;
+        async fn route(fixture: &crate::tests::LiveCursorFixture, at: u64, marker: &str) {
+            let delivery = fixture.delivery(fixture.probe(at, marker)).await;
+            fixture
+                .app
+                .inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery);
+        }
+        async fn promote(fixture: &mut crate::tests::LiveCursorFixture, at: u64, marker: &str) {
+            route(fixture, at, marker).await;
+            fixture.wait_for_queue_depth(1).await;
+            fixture.ingest_next_live_delivery().await;
+            assert_eq!(fixture.persisted(), Some(at));
+        }
         // A live promotion within the rebuild lookback writes no row.
-        let near = fixture
-            .delivery(fixture.probe(cursor_before + 60, "near"))
-            .await;
-        fixture
-            .app
-            .inner
-            .relay_plane
-            .route_account_delivery_for_test(near);
-        fixture.wait_for_queue_depth(1).await;
-        fixture.ingest_next_live_delivery().await;
-        assert_eq!(fixture.persisted(), Some(cursor_before + 60));
+        promote(&mut fixture, cursor_before + 60, "near").await;
         assert!(recorded_v5_rows(&fixture.app, "transport_cursor_advanced").is_empty());
 
         // One past the lookback does.
-        let far = fixture
-            .delivery(fixture.probe(cursor_before + 4_000, "far"))
-            .await;
-        fixture
-            .app
-            .inner
-            .relay_plane
-            .route_account_delivery_for_test(far);
-        fixture.wait_for_queue_depth(1).await;
-        fixture.ingest_next_live_delivery().await;
-        assert_eq!(fixture.persisted(), Some(cursor_before + 4_000));
+        promote(&mut fixture, cursor_before + 4_000, "far").await;
         let rows = recorded_v5_rows(&fixture.app, "transport_cursor_advanced");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["event"]["trigger"], "live_promotion");
@@ -44,14 +38,7 @@ fn cursor_rows_record_settled_advances_and_only_large_live_promotions() {
         assert_eq!(rows[0]["event"]["lookback_secs"], 120);
 
         // A delivery only that promotion exposed is spilled, and counted.
-        let exposed = fixture
-            .delivery(fixture.probe(cursor_before + 1_000, "exposed"))
-            .await;
-        fixture
-            .app
-            .inner
-            .relay_plane
-            .route_account_delivery_for_test(exposed);
+        route(&fixture, cursor_before + 1_000, "exposed").await;
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while fixture.client.adapter.delivery_loss_blocks_cursor() {
                 tokio::task::yield_now().await;

@@ -315,12 +315,15 @@ async fn failed_invite_persistence_leaves_the_owed_snapshot_as_it_was() {
              BEGIN SELECT RAISE(FAIL, 'injected snapshot failure'); END;",
         )
         .unwrap();
+    let err = fx
+        .alice
+        .client
+        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
+        .await
+        .unwrap_err();
     assert!(
-        fx.alice
-            .client
-            .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-            .await
-            .is_err()
+        err.to_string().contains("injected snapshot failure"),
+        "{err:?}"
     );
     connection
         .execute_batch("DROP TRIGGER fail_invite")
@@ -331,6 +334,9 @@ async fn failed_invite_persistence_leaves_the_owed_snapshot_as_it_was() {
         epoch,
         "no Commit was staged"
     );
+    fx.alice.invite(&group, &[&fx.carol.account_id_hex]).await;
+    assert_eq!(current_epoch(&fx.alice, &group), epoch + 1);
+    assert_eq!(owed(&fx.alice, &group_hex), Some(epoch));
 }
 
 /// A Commit the relay rejects never merges, so it owes no snapshot.
@@ -340,14 +346,22 @@ async fn rejected_commit_owes_no_snapshot() {
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    relay.reject_next_publish();
+    let before_attempt = relay.attempted_events.lock().unwrap().len();
+    let epoch = current_epoch(&fx.alice, &group);
+    let commit = transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
+    relay.reject_nth_publish_of_kind(commit, 1);
+    let err = fx
+        .alice
+        .client
+        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
+        .await
+        .unwrap_err();
+    assert_eq!(attempted_kinds_since(&relay, before_attempt), [commit]);
     assert!(
-        fx.alice
-            .client
-            .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-            .await
-            .is_err()
+        matches!(&err, AppError::Publish(reason) if reason == "insufficient publish acknowledgements"),
+        "{err:?}"
     );
+    assert_eq!(current_epoch(&fx.alice, &group), epoch);
     assert_eq!(owed(&fx.alice, &group_hex), None);
     let before = group_message_count(&relay);
     assert!(!fx.alice.client.send_owed_push_snapshots().await);

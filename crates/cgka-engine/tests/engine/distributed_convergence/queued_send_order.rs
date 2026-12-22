@@ -202,10 +202,7 @@ fn a_pinned_send_behind_a_queued_one_is_refused() {
         "{refused:?}"
     );
     assert_eq!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&alice_storage, &group_id).len(),
         1,
         "the refused send left nothing queued"
     );
@@ -256,12 +253,7 @@ fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
         .regenerated_queued_intent_for_message(&msg.id)
         .unwrap();
     alice.confirm_queued_outbound_intent(&intent_id).unwrap();
-    assert!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&alice_storage, &group_id).is_empty());
 }
 
 /// A queued change the settled state already holds is done at drain: nothing
@@ -300,12 +292,7 @@ fn a_queued_change_already_made_holds_no_later_send() {
         .regenerated_queued_intent_for_message(&msg.id)
         .unwrap();
     alice.confirm_queued_outbound_intent(&intent_id).unwrap();
-    assert!(
-        alice_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&alice_storage, &group_id).is_empty());
 
     let later = alice
         .send(app_message(
@@ -473,7 +460,7 @@ fn a_leave_behind_a_queued_message_goes_out_after_it() {
     for result in drained {
         published.take(&mut bob, &group_id, result);
     }
-    let remaining = bob_storage.list_queued_outbound_intents(&group_id).unwrap();
+    let remaining = queued_intents(&bob_storage, &group_id);
     assert_eq!(
         remaining.len(),
         1,
@@ -537,10 +524,7 @@ fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
     }
     assert!(carol.leave_in_progress(&group_id).unwrap());
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(&carol_storage, &group_id).is_empty(),
         "the drain retires the leave it recorded"
     );
 
@@ -611,9 +595,7 @@ fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() {
         "the message, then the recorded leave: {drained:?}"
     );
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
+        queued_intents(&carol_storage, &group_id)
             .iter()
             .all(|record| !matches!(record.intent, SendIntent::StepDownAndLeave { .. })),
         "the drain retires the leave it recorded"
@@ -861,13 +843,7 @@ fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     let id_a = queue_identical(&mut carol, &group_id, &payload);
     let id_b = queue_identical(&mut carol, &group_id, &payload);
     assert_ne!(id_a, id_b);
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 2);
 
     // Simulate draining/deleting the first queued row while keeping the second alive in the
     // exact same millisecond, then re-queue the identical intent.
@@ -883,9 +859,7 @@ fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
             "fresh entropy prevents reusing even drained id_a"
         );
     }
-    let surviving_ids: Vec<MessageId> = carol_storage
-        .list_queued_outbound_intents(&group_id)
-        .unwrap()
+    let surviving_ids: Vec<MessageId> = queued_intents(&carol_storage, &group_id)
         .into_iter()
         .map(|row| row.id)
         .collect();

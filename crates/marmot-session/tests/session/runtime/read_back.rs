@@ -190,24 +190,27 @@ async fn a_stuck_commit_is_audited_once() {
     runtime.send(fixture.rename()).await.unwrap();
     let commit = adapter.publishes().last().unwrap().message.id.clone();
 
-    for hours in [1, 2] {
-        fixture.wall.set(start + hours * HOUR);
-        runtime.resume_outbound_fanouts().await.unwrap();
-    }
+    fixture.wall.set(start + HOUR);
+    adapter.stall_read_backs(true);
+    crash_when(runtime.resume_outbound_fanouts(), || !adapter.read_backs().is_empty()).await;
     drop(runtime);
+    assert_eq!(adapter.read_backs(), [(commit.clone(), vec![relay.clone()])]);
+    adapter.stall_read_backs(false);
     let mut restarted = fixture.runtime(fixture.reopen(), &adapter);
     let restarted_path = fixture.alice_path.with_extension("restarted-audit.jsonl");
     restarted
         .audit_recorder()
         .swap(v5_audit_recorder(&restarted_path));
-    fixture.wall.set(start + 3 * HOUR);
-    restarted.resume_outbound_fanouts().await.unwrap();
-    fixture.wall.set(start + 4 * HOUR);
+    for hours in 2..=4 {
+        fixture.wall.set(start + hours * HOUR);
+        restarted.resume_outbound_fanouts().await.unwrap();
+    }
+    fixture.wall.set(start + 5 * HOUR);
     let effects = restarted.resume_outbound_fanouts().await.unwrap();
 
     assert_one_confirmation(&effects.pending);
     // Every read missed: the fifth send's `OK` confirmed it.
-    assert_eq!(adapter.read_backs().len(), 4, "{:?}", adapter.read_backs());
+    assert_eq!(adapter.read_backs().len(), 5, "{:?}", adapter.read_backs());
     assert_eq!(publishes_to(&adapter, &relay), 5);
     assert_eq!(
         pending_commit_changes(&audit_path, &fixture.group_id, &commit),

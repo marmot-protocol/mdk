@@ -763,28 +763,25 @@ fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_inco
 
     let rule = TestRule::default();
 
-    // Pinning/muting superseded G1 is ignored or redirected via head, and outgoing small state
-    // only emits items for canonical head G2, never G1.
     app.set_chat_pinned(&g2, true).unwrap();
     sync(&store, &[], &rule);
+    let outgoing = app.small_state_items().unwrap();
+    assert!(outgoing.iter().all(|item| item.group_id_hex == g2));
     assert!(
-        app.small_state_items()
-            .unwrap()
-            .into_iter()
-            .all(|item| item.group_id_hex == g2)
+        outgoing
+            .iter()
+            .any(|item| item.value == SmallStateValue::Pin(true))
     );
+    assert_eq!(pins(&store), [g2.as_str()]);
 
     // Incoming versioned Pin/Mute/Archive targeting legacy G1 remap onto head G2, while an
     // incoming Read targeting G1 stays keyed under origin G1 until G2 itself holds a Read item.
+    let mute = SmallStateValue::Mute(MuteSetting::MutedUntil(MUTE_UNTIL));
     let out = sync(
         &store,
         &[
-            versioned(
-                &g1,
-                SmallStateValue::Mute(MuteSetting::MutedUntil(500)),
-                1,
-                10,
-            ),
+            versioned(&g1, SmallStateValue::Pin(false), 2, 9),
+            versioned(&g1, mute.clone(), 1, 10),
             versioned(&g1, SmallStateValue::Archive(true), 1, 11),
             read(&g1, 1, 200, 2),
         ],
@@ -793,6 +790,12 @@ fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_inco
     assert!(out.archive_to_apply.contains(&(g2.clone(), true)));
     assert!(!out.archive_to_apply.iter().any(|(id, _)| id == &g1));
     let held_after_g1_sync = app.small_state_items().unwrap();
+    assert!(held_after_g1_sync.contains(&versioned(&g2, SmallStateValue::Pin(false), 2, 9)));
+    assert!(held_after_g1_sync.contains(&versioned(&g2, mute, 1, 10)));
+    assert!(pins(&store).is_empty());
+    let settings = app.chat_notification_settings(&g2).unwrap();
+    assert!(settings.muted);
+    assert_eq!(settings.muted_until_ms, Some((MUTE_UNTIL * 1000) as i64));
     assert!(
         held_after_g1_sync
             .iter()

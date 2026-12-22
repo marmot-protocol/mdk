@@ -526,9 +526,16 @@ async fn a_repair_whose_budget_ends_mid_quantum_meets_its_deadline() {
     };
     let (_dir, _relay, mut client, storage, _) = client(&sweeps).await;
     cover_inbox(&client, &storage);
-    let result = client
-        .repair_full_history_through_runner(&|| false, Duration::from_secs(2), None)
-        .await;
+    let budget = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        budget + transport_nostr_adapter::sweep::INTERRUPT_GRACE,
+        client.repair_full_history_through_runner(&|| false, budget, None),
+    )
+    .await
+    .expect("the sweep interrupted within its grace period");
+    assert!(start.elapsed() >= budget);
+    assert!(sweeps.held.load(Ordering::SeqCst) > 0);
     assert_eq!(reason(result), Reason::Deadline);
     sweeps.release.notify_waiters();
 }
@@ -551,24 +558,49 @@ async fn a_repair_behind_a_step_waiting_on_a_credit_meets_its_deadline() {
         )
         .unwrap();
     client.history_recovery.state.recovery_credits = private_recovery_credit_pool_for_test();
-    let _held = hold_all_credits_for_test(&client.history_recovery.state.recovery_credits);
+    let held = hold_all_credits_for_test(&client.history_recovery.state.recovery_credits);
     let mut spawned = client.spawn_recovery_runner().await.unwrap();
-    // Its turns until it waits on a credit, after which it sends none.
-    while let Ok(turn) = tokio::time::timeout(Duration::from_millis(500), spawned.next_turn()).await
-    {
-        turn.serve(&mut client).await;
-    }
-
+    let owners = Arc::strong_count(held.semaphore());
+    let mut served_debt = false;
+    // Only the lane's pending acquire_owned can borrow another handle to
+    // this private semaphore while we hold every permit.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(held.semaphore()) <= owners {
+            tokio::select! {
+                biased;
+                turn = spawned.next_turn() => {
+                    served_debt |= turn.kind() == super::super::host::RunnerTurnKind::Debt;
+                    turn.serve(&mut client).await;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("a recovery lane waits for credit");
+    assert!(
+        served_debt,
+        "the worker served a debt turn before the credit wait"
+    );
+    assert!(
+        client
+            .routing
+            .subscribe_recovery_runner_catching_up()
+            .borrow()
+            .as_ref()
+            .is_some_and(|routes| routes.contains(&route)),
+        "the background survey found the group's debt"
+    );
+    let budget = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
     let result = tokio::time::timeout(
-        Duration::from_secs(20),
-        client.repair_full_history_through_runner(
-            &|| false,
-            Duration::from_secs(2),
-            Some(&mut spawned),
-        ),
+        budget + transport_nostr_adapter::sweep::INTERRUPT_GRACE,
+        client.repair_full_history_through_runner(&|| false, budget, Some(&mut spawned)),
     )
     .await
     .expect("the repair keeps to its budget");
+    assert!(start.elapsed() >= budget);
+    assert_eq!(charged(&storage), 0);
     assert_eq!(reason(result), Reason::Deadline);
     spawned.stop(&mut client).await;
 }
@@ -777,11 +809,20 @@ fn a_cancel_wins_over_a_covered_window_and_a_covered_window_over_the_deadline() 
 /// A caller already cancelled re-arms nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_cancelled_before_it_starts_re_arms_nothing() {
-    let (_dir, _relay, mut client, storage, _) = client(&Sweeps::default()).await;
-    let units = storage.recovery_units().unwrap().len();
+    let (_dir, _relay, mut client, storage, route) = client(&Sweeps::default()).await;
+    let relay = required_relay(&client, &route);
+    let now = unix_now_seconds();
+    settle_attempt(&storage, &route, &relay, RecoveryUnitOutcome::Refused, now);
+    let units = storage.recovery_units().unwrap();
+    let parks = storage.parked_recovery_routes().unwrap();
+    assert_eq!(parks.len(), 1);
+    assert_eq!(parks[0].route, route);
+    let goal = storage.recovery_coverage_goal(&route).unwrap();
     let result = client.repair_full_history_cancellable(&|| true, None).await;
     assert_eq!(reason(result), Reason::Cancelled);
-    assert_eq!(storage.recovery_units().unwrap().len(), units);
+    assert!(storage.recovery_units().unwrap() == units);
+    assert!(storage.parked_recovery_routes().unwrap() == parks);
+    assert_eq!(storage.recovery_coverage_goal(&route).unwrap(), goal);
 }
 
 /// A repair on a client that never built a runner, as a worker's before its

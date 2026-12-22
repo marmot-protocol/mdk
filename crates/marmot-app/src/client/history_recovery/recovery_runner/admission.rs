@@ -1164,31 +1164,24 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let Some(outcomes) = self.host.admit_staged(deliveries).await else {
                 return Err(PrepareExit::Stopped);
             };
-            let mut tried = Vec::with_capacity(outcomes.len());
+            let mut groups = Vec::with_capacity(outcomes.len());
+            let mut settled = Vec::with_capacity(outcomes.len());
             let mut failure = None;
             let mut refused = 0usize;
-            for (key, admitted) in keys.into_iter().zip(outcomes) {
-                match admitted {
-                    Ok(Admitted::Kept) => tried.push((key, StagedRecoverySettlement::Admitted)),
-                    Ok(Admitted::Refused) => {
-                        refused += 1;
-                        tried.push((key, StagedRecoverySettlement::Refused));
-                    }
-                    Ok(Admitted::NoTrace) => {
-                        tried.push((key, StagedRecoverySettlement::Admitted));
-                        break;
-                    }
-                    Err(kind) => {
-                        tried.push((key, StagedRecoverySettlement::Admitted));
-                        failure = Some(kind);
-                        break;
-                    }
+            for ((group, id), admitted) in keys.into_iter().zip(outcomes) {
+                groups.push(group);
+                let settlement = if matches!(admitted, Ok(Admitted::Refused)) {
+                    refused += 1;
+                    StagedRecoverySettlement::Refused
+                } else {
+                    StagedRecoverySettlement::Admitted
+                };
+                settled.push((id, settlement));
+                if matches!(admitted, Ok(Admitted::NoTrace) | Err(_)) {
+                    failure = admitted.err();
+                    break;
                 }
             }
-            let settled = tried
-                .iter()
-                .map(|((_, event_id), settlement)| (event_id.clone(), *settlement))
-                .collect::<Vec<_>>();
             // One transaction: a failure lets no row of the batch go, and the
             // next admission settles each again.
             let removed = match self
@@ -1218,7 +1211,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let mut kept_back = BTreeSet::new();
             let mut moved = BTreeSet::new();
             let mut events = 0usize;
-            for (((group, _), _), removed) in tried.into_iter().zip(removed) {
+            for (group, removed) in groups.into_iter().zip(removed) {
                 if removed {
                     events += 1;
                     moved.insert(group);
@@ -1282,12 +1275,12 @@ mod tests {
         TransportReconciliationRoute::Group([byte; 32])
     }
 
-    fn runner_route(byte: u8, required: &[&str]) -> RunnerRoute {
+    fn runner_route(byte: u8) -> RunnerRoute {
         RunnerRoute {
             route: group_route(byte),
             group_id: Some(vec![byte; 16]),
             local_epoch: None,
-            required: required.iter().map(|relay| (*relay).to_owned()).collect(),
+            required: vec![RELAY.to_owned()],
             best_effort: Vec::new(),
             unrecoverable: false,
             window: false,
@@ -1327,6 +1320,63 @@ mod tests {
         }
     }
 
+    const FLOOR: u64 = NOW - 3_600;
+    const CAPTURE: RecoveryCoverageRange = RecoveryCoverageRange {
+        since_seconds: NOW - 600,
+        until_seconds: NOW - 300,
+    };
+
+    fn fence_turn<'a>(
+        app: &'a storage_sqlite::SqliteAppStorage,
+        routes: &'a [RunnerRoute],
+        count: &'a LiveCount,
+    ) -> DebtTurn<'a> {
+        DebtTurn {
+            app,
+            routes,
+            inbox: [0; 32],
+            now: NOW,
+            tails: &StaticTails(NOW),
+            live_counts: std::slice::from_ref(count),
+            live_held_frames: &EMPTY_ROUTES,
+            audit: &|_, _| {},
+            audits: false,
+            repair_until: None,
+        }
+    }
+
+    fn widen_for_capture(
+        app: &storage_sqlite::SqliteAppStorage,
+        routes: &[RunnerRoute],
+    ) -> LiveCount {
+        let routes = routes.iter().map(|r| r.route.clone()).collect::<Vec<_>>();
+        app.widen_recovery_coverage_goals(&routes, FLOOR, CopyFloorReason::Clamp)
+            .unwrap();
+        LiveCount {
+            routes,
+            relay: RELAY.to_owned(),
+            since: CAPTURE.since_seconds,
+            oldest_seen: Some(CAPTURE.until_seconds),
+        }
+    }
+
+    fn record_boundary(
+        app: &storage_sqlite::SqliteAppStorage,
+        route: &TransportReconciliationRoute,
+    ) {
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route,
+                relay: RELAY,
+                since_seconds: FLOOR,
+                until_seconds: NOW,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            NOW,
+        )
+        .unwrap();
+    }
+
     /// Reusing one `Admission` across phases of a `debt_turn` (and `begin_turn`)
     /// eliminates redundant fence/staging queries in steady state while
     /// refreshing coherently whenever `reclaim_unlisted`, `record_fences`, or
@@ -1362,46 +1412,17 @@ mod tests {
 
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let app = storage.app_storage();
-        let floor = NOW - 3_600;
-        let routes = vec![
-            runner_route(1, &[RELAY]),
-            runner_route(2, &[RELAY]),
-            runner_route(3, &[RELAY]),
-        ];
-        let route_keys: Vec<_> = routes.iter().map(|r| r.route.clone()).collect();
-        app.widen_recovery_coverage_goals(&route_keys, floor, CopyFloorReason::Clamp)
-            .unwrap();
-        let capture = RecoveryCoverageRange {
-            since_seconds: NOW - 600,
-            until_seconds: NOW - 300,
-        };
+        let routes = [1, 2, 3].map(runner_route);
+        let count = widen_for_capture(&app, &routes);
+        let route_keys = &count.routes;
         // Persist steady-state fences matching `live_counts` so `record_fences`
         // performs zero writes on steady-state turns.
-        for route in &route_keys {
-            app.set_recovery_unit_fences(route, RELAY, &[capture])
+        for route in route_keys {
+            app.set_recovery_unit_fences(route, RELAY, &[CAPTURE])
                 .unwrap();
         }
-        let live_counts = vec![LiveCount {
-            routes: route_keys.clone(),
-            relay: RELAY.to_owned(),
-            since: capture.since_seconds,
-            oldest_seen: Some(capture.until_seconds),
-        }];
-        let tails = StaticTails(NOW);
-        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
         let policy = RecoveryRunnerPolicy::default();
-        let turn = DebtTurn {
-            app: &app,
-            routes: &routes,
-            inbox: [0; 32],
-            now: NOW,
-            tails: &tails,
-            live_counts: &live_counts,
-            live_held_frames: &EMPTY_ROUTES,
-            audit: &noop_audit,
-            audits: false,
-            repair_until: None,
-        };
+        let turn = fence_turn(&app, &routes, &count);
 
         storage
             .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
@@ -1577,21 +1598,10 @@ mod tests {
         // a stored capture invalidates cached groups so trailing `live_fences`
         // immediately restores the fence on the same `Admission`.
         let g2 = &route_keys[1];
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: g2,
-                relay: RELAY,
-                since_seconds: floor,
-                until_seconds: NOW,
-                proof: RecoveryCoverageProof::LiveBoundary,
-            }],
-            NOW,
-        )
-        .unwrap();
-        app.set_recovery_unit_fences(g2, RELAY, &[capture]).unwrap();
-        let single_g2_routes = vec![routes[1].clone()];
+        record_boundary(&app, g2);
+        app.set_recovery_unit_fences(g2, RELAY, &[CAPTURE]).unwrap();
         let g2_turn = DebtTurn {
-            routes: &single_g2_routes,
+            routes: &routes[1..2],
             live_counts: &[],
             ..turn
         };
@@ -1613,7 +1623,7 @@ mod tests {
             restored
                 == vec![LiveFence {
                     routes: vec![g2.clone()],
-                    release_before: capture.since_seconds,
+                    release_before: CAPTURE.since_seconds,
                 }],
             "epoch_gap::advance opening a visit must invalidate cached debt on the same Admission"
         );
@@ -1666,41 +1676,11 @@ mod tests {
             }
         })));
 
-        let floor = NOW - 3_600;
-        let routes = vec![
-            runner_route(1, &[RELAY]),
-            runner_route(2, &[RELAY]),
-            runner_route(3, &[RELAY]),
-            runner_route(4, &[RELAY]),
-        ];
-        let route_keys: Vec<_> = routes.iter().map(|r| r.route.clone()).collect();
-        app.widen_recovery_coverage_goals(&route_keys, floor, CopyFloorReason::Clamp)
-            .unwrap();
-        let capture = RecoveryCoverageRange {
-            since_seconds: NOW - 600,
-            until_seconds: NOW - 300,
-        };
-        let live_counts = vec![LiveCount {
-            routes: route_keys.clone(),
-            relay: RELAY.to_owned(),
-            since: capture.since_seconds,
-            oldest_seen: Some(capture.until_seconds),
-        }];
-        let tails = StaticTails(NOW);
-        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let routes = [1, 2, 3, 4].map(runner_route);
+        let count = widen_for_capture(&app, &routes);
+        let route_keys = &count.routes;
         let policy = RecoveryRunnerPolicy::default();
-        let turn = DebtTurn {
-            app: &app,
-            routes: &routes,
-            inbox: [0; 32],
-            now: NOW,
-            tails: &tails,
-            live_counts: &live_counts,
-            live_held_frames: &EMPTY_ROUTES,
-            audit: &noop_audit,
-            audits: false,
-            repair_until: None,
-        };
+        let turn = fence_turn(&app, &routes, &count);
 
         storage
             .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
@@ -1765,18 +1745,8 @@ mod tests {
             live_counts: &[],
             ..turn
         };
-        for route in &route_keys {
-            app.record_recovery_coverage(
-                &[RecoveryCoverageSlice {
-                    route,
-                    relay: RELAY,
-                    since_seconds: floor,
-                    until_seconds: NOW,
-                    proof: RecoveryCoverageProof::LiveBoundary,
-                }],
-                NOW,
-            )
-            .unwrap();
+        for route in route_keys {
+            record_boundary(&app, route);
         }
         let mut admission = Admission::new(&clear_turn);
         let err = admission.record_fences(policy.fences_per_unit);

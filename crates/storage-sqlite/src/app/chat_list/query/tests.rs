@@ -1604,6 +1604,17 @@ fn message_text_selection_cost_on_a_large_history() {
     };
     let chats = env("MDK_MESSAGE_TEXT_CHATS", 500);
     let per_chat = env("MDK_MESSAGE_TEXT_PER_CHAT", 2_000);
+    assert!(chats > 0, "MDK_MESSAGE_TEXT_CHATS must be positive");
+    assert!(
+        per_chat >= 10,
+        "MDK_MESSAGE_TEXT_PER_CHAT must be at least 10"
+    );
+    let late_ascii = if per_chat.is_multiple_of(10) {
+        per_chat - 1
+    } else {
+        per_chat
+    };
+    let chat_ids: Vec<_> = (0..chats).map(|chat| format!("{chat:064x}")).collect();
     let dir = tempfile::tempdir().unwrap();
     let key = crate::SqlCipherKey::raw([0x93; 32]);
     let path = dir.path().join("account.sqlite3");
@@ -1611,13 +1622,12 @@ fn message_text_selection_cost_on_a_large_history() {
     {
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = store.app_storage();
-        for chat in 0..chats {
-            let id = format!("{chat:064x}");
-            seed(&store, &id, &[]);
+        for (chat, id) in chat_ids.iter().enumerate() {
+            seed(&store, id, &[]);
             // One real event per chat is the template the bulk copy repeats.
             event(
                 &app,
-                &id,
+                id,
                 &format!("tmpl-{chat}"),
                 "bb",
                 MARMOT_APP_EVENT_KIND_CHAT,
@@ -1681,22 +1691,27 @@ fn message_text_selection_cost_on_a_large_history() {
     let app = store.app_storage();
     let query = |text: &str| chats_matching(message_text(text));
     for (label, needle, expected) in [
-        ("no match (full scan)", "zzqx", 0),
-        ("ASCII, every chat early", "message 1 ", chats),
-        ("non-ASCII, every chat early", "réunion 10 ", chats),
+        ("no match (full scan)", "zzqx", &[][..]),
+        ("ASCII, every chat early", "message 1 ", chat_ids.as_slice()),
+        (
+            "non-ASCII, every chat early",
+            "réunion 10 ",
+            chat_ids.as_slice(),
+        ),
         (
             "ASCII, every chat late",
-            &*format!("message {} about", per_chat - 1),
-            chats,
+            &*format!("message {late_ascii} about"),
+            chat_ids.as_slice(),
         ),
     ] {
         let mut samples = Vec::new();
         let mut first = None;
         for sample in 0..11 {
             let started = std::time::Instant::now();
-            let ids = app.chat_list_ids(query(needle), NOW).unwrap();
+            let mut ids = app.chat_list_ids(query(needle), NOW).unwrap();
             let elapsed = started.elapsed();
-            assert_eq!(ids.len(), expected, "{label}");
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{label}");
             if sample == 0 {
                 first = Some(elapsed);
             } else {

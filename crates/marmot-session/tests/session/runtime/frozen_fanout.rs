@@ -742,10 +742,12 @@ async fn queued_app_message_with_missing_route_remains_retryable() {
 async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("marmot ordered fanout key");
-    let mut alice = session(
+    let alice_clock = manual_convergence_clock();
+    let mut alice = session_with_convergence_clock(
         dir.path().join("alice.sqlite"),
         &key,
         b"alice-ordered-fanout",
+        alice_clock.clone(),
     );
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-ordered-fanout");
     let group_id = joined_fanout_group(&mut alice, &mut bob, "ordered fanout").await;
@@ -812,7 +814,7 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
     let policy = one_ack_routing(&group_id, vec![endpoint]);
     let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall);
 
-    tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
+    alice_clock.advance_ms(convergence_delay.saturating_add(1));
 
     let effects = runtime.advance_convergence(&group_id).await.unwrap();
 
@@ -862,8 +864,14 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
     let key = raw_test_key("marmot met quorum ordered fanout key");
     let alice_path = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("application-audit.jsonl");
+    let alice_clock = manual_convergence_clock();
     let open_alice = || {
-        let session = session(&alice_path, &key, b"alice-met-quorum-order");
+        let session = session_with_convergence_clock(
+            &alice_path,
+            &key,
+            b"alice-met-quorum-order",
+            alice_clock.clone(),
+        );
         session
             .audit_recorder()
             .swap(v5_audit_recorder(&audit_path));
@@ -922,7 +930,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
     let policy = one_ack_routing(&group_id, vec![healthy.clone(), secondary.clone()]);
     let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
-    tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
+    alice_clock.advance_ms(convergence_delay.saturating_add(1));
     let held = runtime.advance_convergence(&group_id).await.unwrap();
     assert_eq!(
         held.published_app_messages.len(),
@@ -1097,10 +1105,12 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
     let key_text = "marmot unknown retry key";
     let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-unknown-retry");
-    let mut bob = session(
+    let bob_clock = manual_convergence_clock();
+    let mut bob = session_with_convergence_clock(
         dir.path().join("bob-unknown-retry.sqlite"),
         &key,
         b"bob-unknown-retry",
+        bob_clock.clone(),
     );
     let group_id = joined_fanout_group(&mut alice, &mut bob, "unknown retry").await;
 
@@ -1140,7 +1150,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
         .prepare_convergence_cutoff_delay_ms(&group_id)
         .unwrap()
         .expect("buffered commit must open a convergence pass");
-    tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
+    bob_clock.advance_ms(convergence_delay.saturating_add(1));
     bob.advance_convergence(&group_id).await.unwrap();
     assert_eq!(bob.epoch(&group_id).unwrap().0, 2);
     assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 2);
@@ -2011,12 +2021,7 @@ async fn invite_quorum_survives_restart() {
         {
             let retry = resumed.resume_outbound_fanouts();
             tokio::pin!(retry);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut retry)
-                    .await
-                    .is_err(),
-                "an already-met quorum must not cancel outstanding retries"
-            );
+            wait_for_publish_count(retry.as_mut(), &resumed_adapter, 1).await;
             gate.add_permits(1);
             let effects = retry.await.unwrap();
             assert!(effects.failures.is_empty());
@@ -2038,7 +2043,7 @@ async fn invite_quorum_survives_restart() {
 }
 
 /// Foreground pressure can interrupt confirmed replication, never an unmet quorum.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
     for required_acks in [1, 2] {
         let dir = relaxed_storage_dir().unwrap();
@@ -2460,20 +2465,16 @@ async fn recovery_heal_race() {
     let mut peers = recovery_peers(0).await;
     exchange_recovery(&mut peers).await;
     advance_recovery(&mut peers.coordinator).await;
-    let first = peers
-        .adapter
-        .publishes()
-        .into_iter()
-        .find(|attempt| is_recovery_welcome(&attempt.message))
-        .unwrap()
-        .message;
+    let first_round = peers.adapter.publishes();
+    let first = first_round.iter().find(|attempt| is_recovery_welcome(&attempt.message)).unwrap();
     peers.wall.set(peers.wall.now().0 + 1_200);
     exchange_recovery(&mut peers).await;
     let bob = peers.recipient.self_id();
-    ingest_recovery_welcome(&mut peers, bob.clone(), first).await;
+    ingest_recovery_welcome(&mut peers, bob.clone(), first.message.clone()).await;
     // Its second grant was already delivered before the first Welcome healed it.
     advance_recovery(&mut peers.coordinator).await;
     let attempts = peers.adapter.publishes();
+    let attempts = &attempts[first_round.len()..];
     let commit = attempts
         .iter()
         .rfind(|attempt| {
@@ -2486,10 +2487,14 @@ async fn recovery_heal_race() {
         .message
         .clone();
     let welcome = attempts
-        .into_iter()
+        .iter()
         .rfind(|attempt| is_recovery_welcome(&attempt.message))
         .unwrap()
-        .message;
+        .message
+        .clone();
+    for id in [&commit.id, &welcome.id] {
+        assert!(!first_round.iter().any(|attempt| &attempt.message.id == id));
+    }
     peers
         .recipient
         .ingest_delivery(&recovery_inbox_delivery(bob, welcome))
@@ -2502,7 +2507,7 @@ async fn recovery_heal_race() {
         .prepare_convergence_cutoff_delay_ms(&peers.group)
         .unwrap()
     {
-        tokio::time::sleep(Duration::from_millis(delay.saturating_add(1))).await;
+        peers.recipient_clock.advance_ms(delay.saturating_add(1));
         peers
             .recipient
             .advance_convergence(&peers.group)
@@ -2546,6 +2551,7 @@ type RecoveryRuntime =
 struct RecoveryPeers {
     coordinator: RecoveryRuntime,
     recipient: RecoveryRuntime,
+    recipient_clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
     adapter: RecordingAdapter,
     bob_adapter: RecordingAdapter,
     wall: Arc<TestWallClock>,
@@ -2566,11 +2572,20 @@ fn recovery_session(
     account: &[u8],
     ciphersuite: u16,
 ) -> AccountDeviceSession {
+    AccountDeviceSession::open(recovery_session_config(path, key, account, ciphersuite)).unwrap()
+}
+
+fn recovery_session_config(
+    path: impl Into<std::path::PathBuf>,
+    key: &SqlCipherKey,
+    account: &[u8],
+    ciphersuite: u16,
+) -> SessionConfig {
     let mut config = nostr_device_config(path, key, account, Arc::new(nostr_sealer(account)));
     if ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID {
         config = config.supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, ciphersuite]);
     }
-    AccountDeviceSession::open(config).unwrap()
+    config
 }
 
 /// A device whose fetched KeyPackage is in `ciphersuite`.
@@ -2676,7 +2691,12 @@ async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeer
     frozen.unrecoverable = true;
     store.put_group(&frozen).unwrap();
     drop(store);
-    let bob = recovery_session(bob_path, &key, b"cancel-bob", ciphersuite);
+    let recipient_clock = manual_convergence_clock();
+    let bob = AccountDeviceSession::open(
+        recovery_session_config(bob_path, &key, b"cancel-bob", ciphersuite)
+            .convergence_clock_for_test(recipient_clock.clone()),
+    )
+    .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2697,6 +2717,7 @@ async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeer
         _dir: dir,
         coordinator,
         recipient,
+        recipient_clock,
         adapter,
         bob_adapter,
         wall,
@@ -3185,13 +3206,11 @@ async fn detached_fanout_tail_records_real_secondary_failure_for_backoff() {
     let completed = tail.run().await;
     let effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
     assert_eq!(effects.pending_convergence, vec![group.clone()]);
-    assert!(
-        runtime
-            .outbound_fanout_retry_delay_ms(&group)
-            .unwrap()
-            .is_some_and(|delay| delay > 0),
-        "failed secondary relay must enter normal retry backoff"
-    );
+    let slow = TransportEndpoint("wss://fail-slow.example".into());
+    let (fanout, index) = stored_fanout(&runtime, &slow);
+    assert_eq!(fanout.target_status(index), Some(FanoutTargetStatus::RetryableUnavailable));
+    assert_eq!(fanout.target_attempt_count(index), 1);
+    assert_retry_delay(&runtime, &group, Some(5_000));
 }
 
 /// Foreground pressure yielding an already-confirmed secondary retry pass
@@ -3325,6 +3344,9 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
             .is_empty(),
         "fanout must retire once secondary target ends Failed via TerminalRejected"
     );
+    let slow = TransportEndpoint("wss://policy-refuse-slow.example".into());
+    let report = runtime.undelivered_commit(&group).unwrap().unwrap();
+    assert_eq!(report.refused_endpoints, [refused(&slow, CommitRefusalCause::Rejected)]);
     assert_eq!(
         adapter.publishes().len(),
         2,

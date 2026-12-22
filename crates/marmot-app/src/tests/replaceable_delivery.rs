@@ -156,10 +156,21 @@ async fn fully_acknowledged_profile_save_schedules_no_completion() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
+    let copies = app
+        .inner
+        .public_indexer_copy_tasks
+        .lock()
+        .unwrap()
+        .by_account
+        .remove(&account.account_id_hex)
+        .unwrap_or_default();
+    for copy in copies {
+        copy.await.unwrap();
+    }
+    let attempts = relay.attempted_routes();
+    assert_eq!(relay.accepted_routes(), attempts);
     assert_eq!(
-        relay.attempted_routes(),
+        attempts,
         vec![(KIND_NOSTR_METADATA, vec![endpoint(FAST), endpoint(SLOW)])],
         "relays that acknowledged must not be sent the record again"
     );
@@ -439,22 +450,36 @@ async fn reopened_app_authors_after_versions_from_failed_batches() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
-    let (_directory, app, relay, label) = quorum_app();
+    let (directory, app, relay, label) = quorum_app();
+    let kinds = [
+        KIND_NOSTR_METADATA,
+        KIND_NIP65_RELAY_LIST,
+        KIND_MARMOT_INBOX_RELAY_LIST,
+    ];
+    let future = crate::unix_now_seconds() + 60;
+    for kind in kinds {
+        app.account_home()
+            .advance_replaceable_record_floor(&label, kind, future)
+            .unwrap();
+    }
     app.publish_account_relay_lists(&label, two_relay_bootstrap())
         .await
         .unwrap();
     app.publish_user_profile(&label, named_profile("Saved"), two_relay_bootstrap())
         .await
         .unwrap();
-    let floors = [
-        KIND_NOSTR_METADATA,
-        KIND_NIP65_RELAY_LIST,
-        KIND_MARMOT_INBOX_RELAY_LIST,
-    ]
-    .map(|kind| (kind, newest_authored(&relay, kind)));
-    let status = app.account_relay_list_status(&label).unwrap();
+    let floors = kinds.map(|kind| {
+        let saved = newest_authored(&relay, kind);
+        assert!(saved > future);
+        (kind, saved)
+    });
+    drop(app);
 
-    let copy = app
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let reopened =
+        MarmotApp::with_relay(directory.path(), FAST).with_test_relay_client(relay.clone());
+    let status = reopened.account_relay_list_status(&label).unwrap();
+    let copy = reopened
         .prepare_generated_account_indexer_copy(
             &label,
             &status,
@@ -466,8 +491,10 @@ async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
         .expect("indexers configured");
     copy.run().await;
 
-    // A same-second tie would let an indexer keep this copy over a later edit.
+    let routes = relay.accepted_routes();
+    assert_eq!(routes.len(), floors.len());
     for (kind, floor) in floors {
+        assert!(routes.contains(&(kind, vec![endpoint("wss://index.example")])));
         assert!(
             newest_authored(&relay, kind) > floor,
             "resumed indexer copy of kind {kind} must be authored after {floor}"

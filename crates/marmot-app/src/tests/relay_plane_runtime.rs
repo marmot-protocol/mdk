@@ -223,16 +223,30 @@ async fn managed_account_worker_reopens_transport_after_notification_consumer_ex
     relay.connect_relays(&["wss://relay.example"]).await;
     let relay_plane = app.inner.relay_plane.clone();
     let runtime = managed_runtime(app, &relay).await;
-
+    assert_eq!(
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        0
+    );
+    let before_exit = inbox_subscription_count(&relay);
     relay_plane.simulate_notification_consumer_exit_for_test();
 
     timeout(Duration::from_secs(5), async {
-        while inbox_subscription_count(&relay) < 2 {
+        while inbox_subscription_count(&relay) <= before_exit {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("producer death should make the managed account worker reopen and resubscribe");
+    assert_eq!(
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        0
+    );
 
     runtime.shutdown().await;
 }

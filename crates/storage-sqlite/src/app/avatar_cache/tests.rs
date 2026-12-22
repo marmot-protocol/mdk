@@ -1066,9 +1066,17 @@ fn avatar_expired_attempt_lease_recovers_failed_completion_storage() {
             .unwrap(),
         AvatarPublishResult::Superseded
     );
-    store
-        .complete_avatar_acquisition(&retry, &image(2, 8), None)
-        .unwrap();
+    let replacement = image(2, 8);
+    assert_eq!(retry.reference, old.reference);
+    assert_eq!(
+        store
+            .complete_avatar_acquisition(&retry, &replacement, None)
+            .unwrap(),
+        AvatarPublishResult::Published {
+            content_revision: 1
+        }
+    );
+    assert_eq!(ready(&store, &retry.reference).image, Some(replacement));
 }
 
 #[test]
@@ -1791,4 +1799,11 @@ fn avatar_work_schedule_is_the_earliest_acquisition_due() {
     let refresh = claim(&store, 500);
     store.fail_avatar_acquisition(&refresh, 500, true).unwrap();
     assert_eq!(store.avatar_work_schedule().unwrap(), (Some(560), false));
+
+    let other = request_url(&store, "other", "second");
+    assert_eq!(store.avatar_work_schedule().unwrap(), (Some(0), false));
+    assert_eq!(claim(&store, 501).reference, other);
+    assert_eq!(store.avatar_work_schedule().unwrap(), (Some(560), false));
+    assert_eq!(claim(&store, 560).reference, job.reference);
+    assert_eq!(store.avatar_work_schedule().unwrap(), (Some(621), false));
 }

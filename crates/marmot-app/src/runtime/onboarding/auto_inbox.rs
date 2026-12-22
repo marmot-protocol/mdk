@@ -76,6 +76,14 @@ pub(super) fn auto_inbox_discovery_complete(
 }
 
 impl AccountSetup<'_> {
+    fn save_checking_inbox(&self, c: &mut OnboardingCheckpoint) -> Result<(), AppError> {
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::Checking,
+            Vec::new(),
+        );
+        self.save_onboarding(c)
+    }
     /// First policy-allowed, non-onion recommended inbox relay from
     /// `options.defaults_for(OnboardingStep::InboxRelays)`.
     pub(super) fn recommended_inbox_relay(&self, c: &OnboardingCheckpoint) -> Option<String> {
@@ -304,13 +312,8 @@ impl AccountSetup<'_> {
             phase: PendingAutoInboxPhase::Signed { event },
             may_have_published: Some(false),
         });
-        c.set(
-            OnboardingStep::InboxRelays,
-            OnboardingStatus::Checking,
-            Vec::new(),
-        );
         // Durable checkpoint of exact signed bytes before any network send.
-        self.save_onboarding(c)?;
+        self.save_checking_inbox(c)?;
         // Local signing ran synchronously after complete discovery; external
         // signing is asynchronous and requires one pre-send freshness check.
         self.drive_pending_auto_inbox(c, !account.external_signing)
@@ -414,15 +417,10 @@ impl AccountSetup<'_> {
                     phase: PendingAutoInboxPhase::Sending { event },
                     may_have_published: Some(true),
                 });
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::Checking,
-                    Vec::new(),
-                );
                 // Persist `Sending` and in-flight exposure immediately before
                 // invoking the publisher so a crash mid-send stays conservative
                 // and retries republish these exact signed bytes.
-                self.save_onboarding(c)?;
+                self.save_checking_inbox(c)?;
             } else if let Some(pending) = c.auto_inbox.as_mut()
                 && pending.may_have_published != Some(true)
             {
@@ -524,15 +522,10 @@ impl AccountSetup<'_> {
                 },
                 may_have_published: Some(true),
             });
-            c.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::Checking,
-                Vec::new(),
-            );
             // Checkpoint publication acceptance BEFORE fallible directory
             // ingestion and kind-1059 route verification so an ingestion error
             // or crash after relay ACK never republishes or loses the receipt.
-            self.save_onboarding(c)?;
+            self.save_checking_inbox(c)?;
         }
 
         // Phase 3: Verifying -> idempotently ingest accepted event into the

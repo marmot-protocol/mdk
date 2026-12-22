@@ -44,12 +44,7 @@ async fn pending_commit() -> PendingCommit {
     let app = crate::MarmotApp::with_relays(dir.path(), vec![ECHO_A.into(), ECHO_B.into()])
         .with_test_relay_client(relay.clone());
     let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group = client
-        .create_group("own echo", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = super::fixtures::solo_group(&mut client, "own echo").await;
     client.prepare_transport().await.unwrap();
     client.send(&group, b"before the rename").await.unwrap();
     let earlier = relay.attempted_events().last().unwrap().clone();
@@ -97,21 +92,13 @@ impl PendingCommit {
     /// it: groups only seeded, as the account worker opens them, and the
     /// commit still held, since the seen set is durable.
     async fn reopened(self) -> Self {
-        let Self {
-            _dir,
-            app,
-            client,
-            group,
-            route,
-            earlier,
-            commit,
-        } = self;
-        drop(client);
+        drop(self.client);
+        let app = &self.app;
         assert!(
             app.load_state("alice")
                 .unwrap()
                 .seen_events
-                .contains(&commit.id)
+                .contains(&self.commit.id)
         );
         let client = app
             .local_client_with_relay_plane_and_hydration(
@@ -123,16 +110,8 @@ impl PendingCommit {
             )
             .await
             .unwrap();
-        assert!(client.runtime.unhydrated_group_ids().contains(&group));
-        Self {
-            _dir,
-            app,
-            client,
-            group,
-            route,
-            earlier,
-            commit,
-        }
+        assert!(client.runtime.unhydrated_group_ids().contains(&self.group));
+        Self { client, ..self }
     }
 
     /// The account's delivery of `event` from relay `endpoint`, built as
@@ -154,6 +133,40 @@ impl PendingCommit {
             .unwrap();
         assert_eq!(deliveries.len(), 1, "the account's group route takes it");
         deliveries.pop().unwrap()
+    }
+
+    async fn queue_echo(&self, event: &NostrTransportEvent) {
+        let delivery = self.delivery(ECHO_A, event).await;
+        self.app
+            .inner
+            .relay_plane
+            .route_account_delivery_for_test(delivery);
+    }
+
+    async fn receive_echo(
+        &mut self,
+        reason: &str,
+        missing: &str,
+    ) -> Box<cgka_traits::TransportDelivery> {
+        let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.client.receive_next_delivery(),
+        )
+        .await
+        .expect(reason)
+        .unwrap() else {
+            panic!("{missing}");
+        };
+        delivery
+    }
+
+    fn assert_unhydrated(&self) {
+        assert!(
+            self.client
+                .runtime
+                .unhydrated_group_ids()
+                .contains(&self.group)
+        );
     }
 
     fn assert_confirmed_by_echo(&self) {
@@ -217,27 +230,16 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
     // A barrier: a receive that skipped the commit's copy returns this.
     let barrier = epoch_gap_probe(&fixture.route, unix_now_seconds(), "own-echo-barrier");
     for event in [&fixture.earlier, &fixture.commit, &barrier] {
-        let delivery = fixture.delivery(ECHO_A, event).await;
-        fixture
-            .app
-            .inner
-            .relay_plane
-            .route_account_delivery_for_test(delivery);
+        fixture.queue_echo(event).await;
     }
 
     // `receive_next_delivery` hands over raw transport deliveries without
     // running fallible receipt checks (mdk#4018); the ingest boundary skips the
     // earlier own message without hydrating the group, then accepts the pending
     // commit's own echo.
-    let transport_nostr::AccountDeliveryReceive::Delivery(earlier) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        fixture.client.receive_next_delivery(),
-    )
-    .await
-    .expect("the earlier own message is queued")
-    .unwrap() else {
-        panic!("no delivery was lost");
-    };
+    let earlier = fixture
+        .receive_echo("the earlier own message is queued", "no delivery was lost")
+        .await;
     assert_eq!(
         hex::encode(earlier.message.id.as_slice()),
         fixture.earlier.id,
@@ -253,35 +255,17 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
     ));
     // Skipping the earlier copy did not hydrate the group: what hydration
     // announces reaches the host only through the commit's ingest that follows.
-    assert!(
-        fixture
-            .client
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&fixture.group)
-    );
+    fixture.assert_unhydrated();
 
-    let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        fixture.client.receive_next_delivery(),
-    )
-    .await
-    .expect("the commit copy is queued")
-    .unwrap() else {
-        panic!("no delivery was lost");
-    };
+    let delivery = fixture
+        .receive_echo("the commit copy is queued", "no delivery was lost")
+        .await;
     assert_eq!(
         hex::encode(delivery.message.id.as_slice()),
         fixture.commit.id,
         "the commit's copy follows the skipped own message, ahead of the barrier"
     );
-    assert!(
-        fixture
-            .client
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&fixture.group)
-    );
+    fixture.assert_unhydrated();
     assert!(matches!(
         fixture
             .client
@@ -299,12 +283,7 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
 async fn a_sync_passes_an_own_echo_of_a_commit_left_pending_by_a_restart() {
     let mut fixture = pending_commit().await.reopened().await;
     for event in [&fixture.earlier, &fixture.commit] {
-        let delivery = fixture.delivery(ECHO_A, event).await;
-        fixture
-            .app
-            .inner
-            .relay_plane
-            .route_account_delivery_for_test(delivery);
+        fixture.queue_echo(event).await;
     }
     fixture.client.sync().await.unwrap();
     fixture.assert_confirmed_by_echo();
@@ -392,22 +371,11 @@ async fn the_worker_passes_an_own_echo_of_a_commit_left_pending_by_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transient_busy_on_pending_own_echo_spills_and_confirms_on_retry() {
     let mut fixture = pending_commit().await.reopened().await;
-    let delivery = fixture.delivery(ECHO_A, &fixture.commit).await;
-    fixture
-        .app
-        .inner
-        .relay_plane
-        .route_account_delivery_for_test(delivery);
+    fixture.queue_echo(&fixture.commit).await;
 
-    let transport_nostr::AccountDeliveryReceive::Delivery(popped) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        fixture.client.receive_next_delivery(),
-    )
-    .await
-    .expect("commit echo arrives")
-    .unwrap() else {
-        panic!("no delivery was lost");
-    };
+    let popped = fixture
+        .receive_echo("commit echo arrives", "no delivery was lost")
+        .await;
     fixture
         .client
         .history_recovery
@@ -435,16 +403,12 @@ async fn transient_busy_on_pending_own_echo_spills_and_confirms_on_retry() {
 
     // Once the deferred retry becomes due, receiving and ingesting confirms the
     // commit and removes the spill row.
-    let retry_delivery = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        fixture.client.receive_next_delivery(),
-    )
-    .await
-    .expect("deferred own-echo wakes for retry")
-    .unwrap();
-    let transport_nostr::AccountDeliveryReceive::Delivery(retry_delivery) = retry_delivery else {
-        panic!("expected spilled own-echo delivery");
-    };
+    let retry_delivery = fixture
+        .receive_echo(
+            "deferred own-echo wakes for retry",
+            "expected spilled own-echo delivery",
+        )
+        .await;
     let outcome = fixture
         .client
         .ingest_live_received_delivery(*retry_delivery)

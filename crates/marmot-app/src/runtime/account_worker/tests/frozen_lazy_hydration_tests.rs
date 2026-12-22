@@ -478,6 +478,7 @@ async fn frozen_wake_reports_message_ingested_before_the_wake_exactly_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
     let mut fx = setup_three_groups_for_alice_and_bob().await;
+    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
     let (frozen_app, frozen_runtime) = fx.open_and_catch_up(CursorPersistence::Frozen).await;
     let group_a_hex = hex::encode(fx.group_a.as_slice());
     let reported = (group_a_hex.clone(), Some("reported by wake 1".to_owned()));
@@ -495,7 +496,7 @@ async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
     let wake1 = frozen_runtime
         .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
         .await;
-    assert_eq!(wake_previews(&wake1), vec![reported.clone()]);
+    assert_eq!(wake_previews(&wake1), vec![reported]);
 
     send_and_await_worker_ingest(
         &mut fx,
@@ -516,14 +517,16 @@ async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
         .await;
     assert_eq!(wake2.error, None);
     assert_eq!(wake2.status, NotificationCollectionStatus::NewData);
-    let previews = wake_previews(&wake2);
-    assert!(
-        previews.contains(&between),
-        "a lagged wake must recover the message ingested since the last wake: {previews:?}"
-    );
-    assert!(
-        !previews.contains(&reported),
-        "a lagged wake must not repeat what an earlier wake reported: {previews:?}"
+    assert_eq!(wake_previews(&wake2), vec![between]);
+
+    overrun_runtime_events(&frozen_runtime);
+    let wake3 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake3.error, None);
+    assert_eq!(
+        (wake3.status, wake_previews(&wake3)),
+        (NotificationCollectionStatus::NoData, Vec::new())
     );
 
     frozen_runtime.shutdown().await;

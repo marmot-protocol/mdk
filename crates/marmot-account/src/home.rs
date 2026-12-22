@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{AccountHomeError, AccountHomeResult};
 use crate::io::{
-    read_json, read_private_json, read_private_json_bounded, sync_directory,
+    read_json, read_private_json, read_private_json_bounded, read_secret_text, sync_directory,
     validate_account_label, validate_existing_account_label, write_private_bytes,
     write_private_json,
 };
@@ -1345,14 +1345,11 @@ impl AccountHome {
         let legacy_path = self
             .account_dir(&account.label)
             .join(EXTERNAL_SQLCIPHER_SECRET_FILE);
-        let legacy = match fs::read_to_string(&legacy_path) {
-            Ok(raw) => {
-                let raw = Zeroizing::new(raw);
-                Some(Keys::new(
-                    nostr::prelude::SecretKey::from_hex(raw.trim())
-                        .map_err(|_| AccountHomeError::InvalidSecretKey)?,
-                ))
-            }
+        let legacy = match read_secret_text(&legacy_path) {
+            Ok(raw) => Some(Keys::new(
+                nostr::prelude::SecretKey::from_hex(raw.trim())
+                    .map_err(|_| AccountHomeError::InvalidSecretKey)?,
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };

@@ -1053,6 +1053,26 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
     }
+
+    fn alice_app() -> (tempfile::TempDir, MarmotApp, marmot_account::AccountSummary) {
+        let root = tempfile::tempdir().unwrap();
+        let home = marmot_account::AccountHome::open(root.path());
+        let account = home.create_account("alice").unwrap();
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        (root, app, account)
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    async fn wait_until_removed(paths: &[PathBuf]) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while paths.iter().any(|path| path.exists()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn audit_expiry_scan_follows_an_account_moved_during_enumeration() {
         let root = tempfile::tempdir().unwrap();
@@ -1115,10 +1135,7 @@ mod tests {
     }
     #[test]
     fn audit_retention_keeps_boundary_and_fences_only_expired_candidates() {
-        let root = tempfile::tempdir().unwrap();
-        let home = marmot_account::AccountHome::open(root.path());
-        let account = home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let (_root, app, account) = alice_app();
         let path = app
             .account_dir("alice")
             .join(format!("audit-{}-v4.jsonl", "a".repeat(32)));
@@ -1127,9 +1144,8 @@ mod tests {
         assert!(!is_expired(&path, 100).unwrap());
         assert!(is_expired(&path, 101).unwrap());
         age(&path, SystemTime::now());
-        let attempt = app
-            .inner
-            .audit_export_lifecycle
+        let lifecycle = &app.inner.audit_export_lifecycle;
+        let attempt = lifecycle
             .reserve(
                 &account.account_id_hex,
                 "test",
@@ -1137,34 +1153,21 @@ mod tests {
             )
             .unwrap();
 
-        app.inner.audit_export_lifecycle.prepared_source(
+        lifecycle.prepared_source(
             &attempt,
             marmot_forensics::local_delivery::source_identity(&path).unwrap(),
         );
         assert!(!app.expire_audit_file(&path).unwrap());
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&attempt, || ())
-                .is_some()
-        );
+        assert!(lifecycle.admit(&attempt, || ()).is_some());
         age(&path, UNIX_EPOCH);
         assert!(app.expire_audit_file(&path).unwrap());
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&attempt, || ())
-                .is_none()
-        );
+        assert!(lifecycle.admit(&attempt, || ()).is_none());
         app.close_storage().unwrap();
         assert!(app.expire_audit_file(&path).is_err());
     }
     #[test]
     fn audit_retention_policy_is_clamped_persisted_and_sets_the_age_cutoff() {
-        let root = tempfile::tempdir().unwrap();
-        let home = marmot_account::AccountHome::open(root.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let (root, app, _) = alice_app();
         assert_eq!(
             app.audit_log_retention().unwrap(),
             AuditLogRetention {
@@ -1260,38 +1263,23 @@ mod tests {
             path
         };
         let rows = fs::read(&active).unwrap();
-        let delivered: Vec<_> = (1..=2)
-            .map(|index| {
-                file(
-                    PathBuf::from(format!("{stem}-seg{index:06}.jsonl")),
-                    Some(&rows),
-                )
-            })
-            .collect();
+        let mut segment = |index| {
+            file(
+                PathBuf::from(format!("{stem}-seg{index:06}.jsonl")),
+                Some(&rows),
+            )
+        };
+        let delivered = [1, 2].map(&mut segment);
         deliver_all(&active);
-        let owed = file(
-            PathBuf::from(format!("{stem}-seg000003.jsonl")),
-            Some(&rows),
-        );
-        let alice = app.account_dir("alice");
-        let bob = app.account_dir("bob");
-        let v4: Vec<_> = (1..=3)
-            .map(|index| {
-                file(
-                    alice.join(format!("audit-{}-v4-seg{index:06}.jsonl", "b".repeat(32))),
-                    None,
-                )
-            })
-            .collect();
+        let owed = segment(3);
+        let mut sparse = |account: &str, id: &str, version: u8| {
+            let dir = app.account_dir(account);
+            let prefix = format!("audit-{}-v{version}", id.repeat(32));
+            [1, 2, 3].map(|index| file(dir.join(format!("{prefix}-seg{index:06}.jsonl")), None))
+        };
+        let v4 = sparse("alice", "b", 4);
         // Bob never configured v5 delivery: nothing will upload his files.
-        let untracked: Vec<_> = (1..=3)
-            .map(|index| {
-                file(
-                    bob.join(format!("audit-{}-v5-seg{index:06}.jsonl", "c".repeat(32))),
-                    None,
-                )
-            })
-            .collect();
+        let untracked = sparse("bob", "c", 5);
 
         scan_budgets(
             root.path(),
@@ -1330,23 +1318,31 @@ mod tests {
         fs::write(&target, b"keep").unwrap();
         age(&target, UNIX_EPOCH);
         fs::create_dir_all(root.path().join("accounts/real")).unwrap();
-        std::os::unix::fs::symlink(external.path(), root.path().join("accounts/linked")).unwrap();
-        std::os::unix::fs::symlink(&target, root.path().join("accounts/real").join(&name)).unwrap();
+        let directory_link = root.path().join("accounts/linked");
+        let file_link = root.path().join("accounts/real").join(&name);
+        std::os::unix::fs::symlink(external.path(), &directory_link).unwrap();
+        std::os::unix::fs::symlink(&target, &file_link).unwrap();
         let custom = root.path().join("accounts/real/audit-custom.jsonl");
         fs::write(&custom, b"keep").unwrap();
         age(&custom, UNIX_EPOCH);
         let home = marmot_account::AccountHome::open(root.path());
         let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let victim = root
+            .path()
+            .join("accounts/real")
+            .join(format!("audit-{}-v5.jsonl", "b".repeat(32)));
+        fs::write(&victim, b"old").unwrap();
+        age(&victim, UNIX_EPOCH);
         cleanup_expired_audit_logs(&app);
-        assert!(target.exists());
-        assert!(custom.exists());
+        assert!(!victim.exists());
+        assert_eq!(fs::read_link(directory_link).unwrap(), external.path());
+        assert_eq!(fs::read_link(file_link).unwrap(), target);
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+        assert_eq!(fs::read(custom).unwrap(), b"keep");
     }
     #[test]
     fn audit_retention_protects_live_files_without_keeping_recorders_alive() {
-        let root = tempfile::tempdir().unwrap();
-        let home = marmot_account::AccountHome::open(root.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let (_root, app, _) = alice_app();
         let slot = app.audit_recorder_slot("alice");
         let recorder = marmot_forensics::SharedRecorder::new(
             app.open_audit_recorder("alice", &app.member_id("alice").unwrap())
@@ -1393,29 +1389,30 @@ mod tests {
             age(&path, UNIX_EPOCH);
             files.push(path);
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while files.iter().any(|p| p.exists()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        lifecycle.begin_shutdown();
+        wait_until_removed(&files).await;
+        let task = worker
+            .0
+            .task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        assert!(!task.is_finished());
         worker.shutdown().await;
-        app.close_storage().unwrap();
+        assert!(task.is_finished());
         fs::write(&files[0], b"old").unwrap();
         age(&files[0], UNIX_EPOCH);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        worker.request_sweep();
         assert!(files[0].exists());
+        assert!(app.expire_audit_file(&files[0]).unwrap());
+        app.close_storage().unwrap();
     }
 
     #[cfg(feature = "test-policy-overrides")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audit_size_budget_runs_on_request_between_hourly_sweeps() {
-        let root = tempfile::tempdir().unwrap();
-        let home = marmot_account::AccountHome::open(root.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let (_root, app, _) = alice_app();
         app.set_audit_log_retention(AuditLogRetention {
             max_age_days: 30,
             max_bytes_per_account: 16 << 20,
@@ -1441,13 +1438,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(segments[0].exists());
         worker.request_budget_check();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while segments[0].exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until_removed(&segments[..1]).await;
         assert!(segments[1].exists() && segments[2].exists());
         lifecycle.begin_shutdown();
         worker.shutdown().await;
@@ -1466,12 +1457,18 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let scan_root_path = root.path().to_owned();
         let scanner = tokio::task::spawn_blocking(move || {
+            let mut closed = false;
             scan_root(
                 &scan_root_path,
                 u64::MAX,
                 || false,
-                |path| sender.blocking_send(path).is_ok(),
-            )
+                |path| {
+                    assert!(!closed, "enumeration continued after the receiver closed");
+                    closed = sender.blocking_send(path).is_err();
+                    !closed
+                },
+            );
+            assert!(closed);
         });
         receiver.recv().await.unwrap();
         drop(receiver);
@@ -1483,10 +1480,7 @@ mod tests {
     }
     #[test]
     fn audit_retention_defers_a_candidate_while_its_account_is_opening() {
-        let root = tempfile::tempdir().unwrap();
-        let home = marmot_account::AccountHome::open(root.path());
-        home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let (_root, app, _) = alice_app();
         let path = app
             .account_dir("alice")
             .join(format!("audit-{}-v5-seg000001.jsonl", "a".repeat(32)));
@@ -1508,14 +1502,11 @@ mod tests {
         let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
         let alice_dir = fs::canonicalize(app.account_dir("alice")).unwrap();
         let bob_dir = fs::canonicalize(app.account_dir("bob")).unwrap();
-        let alice_attempt = app
-            .inner
-            .audit_export_lifecycle
+        let lifecycle = &app.inner.audit_export_lifecycle;
+        let alice_attempt = lifecycle
             .reserve(&alice.account_id_hex, "receiver", &alice_dir)
             .unwrap();
-        let bob_attempt = app
-            .inner
-            .audit_export_lifecycle
+        let bob_attempt = lifecycle
             .reserve(&bob.account_id_hex, "receiver", &bob_dir)
             .unwrap();
         let file = |directory: &Path, id: &str| {
@@ -1525,11 +1516,11 @@ mod tests {
         };
         let on_wire = file(&alice_dir, &"a".repeat(32));
         let bob_wire = file(&bob_dir, &"b".repeat(32));
-        app.inner.audit_export_lifecycle.prepared_source(
+        lifecycle.prepared_source(
             &alice_attempt,
             marmot_forensics::local_delivery::source_identity(&on_wire).unwrap(),
         );
-        app.inner.audit_export_lifecycle.prepared_source(
+        lifecycle.prepared_source(
             &bob_attempt,
             marmot_forensics::local_delivery::source_identity(&bob_wire).unwrap(),
         );
@@ -1541,31 +1532,11 @@ mod tests {
         let remnant = file(&tomb, &"d".repeat(32));
         age(&remnant, UNIX_EPOCH);
         assert!(app.expire_audit_file(&remnant).unwrap());
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&alice_attempt, || ())
-                .is_some()
-        );
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&bob_attempt, || ())
-                .is_some()
-        );
+        assert!(lifecycle.admit(&alice_attempt, || ()).is_some());
+        assert!(lifecycle.admit(&bob_attempt, || ()).is_some());
         age(&on_wire, UNIX_EPOCH);
         assert!(app.expire_audit_file(&on_wire).unwrap());
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&alice_attempt, || ())
-                .is_none()
-        );
-        assert!(
-            app.inner
-                .audit_export_lifecycle
-                .admit(&bob_attempt, || ())
-                .is_some()
-        );
+        assert!(lifecycle.admit(&alice_attempt, || ()).is_none());
+        assert!(lifecycle.admit(&bob_attempt, || ()).is_some());
     }
 }

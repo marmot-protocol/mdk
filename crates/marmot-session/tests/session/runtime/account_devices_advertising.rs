@@ -129,7 +129,12 @@ async fn an_upgrade_refreshes_each_existing_leaf_at_its_own_random_time() {
     let key = raw_test_key("leaf refresh account-devices upgrade");
     let alice_database = dir.path().join("alice.sqlite");
     // Bob is already on the new build; Alice made both groups before she was.
-    let mut bob = account_devices_session(dir.path().join("bob.sqlite"), &key, b"bob", true);
+    let bob_clock = manual_convergence_clock();
+    let mut bob = AccountDeviceSession::open(
+        account_devices_config(dir.path().join("bob.sqlite"), &key, b"bob", true)
+            .convergence_clock_for_test(bob_clock.clone()),
+    )
+    .unwrap();
     let mut alice = account_devices_session(&alice_database, &key, b"alice", false);
     let mut groups = Vec::new();
     for name in ["first", "second"] {
@@ -238,10 +243,7 @@ async fn an_upgrade_refreshes_each_existing_leaf_at_its_own_random_time() {
         // Held for convergence settlement like any Commit, then applied.
         ingest_device_commit(&mut bob, commit).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(
-        cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
-    ))
-    .await;
+    bob_clock.advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200);
     for (group_id, required) in groups.iter().zip(&required) {
         bob.advance_convergence(group_id).await.unwrap();
         let alice_epoch = runtime.session().epoch(group_id).unwrap();
@@ -356,7 +358,12 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("account-devices activation");
     let alice_database = dir.path().join("alice.sqlite");
-    let mut bob = account_devices_session(dir.path().join("bob.sqlite"), &key, b"bob", true);
+    let bob_clock = manual_convergence_clock();
+    let mut bob = AccountDeviceSession::open(
+        account_devices_config(dir.path().join("bob.sqlite"), &key, b"bob", true)
+            .convergence_clock_for_test(bob_clock.clone()),
+    )
+    .unwrap();
     let mut alice = account_devices_session(&alice_database, &key, b"alice", false);
     let bob_kp = bob.fresh_key_package().await.unwrap();
     let welcome = welcome_for_key_package(&mut alice, &bob.self_id(), bob_kp, "activate").await;
@@ -432,10 +439,7 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     assert_eq!(commits.len(), 2);
     for commit in commits {
         bob.ingest(commit).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(
-            cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
-        ))
-        .await;
+        bob_clock.advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200);
         bob.advance_convergence(&group_id).await.unwrap();
     }
     assert_eq!(

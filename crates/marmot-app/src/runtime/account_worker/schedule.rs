@@ -449,15 +449,19 @@ mod tests {
             schedule.arm(job, None);
         }
         schedule.arm_wall(Job::HistoryDispatch, Some(WALL + 3_600), WALL, now);
-        assert_eq!(schedule.next_at(now, WALL), Some(now + LONGEST_WALL_SLEEP));
-        assert!(!schedule.due(Job::HistoryDispatch, now + LONGEST_WALL_SLEEP, WALL + 900));
+        let first_wake = now + Duration::from_secs(900);
+        assert_eq!(schedule.next_at(now, WALL), Some(first_wake));
+        assert!(!schedule.due(Job::HistoryDispatch, first_wake, WALL + 900));
         // An hour asleep: the worker's clock moved 15 minutes, wall time an
         // hour.
-        assert!(schedule.due(Job::HistoryDispatch, now + LONGEST_WALL_SLEEP, WALL + 3_600));
+        assert!(schedule.due(Job::HistoryDispatch, first_wake, WALL + 3_600));
         // One already past retries in 15 s, never at once.
         schedule.arm_wall(Job::HistoryDispatch, Some(WALL - 5), WALL, now);
         assert!(!schedule.due(Job::HistoryDispatch, now, WALL));
-        assert_eq!(schedule.next_at(now, WALL), Some(now + RETRY_WHILE_OWED));
+        assert_eq!(
+            schedule.next_at(now, WALL),
+            Some(now + Duration::from_secs(15))
+        );
     }
 
     /// The watchdog compares a wall time with wall time: work a suspend

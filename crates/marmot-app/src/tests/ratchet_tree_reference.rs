@@ -1513,7 +1513,7 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let blossom = TestBlossomServer::start();
-    let (_dir, relay, app, [alice_acc, blocked_acc, bob_acc, _]) =
+    let (_dir, relay, app, [alice_acc, blocked_acc, bob_acc, other_acc]) =
         loopback_accounts(&[&blossom], ["alice", "blocked_sender", "bob", "bob_other"]);
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -1543,6 +1543,18 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     crate::client::boxed(|| bob.drive_sign_ins()).await;
     deliver_event(&mut bob, &other_dev_event).await;
     assert!(app.inner.sign_in_nudges.peek(&bob_acc.account_id_hex));
+    let bob_store = app.account_storage("bob").unwrap().app_storage();
+    let assert_no_fetch = async |bob: &mut AppClient| {
+        assert!(
+            bob_store
+                .list_held_ratchet_tree_welcomes()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+        assert_eq!(blossom.total_reads(), 0);
+    };
+    assert_no_fetch(&mut bob).await;
 
     // Real commit for bob_kp used across unsupported / bad-url / cap / blocked tests
     let art = commit_treeless_add(&alice_storage, &group_id, &bob_kp, &blossom, now + 86_400);
@@ -1566,6 +1578,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     )
     .await;
     deliver_event(&mut bob, &ev_unsupported).await;
+    assert_no_fetch(&mut bob).await;
 
     // 3. Non-canonical (.bin / wrong hash) & unsafe (plain HTTP non-loopback) Blossom URLs
     let noncanon_ref = RatchetTreeReference {
@@ -1596,6 +1609,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     )
     .await;
     deliver_event(&mut bob, &ev_noncanon).await;
+    assert_no_fetch(&mut bob).await;
 
     // 4. Declared blob_size above local max_blob_size_bytes cap -> zero dials, zero expired notice
     bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
@@ -1604,6 +1618,13 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     });
     let ev_oversized_cap = art.seal(&app, "alice", &bob_acc, &bob_kp, now).await;
     deliver_event(&mut bob, &ev_oversized_cap).await;
+    assert_no_fetch(&mut bob).await;
+    assert!(
+        !app.account_storage("bob")
+            .unwrap()
+            .has_ingress_dedup_marker(&MessageId::new(hex::decode(&ev_oversized_cap.id).unwrap()))
+            .unwrap()
+    );
     bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets::default());
 
     // 5. Blocked sender (initial + blocked while held)
@@ -1614,14 +1635,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
         .seal(&app, "blocked_sender", &bob_acc, &bob_kp, now)
         .await;
     deliver_event(&mut bob, &ev_blocked_initial).await;
-
-    // Held from Alice first, then Alice is blocked while held before fetch runs
-    let ev_held_then_blocked = art.seal(&app, "alice", &bob_acc, &bob_kp, now).await;
-    deliver_event(&mut bob, &ev_held_then_blocked).await;
-    crate::client::boxed(|| app.set_user_blocked("bob", &alice_acc.account_id_hex, true))
-        .await
-        .unwrap();
-
+    assert_no_fetch(&mut bob).await;
     // Also verify dual-source Welcome (inline tree + ratchet_tree tag) refuses pre-fetch with 0 dials and marks wrapper only.
     let dual_group_id = create_solo_group(&mut alice, "r9-dual-source").await;
     let mut bob_inline_storage_mls = MlsGroup::load(
@@ -1651,21 +1665,44 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     )
     .await;
     deliver_event(&mut bob, &ev_dual_source).await;
-
-    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
-    assert_eq!(
-        blossom.total_reads(),
-        0,
-        "pre-fetch ineligible deliveries must perform zero HTTP dials"
-    );
+    assert_no_fetch(&mut bob).await;
     assert!(
         app.account_storage("bob")
             .unwrap()
             .has_ingress_dedup_marker(&MessageId::new(hex::decode(&ev_dual_source.id).unwrap()))
             .unwrap()
     );
+
+    let held = art.seal(&app, "alice", &bob_acc, &bob_kp, now + 2).await;
+    deliver_event(&mut bob, &held).await;
+    assert!(
+        bob_store
+            .get_held_ratchet_tree_welcome(&held.id)
+            .unwrap()
+            .is_some()
+    );
+    crate::client::boxed(|| app.set_user_blocked("bob", &alice_acc.account_id_hex, true))
+        .await
+        .unwrap();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+    assert_eq!(blossom.total_reads(), 0);
     assert!(bob.expired_ratchet_tree_invites().unwrap().is_empty());
     assert!(has_live_key_package(&app, "bob", &bob_kp));
+
+    let eligible = other_art
+        .seal(&app, "alice", &other_acc, &bob_other_kp, now)
+        .await;
+    blossom.set_bytes(&other_art.blob_sha256, other_art.blob);
+    deliver_event(&mut bob_other, &eligible).await;
+    assert_eq!(
+        bob_other
+            .drive_ratchet_tree_fetches_for_test()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(blossom.total_reads(), 1);
+    assert!(bob_other.state_group_record(&group_id).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2165,6 +2202,13 @@ async fn ratchet_tree_receive_tracing_emits_no_secrets_urls_or_identifiers() {
     drop(_guard);
 
     let captured = buf.lock().unwrap().join("\n");
+    assert!(
+        captured.lines().any(
+            |line| line.starts_with("marmot_app::client::ratchet_tree_receive ")
+                && line.contains("held external ratchet-tree Welcome")
+        ),
+        "missing receiver trace"
+    );
     let sensitive = [
         hex::encode(artifacts.tree_key.as_bytes()),
         hex::encode(artifacts.blob_sha256),
@@ -3269,10 +3313,22 @@ async fn runtime_external_tree_invite_consent_emits_event_and_joins_off_worker()
     assert_eq!(inviters_host.total_reads(), 0);
 
     // Explicit consent runs the off-worker fetch and completes the MLS join.
-    let outcome = runtime
-        .accept_external_tree_invite("bob", &welcome_event.id)
+    let mut hold = inviters_host.hold_get(&artifacts.blob_sha256);
+    let accept = runtime.accept_external_tree_invite("bob", &welcome_event.id);
+    let probe = async {
+        hold.entered().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::worker_fences::worker_round_trip(&runtime, "bob"),
+        )
         .await
+        .expect("Bob's account worker blocked on the held GET")
         .unwrap();
+        assert!(has_live_key_package(&bob_app, "bob", &bob_kp));
+        hold.release();
+    };
+    let (outcome, ()) = tokio::join!(accept, probe);
+    let outcome = outcome.unwrap();
     assert_eq!(
         outcome,
         crate::ExternalTreeInviteAcceptOutcome::Joined {

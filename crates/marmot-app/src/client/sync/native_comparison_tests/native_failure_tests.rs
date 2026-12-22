@@ -192,17 +192,49 @@ fn fail_message(connection: &rusqlite::Connection, group: &GroupId) {
         .unwrap();
 }
 
-fn visible_messages(client: &AppClient, group: &GroupId) -> Vec<crate::AppMessageRecord> {
-    client
-        .app
-        .messages_with_query(
-            "receiver",
-            crate::AppMessageQuery {
-                group_id_hex: Some(hex::encode(group.as_slice())),
-                kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-                limit: None,
-            },
+fn visible_messages(app: &crate::MarmotApp, group: &GroupId) -> Vec<crate::AppMessageRecord> {
+    app.messages_with_query(
+        "receiver",
+        crate::AppMessageQuery {
+            group_id_hex: Some(hex::encode(group.as_slice())),
+            kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
+            limit: None,
+        },
+    )
+    .unwrap()
+}
+
+fn seed_cursor(receiver: &mut AppClient) -> (rusqlite::Connection, u64) {
+    let baseline = unix_now_seconds().saturating_sub(600);
+    let connection = fault_connection(receiver);
+    connection
+        .execute(
+            "UPDATE account_state SET last_transport_timestamp=?1 WHERE label='receiver'",
+            [baseline as i64],
         )
+        .unwrap();
+    receiver.state.last_transport_timestamp = Some(baseline);
+    receiver.checkpointed_transport_timestamp = Some(baseline);
+    (connection, baseline)
+}
+
+fn assert_no_pending_plaintext(receiver: &mut AppClient, reason: &str) {
+    assert!(
+        receiver
+            .take_pending_applied_sync_summary()
+            .messages
+            .is_empty(),
+        "{reason}"
+    );
+}
+
+fn native_front(client: &AppClient) -> &cgka_traits::TransportDelivery {
+    client
+        .recovery_owner
+        .native_batch
+        .as_ref()
+        .unwrap()
+        .delivery()
         .unwrap()
 }
 
@@ -233,16 +265,7 @@ fn native_cursor_save_retry() {
         })
         .await
         .expect("fixture replay admission settles before cursor fault test");
-        let baseline = unix_now_seconds().saturating_sub(600);
-        let connection = fault_connection(&fixture.receiver);
-        connection
-            .execute(
-                "UPDATE account_state SET last_transport_timestamp=?1 WHERE label='receiver'",
-                [baseline as i64],
-            )
-            .unwrap();
-        fixture.receiver.state.last_transport_timestamp = Some(baseline);
-        fixture.receiver.checkpointed_transport_timestamp = Some(baseline);
+        let (connection, baseline) = seed_cursor(&mut fixture.receiver);
         reject_cursor_save(&connection);
         lease_native(&mut fixture.receiver, &fixture.group, vec![event.clone()]).await;
         assert!(
@@ -250,7 +273,7 @@ fn native_cursor_save_retry() {
             "the cursor save error remains observable"
         );
         assert_eq!(
-            visible_messages(&fixture.receiver, &fixture.group).len(),
+            visible_messages(&fixture.receiver.app, &fixture.group).len(),
             1,
             "the MLS input was durable before its cursor save failed"
         );
@@ -276,7 +299,10 @@ fn native_cursor_save_retry() {
             expected.get(&summary.messages[0].message_id_hex),
             Some(&summary.messages[0].plaintext)
         );
-        assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+        assert_eq!(
+            visible_messages(&fixture.receiver.app, &fixture.group).len(),
+            1
+        );
         assert!(
             fixture
                 .receiver
@@ -287,13 +313,9 @@ fn native_cursor_save_retry() {
                 .is_some_and(|cursor| cursor >= event.event.created_at)
         );
         fixture.receiver.admit_native_turn(None).await.unwrap();
-        assert!(
-            fixture
-                .receiver
-                .take_pending_applied_sync_summary()
-                .messages
-                .is_empty(),
-            "cursor settlement must not publish duplicate plaintext"
+        assert_no_pending_plaintext(
+            &mut fixture.receiver,
+            "cursor settlement must not publish duplicate plaintext",
         );
     });
 }
@@ -303,21 +325,15 @@ async fn held_native_restores_cursor() {
     let mut fixture = crypto_fixture().await;
     let (events, _) = encrypted_texts(&mut fixture.sender, &fixture.group).await;
     let event = events[0].clone();
-    let baseline = unix_now_seconds().saturating_sub(600);
-    let connection = fault_connection(&fixture.receiver);
-    connection
-        .execute(
-            "UPDATE account_state SET last_transport_timestamp=?1 WHERE label='receiver'",
-            [baseline as i64],
-        )
-        .unwrap();
-    fixture.receiver.state.last_transport_timestamp = Some(baseline);
-    fixture.receiver.checkpointed_transport_timestamp = Some(baseline);
+    let (_connection, baseline) = seed_cursor(&mut fixture.receiver);
     lease_native(&mut fixture.receiver, &fixture.group, vec![event.clone()]).await;
     // Stop after durable message admission and ACK, before the automatic
     // cursor save. Reopen loses the process-local cursor save intent.
     fixture.receiver.admit_native_frame().await.unwrap();
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        1
+    );
     let app = fixture.receiver.app.clone();
     assert_eq!(
         app.load_state("receiver").unwrap().last_transport_timestamp,
@@ -347,14 +363,13 @@ async fn held_native_restores_cursor() {
     })
     .await
     .expect("the redelivered duplicate restores the cursor save");
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
-    assert!(
-        fixture
-            .receiver
-            .take_pending_applied_sync_summary()
-            .messages
-            .is_empty(),
-        "an already-held replay repairs its floor without duplicate plaintext notifications"
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        1
+    );
+    assert_no_pending_plaintext(
+        &mut fixture.receiver,
+        "an already-held replay repairs its floor without duplicate plaintext notifications",
     );
 }
 
@@ -402,20 +417,11 @@ async fn native_spill_ack_is_durable() {
             fixture.receiver.recovery_owner.retained_spill.get(&id),
             Some(&seq)
         );
+        assert_eq!(native_front(&fixture.receiver).message.id, id);
         assert_eq!(
-            fixture
-                .receiver
-                .recovery_owner
-                .native_batch
-                .as_ref()
-                .unwrap()
-                .delivery()
-                .unwrap()
-                .message
-                .id,
-            id
+            visible_messages(&fixture.receiver.app, &fixture.group).len(),
+            1
         );
-        assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
     }
     connection
         .execute_batch("DROP TRIGGER fail_native_settlement")
@@ -441,15 +447,14 @@ async fn native_spill_ack_is_durable() {
             .is_empty()
     );
     fixture.receiver.admit_native_turn(None).await.unwrap();
-    assert!(
-        fixture
-            .receiver
-            .take_pending_applied_sync_summary()
-            .messages
-            .is_empty(),
-        "an acknowledged spill must not publish duplicate plaintext"
+    assert_no_pending_plaintext(
+        &mut fixture.receiver,
+        "an acknowledged spill must not publish duplicate plaintext",
     );
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,17 +520,8 @@ async fn cancelling_native_ack_retries_the_durable_front_before_its_suffix() {
         NativeFrontier::Ready
     ));
     assert_eq!(
-        fixture
-            .receiver
-            .recovery_owner
-            .native_batch
-            .as_ref()
-            .unwrap()
-            .delivery()
-            .unwrap()
-            .message
-            .id,
-        delivery.message.id,
+        native_front(&fixture.receiver).message.id,
+        delivery.message.id
     );
 
     let adapter = fixture.receiver.adapter.clone();
@@ -557,7 +553,10 @@ async fn cancelling_native_ack_retries_the_durable_front_before_its_suffix() {
     }
     drop(guard);
     assert_eq!(fixture.receiver.recovery_owner.native_cursor_target, None);
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        1
+    );
     assert!(matches!(
         fixture
             .receiver
@@ -566,14 +565,7 @@ async fn cancelling_native_ack_retries_the_durable_front_before_its_suffix() {
         NativeFrontier::Ready
     ));
     for (index, id) in ids.iter().enumerate() {
-        let front = fixture
-            .receiver
-            .recovery_owner
-            .native_batch
-            .as_ref()
-            .unwrap()
-            .delivery()
-            .unwrap();
+        let front = native_front(&fixture.receiver);
         assert_eq!(hex::encode(front.message.id.as_slice()), *id);
         let (ingested, _) = fixture.receiver.admit_native_frame().await.unwrap();
         assert_eq!(ingested, index != 0, "retry skips only the committed front");
@@ -614,7 +606,7 @@ async fn native_error_stays_visible() {
     for _ in 0..3 {
         assert!(fixture.receiver.next_event().await.is_err());
         assert!(fixture.receiver.sync().await.is_err());
-        assert!(visible_messages(&fixture.receiver, &fixture.group).is_empty());
+        assert!(visible_messages(&fixture.receiver.app, &fixture.group).is_empty());
     }
     connection
         .execute_batch("DROP TRIGGER fail_native_message")
@@ -627,15 +619,14 @@ async fn native_error_stays_visible() {
         Some(&message.plaintext)
     );
     fixture.receiver.admit_native_turn(None).await.unwrap();
-    assert!(
-        fixture
-            .receiver
-            .take_pending_applied_sync_summary()
-            .messages
-            .is_empty(),
-        "retrying a settled native input must not publish duplicate plaintext"
+    assert_no_pending_plaintext(
+        &mut fixture.receiver,
+        "retrying a settled native input must not publish duplicate plaintext",
     );
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -673,7 +664,7 @@ async fn native_receipts_yield() {
                 .is_empty()
         );
         assert_eq!(
-            visible_messages(&fixture.receiver, &fixture.group).len(),
+            visible_messages(&fixture.receiver.app, &fixture.group).len(),
             held
         );
     }
@@ -696,16 +687,12 @@ async fn native_receipts_yield() {
         1
     );
     fixture.receiver.admit_native_turn(None).await.unwrap();
-    assert!(
-        fixture
-            .receiver
-            .take_pending_applied_sync_summary()
-            .messages
-            .is_empty(),
-        "settled receipts must not publish duplicate plaintext"
+    assert_no_pending_plaintext(
+        &mut fixture.receiver,
+        "settled receipts must not publish duplicate plaintext",
     );
     assert_eq!(
-        visible_messages(&fixture.receiver, &fixture.group).len(),
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
         held + MAX_NATIVE_ADMISSION_PER_TURN + 1
     );
 }
@@ -833,16 +820,7 @@ async fn native_error_keeps_fairness() {
     }
     timeout(Duration::from_secs(20), async {
         loop {
-            let visible = app
-                .messages_with_query(
-                    "receiver",
-                    crate::AppMessageQuery {
-                        group_id_hex: Some(hex::encode(healthy_group.as_slice())),
-                        kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-                        limit: None,
-                    },
-                )
-                .unwrap();
+            let visible = visible_messages(&app, &healthy_group);
             if visible.len() == healthy_count {
                 for message in visible {
                     assert_eq!(
@@ -861,16 +839,7 @@ async fn native_error_keeps_fairness() {
         "a failed native group must rotate behind independent native backlog in the same account",
     );
     assert!(
-        app.messages_with_query(
-            "receiver",
-            crate::AppMessageQuery {
-                group_id_hex: Some(hex::encode(group.as_slice())),
-                kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-                limit: None,
-            }
-        )
-        .unwrap()
-        .is_empty(),
+        visible_messages(&app, &group).is_empty(),
         "the failed group's backend fault remains active throughout independent progress"
     );
     assert!(
@@ -882,16 +851,7 @@ async fn native_error_keeps_fairness() {
         .unwrap();
     timeout(Duration::from_secs(30), async {
         loop {
-            let visible = app
-                .messages_with_query(
-                    "receiver",
-                    crate::AppMessageQuery {
-                        group_id_hex: Some(hex::encode(group.as_slice())),
-                        kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-                        limit: None,
-                    },
-                )
-                .unwrap();
+            let visible = visible_messages(&app, &group);
             if let [message] = visible.as_slice() {
                 assert_eq!(
                     expected.get(&message.message_id_hex),
@@ -917,23 +877,78 @@ async fn native_error_keeps_fairness() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+fn advance_post_join(receiver: &mut AppClient) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        receiver
+            .advance_post_join_maintenance_subscriptions()
+            .await
+            .unwrap();
+    })
+}
+
+fn post_join_job(receiver: &AppClient, group: &GroupId) -> cgka_traits::MaintenanceObligation {
+    receiver
+        .runtime
+        .maintenance_obligations_for_group(group)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.trigger == cgka_traits::MaintenanceTrigger::PostJoin)
+        .unwrap()
+}
+
+fn post_join_complete(receiver: &AppClient, group: &GroupId) -> bool {
+    receiver
+        .runtime
+        .post_join_history_fetch(group)
+        .unwrap()
+        .is_some_and(|fetch| fetch.completion.is_some())
+}
+
+fn wait_for_post_join<'a>(
+    receiver: &'a mut AppClient,
+    groups: &'a [&'a GroupId],
+    reason: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    crate::client::boxed(|| async move {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                receiver.sync().await.unwrap();
+                advance_post_join(receiver).await;
+                if groups
+                    .iter()
+                    .all(|group| post_join_complete(receiver, group))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect(reason);
+    })
+}
+
+fn assert_fetched(receiver: &AppClient, group: &GroupId) -> cgka_traits::PostJoinHistoryFetch {
+    let fetch = receiver
+        .runtime
+        .post_join_history_fetch(group)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetch.completion.as_ref().map(|value| value.outcome),
+        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
+    );
+    fetch
+}
+
 /// A real Welcome's post-join history prerequisite must progress under the
 /// new owner once ordinary count/boundary evidence is settled. Cursor and
 /// projection tests do not assert the engine maintenance/history-fetch handoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_owned_history_starts_grace_without_fabricating_coverage() {
     let mut fixture = crypto_fixture().await;
-    fixture
-        .receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut fixture.receiver).await;
     fixture.receiver.sync().await.unwrap();
-    fixture
-        .receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut fixture.receiver).await;
     let status = fixture.receiver.maintenance_status(&fixture.group).unwrap();
     let post_join = status
         .obligations
@@ -961,17 +976,8 @@ async fn runner_owned_history_starts_grace_without_fabricating_coverage() {
     drop(fixture.receiver);
     let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
     receiver.prepare_transport().await.unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
-    let after = receiver
-        .runtime
-        .maintenance_obligations_for_group(&fixture.group)
-        .unwrap()
-        .into_iter()
-        .find(|job| job.trigger == cgka_traits::MaintenanceTrigger::PostJoin)
-        .unwrap();
+    advance_post_join(&mut receiver).await;
+    let after = post_join_job(&receiver, &fixture.group);
     assert_eq!(
         after.eose_deadline_at, before.eose_deadline_at,
         "unfinished collection does not move maintenance's EOSE deadline on reopen"
@@ -1019,34 +1025,13 @@ async fn runner_owned_history_releases_post_join_maintenance() {
         .send(&group, b"history before the join")
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
-        loop {
-            receiver.sync().await.unwrap();
-            receiver
-                .advance_post_join_maintenance_subscriptions()
-                .await
-                .unwrap();
-            if receiver
-                .runtime
-                .post_join_history_fetch(&group)
-                .unwrap()
-                .is_some_and(|fetch| fetch.completion.is_some())
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("bounded new-owner collection finishes without a comparison grant");
-    let fetch = receiver
-        .runtime
-        .post_join_history_fetch(&group)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fetch.completion.as_ref().map(|value| value.outcome),
-        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
-    );
+    wait_for_post_join(
+        &mut receiver,
+        &[&group],
+        "bounded new-owner collection finishes without a comparison grant",
+    )
+    .await;
+    let fetch = assert_fetched(&receiver, &group);
     assert!(
         app.messages("receiver")
             .unwrap()
@@ -1054,13 +1039,7 @@ async fn runner_owned_history_releases_post_join_maintenance() {
             .any(|message| message.plaintext == "history before the join"),
         "fetched means the encrypted input was admitted and persisted"
     );
-    let before = receiver
-        .runtime
-        .maintenance_obligations_for_group(&group)
-        .unwrap()
-        .into_iter()
-        .find(|job| job.trigger == cgka_traits::MaintenanceTrigger::PostJoin)
-        .unwrap();
+    let before = post_join_job(&receiver, &group);
     assert_eq!(before.phase, cgka_traits::MaintenancePhase::Grace);
     assert!(before.eose_deadline_at.is_some());
     let account = receiver.adapter.account_id().clone();
@@ -1072,22 +1051,13 @@ async fn runner_owned_history_releases_post_join_maintenance() {
         .unwrap();
     let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
     receiver.prepare_transport().await.unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut receiver).await;
     assert_eq!(
         receiver.runtime.post_join_history_fetch(&group).unwrap(),
         Some(fetch),
         "reopen retains this copy's completed fetch"
     );
-    let after = receiver
-        .runtime
-        .maintenance_obligations_for_group(&group)
-        .unwrap()
-        .into_iter()
-        .find(|job| job.trigger == cgka_traits::MaintenanceTrigger::PostJoin)
-        .unwrap();
+    let after = post_join_job(&receiver, &group);
     assert_eq!(
         after.eose_deadline_at, before.eose_deadline_at,
         "reopen does not move the EOSE deadline"
@@ -1127,15 +1097,9 @@ async fn runner_post_join_retained_coverage_cannot_complete_an_older_welcome() {
     drop(fixture.receiver);
     let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
     receiver.prepare_transport().await.unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut receiver).await;
     receiver.sync().await.unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut receiver).await;
     let route = receiver
         .recovery_runner_routes()
         .into_iter()
@@ -1163,10 +1127,7 @@ async fn runner_post_join_retained_coverage_cannot_complete_an_older_welcome() {
             unix_now_seconds(),
         )
         .unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut receiver).await;
     assert!(
         receiver
             .runtime
@@ -1181,10 +1142,7 @@ async fn runner_post_join_retained_coverage_cannot_complete_an_older_welcome() {
     maintenance.post_join_history.as_mut().unwrap().deadline_at =
         Some(Timestamp(unix_now_seconds().saturating_sub(1)));
     storage.put_group_maintenance(&maintenance).unwrap();
-    receiver
-        .advance_post_join_maintenance_subscriptions()
-        .await
-        .unwrap();
+    advance_post_join(&mut receiver).await;
     assert_eq!(
         receiver
             .runtime
@@ -1196,6 +1154,65 @@ async fn runner_post_join_retained_coverage_cannot_complete_an_older_welcome() {
         Some(cgka_traits::PostJoinHistoryFetchOutcome::DeadlineExpired),
         "a raw partial boundary does not disable the unanswered whole-range deadline"
     );
+}
+
+fn route_id_for(client: &AppClient, group: &GroupId, reason: &str) -> [u8; 32] {
+    *client
+        .recovery_runner_routes()
+        .iter()
+        .find_map(|route| {
+            (route.group_id.as_deref() == Some(group.as_slice()) && route.goal_until.is_none())
+                .then_some(&route.route)
+        })
+        .and_then(|route| match route {
+            storage_sqlite::TransportReconciliationRoute::Group(id) => Some(id),
+            storage_sqlite::TransportReconciliationRoute::Inbox => None,
+        })
+        .expect(reason)
+}
+
+async fn subscription_ids<const N: usize>(
+    receiver: &AppClient,
+    routes: [([u8; 32], &str); N],
+) -> (String, [String; N]) {
+    let obs = receiver.adapter.replay_admission().await;
+    let inbox = obs
+        .sources()
+        .find(|source| source.group_routes().next().is_none())
+        .expect("active inbox source")
+        .id()
+        .to_owned();
+    let groups = routes.map(|(route, reason)| {
+        obs.sources()
+            .find(|source| source.group_routes().any(|id| *id == route))
+            .expect(reason)
+            .id()
+            .to_owned()
+    });
+    (inbox, groups)
+}
+
+fn create_on_relay<'a>(
+    sender: &'a mut AppClient,
+    recipient: &'a str,
+    name: &'a str,
+    url: String,
+) -> impl Future<Output = GroupId> + 'a {
+    crate::client::boxed(|| async move {
+        sender
+            .create_group_with_options(
+                name,
+                &[recipient],
+                crate::AppCreateGroupOptions {
+                    relays: Some(vec![url]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
 }
 
 /// Joining a group must not force an account-wide `require_fresh_activation()`
@@ -1220,130 +1237,51 @@ async fn post_join_does_not_force_account_wide_fresh_activation() {
     let mut sender = client_on_app_relay_plane(&app, "sender").await;
 
     // Join an existing group on `existing_url` first and let its post-join finish.
-    let existing_group = sender
-        .create_group_with_options(
-            "existing healthy group",
-            &[&recipient.account_id_hex],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![existing_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(Duration::from_secs(15), async {
-        loop {
-            receiver.sync().await.unwrap();
-            receiver
-                .advance_post_join_maintenance_subscriptions()
-                .await
-                .unwrap();
-            if receiver
-                .runtime
-                .post_join_history_fetch(&existing_group)
-                .unwrap()
-                .is_some_and(|fetch| fetch.completion.is_some())
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("existing group finishes post-join");
+    let existing_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "existing healthy group",
+        existing_url,
+    )
+    .await;
+    wait_for_post_join(
+        &mut receiver,
+        &[&existing_group],
+        "existing group finishes post-join",
+    )
+    .await;
 
-    let existing_route_id = *receiver
-        .recovery_runner_routes()
-        .iter()
-        .find_map(|route| {
-            (route.group_id.as_deref() == Some(existing_group.as_slice())
-                && route.goal_until.is_none())
-            .then_some(&route.route)
-        })
-        .and_then(|route| match route {
-            storage_sqlite::TransportReconciliationRoute::Group(id) => Some(id),
-            storage_sqlite::TransportReconciliationRoute::Inbox => None,
-        })
-        .expect("existing group route");
+    let existing_route_id = route_id_for(&receiver, &existing_group, "existing group route");
+    let routes = [(existing_route_id, "active existing group source")];
 
     // Capture the live inbox and existing-group subscription ids before
     // joining the second group (subscription ids are scoped to the activation
     // attempt, so an account-wide `require_fresh_activation()` replaces both).
-    let (inbox_id_before, existing_id_before) = {
-        let obs = receiver.adapter.replay_admission().await;
-        let inbox_id = obs
-            .sources()
-            .find(|source| source.group_routes().next().is_none())
-            .expect("active inbox source")
-            .id()
-            .to_owned();
-        let existing_id = obs
-            .sources()
-            .find(|source| source.group_routes().any(|id| *id == existing_route_id))
-            .expect("active existing group source")
-            .id()
-            .to_owned();
-        (inbox_id, existing_id)
-    };
+    let (inbox_id_before, [existing_id_before]) = subscription_ids(&receiver, routes).await;
 
     // Now create a second group on `new_url` with pre-join history and join it.
-    let new_group = sender
-        .create_group_with_options(
-            "newly joined group",
-            &[&recipient.account_id_hex],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![new_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let new_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "newly joined group",
+        new_url,
+    )
+    .await;
     sender
         .send(&new_group, b"post-join history without activation reset")
         .await
         .unwrap();
 
-    timeout(Duration::from_secs(15), async {
-        loop {
-            receiver.sync().await.unwrap();
-            receiver
-                .advance_post_join_maintenance_subscriptions()
-                .await
-                .unwrap();
-            if receiver
-                .runtime
-                .post_join_history_fetch(&new_group)
-                .unwrap()
-                .is_some_and(|fetch| fetch.completion.is_some())
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("new group finishes post-join without full activation reset");
+    wait_for_post_join(
+        &mut receiver,
+        &[&new_group],
+        "new group finishes post-join without full activation reset",
+    )
+    .await;
 
     // Both the inbox and the unrelated existing group must have kept their
     // original live subscription ids (no account-wide teardown).
-    let (inbox_id_after, existing_id_after) = {
-        let obs = receiver.adapter.replay_admission().await;
-        let inbox_id = obs
-            .sources()
-            .find(|source| source.group_routes().next().is_none())
-            .expect("active inbox source")
-            .id()
-            .to_owned();
-        let existing_id = obs
-            .sources()
-            .find(|source| source.group_routes().any(|id| *id == existing_route_id))
-            .expect("active existing group source")
-            .id()
-            .to_owned();
-        (inbox_id, existing_id)
-    };
+    let (inbox_id_after, [existing_id_after]) = subscription_ids(&receiver, routes).await;
     assert_eq!(
         inbox_id_after, inbox_id_before,
         "post-join must not tear down and recreate the inbox subscription"
@@ -1355,15 +1293,7 @@ async fn post_join_does_not_force_account_wide_fresh_activation() {
 
     // Pre-join history was recovered and the joined group retains a healthy
     // live tail afterwards.
-    let fetch = receiver
-        .runtime
-        .post_join_history_fetch(&new_group)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fetch.completion.as_ref().map(|value| value.outcome),
-        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
-    );
+    assert_fetched(&receiver, &new_group);
     assert!(
         app.messages("receiver")
             .unwrap()
@@ -1416,71 +1346,34 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     receiver.prepare_transport().await.unwrap();
     let mut sender = client_on_app_relay_plane(&app, "sender").await;
 
-    let unrelated_group = sender
-        .create_group_with_options(
-            "unrelated healthy group",
-            &[&recipient.account_id_hex],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![unrelated_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let rejoin_group = sender
-        .create_group_with_options(
-            "rejoined group",
-            &[&recipient.account_id_hex],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![rejoin_url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let unrelated_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "unrelated healthy group",
+        unrelated_url,
+    )
+    .await;
+    let rejoin_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "rejoined group",
+        rejoin_url,
+    )
+    .await;
 
-    timeout(Duration::from_secs(15), async {
-        loop {
-            receiver.sync().await.unwrap();
-            receiver
-                .advance_post_join_maintenance_subscriptions()
-                .await
-                .unwrap();
-            let both_done = [&unrelated_group, &rejoin_group].into_iter().all(|group| {
-                receiver
-                    .runtime
-                    .post_join_history_fetch(group)
-                    .unwrap()
-                    .is_some_and(|fetch| fetch.completion.is_some())
-            });
-            if both_done {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("initial joins complete post-join");
+    wait_for_post_join(
+        &mut receiver,
+        &[&unrelated_group, &rejoin_group],
+        "initial joins complete post-join",
+    )
+    .await;
 
-    let route_id_for = |client: &crate::client::AppClient, group: &GroupId| {
-        *client
-            .recovery_runner_routes()
-            .iter()
-            .find_map(|route| {
-                (route.group_id.as_deref() == Some(group.as_slice()) && route.goal_until.is_none())
-                    .then_some(&route.route)
-            })
-            .and_then(|route| match route {
-                storage_sqlite::TransportReconciliationRoute::Group(id) => Some(id),
-                storage_sqlite::TransportReconciliationRoute::Inbox => None,
-            })
-            .expect("group route")
-    };
-    let unrelated_route_id = route_id_for(&receiver, &unrelated_group);
-    let rejoin_route_id = route_id_for(&receiver, &rejoin_group);
+    let unrelated_route_id = route_id_for(&receiver, &unrelated_group, "group route");
+    let rejoin_route_id = route_id_for(&receiver, &rejoin_group, "group route");
+    let routes = [
+        (unrelated_route_id, "active unrelated group source"),
+        (rejoin_route_id, "active rejoined group source"),
+    ];
 
     // Halt receiver's copy of `rejoin_group` while keeping a live REQ active on
     // its route from before the replacement Welcome.
@@ -1499,31 +1392,8 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     receiver.prepare_transport().await.unwrap();
     receiver.sync().await.unwrap();
 
-    let sub_ids = |obs: &transport_nostr_adapter::ReplayAdmissionStatus| {
-        let inbox = obs
-            .sources()
-            .find(|source| source.group_routes().next().is_none())
-            .expect("active inbox source")
-            .id()
-            .to_owned();
-        let unrelated = obs
-            .sources()
-            .find(|source| source.group_routes().any(|id| *id == unrelated_route_id))
-            .expect("active unrelated group source")
-            .id()
-            .to_owned();
-        let rejoined = obs
-            .sources()
-            .find(|source| source.group_routes().any(|id| *id == rejoin_route_id))
-            .expect("active rejoined group source")
-            .id()
-            .to_owned();
-        (inbox, unrelated, rejoined)
-    };
-    let (inbox_before, unrelated_before, rejoin_before) = {
-        let obs = receiver.adapter.replay_admission().await;
-        sub_ids(&obs)
-    };
+    let (inbox_before, [unrelated_before, rejoin_before]) =
+        subscription_ids(&receiver, routes).await;
 
     // Drive automatic rejoin until sender issues the replacement Welcome (which
     // advances sender's epoch), then publish a message on the replacement epoch
@@ -1566,15 +1436,8 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();
-            receiver
-                .advance_post_join_maintenance_subscriptions()
-                .await
-                .unwrap();
-            if receiver
-                .runtime
-                .post_join_history_fetch(&rejoin_group)
-                .unwrap()
-                .is_some_and(|fetch| fetch.completion.is_some())
+            advance_post_join(&mut receiver).await;
+            if post_join_complete(&receiver, &rejoin_group)
                 && app
                     .messages("receiver")
                     .unwrap()
@@ -1589,10 +1452,7 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     .await
     .expect("rejoined group finishes post-join and recovers missed message");
 
-    let (inbox_after, unrelated_after, rejoin_after) = {
-        let obs = receiver.adapter.replay_admission().await;
-        sub_ids(&obs)
-    };
+    let (inbox_after, [unrelated_after, rejoin_after]) = subscription_ids(&receiver, routes).await;
     assert_eq!(
         inbox_after, inbox_before,
         "rejoin post-join must not tear down the inbox subscription"
@@ -1605,13 +1465,5 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
         rejoin_after, rejoin_before,
         "rejoin post-join must reissue ONLY the rejoined group's batch generation"
     );
-    let fetch = receiver
-        .runtime
-        .post_join_history_fetch(&rejoin_group)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fetch.completion.as_ref().map(|value| value.outcome),
-        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
-    );
+    assert_fetched(&receiver, &rejoin_group);
 }

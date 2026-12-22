@@ -778,23 +778,58 @@ mod tests {
 
     #[test]
     fn timeline_message_record_ffi_ignores_malformed_group_system_payload() {
+        let kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
+        let malformed = "not-json";
         let record = TimelineMessageRecord {
+            group_system: marmot_app::group_system_event_from_message(kind, malformed),
             message_id_hex: "system-bad".to_owned(),
             source_epoch: Some(4),
             direction: "system".to_owned(),
             group_id_hex: "11".repeat(32),
             sender: "aa".repeat(32),
-            plaintext: "not-json".to_owned(),
-            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+            plaintext: malformed.to_owned(),
+            kind,
             tags: vec![vec!["system".to_owned(), "member_removed".to_owned()]],
             timeline_at: 10,
             received_at: 11,
             ..crate::timeline_record()
         };
 
-        let ffi = TimelineMessageRecordFfi::from(record);
-
-        assert!(ffi.group_system.is_none());
+        assert!(record.group_system.is_none());
+        let valid = cgka_traits::app_event::GroupSystemEvent::new(
+            cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
+            "Member removed",
+            None,
+        )
+        .to_content()
+        .unwrap();
+        let projection =
+            marmot_app::group_system_event_from_message(kind, &valid).expect("valid system event");
+        let unprojected = TimelineMessageRecord {
+            plaintext: valid,
+            ..record.clone()
+        };
+        assert!(
+            TimelineMessageRecordFfi::from(record)
+                .group_system
+                .is_none()
+        );
+        let projected = TimelineMessageRecord {
+            group_system: Some(projection),
+            ..unprojected.clone()
+        };
+        assert!(
+            TimelineMessageRecordFfi::from(unprojected)
+                .group_system
+                .is_none()
+        );
+        assert_eq!(
+            TimelineMessageRecordFfi::from(projected)
+                .group_system
+                .unwrap()
+                .text,
+            "Member removed"
+        );
     }
 
     #[test]

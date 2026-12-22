@@ -457,22 +457,23 @@ impl DirectoryCache {
             follows_created_at,
             now,
         ])?;
-        Self::replace_follow_rows(
-            conn,
-            FollowTable::User,
-            &entry.account_id_hex,
-            &entry.follows,
-            now,
-        )?;
-        Self::replace_follow_source_rows(
-            conn,
-            &entry.account_id_hex,
-            &entry.follow_source_relays,
-            now,
-        )?;
-        Self::remember_known_reason(conn, &entry.account_id_hex, reason, now)?;
-        Self::put_search_graph_snapshot(conn, entry, now)?;
-        Ok(())
+        Self::put_user_follows(conn, entry, reason, now)?;
+        Self::put_search_graph_snapshot(conn, entry, now)
+    }
+
+    fn put_user_follows(
+        conn: &Connection,
+        entry: &UserDirectoryRecord,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), DirectoryError> {
+        for (table, values) in [
+            (FollowTable::User, &entry.follows),
+            (FollowTable::SourceRelays, &entry.follow_source_relays),
+        ] {
+            Self::replace_follow_rows(conn, table, &entry.account_id_hex, values, now)?;
+        }
+        Self::remember_known_reason(conn, &entry.account_id_hex, reason, now)
     }
 
     /// Frozen v1-schema insert used only during migration 1 (`migrate_legacy_json_records`),
@@ -511,22 +512,8 @@ impl DirectoryCache {
                 now,
             ],
         )?;
-        Self::replace_follow_rows(
-            conn,
-            FollowTable::User,
-            &entry.account_id_hex,
-            &entry.follows,
-            now,
-        )?;
-        Self::replace_follow_source_rows(
-            conn,
-            &entry.account_id_hex,
-            &entry.follow_source_relays,
-            now,
-        )?;
-        Self::remember_known_reason(conn, &entry.account_id_hex, reason, now)?;
-        let follows = (!entry.follows.is_empty()).then(|| entry.follows.clone());
-        let follows_known = follows.is_some();
+        Self::put_user_follows(conn, entry, reason, now)?;
+        let follows_known = !entry.follows.is_empty();
         let follows_updated_at = follows_known.then_some(now);
         let metadata_updated_at = entry
             .profile
@@ -570,12 +557,12 @@ impl DirectoryCache {
                 follows_known,
             ],
         )?;
-        if let Some(follows) = &follows {
+        if follows_known {
             Self::replace_follow_rows(
                 conn,
                 FollowTable::SearchGraph,
                 &entry.account_id_hex,
-                follows,
+                &entry.follows,
                 now,
             )?;
         }
@@ -602,7 +589,8 @@ impl DirectoryCache {
         row: DirectoryUserRow,
     ) -> Result<UserDirectoryRecord, DirectoryError> {
         let follows = Self::follow_rows(conn, FollowTable::User, &row.account_id_hex)?;
-        let follow_source_relays = Self::follow_source_rows(conn, &row.account_id_hex)?;
+        let follow_source_relays =
+            Self::follow_rows(conn, FollowTable::SourceRelays, &row.account_id_hex)?;
         decode_directory_user_row(row, follows, follow_source_relays)
     }
 
@@ -927,39 +915,6 @@ impl DirectoryCache {
         Ok(())
     }
 
-    fn replace_follow_source_rows(
-        conn: &Connection,
-        account_id_hex: &str,
-        source_relays: &[String],
-        now: i64,
-    ) -> Result<(), DirectoryError> {
-        conn.prepare_cached(
-            "DELETE FROM directory_follow_source_relays WHERE account_id_hex = ?1",
-        )?
-        .execute([account_id_hex])?;
-        if source_relays.is_empty() {
-            return Ok(());
-        }
-        let mut insert = conn.prepare_cached(
-            "INSERT INTO directory_follow_source_relays (
-                account_id_hex,
-                relay_url,
-                position,
-                updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (position, relay_url) in source_relays.iter().enumerate() {
-            insert.execute(params![
-                account_id_hex,
-                relay_url,
-                i64::try_from(position).unwrap_or(i64::MAX),
-                now,
-            ])?;
-        }
-        Ok(())
-    }
-
     fn remember_known_reason(
         conn: &Connection,
         account_id_hex: &str,
@@ -987,29 +942,9 @@ impl DirectoryCache {
         account_id_hex: &str,
     ) -> Result<Vec<String>, DirectoryError> {
         let mut statement = conn.prepare_cached(table.select_sql())?;
-        let rows = statement.query_map([account_id_hex], |row| row.get::<_, String>(0))?;
-        let mut follows = Vec::new();
-        for row in rows {
-            follows.push(row?);
-        }
-        Ok(follows)
-    }
-
-    fn follow_source_rows(
-        conn: &Connection,
-        account_id_hex: &str,
-    ) -> Result<Vec<String>, DirectoryError> {
-        let mut statement = conn.prepare_cached(
-            "SELECT relay_url FROM directory_follow_source_relays
-             WHERE account_id_hex = ?1
-             ORDER BY position, relay_url",
-        )?;
-        let rows = statement.query_map([account_id_hex], |row| row.get::<_, String>(0))?;
-        let mut relays = Vec::new();
-        for row in rows {
-            relays.push(row?);
-        }
-        Ok(relays)
+        Ok(statement
+            .query_map([account_id_hex], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     fn migrate_legacy_json_records(conn: &Connection) -> Result<(), DirectoryError> {
@@ -1018,11 +953,9 @@ impl DirectoryCache {
         }
         let mut statement =
             conn.prepare("SELECT entry_json FROM user_directory_records ORDER BY account_id_hex")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut json_entries = Vec::new();
-        for row in rows {
-            json_entries.push(row?);
-        }
+        let json_entries = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
 
         for json in json_entries {
@@ -1435,6 +1368,7 @@ struct DirectoryUserRow {
 enum FollowTable {
     User,
     SearchGraph,
+    SourceRelays,
 }
 
 impl FollowTable {
@@ -1450,6 +1384,11 @@ impl FollowTable {
                  WHERE account_id_hex = ?1
                  ORDER BY position, follow_account_id_hex"
             }
+            Self::SourceRelays => {
+                "SELECT relay_url FROM directory_follow_source_relays
+             WHERE account_id_hex = ?1
+             ORDER BY position, relay_url"
+            }
         }
     }
 
@@ -1458,6 +1397,9 @@ impl FollowTable {
             Self::User => "DELETE FROM directory_user_follows WHERE account_id_hex = ?1",
             Self::SearchGraph => {
                 "DELETE FROM directory_search_graph_follows WHERE account_id_hex = ?1"
+            }
+            Self::SourceRelays => {
+                "DELETE FROM directory_follow_source_relays WHERE account_id_hex = ?1"
             }
         }
     }
@@ -1481,6 +1423,15 @@ impl FollowTable {
                      updated_at
                   )
                   VALUES (?1, ?2, ?3, ?4)"
+            }
+            Self::SourceRelays => {
+                "INSERT INTO directory_follow_source_relays (
+                account_id_hex,
+                relay_url,
+                position,
+                updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4)"
             }
         }
     }
@@ -1717,15 +1668,9 @@ mod tests {
             local_account: None,
             profile: Some(UserProfileMetadata {
                 name: Some("alice".to_owned()),
-                display_name: None,
-                about: None,
-                picture: None,
-                banner: None,
-                nip05: None,
-                lud16: None,
                 created_at: 1_700_000_001,
                 source_relays: vec!["wss://profiles.example".to_owned()],
-                extra: Default::default(),
+                ..Default::default()
             }),
             follows,
             follow_source_relays: vec!["wss://follows.example".to_owned()],
@@ -1805,13 +1750,16 @@ mod tests {
             metadata_updated_at: Some(newer.created_at),
             metadata_expires_at: Some(10),
         };
-        cache.put_search_graph_record(&graph, 0).unwrap();
-        assert!(
-            cache
-                .public_search_records(0, "alice", &[])
-                .unwrap()
-                .is_empty()
-        );
+        let check_nonmatch = |graph: &DirectorySearchGraphRecord| {
+            cache.put_search_graph_record(graph, 0).unwrap();
+            assert!(
+                cache
+                    .public_search_records(0, "alice", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        check_nonmatch(&graph);
         let ids = [account_id(1)];
         let rows = cache.public_search_records(0, "alice", &ids).unwrap();
         assert_eq!(rows.len(), 1);
@@ -1835,13 +1783,7 @@ mod tests {
         older.name = Some("alice".into());
         graph.profile = Some(older.clone());
         graph.metadata_expires_at = None;
-        cache.put_search_graph_record(&graph, 0).unwrap();
-        assert!(
-            cache
-                .public_search_records(0, "alice", &[])
-                .unwrap()
-                .is_empty()
-        );
+        check_nonmatch(&graph);
         assert_eq!(
             cache.public_search_records(0, "new name", &[]).unwrap()[0]
                 .0
@@ -1850,13 +1792,7 @@ mod tests {
         );
         older.created_at -= 1;
         graph.profile = Some(older);
-        cache.put_search_graph_record(&graph, 0).unwrap();
-        assert!(
-            cache
-                .public_search_records(0, "alice", &[])
-                .unwrap()
-                .is_empty()
-        );
+        check_nonmatch(&graph);
         assert_eq!(
             cache.public_search_records(0, "alice", &ids).unwrap()[0]
                 .0
@@ -2173,35 +2109,35 @@ mod tests {
         assert_eq!(follows, vec![bob]);
     }
 
+    fn carol_profile(
+        carol: &str,
+        dave: &str,
+        timestamp: u64,
+        expiry: Option<u64>,
+    ) -> DirectorySearchGraphRecord {
+        DirectorySearchGraphRecord {
+            npub: npub_for_account_id_lossy(carol),
+            account_id_hex: carol.to_owned(),
+            profile: Some(UserProfileMetadata {
+                name: Some("carol".to_owned()),
+                created_at: timestamp,
+                ..Default::default()
+            }),
+            follows: Some(vec![dave.to_owned()]),
+            metadata_updated_at: Some(timestamp),
+            metadata_expires_at: expiry,
+        }
+    }
+
     #[test]
     fn search_graph_record_does_not_create_known_directory_entry() {
         let (_dir, cache) = test_cache();
         let carol = account_id(3);
         let dave = account_id(4);
 
+        let record = carol_profile(&carol, &dave, 1_700_000_002, None);
         cache
-            .put_search_graph_record(
-                &DirectorySearchGraphRecord {
-                    npub: npub_for_account_id_lossy(&carol),
-                    account_id_hex: carol.clone(),
-                    profile: Some(UserProfileMetadata {
-                        name: Some("carol".to_owned()),
-                        display_name: None,
-                        about: None,
-                        picture: None,
-                        banner: None,
-                        nip05: None,
-                        lud16: None,
-                        created_at: 1_700_000_002,
-                        source_relays: Vec::new(),
-                        extra: Default::default(),
-                    }),
-                    follows: Some(vec![dave.clone()]),
-                    metadata_updated_at: Some(1_700_000_002),
-                    metadata_expires_at: None,
-                },
-                1_700_000_003,
-            )
+            .put_search_graph_record(&record, 1_700_000_003)
             .unwrap();
 
         assert!(cache.entry(&carol).unwrap().is_none());
@@ -2224,23 +2160,8 @@ mod tests {
         let cached_at = 1_700_000_000;
         let expires_at = cached_at + SEARCH_GRAPH_PROFILE_TTL_SECONDS;
 
-        cache
-            .put_search_graph_record(
-                &DirectorySearchGraphRecord {
-                    npub: npub_for_account_id_lossy(&carol),
-                    account_id_hex: carol.clone(),
-                    profile: Some(UserProfileMetadata {
-                        name: Some("carol".to_owned()),
-                        created_at: cached_at as u64,
-                        ..UserProfileMetadata::default()
-                    }),
-                    follows: Some(vec![dave.clone()]),
-                    metadata_updated_at: Some(cached_at as u64),
-                    metadata_expires_at: Some(expires_at as u64),
-                },
-                cached_at,
-            )
-            .unwrap();
+        let record = carol_profile(&carol, &dave, cached_at as u64, Some(expires_at as u64));
+        cache.put_search_graph_record(&record, cached_at).unwrap();
 
         let fresh = cache
             .search_record(&carol, expires_at - 1)
@@ -2264,6 +2185,18 @@ mod tests {
         assert_eq!(stale.follows, vec![dave]);
     }
 
+    fn remember_follows(cache: &DirectoryCache, account: &str, follows: &[String]) {
+        cache
+            .remember_search_graph_follows(
+                account,
+                &npub_for_account_id_lossy(account),
+                follows,
+                0,
+                false,
+            )
+            .unwrap();
+    }
+
     /// Traversal must tell "we have never seen this account's contact list"
     /// from "we have, and they follow nobody". Collapsing the two either
     /// re-fetches a known-empty list on every search, or treats a never-fetched
@@ -2276,24 +2209,8 @@ mod tests {
         let follows_someone = account_id(3);
         let friend = account_id(4);
 
-        cache
-            .remember_search_graph_follows(
-                &follows_nobody,
-                &npub_for_account_id_lossy(&follows_nobody),
-                &[],
-                0,
-                false,
-            )
-            .unwrap();
-        cache
-            .remember_search_graph_follows(
-                &follows_someone,
-                &npub_for_account_id_lossy(&follows_someone),
-                std::slice::from_ref(&friend),
-                0,
-                false,
-            )
-            .unwrap();
+        remember_follows(&cache, &follows_nobody, &[]);
+        remember_follows(&cache, &follows_someone, std::slice::from_ref(&friend));
 
         assert_eq!(cache.search_graph_follows(&never_seen).unwrap(), None);
         assert_eq!(
@@ -2312,15 +2229,7 @@ mod tests {
         let alice = account_id(1);
         let bob = account_id(2);
 
-        cache
-            .remember_search_graph_follows(
-                &alice,
-                &npub_for_account_id_lossy(&alice),
-                std::slice::from_ref(&bob),
-                0,
-                false,
-            )
-            .unwrap();
+        remember_follows(&cache, &alice, std::slice::from_ref(&bob));
         cache
             .put(&directory_record(alice.clone(), Vec::new()))
             .unwrap();

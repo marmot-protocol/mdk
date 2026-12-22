@@ -82,24 +82,7 @@ pub struct HarnessClient {
     signer: nostr::prelude::Keys,
     registry: FeatureRegistry,
     protocol_profile: ProtocolProfile,
-    convergence_clock: Option<Arc<dyn ConvergenceClock>>,
-    disable_app_witnesses_for_tests: bool,
-    replay_probe_budget_override: Option<u64>,
-    deferred_peel_limits_override: Option<(usize, usize, usize)>,
-    /// Whether this client's build advertises `marmot.group.account-devices.v1`.
-    account_devices_supported: bool,
-    /// Whether this client's build advertises `marmot.account.device-roster.v1`.
-    device_roster_supported: bool,
-    /// Whether this client's build advertises `marmot.group.reinit.v1`.
-    reinit_supported: bool,
-    /// Whether this client's build advertises `marmot.transport.nostr.welcome-wrap-key.v1`.
-    welcome_wrap_key_supported: bool,
-    /// Whether this client wires a hybrid `0x8011` (`account-identity-proof-v3`) signer.
-    account_identity_proof_v3_supported: bool,
-    /// Optional primary MLS ciphersuite configured on the wrapped engine.
-    ciphersuite: Option<Ciphersuite>,
-    /// Optional explicit ciphersuite list configured on the wrapped engine.
-    supported_ciphersuites: Option<Vec<Ciphersuite>>,
+    options: HarnessEngineOptions,
     completed_replay_probe_count: u64,
     completed_engine_metrics: EngineMetricsSnapshot,
     virtual_time_tick_enabled: bool,
@@ -123,6 +106,28 @@ pub struct HarnessClient {
     scripted_convergence_drain: Option<ScriptedConvergenceDrain>,
     #[cfg(test)]
     welcome_wrap_refusal: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+struct HarnessEngineOptions {
+    convergence_clock: Option<Arc<dyn ConvergenceClock>>,
+    disable_app_witnesses_for_tests: bool,
+    replay_probe_budget_override: Option<u64>,
+    deferred_peel_limits_override: Option<(usize, usize, usize)>,
+    /// Whether this client's build advertises `marmot.group.account-devices.v1`.
+    account_devices_supported: bool,
+    /// Whether this client's build advertises `marmot.account.device-roster.v1`.
+    device_roster_supported: bool,
+    /// Whether this client's build advertises `marmot.group.reinit.v1`.
+    reinit_supported: bool,
+    /// Whether this client's build advertises `marmot.transport.nostr.welcome-wrap-key.v1`.
+    welcome_wrap_key_supported: bool,
+    /// Whether this client wires a hybrid `0x8011` (`account-identity-proof-v3`) signer.
+    account_identity_proof_v3_supported: bool,
+    /// Optional primary MLS ciphersuite configured on the wrapped engine.
+    ciphersuite: Option<Ciphersuite>,
+    /// Optional explicit ciphersuite list configured on the wrapped engine.
+    supported_ciphersuites: Option<Vec<Ciphersuite>>,
 }
 
 #[derive(Default)]
@@ -1416,19 +1421,15 @@ pub struct ClientBuilder {
     storage_mode: HarnessStorageMode,
     storage_options: SqliteStorageOptions,
     explicit_file_storage: Option<ExplicitFileStorage>,
-    convergence_clock: Option<Arc<dyn ConvergenceClock>>,
-    disable_app_witnesses_for_tests: bool,
-    replay_probe_budget_override: Option<u64>,
-    deferred_peel_limits_override: Option<(usize, usize, usize)>,
-    account_devices_supported: bool,
-    device_roster_supported: bool,
-    reinit_supported: bool,
-    welcome_wrap_key_supported: bool,
-    account_identity_proof_v3_supported: bool,
-    ciphersuite: Option<Ciphersuite>,
-    supported_ciphersuites: Option<Vec<Ciphersuite>>,
+    options: HarnessEngineOptions,
     #[cfg(test)]
     welcome_wrap_refusal: Option<Arc<AtomicBool>>,
+}
+
+enum EvolutionCheck {
+    Operation(&'static str),
+    AdminPolicy,
+    AccountDevices,
 }
 
 pub(crate) enum HarnessPublicationError {
@@ -1572,17 +1573,7 @@ impl ClientBuilder {
             storage_mode: HarnessStorageMode::from_env(),
             storage_options: SqliteStorageOptions::default(),
             explicit_file_storage: None,
-            convergence_clock: None,
-            disable_app_witnesses_for_tests: false,
-            replay_probe_budget_override: None,
-            deferred_peel_limits_override: None,
-            account_devices_supported: false,
-            device_roster_supported: false,
-            reinit_supported: false,
-            welcome_wrap_key_supported: false,
-            account_identity_proof_v3_supported: false,
-            ciphersuite: None,
-            supported_ciphersuites: None,
+            options: HarnessEngineOptions::default(),
             #[cfg(test)]
             welcome_wrap_refusal: None,
         }
@@ -1625,7 +1616,7 @@ impl ClientBuilder {
     }
 
     pub fn convergence_clock(mut self, clock: Arc<dyn ConvergenceClock>) -> Self {
-        self.convergence_clock = Some(clock);
+        self.options.convergence_clock = Some(clock);
         self
     }
 
@@ -1633,44 +1624,44 @@ impl ClientBuilder {
     /// without it, so scenarios can model devices on either side of an
     /// upgrade.
     pub fn account_devices_supported(mut self, supported: bool) -> Self {
-        self.account_devices_supported = supported;
+        self.options.account_devices_supported = supported;
         self
     }
 
     /// Advertise `marmot.account.device-roster.v1` (`0x800e`).
     pub fn device_roster_supported(mut self, supported: bool) -> Self {
-        self.device_roster_supported = supported;
+        self.options.device_roster_supported = supported;
         self
     }
 
     /// Advertise `marmot.group.reinit.v1` (`0x8010`).
     pub fn reinit_supported(mut self, supported: bool) -> Self {
-        self.reinit_supported = supported;
+        self.options.reinit_supported = supported;
         self
     }
 
     /// Advertise `marmot.transport.nostr.welcome-wrap-key.v1` (`0x8014`).
     pub fn welcome_wrap_key_supported(mut self, supported: bool) -> Self {
-        self.welcome_wrap_key_supported = supported;
+        self.options.welcome_wrap_key_supported = supported;
         self
     }
 
     /// Wire a deterministic hybrid `0x8011` (`account-identity-proof-v3`) signer
     /// for this client's KeyPackages and leaves.
     pub fn account_identity_proof_v3_supported(mut self, supported: bool) -> Self {
-        self.account_identity_proof_v3_supported = supported;
+        self.options.account_identity_proof_v3_supported = supported;
         self
     }
 
     /// Select the primary/default MLS ciphersuite passed to `EngineBuilder`.
     pub fn ciphersuite(mut self, cs: Ciphersuite) -> Self {
-        self.ciphersuite = Some(cs);
+        self.options.ciphersuite = Some(cs);
         self
     }
 
     /// Override the supported MLS ciphersuite list passed to `EngineBuilder`.
     pub fn supported_ciphersuites(mut self, suites: Vec<Ciphersuite>) -> Self {
-        self.supported_ciphersuites = Some(suites);
+        self.options.supported_ciphersuites = Some(suites);
         self
     }
 
@@ -1691,13 +1682,13 @@ impl ClientBuilder {
 
     #[cfg(feature = "test-policy-overrides")]
     pub fn without_app_witnesses_for_tests(mut self) -> Self {
-        self.disable_app_witnesses_for_tests = true;
+        self.options.disable_app_witnesses_for_tests = true;
         self
     }
 
     #[cfg(feature = "test-policy-overrides")]
     pub fn replay_probe_budget_for_tests(mut self, limit: Option<u64>) -> Self {
-        self.replay_probe_budget_override = limit;
+        self.options.replay_probe_budget_override = limit;
         self
     }
 
@@ -1708,7 +1699,7 @@ impl ClientBuilder {
         bytes_per_group: usize,
         bytes_per_account: usize,
     ) -> Self {
-        self.deferred_peel_limits_override =
+        self.options.deferred_peel_limits_override =
             Some((rows_per_group, bytes_per_group, bytes_per_account));
         self
     }
@@ -1736,19 +1727,7 @@ impl ClientBuilder {
             &self.registry,
             self.protocol_profile,
             &audit_capture,
-            HarnessEngineOptions {
-                convergence_clock: self.convergence_clock.as_ref(),
-                disable_app_witnesses_for_tests: self.disable_app_witnesses_for_tests,
-                replay_probe_budget_override: self.replay_probe_budget_override,
-                deferred_peel_limits_override: self.deferred_peel_limits_override,
-                account_devices_supported: self.account_devices_supported,
-                device_roster_supported: self.device_roster_supported,
-                reinit_supported: self.reinit_supported,
-                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
-                account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
-                ciphersuite: self.ciphersuite,
-                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
-            },
+            &self.options,
         );
         let bus_id = bus.attach(MemberId::new(self.identity.clone()));
         bus.capture_outbound_for(bus_id);
@@ -1762,17 +1741,7 @@ impl ClientBuilder {
             signer: self.signer,
             registry: self.registry,
             protocol_profile: self.protocol_profile,
-            convergence_clock: self.convergence_clock,
-            disable_app_witnesses_for_tests: self.disable_app_witnesses_for_tests,
-            replay_probe_budget_override: self.replay_probe_budget_override,
-            deferred_peel_limits_override: self.deferred_peel_limits_override,
-            account_devices_supported: self.account_devices_supported,
-            device_roster_supported: self.device_roster_supported,
-            reinit_supported: self.reinit_supported,
-            welcome_wrap_key_supported: self.welcome_wrap_key_supported,
-            account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
-            ciphersuite: self.ciphersuite,
-            supported_ciphersuites: self.supported_ciphersuites,
+            options: self.options,
             completed_replay_probe_count: 0,
             completed_engine_metrics: EngineMetricsSnapshot::default(),
             virtual_time_tick_enabled: false,
@@ -1800,20 +1769,6 @@ impl ClientBuilder {
 /// [`CapturingRecorder`] that retains forensic events. `attach` and `restart`
 /// both go through here so a rebuilt engine keeps recording into the same shared
 /// buffer — otherwise a restart would silently drop captured decisions.
-struct HarnessEngineOptions<'a> {
-    convergence_clock: Option<&'a Arc<dyn ConvergenceClock>>,
-    disable_app_witnesses_for_tests: bool,
-    replay_probe_budget_override: Option<u64>,
-    deferred_peel_limits_override: Option<(usize, usize, usize)>,
-    account_devices_supported: bool,
-    device_roster_supported: bool,
-    reinit_supported: bool,
-    welcome_wrap_key_supported: bool,
-    account_identity_proof_v3_supported: bool,
-    ciphersuite: Option<Ciphersuite>,
-    supported_ciphersuites: Option<&'a [Ciphersuite]>,
-}
-
 fn build_harness_engine(
     storage: &SqliteAccountStorage,
     identity: &[u8],
@@ -1821,7 +1776,7 @@ fn build_harness_engine(
     registry: &FeatureRegistry,
     protocol_profile: ProtocolProfile,
     audit_capture: &AuditCapture,
-    options: HarnessEngineOptions<'_>,
+    options: &HarnessEngineOptions,
 ) -> Engine<SqliteAccountStorage> {
     // The engine's legacy compatibility switch is deliberately debug-only.
     // A release-built harness must fail loudly instead of claiming it ran a
@@ -1860,14 +1815,14 @@ fn build_harness_engine(
     if let Some(ciphersuite) = options.ciphersuite {
         builder = builder.ciphersuite(ciphersuite);
     }
-    if let Some(suites) = options.supported_ciphersuites {
+    if let Some(suites) = &options.supported_ciphersuites {
         builder = builder.supported_ciphersuites(suites.iter().copied());
     }
     #[cfg(debug_assertions)]
     if protocol_profile == ProtocolProfile::Legacy {
         builder = builder.legacy_compatibility_profile();
     }
-    if let Some(clock) = options.convergence_clock {
+    if let Some(clock) = &options.convergence_clock {
         builder = builder.convergence_clock(clock.clone());
     }
     #[cfg(feature = "test-policy-overrides")]
@@ -2236,19 +2191,7 @@ impl HarnessClient {
             &self.registry,
             self.protocol_profile,
             &self.audit_capture,
-            HarnessEngineOptions {
-                convergence_clock: self.convergence_clock.as_ref(),
-                disable_app_witnesses_for_tests: self.disable_app_witnesses_for_tests,
-                replay_probe_budget_override: self.replay_probe_budget_override,
-                deferred_peel_limits_override: self.deferred_peel_limits_override,
-                account_devices_supported: self.account_devices_supported,
-                device_roster_supported: self.device_roster_supported,
-                reinit_supported: self.reinit_supported,
-                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
-                account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
-                ciphersuite: self.ciphersuite,
-                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
-            },
+            &self.options,
         );
         engine
             .hydrate_all_stored_groups()
@@ -2299,7 +2242,7 @@ impl HarnessClient {
     /// `ReplayBudgetExceeded` campaign result.
     #[cfg(feature = "test-policy-overrides")]
     pub fn set_replay_probe_budget_for_tests(&mut self, limit: Option<u64>) {
-        self.replay_probe_budget_override = limit;
+        self.options.replay_probe_budget_override = limit;
         self.engine_mut().set_replay_probe_budget_for_tests(limit);
     }
 
@@ -2310,7 +2253,7 @@ impl HarnessClient {
         bytes_per_group: usize,
         bytes_per_account: usize,
     ) {
-        self.deferred_peel_limits_override =
+        self.options.deferred_peel_limits_override =
             Some((rows_per_group, bytes_per_group, bytes_per_account));
         self.engine_mut().set_deferred_peel_limits_for_tests(
             rows_per_group,
@@ -2430,8 +2373,10 @@ impl HarnessClient {
         result
     }
 
-    fn missing_default_group() -> EngineError {
-        EngineError::Other(MISSING_DEFAULT_GROUP.into())
+    fn required_group(&self) -> Result<&GroupId, EngineError> {
+        self.default_group
+            .as_ref()
+            .ok_or_else(|| EngineError::Other(MISSING_DEFAULT_GROUP.into()))
     }
 
     pub async fn fresh_key_package(&mut self) -> KeyPackage {
@@ -2509,11 +2454,7 @@ impl HarnessClient {
 
     /// Live MLS ciphersuite for the default group.
     pub fn group_ciphersuite(&self) -> Result<Ciphersuite, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        self.engine().group_ciphersuite(&gid)
+        self.engine().group_ciphersuite(self.required_group()?)
     }
 
     /// Create a new group with the given members + features.
@@ -2587,25 +2528,9 @@ impl HarnessClient {
         initial_admins: Vec<MemberId>,
     ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
         let result = self
-            .try_create_group_with_admins_maybe_pending_inner(
-                name,
-                invitees,
-                required_features,
-                initial_admins,
-            )
+            .try_create_group_inner(name, invitees, required_features, initial_admins, None)
             .await;
         self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_create_group_with_admins_maybe_pending_inner(
-        &mut self,
-        name: &str,
-        invitees: Vec<KeyPackage>,
-        required_features: Vec<cgka_traits::capabilities::Feature>,
-        initial_admins: Vec<MemberId>,
-    ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
-        self.try_create_group_inner(name, invitees, required_features, initial_admins, None)
-            .await
     }
 
     async fn try_create_group_inner(
@@ -2832,27 +2757,10 @@ impl HarnessClient {
                 msg,
                 welcomes,
                 pending,
-            } => {
-                let routed = route(msg, &gid);
-                let welcomes = self
-                    .seal_and_bind(&welcomes, Some(pending))
-                    .await
-                    .expect("upgrade Welcomes seal");
-                self.remember_pending_publication(
-                    pending,
-                    welcomes
-                        .iter()
-                        .map(|welcome| welcome.id.clone())
-                        .chain(std::iter::once(routed.id.clone())),
-                );
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                for w in welcomes {
-                    self.bus.send(self.bus_id, w);
-                }
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
-                pending
-            }
+            } => self
+                .publish_evolution_with_welcomes(msg, &welcomes, pending)
+                .await
+                .expect("upgrade Welcomes seal"),
             other => panic!("expected GroupEvolution from upgrade, got {other:?}"),
         }
     }
@@ -2876,26 +2784,16 @@ impl HarnessClient {
         name: Option<String>,
         description: Option<String>,
     ) -> Result<PendingStateRef, EngineError> {
-        let result = self.try_update_group_profile_inner(name, description).await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_update_group_profile_inner(
-        &mut self,
-        name: Option<String>,
-        description: Option<String>,
-    ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let res = self.engine_mut().send(SendIntent::UpdateGroupData {
-            group_id: gid.clone(),
-            name,
-            description,
-        })?;
-        self.publish_group_evolution(res, &gid, "update_group_profile")
-            .await
+        self.evolve_group(
+            EvolutionCheck::Operation("update_group_profile"),
+            |engine, group_id| {
+                engine.send(SendIntent::UpdateGroupData {
+                    group_id,
+                    name,
+                    description,
+                })
+            },
+        )
     }
 
     pub async fn remove_members(&mut self, members: Vec<MemberId>) -> PendingStateRef {
@@ -2908,24 +2806,10 @@ impl HarnessClient {
         &mut self,
         members: Vec<MemberId>,
     ) -> Result<PendingStateRef, EngineError> {
-        let result = self.try_remove_members_inner(members).await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_remove_members_inner(
-        &mut self,
-        members: Vec<MemberId>,
-    ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let result = self.engine_mut().send(SendIntent::RemoveMembers {
-            group_id: gid.clone(),
-            members,
-        })?;
-        self.publish_group_evolution(result, &gid, "remove_members")
-            .await
+        self.evolve_group(
+            EvolutionCheck::Operation("remove_members"),
+            |engine, group_id| engine.send(SendIntent::RemoveMembers { group_id, members }),
+        )
     }
 
     pub async fn self_update(&mut self) -> PendingStateRef {
@@ -2933,107 +2817,121 @@ impl HarnessClient {
     }
 
     pub async fn try_self_update(&mut self) -> Result<PendingStateRef, EngineError> {
-        let result = self.try_self_update_inner().await;
+        self.evolve_group(
+            EvolutionCheck::Operation("self_update"),
+            |engine, group_id| engine.send(SendIntent::SelfUpdate { group_id }),
+        )
+    }
+
+    fn evolve_group(
+        &mut self,
+        check: EvolutionCheck,
+        send: impl FnOnce(&mut Engine<SqliteAccountStorage>, GroupId) -> Result<SendResult, EngineError>,
+    ) -> Result<PendingStateRef, EngineError> {
+        let result = self
+            .required_group()
+            .cloned()
+            .and_then(|group| send(self.engine_mut(), group))
+            .and_then(|result| {
+                let (operation, welcome_source, error): (_, _, fn(String) -> EngineError) =
+                    match check {
+                        EvolutionCheck::Operation(name) => (name, name, EngineError::Other),
+                        EvolutionCheck::AdminPolicy => (
+                            "update_admin_policy",
+                            "admin policy update",
+                            EngineError::Backend,
+                        ),
+                        EvolutionCheck::AccountDevices => (
+                            "account-devices activation",
+                            "account-devices activation",
+                            EngineError::Backend,
+                        ),
+                    };
+                let SendResult::GroupEvolution {
+                    msg,
+                    welcomes,
+                    pending,
+                } = result
+                else {
+                    return Err(error(format!(
+                        "expected GroupEvolution from {operation}, got {}",
+                        send_result_kind(&result)
+                    )));
+                };
+                if !welcomes.is_empty() {
+                    return Err(error(format!(
+                        "{welcome_source} should not create welcomes"
+                    )));
+                }
+                Ok(self.publish_evolution(msg, Vec::new(), pending))
+            });
         self.release_unconsumed_scenario_input_on_err(result)
     }
 
-    async fn try_self_update_inner(&mut self) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let result = self.engine_mut().send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })?;
-        self.publish_group_evolution(result, &gid, "self_update")
-            .await
+    async fn publish_evolution_with_welcomes(
+        &mut self,
+        msg: TransportMessage,
+        welcomes: &[OutboundWelcome],
+        pending: PendingStateRef,
+    ) -> Result<PendingStateRef, EngineError> {
+        let welcomes = self.seal_and_bind(welcomes, Some(pending)).await?;
+        Ok(self.publish_evolution(msg, welcomes, pending))
     }
 
-    async fn publish_group_evolution(
+    fn remember_evolution(
         &mut self,
-        result: SendResult,
-        group_id: &GroupId,
-        operation: &str,
-    ) -> Result<PendingStateRef, EngineError> {
-        match result {
-            SendResult::GroupEvolution {
-                msg,
-                welcomes,
-                pending,
-            } => {
-                if !welcomes.is_empty() {
-                    return Err(EngineError::Other(format!(
-                        "{operation} should not create welcomes"
-                    )));
-                }
-                let routed = route(msg, group_id);
-                self.remember_pending_publication(pending, std::iter::once(routed.id.clone()));
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
-                Ok(pending)
-            }
-            other => Err(EngineError::Other(format!(
-                "expected GroupEvolution from {operation}, got {}",
-                send_result_kind(&other)
-            ))),
+        pending: PendingStateRef,
+        msg: &TransportMessage,
+        welcomes: &[TransportMessage],
+    ) {
+        self.remember_pending_publication(
+            pending,
+            welcomes
+                .iter()
+                .map(|welcome| welcome.id.clone())
+                .chain(std::iter::once(msg.id.clone())),
+        );
+        self.remember_pending_confirmation(pending, std::iter::once(msg.id.clone()));
+    }
+
+    fn publish_evolution(
+        &mut self,
+        msg: TransportMessage,
+        welcomes: Vec<TransportMessage>,
+        pending: PendingStateRef,
+    ) -> PendingStateRef {
+        self.remember_evolution(pending, &msg, &welcomes);
+        // Send welcomes before the commit so new members join via
+        // welcome and only then classify the commit echo as AlreadyAtEpoch.
+        for welcome in welcomes {
+            self.bus.send(self.bus_id, welcome);
         }
+        self.publish_commit_scenario_input(&msg, pending);
+        self.bus.send(self.bus_id, msg);
+        pending
     }
 
     pub async fn update_admin_policy(
         &mut self,
         admins: Vec<MemberId>,
     ) -> Result<PendingStateRef, EngineError> {
-        let result = self.update_admin_policy_inner(admins).await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn update_admin_policy_inner(
-        &mut self,
-        admins: Vec<MemberId>,
-    ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let data = encode_admin_policy(admins)?;
-        let res = self.engine_mut().send(SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
-                data,
-            }],
-        })?;
-        match res {
-            SendResult::GroupEvolution {
-                msg,
-                welcomes,
-                pending,
-            } => {
-                if !welcomes.is_empty() {
-                    return Err(EngineError::Backend(
-                        "admin policy update should not create welcomes".into(),
-                    ));
-                }
-                let routed = route(msg, &gid);
-                self.remember_pending_publication(pending, std::iter::once(routed.id.clone()));
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
-                Ok(pending)
-            }
-            other => Err(EngineError::Backend(format!(
-                "expected GroupEvolution from update_admin_policy, got {}",
-                send_result_kind(&other)
-            ))),
-        }
+        self.evolve_group(EvolutionCheck::AdminPolicy, |engine, group_id| {
+            let data = encode_admin_policy(admins)?;
+            engine.send(SendIntent::UpdateAppComponents {
+                group_id,
+                updates: vec![AppComponentData {
+                    component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    data,
+                }],
+            })
+        })
     }
 
     /// Switch the build this client runs to one that does or does not
     /// advertise `marmot.group.account-devices.v1`. It takes effect when the
     /// engine is next built, so callers restart the client.
     pub fn set_account_devices_supported(&mut self, supported: bool) {
-        self.account_devices_supported = supported;
+        self.options.account_devices_supported = supported;
     }
 
     /// Update PQ/ReInit/0x8011/0x8014 capability configuration for the next
@@ -3047,19 +2945,19 @@ impl HarnessClient {
         account_identity_proof_v3_supported: Option<bool>,
     ) {
         if let Some(ciphersuite) = ciphersuite {
-            self.ciphersuite = Some(ciphersuite);
+            self.options.ciphersuite = Some(ciphersuite);
         }
         if let Some(supported) = supported_ciphersuites {
-            self.supported_ciphersuites = Some(supported);
+            self.options.supported_ciphersuites = Some(supported);
         }
         if let Some(supported) = reinit_supported {
-            self.reinit_supported = supported;
+            self.options.reinit_supported = supported;
         }
         if let Some(supported) = welcome_wrap_key_supported {
-            self.welcome_wrap_key_supported = supported;
+            self.options.welcome_wrap_key_supported = supported;
         }
         if let Some(supported) = account_identity_proof_v3_supported {
-            self.account_identity_proof_v3_supported = supported;
+            self.options.account_identity_proof_v3_supported = supported;
         }
     }
 
@@ -3068,10 +2966,7 @@ impl HarnessClient {
         &mut self,
         target_ciphersuite: Ciphersuite,
     ) -> Result<(), EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
+        let gid = self.required_group()?.clone();
         match self
             .engine_mut()
             .send_reinit_key_package_request(&gid, target_ciphersuite, None)?
@@ -3090,10 +2985,7 @@ impl HarnessClient {
     /// Respond with `kind 463` ReInit KeyPackage offers for any `kind 462`
     /// requests observed in pending events on the default group.
     pub fn try_respond_to_reinit_requests(&mut self) -> Result<usize, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
+        let gid = self.required_group()?.clone();
         let mut responded = 0usize;
         let mut kept = Vec::with_capacity(self.pending_events.len());
         let mut events = std::mem::take(&mut self.pending_events).into_iter();
@@ -3144,74 +3036,24 @@ impl HarnessClient {
         &mut self,
         target_ciphersuite: Ciphersuite,
     ) -> Result<PendingStateRef, EngineError> {
-        let result = self
-            .try_prepare_reinit_commit_inner(target_ciphersuite)
-            .await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_prepare_reinit_commit_inner(
-        &mut self,
-        target_ciphersuite: Ciphersuite,
-    ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let result = self
-            .engine_mut()
-            .prepare_reinit_commit(&gid, target_ciphersuite, None)?;
-        self.publish_group_evolution(result, &gid, "prepare_reinit_commit")
-            .await
+        self.evolve_group(
+            EvolutionCheck::Operation("prepare_reinit_commit"),
+            |engine, group_id| engine.prepare_reinit_commit(&group_id, target_ciphersuite, None),
+        )
     }
 
     /// Stage the Commit that adds `marmot.group.account-devices.v1` to the
     /// default group's required app components.
     pub async fn try_require_account_devices(&mut self) -> Result<PendingStateRef, EngineError> {
-        let result = self.require_account_devices_inner().await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn require_account_devices_inner(&mut self) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let res = self.engine_mut().send(SendIntent::EnableAccountDevices {
-            group_id: gid.clone(),
-        })?;
-        match res {
-            SendResult::GroupEvolution {
-                msg,
-                welcomes,
-                pending,
-            } => {
-                if !welcomes.is_empty() {
-                    return Err(EngineError::Backend(
-                        "account-devices activation should not create welcomes".into(),
-                    ));
-                }
-                let routed = route(msg, &gid);
-                self.remember_pending_publication(pending, std::iter::once(routed.id.clone()));
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
-                Ok(pending)
-            }
-            other => Err(EngineError::Backend(format!(
-                "expected GroupEvolution from account-devices activation, got {}",
-                send_result_kind(&other)
-            ))),
-        }
+        self.evolve_group(EvolutionCheck::AccountDevices, |engine, group_id| {
+            engine.send(SendIntent::EnableAccountDevices { group_id })
+        })
     }
 
     /// This client's leaf signature key in the default group, which names
     /// this device to a same-account Remove.
     pub fn own_leaf_signature_key(&self) -> Result<Vec<u8>, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
+        let gid = self.required_group()?;
         let group = openmls::group::MlsGroup::load(
             self.storage().mls_storage(),
             &openmls::group::GroupId::from_slice(gid.as_slice()),
@@ -3231,34 +3073,20 @@ impl HarnessClient {
         &mut self,
         leaf_signature_keys: Vec<Vec<u8>>,
     ) -> Result<PendingStateRef, EngineError> {
-        let result = self
-            .try_remove_own_account_devices_inner(leaf_signature_keys)
-            .await;
-        self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_remove_own_account_devices_inner(
-        &mut self,
-        leaf_signature_keys: Vec<Vec<u8>>,
-    ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let result = self
-            .engine_mut()
-            .send(SendIntent::RemoveOwnAccountDevices {
-                group_id: gid.clone(),
-                leaf_signature_keys,
-            })?;
-        self.publish_group_evolution(result, &gid, "remove_own_account_devices")
-            .await
+        self.evolve_group(
+            EvolutionCheck::Operation("remove_own_account_devices"),
+            |engine, group_id| {
+                engine.send(SendIntent::RemoveOwnAccountDevices {
+                    group_id,
+                    leaf_signature_keys,
+                })
+            },
+        )
     }
 
     pub fn admin_labels(&self) -> Vec<String> {
-        let gid = self.default_group.clone().expect("group");
         self.engine()
-            .admin_pubkeys(&gid)
+            .admin_pubkeys(self.default_group.as_ref().expect("group"))
             .expect("admin pubkeys")
             .into_iter()
             .map(|admin| logical_label_for_member_id(&admin).unwrap_or_else(|| hex::encode(admin)))
@@ -3269,40 +3097,44 @@ impl HarnessClient {
     /// that was put on the bus. Useful for the same-id-replay proptest
     /// property which needs to re-inject that exact message.
     pub async fn send_app_capture(&mut self, payload: impl Into<Vec<u8>>) -> TransportMessage {
-        let gid = self
-            .default_group
-            .clone()
-            .expect("must create or join a group first");
-        let payload = self.next_app_payload(payload.into());
+        let group = self.default_group.clone().expect(MISSING_DEFAULT_GROUP);
+        let (result, input) = self
+            .send_app_input(group, payload.into())
+            .expect("send app");
+        let SendResult::ApplicationMessage { msg, .. } = result else {
+            panic!("expected ApplicationMessage");
+        };
+        self.record_app_publication(&msg, input);
+        self.bus.send(self.bus_id, msg.clone());
+        msg
+    }
+
+    fn send_app_input(
+        &mut self,
+        group_id: GroupId,
+        payload: Vec<u8>,
+    ) -> Result<(SendResult, ScenarioInputMetadata), EngineError> {
+        let payload = self.next_app_payload(payload);
         let (logical_id, logical_payload) = logical_message_fields(&payload);
-        let scenario_input = self.next_scenario_input_metadata(
+        let input = self.next_scenario_input_metadata(
             ScenarioInputKind::Application,
             Some(logical_id),
             Some(logical_payload),
         );
+        self.scenario_input_tracker.record_send_attempt(&input);
+        let result = self.engine_mut().send(SendIntent::AppMessage {
+            group_id,
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        })?;
+        Ok((result, input))
+    }
+
+    fn record_app_publication(&mut self, msg: &TransportMessage, input: ScenarioInputMetadata) {
         self.scenario_input_tracker
-            .record_send_attempt(&scenario_input);
-        let res = self
-            .engine_mut()
-            .send(SendIntent::AppMessage {
-                group_id: gid.clone(),
-                payload,
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .expect("send app");
-        match res {
-            SendResult::ApplicationMessage { msg, .. } => {
-                self.scenario_input_tracker
-                    .record_send_accepted(&scenario_input, false);
-                let routed = route(msg, &gid);
-                self.register_published_scenario_input(&routed, scenario_input)
-                    .await;
-                self.bus.send(self.bus_id, routed.clone());
-                routed
-            }
-            _ => panic!("expected ApplicationMessage"),
-        }
+            .record_send_accepted(&input, false);
+        self.register_published_scenario_input(msg, input);
     }
 
     /// Send an application message to the default group.
@@ -3327,41 +3159,24 @@ impl HarnessClient {
         &mut self,
         payload: impl Into<Vec<u8>>,
     ) -> Result<(DecryptabilityProbeSendStatus, String), EngineError> {
-        let result = self.try_send_app_inner(payload).await;
+        let result = self.try_send_app_inner(payload);
         self.release_unconsumed_scenario_input_on_err(result)
     }
 
-    async fn try_send_app_inner(
+    fn try_send_app_inner(
         &mut self,
         payload: impl Into<Vec<u8>>,
     ) -> Result<(DecryptabilityProbeSendStatus, String), EngineError> {
-        let gid = self
-            .default_group
+        let group = self.required_group()?.clone();
+        let (res, scenario_input) = self.send_app_input(group, payload.into())?;
+        let logical_id = scenario_input
+            .logical_id
             .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let payload = self.next_app_payload(payload.into());
-        let (logical_id, logical_payload) = logical_message_fields(&payload);
-        let scenario_input = self.next_scenario_input_metadata(
-            ScenarioInputKind::Application,
-            Some(logical_id.clone()),
-            Some(logical_payload),
-        );
-        self.scenario_input_tracker
-            .record_send_attempt(&scenario_input);
-        let res = self.engine_mut().send(SendIntent::AppMessage {
-            group_id: gid.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })?;
+            .expect("application input has a logical id");
         match res {
             SendResult::ApplicationMessage { msg, .. } => {
-                self.scenario_input_tracker
-                    .record_send_accepted(&scenario_input, false);
-                let routed = route(msg, &gid);
-                self.register_published_scenario_input(&routed, scenario_input)
-                    .await;
-                self.bus.send(self.bus_id, routed);
+                self.record_app_publication(&msg, scenario_input);
+                self.bus.send(self.bus_id, msg);
                 Ok((DecryptabilityProbeSendStatus::Published, logical_id))
             }
             SendResult::Queued { .. } => {
@@ -3397,12 +3212,9 @@ impl HarnessClient {
         &mut self,
         kps: Vec<KeyPackage>,
     ) -> Result<PendingStateRef, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
+        let group_id = self.required_group()?.clone();
         let res = self.engine_mut().send(SendIntent::Invite {
-            group_id: gid.clone(),
+            group_id,
             key_packages: kps,
             initial_admins: vec![],
         })?;
@@ -3412,25 +3224,8 @@ impl HarnessClient {
                 welcomes,
                 pending,
             } => {
-                // Send welcomes before the commit so new members join via
-                // welcome and only then classify the commit echo as
-                // AlreadyAtEpoch.
-                let routed = route(msg, &gid);
-                let welcomes = self.seal_and_bind(&welcomes, Some(pending)).await?;
-                self.remember_pending_publication(
-                    pending,
-                    welcomes
-                        .iter()
-                        .map(|welcome| welcome.id.clone())
-                        .chain(std::iter::once(routed.id.clone())),
-                );
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                for w in welcomes {
-                    self.bus.send(self.bus_id, w);
-                }
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
-                Ok(pending)
+                self.publish_evolution_with_welcomes(msg, &welcomes, pending)
+                    .await
             }
             other => Err(EngineError::Other(format!(
                 "expected GroupEvolution, got {}",
@@ -3451,33 +3246,17 @@ impl HarnessClient {
     /// so the next named action neither trips the unconsumed-id assertion nor
     /// inherits the failed leave's id.
     pub async fn leave_capture(&mut self) -> Result<TransportMessage, EngineError> {
-        let result = self.leave_capture_inner().await;
-        if result.is_err() {
-            self.next_scenario_input_id = None;
-        }
-        result
+        let result = self.leave_capture_inner();
+        self.release_unconsumed_scenario_input_on_err(result)
     }
 
-    async fn leave_capture_inner(&mut self) -> Result<TransportMessage, EngineError> {
-        let gid = self
-            .default_group
-            .clone()
-            .ok_or_else(Self::missing_default_group)?;
-        let res = self.engine_mut().send(SendIntent::Leave {
-            group_id: gid.clone(),
-        })?;
+    fn leave_capture_inner(&mut self) -> Result<TransportMessage, EngineError> {
+        let group_id = self.required_group()?.clone();
+        let res = self.engine_mut().send(SendIntent::Leave { group_id })?;
         if let SendResult::Proposal { msg } = res {
-            let scenario_input =
-                self.next_scenario_input_metadata(ScenarioInputKind::Proposal, None, None);
-            self.scenario_input_tracker
-                .record_send_attempt(&scenario_input);
-            self.scenario_input_tracker
-                .record_send_accepted(&scenario_input, false);
-            let routed = route(msg, &gid);
-            self.register_published_scenario_input(&routed, scenario_input)
-                .await;
-            self.bus.send(self.bus_id, routed.clone());
-            Ok(routed)
+            self.record_accepted_input(&msg, ScenarioInputKind::Proposal);
+            self.bus.send(self.bus_id, msg.clone());
+            Ok(msg)
         } else {
             Err(EngineError::Other(format!(
                 "expected Proposal, got {}",
@@ -3869,6 +3648,7 @@ impl HarnessClient {
     fn harness_convergence_now_ms(&self) -> Result<u64, EngineError> {
         if self.virtual_time_tick_enabled {
             return Ok(self
+                .options
                 .convergence_clock
                 .as_ref()
                 .map(|clock| clock.now().monotonic_ms)
@@ -3889,24 +3669,28 @@ impl HarnessClient {
         Ok(now_ms)
     }
 
+    fn remember_regenerated_intent(&mut self, msg: &TransportMessage) {
+        if let Some(intent) = self
+            .engine_mut()
+            .regenerated_queued_intent_for_message(&msg.id)
+        {
+            self.regenerated_queued_intents
+                .insert(msg.id.clone(), intent);
+        }
+    }
+
+    fn publish_regenerated_proposal(&mut self, msg: TransportMessage) {
+        self.remember_regenerated_intent(&msg);
+        self.record_accepted_input(&msg, ScenarioInputKind::Proposal);
+        self.bus.send(self.bus_id, msg);
+    }
+
     async fn publish_send_result(&mut self, result: SendResult) -> Result<(), EngineError> {
-        let gid = self.default_group.clone();
         match result {
             SendResult::ApplicationMessage {
                 msg, app_event_id, ..
             } => {
-                let queued_intent = self
-                    .engine_mut()
-                    .regenerated_queued_intent_for_message(&msg.id);
-                let routed = if let Some(gid) = &gid {
-                    route(msg, gid)
-                } else {
-                    msg
-                };
-                if let Some(queued_intent) = queued_intent {
-                    self.regenerated_queued_intents
-                        .insert(routed.id.clone(), queued_intent);
-                }
+                self.remember_regenerated_intent(&msg);
                 let scenario_input = self
                     .scenario_input_tracker
                     .metadata_for_logical(&app_event_id)
@@ -3915,57 +3699,17 @@ impl HarnessClient {
                             "missing scenario-input metadata for regenerated app event {app_event_id}"
                         ))
                     })?;
-                self.register_published_scenario_input(&routed, scenario_input)
-                    .await;
-                self.bus.send(self.bus_id, routed);
+                self.register_published_scenario_input(&msg, scenario_input);
+                self.bus.send(self.bus_id, msg);
             }
-            SendResult::Proposal { msg } => {
-                let queued_intent = self
-                    .engine_mut()
-                    .regenerated_queued_intent_for_message(&msg.id);
-                let routed = if let Some(gid) = &gid {
-                    route(msg, gid)
-                } else {
-                    msg
-                };
-                if let Some(queued_intent) = queued_intent {
-                    self.regenerated_queued_intents
-                        .insert(routed.id.clone(), queued_intent);
-                }
-                let scenario_input =
-                    self.next_scenario_input_metadata(ScenarioInputKind::Proposal, None, None);
-                self.scenario_input_tracker
-                    .record_send_attempt(&scenario_input);
-                self.scenario_input_tracker
-                    .record_send_accepted(&scenario_input, false);
-                self.register_published_scenario_input(&routed, scenario_input)
-                    .await;
-                self.bus.send(self.bus_id, routed);
-            }
+            SendResult::Proposal { msg } => self.publish_regenerated_proposal(msg),
             SendResult::GroupEvolution {
                 msg,
                 welcomes,
                 pending,
             } => {
-                let routed = if let Some(gid) = &gid {
-                    route(msg, gid)
-                } else {
-                    msg
-                };
-                let welcomes = self.seal_and_bind(&welcomes, Some(pending)).await?;
-                self.remember_pending_publication(
-                    pending,
-                    welcomes
-                        .iter()
-                        .map(|welcome| welcome.id.clone())
-                        .chain(std::iter::once(routed.id.clone())),
-                );
-                self.remember_pending_confirmation(pending, std::iter::once(routed.id.clone()));
-                for welcome in welcomes {
-                    self.bus.send(self.bus_id, welcome);
-                }
-                self.publish_commit_scenario_input(&routed, pending).await;
-                self.bus.send(self.bus_id, routed);
+                self.publish_evolution_with_welcomes(msg, &welcomes, pending)
+                    .await?;
             }
             SendResult::GroupCreated { welcomes, pending } => {
                 let welcomes = self.seal_and_bind(&welcomes, Some(pending)).await?;
@@ -3999,56 +3743,22 @@ impl HarnessClient {
 
     async fn drain_auto_publish(&mut self) {
         let auto = self.engine_mut().drain_auto_publish();
-        let gid = self.default_group.clone();
         for auto in auto {
-            let routed = if let Some(gid) = &gid {
-                route(auto.msg, gid)
-            } else {
-                auto.msg
-            };
-            self.publish_commit_scenario_input(&routed, auto.pending)
-                .await;
+            self.publish_commit_scenario_input(&auto.msg, auto.pending);
             let welcomes = self
                 .seal_and_bind(&auto.welcomes, Some(auto.pending))
                 .await
                 .expect("automatic Welcomes seal");
-            self.remember_pending_publication(
-                auto.pending,
-                welcomes
-                    .iter()
-                    .map(|welcome| welcome.id.clone())
-                    .chain(std::iter::once(routed.id.clone())),
-            );
-            self.remember_pending_confirmation(auto.pending, std::iter::once(routed.id.clone()));
+            self.remember_evolution(auto.pending, &auto.msg, &welcomes);
             self.pending_publication_artifacts
                 .get_mut(&auto.pending)
                 .expect("auto publication was registered")
                 .deferred_welcomes = welcomes;
-            self.bus.send(self.bus_id, routed);
+            self.bus.send(self.bus_id, auto.msg);
         }
         let proposals = self.engine_mut().drain_auto_proposals();
         for msg in proposals {
-            let queued_intent = self
-                .engine_mut()
-                .regenerated_queued_intent_for_message(&msg.id);
-            let routed = if let Some(gid) = &gid {
-                route(msg, gid)
-            } else {
-                msg
-            };
-            if let Some(queued_intent) = queued_intent {
-                self.regenerated_queued_intents
-                    .insert(routed.id.clone(), queued_intent);
-            }
-            let scenario_input =
-                self.next_scenario_input_metadata(ScenarioInputKind::Proposal, None, None);
-            self.scenario_input_tracker
-                .record_send_attempt(&scenario_input);
-            self.scenario_input_tracker
-                .record_send_accepted(&scenario_input, false);
-            self.register_published_scenario_input(&routed, scenario_input)
-                .await;
-            self.bus.send(self.bus_id, routed);
+            self.publish_regenerated_proposal(msg);
         }
     }
 
@@ -4074,8 +3784,9 @@ impl HarnessClient {
     }
 
     pub fn epoch(&self) -> EpochId {
-        let gid = self.default_group.clone().expect("group");
-        self.engine().epoch(&gid).expect("epoch")
+        self.engine()
+            .epoch(self.default_group.as_ref().expect("group"))
+            .expect("epoch")
     }
 
     pub fn has_active_group(&self) -> bool {
@@ -4085,11 +3796,11 @@ impl HarnessClient {
     }
 
     pub fn members(&self) -> Vec<cgka_traits::group::Member> {
-        let gid = self.default_group.clone().expect("group");
-        match self.engine().members(&gid) {
+        let gid = self.default_group.as_ref().expect("group");
+        match self.engine().members(gid) {
             Ok(members) => members,
             Err(error) => {
-                let record = self.engine().group_record(&gid).unwrap_or_else(|_| {
+                let record = self.engine().group_record(gid).unwrap_or_else(|_| {
                     panic!("members unavailable without terminal group record: {error}")
                 });
                 assert!(
@@ -4110,15 +3821,16 @@ impl HarnessClient {
     /// count but observe different names, so convergence oracles compare this to
     /// catch a permanent fork that epoch/member equality alone would miss.
     pub fn group_name(&self) -> String {
-        let gid = self.default_group.clone().expect("group");
-        self.engine().group_record(&gid).expect("group record").name
+        self.engine()
+            .group_record(self.default_group.as_ref().expect("group"))
+            .expect("group record")
+            .name
     }
 
     /// Current app-facing group description mirrored from signed group-profile state.
     pub fn group_description(&self) -> String {
-        let gid = self.default_group.clone().expect("group");
         self.engine()
-            .group_record(&gid)
+            .group_record(self.default_group.as_ref().expect("group"))
             .expect("group record")
             .description
     }
@@ -4132,9 +3844,8 @@ impl HarnessClient {
     pub fn canonical_group_snapshot(
         &self,
     ) -> cgka_engine::conformance_snapshot::ConformanceGroupSnapshot {
-        let group_id = self.default_group.clone().expect("group");
         self.engine()
-            .conformance_group_snapshot(&group_id)
+            .conformance_group_snapshot(self.default_group.as_ref().expect("group"))
             .expect("capture canonical group snapshot")
     }
 
@@ -4151,10 +3862,9 @@ impl HarnessClient {
     {
         let group_id = self
             .default_group
-            .clone()
+            .as_ref()
             .ok_or_else(|| EngineError::Other("no default group to snapshot".into()))?;
-        self.engine()
-            .conformance_canonical_state_snapshot(&group_id)
+        self.engine().conformance_canonical_state_snapshot(group_id)
     }
 
     pub fn scenario_input_ledger(&mut self) -> Vec<ScenarioInputLedgerEntry> {
@@ -4185,10 +3895,9 @@ impl HarnessClient {
     }
 
     pub fn pending_work_observation(&self) -> PendingWorkObservation {
-        let group_id = self.default_group.clone().expect("group");
         let engine = self
             .engine()
-            .conformance_pending_work_snapshot(&group_id)
+            .conformance_pending_work_snapshot(self.default_group.as_ref().expect("group"))
             .expect("capture conformance pending work");
         let bus = self.bus.pending_work_snapshot(self.bus_id);
         PendingWorkObservation {
@@ -4227,24 +3936,29 @@ impl HarnessClient {
         encode_harness_app_payload(&self.engine().self_id(), seq, payload)
     }
 
-    async fn publish_commit_scenario_input(
+    fn record_accepted_input(
         &mut self,
         message: &TransportMessage,
-        pending: PendingStateRef,
-    ) {
-        let scenario_input =
-            self.next_scenario_input_metadata(ScenarioInputKind::Commit, None, None);
+        kind: ScenarioInputKind,
+    ) -> ScenarioInputMetadata {
+        let scenario_input = self.next_scenario_input_metadata(kind, None, None);
         self.scenario_input_tracker
             .record_send_attempt(&scenario_input);
         self.scenario_input_tracker
             .record_send_accepted(&scenario_input, false);
-        let scenario_input = self
-            .register_published_scenario_input(message, scenario_input)
-            .await;
+        self.register_published_scenario_input(message, scenario_input)
+    }
+
+    fn publish_commit_scenario_input(
+        &mut self,
+        message: &TransportMessage,
+        pending: PendingStateRef,
+    ) {
+        let scenario_input = self.record_accepted_input(message, ScenarioInputKind::Commit);
         self.remember_pending_scenario_input(pending, &scenario_input);
     }
 
-    async fn register_published_scenario_input(
+    fn register_published_scenario_input(
         &mut self,
         message: &TransportMessage,
         mut metadata: ScenarioInputMetadata,
@@ -4526,10 +4240,6 @@ pub fn decode_harness_app_payload(payload: &[u8]) -> Vec<u8> {
         return bytes;
     }
     event.content.into_bytes()
-}
-
-fn route(msg: TransportMessage, _gid: &GroupId) -> TransportMessage {
-    msg
 }
 
 fn encode_admin_policy(admins: Vec<MemberId>) -> Result<Vec<u8>, EngineError> {

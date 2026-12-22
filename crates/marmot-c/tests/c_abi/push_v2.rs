@@ -301,7 +301,8 @@ fn push_v2_c_abi_round_trip_preflight_and_fail_closed_validation() {
     assert!(reg_out.is_null(), "stale out pointer must be cleared");
 
     let empty_non_null = [0_u8; 1];
-    assert_ne!(
+    reg_out = ptr::dangling_mut();
+    assert_eq!(
         unsafe {
             marmot_upsert_push_registration_v2(
                 fx.client,
@@ -315,9 +316,18 @@ fn push_v2_c_abi_round_trip_preflight_and_fail_closed_validation() {
                 &mut reg_out,
             )
         },
-        MarmotStatus::Ok
+        MarmotStatus::Runtime
     );
     assert!(reg_out.is_null());
+    let detail = marmot_c::marmot_last_error_message();
+    assert!(!detail.is_null());
+    unsafe {
+        assert_eq!(
+            CStr::from_ptr(detail),
+            c"marmot runtime error: invalid push notification server"
+        );
+        marmot_c::marmot_string_free(detail);
+    }
 
     // 3. Unset server KEM returns OK + NULL, then set + read + register + clear round-trips cleanly.
     let mut kem_out: *mut MarmotPushServerKemConfig =

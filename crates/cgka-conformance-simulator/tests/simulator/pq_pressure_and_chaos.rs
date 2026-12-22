@@ -1,16 +1,15 @@
 //! Post-quantum (`0x0020` + `0x8011` + `0x8014`) pressure families, `RecoverMembers`,
 //! `ReInit` chaos, and multi-device `RetainedRelaySubject` offline catch-up tests.
 
-use std::collections::BTreeSet;
+use super::{create_group, observe_exact, pad32, tick, topology_for_accounts};
 
 use cgka_conformance_simulator::{
     ApplicationProfileContract, ClientBuilder, ConvergenceSubject as _, GeneratedSubjectKind,
     HarnessClient, HarnessStorageMode, POST_QUANTUM_CIPHERSUITE, PQ_LARGE_GROUP_PRESSURE_FAMILY,
-    PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY, RetainedRelaySubject, ScenarioAccountV2, ScenarioDeviceV2,
-    ScenarioOutboundSelection, ScenarioProcessV2, ScenarioRelaySyncModeV2, ScenarioRelayV2,
-    ScenarioSpec, ScenarioStep, ScenarioStepStatus, ScenarioTopologyV2, SubjectCapability,
-    SubjectOutboundOutcome, TraceExpectation, TransportBus, VectorFixture, compile_scenario,
-    generate_family_case, generate_pq_large_group_pressure_case,
+    PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY, RetainedRelaySubject, ScenarioOutboundSelection,
+    ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioStepStatus,
+    ScenarioTopologyV2, SubjectCapability, SubjectOutboundOutcome, TraceExpectation, TransportBus,
+    VectorFixture, compile_scenario, generate_family_case, generate_pq_large_group_pressure_case,
     generate_pq_large_group_pressure_family, generate_pq_offline_catchup_pressure_case,
     generate_pq_offline_catchup_pressure_family, preflight_compiled_scenario,
     run_generated_case_report_with_storage_mode, run_scenario_report_with_subject,
@@ -26,47 +25,19 @@ use cgka_traits::engine::{CgkaEngine as _, SendIntent, SendResult};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_recovery::{GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage};
 use cgka_traits::storage::GroupStorage as _;
-
-use super::canonical_scenarios::pad32;
+use std::collections::BTreeSet;
 
 fn retained_topology_for_accounts(entries: &[(&str, &str)], relay_id: &str) -> ScenarioTopologyV2 {
-    let accounts = entries
-        .iter()
-        .map(|(_, account)| *account)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|account| ScenarioAccountV2 {
-            id: account.into(),
-            roles: vec!["member".into()],
-        })
-        .collect::<Vec<_>>();
-    ScenarioTopologyV2 {
-        accounts,
-        devices: entries
-            .iter()
-            .map(|(client, account)| ScenarioDeviceV2 {
-                id: format!("device:{client}"),
-                account: (*account).into(),
-                process: format!("process:{client}"),
-                client: (*client).into(),
-            })
-            .collect(),
-        processes: entries
-            .iter()
-            .map(|(client, _)| ScenarioProcessV2 {
-                id: format!("process:{client}"),
-                binary_version: "mdk-test".into(),
-                policy_version: "marmot-convergence-v1".into(),
-                relays: vec![relay_id.into()],
-            })
-            .collect(),
-        groups: vec![],
-        relays: vec![ScenarioRelayV2 {
-            id: relay_id.into(),
-            implementation_version: "retained-memory/v1".into(),
-            policy_version: "retain-all/v1".into(),
-        }],
+    let mut topology = topology_for_accounts(entries);
+    for process in &mut topology.processes {
+        process.relays.push(relay_id.into());
     }
+    topology.relays.push(ScenarioRelayV2 {
+        id: relay_id.into(),
+        implementation_version: "retained-memory/v1".into(),
+        policy_version: "retain-all/v1".into(),
+    });
+    topology
 }
 
 fn assert_report_ok(report: &cgka_conformance_simulator::ScenarioReport) {
@@ -86,7 +57,7 @@ fn assert_report_ok(report: &cgka_conformance_simulator::ScenarioReport) {
     );
 }
 
-fn assert_strict_report_passed(report: &cgka_conformance_simulator::ScenarioReport) {
+pub(super) fn assert_strict_report_passed(report: &cgka_conformance_simulator::ScenarioReport) {
     assert_report_ok(report);
     assert!(
         report.oracle.weak_oracle_warnings.is_empty(),
@@ -133,16 +104,9 @@ fn retained_scenario(name: &str, relay: &str, entries: &[(&str, &str)]) -> Scena
     }
 }
 
-fn founding_steps(group: &str, invitees: Vec<String>, admins: Vec<String>) -> [ScenarioStep; 4] {
+fn founding_steps(group: &str, invitees: &[&str], admins: &[&str]) -> [ScenarioStep; 4] {
     [
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: group.into(),
-            invitees: invitees.clone(),
-            required_features: vec![],
-            initial_admins: Some(admins),
-            pending: "create".into(),
-        },
+        create_group(group, invitees, Some(admins), "create"),
         ScenarioStep::AcknowledgeOutbound {
             client: "alice".into(),
             publication: None,
@@ -150,7 +114,7 @@ fn founding_steps(group: &str, invitees: Vec<String>, admins: Vec<String>) -> [S
             outcome: SubjectOutboundOutcome::Accepted,
         },
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick { clients: invitees },
+        tick(invitees),
     ]
 }
 
@@ -173,8 +137,8 @@ fn sibling_scenario(name: &str, relay: &str, group: &str, suite: Ciphersuite) ->
     }
     spec.steps.extend(founding_steps(
         group,
-        vec!["bob-phone".into(), "bob-laptop".into()],
-        vec!["alice".into()],
+        &["bob-phone", "bob-laptop"],
+        &["alice"],
     ));
     spec
 }
@@ -235,6 +199,22 @@ fn pq_v3_scenario_steps_require_v3_and_preflight_capabilities() {
         },
     ];
     for step in steps {
+        use SubjectCapability::{
+            CiphersuiteConfiguration, CrashReopen, GroupMutation, GroupReinit,
+        };
+        let required = match step {
+            ScenarioStep::ConfigureClientCapabilities { .. } => {
+                BTreeSet::from([CiphersuiteConfiguration, CrashReopen])
+            }
+            ScenarioStep::ExchangeReinitOffers { .. }
+            | ScenarioStep::PrepareReinitCommit { .. }
+            | ScenarioStep::CompleteReinit { .. } => BTreeSet::from([GroupReinit, GroupMutation]),
+            ScenarioStep::ObserveGroupCiphersuite { .. } => {
+                BTreeSet::from([CiphersuiteConfiguration])
+            }
+            ScenarioStep::ExpectInviteMembersError { .. } => BTreeSet::from([GroupMutation]),
+            _ => panic!("missing capability contract for {}", step.kind()),
+        };
         let mut spec = ScenarioSpec {
             name: format!("pq-ir-v3/{}", step.kind()),
             spec_version: "3".into(),
@@ -252,29 +232,19 @@ fn pq_v3_scenario_steps_require_v3_and_preflight_capabilities() {
         preflight_compiled_scenario(&compiled, &engine_subject.descriptor())
             .expect("engine subject advertises PQ/ReInit capabilities");
 
-        let mut stripped = engine_subject.descriptor();
-        stripped
-            .capabilities
-            .remove(&SubjectCapability::CiphersuiteConfiguration);
-        stripped
-            .capabilities
-            .remove(&SubjectCapability::GroupReinit);
-        if compiled.actions[0]
-            .schedule
-            .required_capabilities
-            .iter()
-            .any(|cap| {
-                matches!(
-                    cap,
-                    SubjectCapability::CiphersuiteConfiguration | SubjectCapability::GroupReinit
-                )
-            })
-        {
-            assert!(
-                preflight_compiled_scenario(&compiled, &stripped).is_err(),
-                "preflight must reject missing PQ/ReInit capability for {}",
-                spec.name
-            );
+        assert_eq!(
+            compiled.actions[0].schedule.required_capabilities, required,
+            "{}",
+            spec.name
+        );
+        for capability in required {
+            let mut stripped = engine_subject.descriptor();
+            assert!(stripped.capabilities.remove(&capability));
+            let err = preflight_compiled_scenario(&compiled, &stripped)
+                .expect_err("missing required capability");
+            assert_eq!(err.kind, "unsupported_subject_capability");
+            assert_eq!(err.step_index, Some(0));
+            assert!(err.message.contains(&capability.to_string()));
         }
 
         spec.spec_version = "2".into();
@@ -613,8 +583,8 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
     );
     spec.steps.extend(founding_steps(
         "pq-reinit-chaos",
-        vec!["bob".into(), "carol".into(), "david".into()],
-        vec!["alice".into(), "bob".into()],
+        &["bob", "carol", "david"],
+        &["alice", "bob"],
     ));
     spec.steps.extend([
         // David leaves and Alice auto-commits his departure before ReInit,
@@ -629,9 +599,7 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
             outcome: SubjectOutboundOutcome::Accepted,
         },
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into()],
-        },
+        tick(&["alice"]),
         ScenarioStep::AcknowledgeOutbound {
             client: "alice".into(),
             publication: None,
@@ -639,9 +607,7 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
             outcome: SubjectOutboundOutcome::Accepted,
         },
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into(), "carol".into(), "david".into()],
-        },
+        tick(&["alice", "bob", "carol", "david"]),
         ScenarioStep::UpdateGroupProfile {
             client: "bob".into(),
             name: Some("pre-reinit-profile".into()),
@@ -650,9 +616,7 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
         },
         ScenarioStep::accept_publication("bob", "bob-pre-reinit"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        },
+        tick(&["alice", "bob", "carol"]),
         // Exchange ReInit offers among surviving members alice, bob, carol.
         ScenarioStep::ExchangeReinitOffers {
             requester: "alice".into(),
@@ -675,17 +639,13 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
         ScenarioStep::accept_publication("alice", "reinit-p1"),
         ScenarioStep::accept_publication("bob", "bob-racing-self-update"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into()],
-        },
+        tick(&["alice", "bob"]),
         // Restart Alice across the Phase-1 tombstone boundary, then settle.
         ScenarioStep::RestartClient {
             client: "alice".into(),
         },
         ScenarioStep::AdvanceTime { delta_ms: 5_000 },
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into()],
-        },
+        tick(&["alice", "bob"]),
         // Complete Phase-2 ReInit while Carol is still offline; Bob joins immediately.
         ScenarioStep::CompleteReinit {
             initiator: "alice".into(),
@@ -701,20 +661,14 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
             clients: vec!["carol".into()],
             sync: ScenarioRelaySyncModeV2::FullHistory,
         },
-        ScenarioStep::Tick {
-            clients: vec!["carol".into()],
-        },
+        tick(&["carol"]),
         ScenarioStep::AdvanceTime { delta_ms: 5_000 },
-        ScenarioStep::Tick {
-            clients: vec!["carol".into()],
-        },
+        tick(&["carol"]),
         ScenarioStep::SyncRelayHistory {
             clients: vec!["carol".into()],
             sync: ScenarioRelaySyncModeV2::FullHistory,
         },
-        ScenarioStep::Tick {
-            clients: vec!["carol".into()],
-        },
+        tick(&["carol"]),
         // Post-ReInit SelfUpdate + bidirectional probe on G_new.
         ScenarioStep::SelfUpdate {
             client: "carol".into(),
@@ -722,16 +676,10 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
         },
         ScenarioStep::accept_publication("carol", "carol-pq-self-update"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        },
+        tick(&["alice", "bob", "carol"]),
         ScenarioStep::AdvanceTime { delta_ms: 5_000 },
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        },
-        ScenarioStep::ObserveExact {
-            clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        },
+        tick(&["alice", "bob", "carol"]),
+        observe_exact(&["alice", "bob", "carol"]),
         ScenarioStep::ObserveGroupCiphersuite {
             clients: vec!["alice".into(), "bob".into(), "carol".into()],
         },
@@ -786,9 +734,7 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
         ScenarioStep::accept_publication("bob-phone", "phone-removes-laptop"),
         ScenarioStep::accept_publication("bob-laptop", "laptop-removes-phone"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["bob-phone".into(), "bob-laptop".into()],
-        },
+        tick(&["bob-phone", "bob-laptop"]),
         // Alice reconnects and syncs full retained history, resolving the mutual removal via tip_digest.
         ScenarioStep::ReconnectClient {
             client: "alice".into(),
@@ -797,16 +743,10 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
             clients: vec!["alice".into()],
             sync: ScenarioRelaySyncModeV2::FullHistory,
         },
-        ScenarioStep::Tick {
-            clients: vec!["alice".into()],
-        },
+        tick(&["alice"]),
         ScenarioStep::AdvanceTime { delta_ms: 5_000 },
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob-phone".into(), "bob-laptop".into()],
-        },
-        ScenarioStep::ObserveExact {
-            clients: vec!["alice".into()],
-        },
+        tick(&["alice", "bob-phone", "bob-laptop"]),
+        observe_exact(&["alice"]),
         ScenarioStep::ObserveGroupCiphersuite {
             clients: vec!["alice".into()],
         },
@@ -879,13 +819,9 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
         },
         ScenarioStep::accept_publication("alice", "reinit-p1"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob-phone".into(), "bob-laptop".into()],
-        },
+        tick(&["alice", "bob-phone", "bob-laptop"]),
         ScenarioStep::AdvanceTime { delta_ms: 5_000 },
-        ScenarioStep::Tick {
-            clients: vec!["alice".into(), "bob-phone".into(), "bob-laptop".into()],
-        },
+        tick(&["alice", "bob-phone", "bob-laptop"]),
         // bob-laptop goes offline before Phase-2 Welcome is published.
         ScenarioStep::SetClientOffline {
             client: "bob-laptop".into(),
@@ -903,9 +839,7 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
             clients: vec!["bob-laptop".into()],
             sync: ScenarioRelaySyncModeV2::FullHistory,
         },
-        ScenarioStep::Tick {
-            clients: vec!["bob-laptop".into()],
-        },
+        tick(&["bob-laptop"]),
         ScenarioStep::ObserveExact {
             clients: clients.clone(),
         },

@@ -284,23 +284,11 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return None;
     }
-    match bytes.len() % 4 {
-        0 => {}
-        1 => return None,
-        2 => {
-            if bytes.contains(&b'=') {
-                return None;
-            }
-            bytes.extend_from_slice(b"==");
-        }
-        3 => {
-            if bytes.contains(&b'=') {
-                return None;
-            }
-            bytes.push(b'=');
-        }
-        _ => unreachable!(),
+    let remainder = bytes.len() % 4;
+    if remainder == 1 || (remainder != 0 && bytes.contains(&b'=')) {
+        return None;
     }
+    bytes.resize(bytes.len().next_multiple_of(4), b'=');
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let mut chunks = bytes.as_chunks::<4>().0.iter().peekable();
     while let Some(chunk) = chunks.next() {
@@ -420,7 +408,7 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let body = buf[header_end..header_end + content_len].to_vec();
+    let body = &buf[header_end..header_end + content_len];
 
     let (base_url, base_path) = {
         let st = state.lock().expect("blossom state lock");
@@ -439,51 +427,34 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
                 write_empty_response(&mut stream, "404 Not Found").await;
                 return;
             }
-            let sha_hex = hex::encode(Sha256::digest(&body));
-            let content_type = headers.get("content-type").cloned();
-            if let Some(declared_sha) = headers.get("x-sha-256")
-                && !declared_sha.eq_ignore_ascii_case(&sha_hex)
+            let sha_hex = hex::encode(Sha256::digest(body));
+            let content_type = headers.remove("content-type");
+            let failure = if headers
+                .get("x-sha-256")
+                .is_some_and(|sha| !sha.eq_ignore_ascii_case(&sha_hex))
             {
-                record_op(
-                    &state,
-                    method,
-                    raw_path,
-                    &sha_hex,
-                    content_type,
-                    400,
-                    body.len(),
-                );
-                write_empty_response(&mut stream, "400 Bad Request").await;
-                return;
-            }
-            let auth_ok = headers
+                Some((400, "400 Bad Request"))
+            } else if !headers
                 .get("authorization")
-                .is_some_and(|val| validate_blossom_auth(val, "upload", &sha_hex).is_ok());
-            if !auth_ok {
+                .is_some_and(|val| validate_blossom_auth(val, "upload", &sha_hex).is_ok())
+            {
+                Some((401, "401 Unauthorized"))
+            } else if state.lock().expect("blossom state lock").fail_uploads {
+                Some((500, "500 Internal Server Error"))
+            } else {
+                None
+            };
+            if let Some((status, line)) = failure {
                 record_op(
                     &state,
                     method,
                     raw_path,
                     &sha_hex,
                     content_type,
-                    401,
+                    status,
                     body.len(),
                 );
-                write_empty_response(&mut stream, "401 Unauthorized").await;
-                return;
-            }
-            let fail = state.lock().expect("blossom state lock").fail_uploads;
-            if fail {
-                record_op(
-                    &state,
-                    method,
-                    raw_path,
-                    &sha_hex,
-                    content_type,
-                    500,
-                    body.len(),
-                );
-                write_empty_response(&mut stream, "500 Internal Server Error").await;
+                write_empty_response(&mut stream, line).await;
                 return;
             }
             let uploaded = Timestamp::now().as_secs();
@@ -492,7 +463,7 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
                 .unwrap_or_else(|| "application/octet-stream".to_owned());
             {
                 let mut st = state.lock().expect("blossom state lock");
-                st.blobs.insert(sha_hex.clone(), body.clone());
+                st.blobs.insert(sha_hex.clone(), body.to_vec());
                 st.ops.push(BlossomOpLog {
                     method: "PUT".into(),
                     path: raw_path.into(),
@@ -518,34 +489,7 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.shutdown().await;
         }
-        "HEAD" => {
-            let Some(sha_hex) = extract_sha256_segment(relative_path) else {
-                record_op(&state, method, raw_path, "", None, 404, 0);
-                write_empty_response(&mut stream, "404 Not Found").await;
-                return;
-            };
-            let (fail, blob_len) = {
-                let st = state.lock().expect("blossom state lock");
-                (st.fail_heads, st.blobs.get(sha_hex).map(Vec::len))
-            };
-            if fail {
-                record_op(&state, method, raw_path, sha_hex, None, 500, 0);
-                write_empty_response(&mut stream, "500 Internal Server Error").await;
-                return;
-            }
-            if let Some(len) = blob_len {
-                record_op(&state, method, raw_path, sha_hex, None, 200, len);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            } else {
-                record_op(&state, method, raw_path, sha_hex, None, 404, 0);
-                write_empty_response(&mut stream, "404 Not Found").await;
-            }
-        }
-        "GET" => {
+        "HEAD" | "GET" => {
             let Some(sha_hex) = extract_sha256_segment(relative_path) else {
                 record_op(&state, method, raw_path, "", None, 404, 0);
                 write_empty_response(&mut stream, "404 Not Found").await;
@@ -553,21 +497,28 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
             };
             let (fail, stored) = {
                 let st = state.lock().expect("blossom state lock");
-                (st.fail_gets, st.blobs.get(sha_hex).cloned())
+                let get = method == "GET";
+                let fail = if get { st.fail_gets } else { st.fail_heads };
+                let stored = st
+                    .blobs
+                    .get(sha_hex)
+                    .map(|blob| (blob.len(), (get && !fail).then(|| blob.clone())));
+                (fail, stored)
             };
             if fail {
                 record_op(&state, method, raw_path, sha_hex, None, 500, 0);
                 write_empty_response(&mut stream, "500 Internal Server Error").await;
                 return;
             }
-            if let Some(blob) = stored {
-                record_op(&state, method, raw_path, sha_hex, None, 200, blob.len());
+            if let Some((len, body)) = stored {
+                record_op(&state, method, raw_path, sha_hex, None, 200, len);
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    blob.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.write_all(&blob).await;
+                if let Some(blob) = body {
+                    let _ = stream.write_all(&blob).await;
+                }
                 let _ = stream.shutdown().await;
             } else {
                 record_op(&state, method, raw_path, sha_hex, None, 404, 0);
@@ -638,48 +589,25 @@ mod tests {
     use super::*;
     use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
 
-    fn encode_base64_url_safe_no_pad(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    fn encode_base64(input: &[u8], url_safe_no_pad: bool) -> String {
+        let table = if url_safe_no_pad {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        } else {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        };
         let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
         for chunk in input.chunks(3) {
             let b0 = u32::from(chunk[0]);
             let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
             let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
             let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+                if index <= chunk.len() {
+                    out.push(table[((triple >> shift) & 0x3f) as usize] as char);
+                } else if !url_safe_no_pad {
+                    out.push('=');
+                }
             }
-            if chunk.len() > 2 {
-                out.push(TABLE[(triple & 0x3f) as usize] as char);
-            }
-        }
-        out
-    }
-
-    fn encode_base64(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = u32::from(chunk[0]);
-            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((triple >> 6) & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(triple & 0x3f) as usize] as char
-            } else {
-                '='
-            });
         }
         out
     }
@@ -694,8 +622,27 @@ mod tests {
             ])
             .finalize(keys)
             .unwrap();
-        let encoded = encode_base64(serde_json::to_string(&event).unwrap().as_bytes());
+        let encoded = encode_base64(&serde_json::to_vec(&event).unwrap(), false);
         format!("Nostr {encoded}")
+    }
+
+    fn upload_request(payload: &[u8], sha_hex: &str, auth: Option<&str>) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let mut request = b"PUT /upload HTTP/1.1\r\nHost: localhost\r\n".to_vec();
+        if let Some(auth) = auth {
+            write!(request, "Authorization: {auth}\r\n").unwrap();
+        }
+        write!(
+            request,
+            "Content-Type: application/octet-stream\r\n\
+             X-SHA-256: {sha_hex}\r\n\
+             Content-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        request.extend_from_slice(payload);
+        request
     }
 
     async fn raw_http(url_base: &str, request: &[u8]) -> (u16, Vec<u8>) {
@@ -733,12 +680,7 @@ mod tests {
         // Upload fails when upload fault toggle is active.
         server.set_fail_uploads(true);
         let auth_put = bud02_auth_header(&keys, "upload", &sha_hex);
-        let mut put_req = format!(
-            "PUT /upload HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_put}\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        put_req.extend_from_slice(&payload);
+        let put_req = upload_request(&payload, &sha_hex, Some(&auth_put));
         let (status, _) = raw_http(server.url(), &put_req).await;
         assert_eq!(status, 500);
         assert!(!server.has_blob(&sha_hex));
@@ -818,67 +760,37 @@ mod tests {
         let sha_hex = hex::encode(Sha256::digest(&payload));
 
         // PUT without Authorization header must fail closed with 401.
-        let mut unauth_put = format!(
-            "PUT /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        unauth_put.extend_from_slice(&payload);
+        let unauth_put = upload_request(&payload, &sha_hex, None);
         let (status, _) = raw_http(server.url(), &unauth_put).await;
         assert_eq!(status, 401);
         assert!(!server.has_blob(&sha_hex));
 
-        // PUT with expired BUD-02 token (exp > created_at, but exp <= now) must return 401.
+        // Reject expired tokens and future creation times, even when expiration follows creation.
         let now = Timestamp::now().as_secs();
-        let expired_event = EventBuilder::new(Kind::Custom(BUD02_AUTH_KIND), "expired upload")
-            .custom_created_at(Timestamp::from(now.saturating_sub(120)))
-            .tags([
-                Tag::parse(["t", "upload"]).unwrap(),
-                Tag::parse(["x", &sha_hex]).unwrap(),
-                Tag::parse(["expiration", &now.saturating_sub(10).to_string()]).unwrap(),
-            ])
-            .finalize(&keys)
-            .unwrap();
-        let expired_auth = format!(
-            "Nostr {}",
-            encode_base64_url_safe_no_pad(
-                serde_json::to_string(&expired_event).unwrap().as_bytes()
-            )
-        );
-        let mut expired_put = format!(
-            "PUT /upload HTTP/1.1\r\nHost: localhost\r\nAuthorization: {expired_auth}\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        expired_put.extend_from_slice(&payload);
-        let (status, _) = raw_http(server.url(), &expired_put).await;
-        assert_eq!(status, 401);
-        assert!(!server.has_blob(&sha_hex));
-
-        // PUT with future-created BUD-02 token (created_at > now) must return 401.
         let future_created = now.saturating_add(86_400);
-        let future_event = EventBuilder::new(Kind::Custom(BUD02_AUTH_KIND), "future upload")
-            .custom_created_at(Timestamp::from(future_created))
-            .tags([
-                Tag::parse(["t", "upload"]).unwrap(),
-                Tag::parse(["x", &sha_hex]).unwrap(),
-                Tag::parse(["expiration", &(future_created + 300).to_string()]).unwrap(),
-            ])
-            .finalize(&keys)
-            .unwrap();
-        let future_auth = format!(
-            "Nostr {}",
-            encode_base64_url_safe_no_pad(serde_json::to_string(&future_event).unwrap().as_bytes())
-        );
-        let mut future_put = format!(
-            "PUT /upload HTTP/1.1\r\nHost: localhost\r\nAuthorization: {future_auth}\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        future_put.extend_from_slice(&payload);
-        let (status, _) = raw_http(server.url(), &future_put).await;
-        assert_eq!(status, 401);
-        assert!(!server.has_blob(&sha_hex));
+        for (content, created, expires) in [
+            (
+                "expired upload",
+                now.saturating_sub(120),
+                now.saturating_sub(10),
+            ),
+            ("future upload", future_created, future_created + 300),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(BUD02_AUTH_KIND), content)
+                .custom_created_at(Timestamp::from(created))
+                .tags([
+                    Tag::parse(["t", "upload"]).unwrap(),
+                    Tag::parse(["x", &sha_hex]).unwrap(),
+                    Tag::parse(["expiration", &expires.to_string()]).unwrap(),
+                ])
+                .finalize(&keys)
+                .unwrap();
+            let encoded = encode_base64(&serde_json::to_vec(&event).unwrap(), true);
+            let request = upload_request(&payload, &sha_hex, Some(&format!("Nostr {encoded}")));
+            let (status, _) = raw_http(server.url(), &request).await;
+            assert_eq!(status, 401, "{content}");
+            assert!(!server.has_blob(&sha_hex), "{content}");
+        }
 
         // Exercise URL_SAFE_NO_PAD across all three JSON length residues (len % 4 in {0, 2, 3}),
         // matching marmot-app's Blossom auth header encoding.
@@ -893,15 +805,9 @@ mod tests {
                 ])
                 .finalize(&keys)
                 .unwrap();
-            let encoded =
-                encode_base64_url_safe_no_pad(serde_json::to_string(&event).unwrap().as_bytes());
+            let encoded = encode_base64(&serde_json::to_vec(&event).unwrap(), true);
             seen_mod4.insert(encoded.len() % 4);
-            let mut put_req = format!(
-                "PUT /upload HTTP/1.1\r\nHost: localhost\r\nAuthorization: Nostr {encoded}\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
-                payload.len()
-            )
-            .into_bytes();
-            put_req.extend_from_slice(&payload);
+            let put_req = upload_request(&payload, &sha_hex, Some(&format!("Nostr {encoded}")));
             let (status, _) = raw_http(server.url(), &put_req).await;
             assert_eq!(status, 200);
         }

@@ -225,23 +225,31 @@ mod tests {
         )));
         let engine = shared.clone();
         let app = shared.clone();
-        for _ in 0..3 {
-            engine.record(health_row());
-            app.record(health_row());
+        use crate::audit::AuditEventKind::RecorderHealth;
+        let health = |write_failures| RecorderHealth {
+            serialization_failures: 0,
+            write_failures,
+            flush_failures: 0,
+        };
+        for round in 0..3 {
+            engine.record(AuditRecord::new(None, health(2 * round + 1)));
+            app.record(AuditRecord::new(None, health(2 * round + 2)));
         }
         drop((engine, app, shared));
 
         let records = recorded_events(&path);
-        let seqs: Vec<u64> = records
-            .iter()
-            .map(|record| record.fields().seq.get())
-            .collect();
-        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
-        let sessions: std::collections::BTreeSet<_> = records
-            .iter()
-            .map(|record| record.fields().session_id.as_str().to_owned())
-            .collect();
-        assert_eq!(sessions.len(), 1);
+        assert_eq!(records.len(), 8);
+        for (index, record) in records.iter().enumerate() {
+            let fields = record.fields();
+            assert_eq!(fields.session_id, records[0].fields().session_id);
+            assert_eq!(fields.seq.get(), index as u64 + 1);
+            if index >= 2 {
+                let crate::v5::Event::Operational(op) = &fields.event else {
+                    panic!("expected clone write at index {index}");
+                };
+                assert_eq!(op.kind, health(index as u64 - 1));
+            }
+        }
     }
 
     #[test]

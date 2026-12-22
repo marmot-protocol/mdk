@@ -10,6 +10,7 @@ pub mod raw_inbox;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
@@ -21,12 +22,15 @@ use cgka_engine::{Engine, EngineBuilder, OsEntropy};
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
+use cgka_traits::engine::{
+    CgkaEngine, CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+};
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::maintenance::WallClock;
+use cgka_traits::maintenance::{MonotonicClock, WallClock};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::transport::{
@@ -248,22 +252,89 @@ pub fn group_request(name: impl Into<String>, members: Vec<KeyPackage>) -> Creat
     }
 }
 
-pub fn create_with_welcomes(
+#[track_caller]
+pub fn stage_group(
     creator: &mut Engine<SqliteAccountStorage>,
-    name: &str,
+    name: impl Into<String>,
     members: Vec<KeyPackage>,
     initial_admins: Vec<MemberId>,
-) -> (GroupId, Vec<TransportMessage>) {
-    let (group_id, create) = creator
+) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
+    let (group_id, result) = creator
         .create_group(CreateGroupRequest {
             initial_admins,
             ..group_request(name, members)
         })
         .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
+    let SendResult::GroupCreated { pending, welcomes } = result else {
+        panic!("expected GroupCreated, got {result:?}");
     };
+    (group_id, pending, welcomes)
+}
+
+#[track_caller]
+pub fn create_with_single_welcome(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: impl Into<String>,
+    member: KeyPackage,
+    initial_admins: Vec<MemberId>,
+) -> (GroupId, TransportMessage) {
+    let (group_id, mut welcomes) =
+        create_with_welcomes(creator, name, vec![member], initial_admins);
+    (group_id, welcomes.remove(0))
+}
+
+#[track_caller]
+pub fn invite(group_id: &GroupId, key_package: KeyPackage) -> SendIntent {
+    SendIntent::Invite {
+        group_id: group_id.clone(),
+        key_packages: vec![key_package],
+        initial_admins: vec![],
+    }
+}
+
+#[track_caller]
+pub fn self_update(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> TransportMessage {
+    commit_and_confirm(
+        engine,
+        SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        },
+    )
+}
+
+#[track_caller]
+pub fn buffer_at(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    message: TransportMessage,
+    monotonic_ms: u64,
+) {
+    engine
+        .buffer_openmls_convergence_message_at(group_id, message, monotonic_ms)
+        .unwrap();
+}
+
+#[track_caller]
+pub fn converge_at(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    monotonic_ms: u64,
+) -> cgka_engine::canonicalization::CanonicalizationResult {
+    engine
+        .converge_stored_openmls_messages_at(group_id, monotonic_ms)
+        .unwrap()
+}
+
+pub fn create_with_welcomes(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: impl Into<String>,
+    members: Vec<KeyPackage>,
+    initial_admins: Vec<MemberId>,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (group_id, pending, welcomes) = stage_group(creator, name, members, initial_admins);
     let welcomes = raw_inbox::seal_and_bind(creator, &welcomes);
     creator.confirm_published(pending).unwrap();
     (group_id, welcomes)
@@ -274,13 +345,7 @@ pub fn send_invite(
     group_id: &GroupId,
     key_package: KeyPackage,
 ) -> SendResult {
-    sender
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![key_package],
-            initial_admins: vec![],
-        })
-        .unwrap()
+    sender.send(invite(group_id, key_package)).unwrap()
 }
 
 pub fn invite_with_welcome(
@@ -553,6 +618,22 @@ pub fn v5_protect_transport(
         .context
         .and_then(|ctx| ctx.transport)
         .expect("protected transport context")
+}
+
+/// Monotonic clock that moves only when a test advances it.
+#[derive(Default)]
+pub struct ManualMonotonicClock(AtomicU64);
+
+impl ManualMonotonicClock {
+    pub fn advance_ms(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl MonotonicClock for ManualMonotonicClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::SeqCst))
+    }
 }
 
 pub fn signed_builder<S: StorageProvider>(storage: S, seed: &[u8]) -> EngineBuilder<S> {

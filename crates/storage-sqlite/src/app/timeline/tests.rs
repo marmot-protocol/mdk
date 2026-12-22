@@ -138,6 +138,9 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     static TARGETED: AtomicUsize = AtomicUsize::new(0);
     static DELETED_REACTIONS: AtomicUsize = AtomicUsize::new(0);
     static POLL_VOTES: AtomicUsize = AtomicUsize::new(0);
+    static TARGETED_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static DELETED_REACTION_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static POLL_VOTE_RUNS: AtomicUsize = AtomicUsize::new(0);
     static REPREPARES: AtomicUsize = AtomicUsize::new(0);
     let store = SqliteAccountStorage::in_memory().unwrap();
     store
@@ -150,16 +153,22 @@ fn modifier_lookups_reuse_their_compiled_statements() {
                     && stmt.sql().contains("FROM message_modifier_edges AS edges")
                 {
                     let sql = stmt.sql();
-                    let counter = if sql.contains("voter_rank") {
-                        &POLL_VOTES
-                    } else if sql.contains("edges.target_message_id_hex IN") {
-                        &DELETED_REACTIONS
-                    } else {
-                        &TARGETED
-                    };
-                    counter.fetch_add(1, Ordering::Relaxed);
                     REPREPARES.fetch_add(
                         stmt.get_status(rusqlite::StatementStatus::RePrepare) as usize,
+                        Ordering::Relaxed,
+                    );
+                    let (counter, runs) = if sql.contains("voter_rank") {
+                        (&POLL_VOTES, &POLL_VOTE_RUNS)
+                    } else if sql.contains("edges.target_message_id_hex IN") {
+                        (&DELETED_REACTIONS, &DELETED_REACTION_RUNS)
+                    } else if sql.contains("CROSS JOIN app_events") {
+                        (&TARGETED, &TARGETED_RUNS)
+                    } else {
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    runs.fetch_max(
+                        stmt.get_status(rusqlite::StatementStatus::Run) as usize,
                         Ordering::Relaxed,
                     );
                 }
@@ -184,6 +193,9 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     assert!(TARGETED.load(Ordering::Relaxed) > 3);
     assert!(DELETED_REACTIONS.load(Ordering::Relaxed) > 3);
     assert!(POLL_VOTES.load(Ordering::Relaxed) > 3);
+    assert!(TARGETED_RUNS.load(Ordering::Relaxed) > 1);
+    assert!(DELETED_REACTION_RUNS.load(Ordering::Relaxed) > 1);
+    assert!(POLL_VOTE_RUNS.load(Ordering::Relaxed) > 1);
     assert_eq!(REPREPARES.load(Ordering::Relaxed), 0);
 }
 
@@ -3561,11 +3573,9 @@ fn message_id_invalidation_is_group_scoped() {
     // Same message_id_hex ("dup") in both groups; the table's
     // UNIQUE(group_id_hex, message_id_hex) lets both rows coexist. Distinct
     // source ids keep the partial unique source index satisfied.
-    let mut event_a = chat("dup", "alice", 1, "hello");
-    event_a.group_id_hex = group_a.clone();
+    let mut event_a = published_sent(&group_a, "dup", 1);
     event_a.source_message_id_hex = Some("source-a".to_owned());
-    let mut event_b = chat("dup", "alice", 1, "hello");
-    event_b.group_id_hex = group_b.clone();
+    let mut event_b = published_sent(&group_b, "dup", 1);
     event_b.source_message_id_hex = Some("source-b".to_owned());
     record(&store, &event_a);
     record(&store, &event_b);
@@ -3582,6 +3592,20 @@ fn message_id_invalidation_is_group_scoped() {
                 && message.invalidation_status.as_deref() == Some("local_publish_failed")
     )));
 
+    assert!(
+        store
+            .app_message(&group_a, "dup")
+            .unwrap()
+            .unwrap()
+            .invalidated
+    );
+    assert!(
+        !store
+            .app_message(&group_b, "dup")
+            .unwrap()
+            .unwrap()
+            .invalidated
+    );
     let rows_a = group_page(&store, group_a.clone()).messages;
     assert_eq!(rows_a.len(), 1);
     assert_eq!(
@@ -4272,7 +4296,9 @@ fn finalizing_an_already_published_send_is_not_a_delivery_state_change() {
     // whatever its content warranted.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
-    record(&store, &chat("published", "alice", 10, "already delivered"));
+    let mut published = published_sent(&group_id_hex, "published", 10);
+    published.source_epoch = Some(9);
+    record(&store, &published);
 
     let trigger = finalization_trigger(&store, &group_id_hex, "published", "source-published");
     assert_eq!(trigger, TimelineUpdateTrigger::NewMessage);
@@ -5498,8 +5524,7 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
 }
 
 /// One delete that retracts the confirming reaction and also deletes a reply
-/// quoting the send reports that reply as deleted, not as a preview change,
-/// and so does withdrawing that delete.
+/// quoting the send reports that reply as deleted, not as a preview change.
 #[test]
 fn deleting_the_reaction_and_a_quoting_reply_together_keeps_the_deletion() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -5527,11 +5552,10 @@ fn deleting_the_reaction_and_a_quoting_reply_together_keeps_the_deletion() {
         trigger_for(&restored, "mine"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
     );
-    assert_ne!(
-        trigger_for(&restored, "answer"),
-        Some(TimelineUpdateTrigger::ReplyPreviewChanged),
-        "the restored reply keeps the trigger for its own change"
-    );
+    assert!(restored.changes.iter().any(|change| matches!(change,
+        TimelineMessageChange::Upsert {trigger: TimelineUpdateTrigger::MessageEditedOrReprojected, message}
+        if message.message_id_hex == "answer" && !message.deleted && message.plaintext == "ok"
+    )));
 }
 
 /// A reaction on a message whose delivery it cannot change leaves the replies
@@ -5544,20 +5568,21 @@ fn reactions_that_settle_nothing_leave_replies_alone() {
     record(&store, &accepted);
     record(&store, &chat("theirs", "peer", 2, "hi"));
     for target in ["accepted", "theirs"] {
-        record(
-            &store,
-            &reply(&format!("re-{target}"), "peer", target, 3, "ok"),
-        );
+        let reply_id = format!("re-{target}");
+        record(&store, &reply(&reply_id, "peer", target, 3, "ok"));
+        let answer = read_message(&store, &accepted.group_id_hex, &reply_id);
+        assert_eq!(answer.reply_preview.unwrap().message_id_hex, target);
         let update = record(
             &store,
             &reaction(&format!("r-{target}"), "peer", target, 4, "+"),
         );
         assert!(
-            update
-                .messages
-                .iter()
-                .all(|message| message.message_id_hex != format!("re-{target}")),
-            "a reaction on {target} must not re-emit its replies"
+            matches!(update.messages.as_slice(), [message] if message.message_id_hex == target)
+        );
+        assert!(
+            matches!(update.changes.as_slice(), [TimelineMessageChange::Upsert {
+            trigger: TimelineUpdateTrigger::ReactionAdded, message,
+        }] if message.message_id_hex == target)
         );
     }
 }

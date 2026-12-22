@@ -496,14 +496,31 @@ async fn a_member_replies_to_each_leaf_at_most_once_a_day_body() {
     let group = fx.group.clone();
     // With four members, each of the requester's three peers ranks in the
     // top three.
-    for (round, expected) in [3, 0, 3].into_iter().enumerate() {
-        if round == 2 {
-            for device in [&mut fx.alice, &mut fx.bob, &mut fx.carol] {
-                device.client.test_age_push_repair_replies_past_rate_limit();
-            }
+    let start = notifications::unix_now_ms();
+    let day = 24 * 60 * 60 * 1_000;
+    for (round, (elapsed, expected)) in [(0, 3), (0, 0), (day - 1, 0), (day, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        // Alice checks SQLite alone at the boundary. Bob keeps both caches.
+        // Carol ages the stored replies with her clock fixed.
+        for device in [&mut fx.alice, &mut fx.bob] {
+            device.client.test_push_now_ms = Some(start + elapsed);
+            device.can_fetch().await;
         }
-        // A request may also leave `tokens` out.
-        let content = if round == 2 {
+        fx.carol.client.test_push_now_ms = Some(start);
+        if elapsed == day {
+            fx.carol
+                .client
+                .test_age_push_repair_replies_past_rate_limit();
+        }
+        if elapsed > 0 {
+            fx.alice
+                .client
+                .push_repairs
+                .test_clear_in_memory_replied_at();
+        }
+        let content = if elapsed == day {
             serde_json::json!({"v": notifications::PUSH_VERSION})
         } else {
             request()

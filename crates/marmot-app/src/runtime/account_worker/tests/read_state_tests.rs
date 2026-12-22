@@ -548,35 +548,34 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
     );
 }
 
-/// The live worker reads nothing for a turn that only wakes it, and a plain
-/// message from a peer rebuilds its read state with the account answers
-/// kept (mdk#3805): the publisher's counts, read from the lane with no turn
-/// of the worker, move as each says.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message() {
-    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = crate::tests::limited_relay::app_relay().await;
-    let url = relay.url().await.to_string();
-    let dir = tempfile::tempdir().unwrap();
+struct JoinedChat {
+    app: MarmotApp,
+    runtime: crate::MarmotAppRuntime,
+    alice: marmot_account::AccountSummary,
+    bob: marmot_account::AccountSummary,
+    group: GroupId,
+}
+
+async fn joined_chat(dir: &tempfile::TempDir, url: &str, name: &str) -> JoinedChat {
     let home = AccountHome::open(dir.path());
     let alice = home.create_account("alice").unwrap();
     let bob = home.create_account("bob").unwrap();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
-        url.clone(),
+        url.to_owned(),
         crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, &url);
+    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, url);
     let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     runtime.publish_key_package(&bob.label).await.unwrap();
     let group = runtime
         .create_group_with_options(
             &alice.label,
-            "marked reads",
+            name,
             std::slice::from_ref(&bob.account_id_hex),
             AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
+                relays: Some(vec![url.to_owned()]),
                 ..Default::default()
             },
         )
@@ -599,6 +598,33 @@ async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message(
     })
     .await
     .expect("bob joins");
+
+    JoinedChat {
+        app,
+        runtime,
+        alice,
+        bob,
+        group,
+    }
+}
+
+async fn settled_counts(
+    chat: &JoinedChat,
+    url: &str,
+    reason: &str,
+) -> (
+    Arc<crate::client::read_state::PublishCounts>,
+    storage_sqlite::TransportReconciliationRoute,
+    String,
+    storage_sqlite::SqliteAccountStorage,
+) {
+    let JoinedChat {
+        app,
+        runtime,
+        alice,
+        group,
+        ..
+    } = chat;
     // Read from the lane's reader: asking the worker would be a turn, and so
     // a publish, of its own.
     let counts = runtime
@@ -609,43 +635,65 @@ async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message(
         .read_state
         .counts();
 
+    runtime.drain_in_flight_work().await.unwrap();
+
+    let group_route = storage_sqlite::TransportReconciliationRoute::Group(
+        hex::decode(
+            &app.group(&alice.label, &hex::encode(group))
+                .unwrap()
+                .expect("alice has the group")
+                .nostr_routing
+                .nostr_group_id_hex,
+        )
+        .unwrap()
+        .try_into()
+        .expect("32-byte nostr group id"),
+    );
+    let canonical_relay = transport_nostr::canonical_relay(url);
+    let alice_storage = app.account_storage(&alice.label).unwrap();
+    timeout(
+        SETTLE,
+        counts.until(|counts| {
+            let storage = alice_storage.app_storage();
+            storage
+                .recovery_coverage_goal(&group_route)
+                .unwrap()
+                .is_some()
+                && !storage
+                    .recovery_coverage_ranges(&group_route, &canonical_relay)
+                    .unwrap()
+                    .is_empty()
+                && counts.recovery_surveyed_idle()
+        }),
+    )
+    .await
+    .expect(reason);
+    (counts, group_route, canonical_relay, alice_storage)
+}
+
+/// The live worker reads nothing for a turn that only wakes it, and a plain
+/// message from a peer rebuilds its read state with the account answers
+/// kept (mdk#3805): the publisher's counts, read from the lane with no turn
+/// of the worker, move as each says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message() {
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let chat = crate::client::boxed(|| joined_chat(&dir, &url, "marked reads")).await;
     // Wait for alice's in-flight Welcome wave and the new group's initial
     // recovery-runner survey to settle into A, so neither lands concurrently
     // with the idle wake or Bob's plain message under load.
-    runtime.drain_in_flight_work().await.unwrap();
-    {
-        let group_route = storage_sqlite::TransportReconciliationRoute::Group(
-            hex::decode(
-                &app.group(&alice.label, &hex::encode(&group))
-                    .unwrap()
-                    .expect("alice has the group")
-                    .nostr_routing
-                    .nostr_group_id_hex,
-            )
-            .unwrap()
-            .try_into()
-            .expect("32-byte nostr group id"),
-        );
-        let canonical_relay = transport_nostr::canonical_relay(&url);
-        let alice_storage = app.account_storage(&alice.label).unwrap();
-        timeout(
-            SETTLE,
-            counts.until(|counts| {
-                let storage = alice_storage.app_storage();
-                storage
-                    .recovery_coverage_goal(&group_route)
-                    .unwrap()
-                    .is_some()
-                    && !storage
-                        .recovery_coverage_ranges(&group_route, &canonical_relay)
-                        .unwrap()
-                        .is_empty()
-                    && counts.recovery_surveyed_idle()
-            }),
-        )
-        .await
-        .expect("alice's recovery runner settled the new group");
-    }
+    let (counts, _, _, _) =
+        settled_counts(&chat, &url, "alice's recovery runner settled the new group").await;
+    let JoinedChat {
+        app,
+        runtime,
+        alice,
+        bob,
+        group,
+    } = chat;
 
     // A device-group wake for another account changes nothing here: once
     // the worker is idle (its recovery runner, say, done with the new group),
@@ -719,52 +767,18 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let (_relay, url) = crate::tests::limited_relay::mock_relay().await;
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let alice = home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, &url);
-    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.publish_key_package(&bob.label).await.unwrap();
-    let group = runtime
-        .create_group_with_options(
-            &alice.label,
-            "scoped runner turns",
-            std::slice::from_ref(&bob.account_id_hex),
-            AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, async {
-        loop {
-            runtime.catch_up_accounts().await.unwrap();
-            if app
-                .group(&bob.label, &hex::encode(&group))
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("bob joins");
-
+    let chat = crate::client::boxed(|| joined_chat(&dir, &url, "scoped runner turns")).await;
+    let JoinedChat {
+        app,
+        runtime,
+        alice,
+        bob,
+        group,
+    } = &chat;
     // Seed a plain message on the relay so Alice's recovery pass below sweeps,
     // stages, and exercises `Admit` as well as `Debt`/`Begin`/`Bookkeeping`.
     runtime
-        .send_message(&bob.label, &group, b"runner-scoped-plain".to_vec())
+        .send_message(&bob.label, group, b"runner-scoped-plain".to_vec())
         .await
         .unwrap();
     timeout(SETTLE, async {
@@ -783,45 +797,8 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
     .await
     .expect("alice receives initial message");
 
-    let counts = runtime
-        .accounts()
-        .worker_lane(&alice.label)
-        .await
-        .unwrap()
-        .read_state
-        .counts();
-    runtime.drain_in_flight_work().await.unwrap();
-    let group_route = storage_sqlite::TransportReconciliationRoute::Group(
-        hex::decode(
-            &app.group(&alice.label, &hex::encode(&group))
-                .unwrap()
-                .expect("alice has the group")
-                .nostr_routing
-                .nostr_group_id_hex,
-        )
-        .unwrap()
-        .try_into()
-        .expect("32-byte nostr group id"),
-    );
-    let canonical_relay = transport_nostr::canonical_relay(&url);
-    let alice_storage = app.account_storage(&alice.label).unwrap();
-    timeout(
-        SETTLE,
-        counts.until(|counts| {
-            let storage = alice_storage.app_storage();
-            storage
-                .recovery_coverage_goal(&group_route)
-                .unwrap()
-                .is_some()
-                && !storage
-                    .recovery_coverage_ranges(&group_route, &canonical_relay)
-                    .unwrap()
-                    .is_empty()
-                && counts.recovery_surveyed_idle()
-        }),
-    )
-    .await
-    .expect("alice's initial recovery survey settled");
+    let (counts, group_route, canonical_relay, alice_storage) =
+        settled_counts(&chat, &url, "alice's initial recovery survey settled").await;
 
     let run_pass = || async {
         let (respond, report) = oneshot::channel();
@@ -907,7 +884,7 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
         "no parked notice before the gap exhausts"
     );
     use cgka_traits::GroupStorage as _;
-    let epoch = alice_storage.get_group(&group).unwrap().epoch.0;
+    let epoch = alice_storage.get_group(group).unwrap().epoch.0;
     alice_storage
         .app_storage()
         .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
@@ -935,7 +912,7 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
         loop {
             let account_status = runtime.account_recovery_status(&alice.label).await.unwrap();
             let group_status = runtime
-                .group_recovery_status(&alice.label, &group)
+                .group_recovery_status(&alice.label, group)
                 .await
                 .unwrap();
             if !account_status.notices.is_empty()

@@ -10,8 +10,8 @@
 
 use crate::support;
 use crate::support::{
-    EpochGatePeeler, app_payload_for, commit_and_confirm, evolution, hash_id, pad32, route,
-    welcome_for,
+    EpochGatePeeler, ManualMonotonicClock, app_payload_for, commit_and_confirm, evolution, hash_id,
+    pad32, route, welcome_for,
 };
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP;
@@ -138,22 +138,6 @@ struct BudgetedEpochGatePeeler {
     gated_attempts: Arc<AtomicU64>,
     exhaust_budget_on_attempt: Arc<AtomicU64>,
     clock: Arc<ManualMonotonicClock>,
-}
-
-/// Monotonic clock that moves only when a test advances it.
-#[derive(Default)]
-struct ManualMonotonicClock(AtomicU64);
-
-impl ManualMonotonicClock {
-    fn advance_ms(&self, ms: u64) {
-        self.0.fetch_add(ms, Ordering::SeqCst);
-    }
-}
-
-impl MonotonicClock for ManualMonotonicClock {
-    fn elapsed(&self) -> Duration {
-        Duration::from_millis(self.0.load(Ordering::SeqCst))
-    }
 }
 
 /// Epoch-faithful peeler that charges each peel to the injected monotonic clock.

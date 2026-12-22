@@ -1600,7 +1600,15 @@ fn runtime(path: &std::path::Path, network: Arc<Network>) -> MarmotAppRuntime {
     );
     MarmotAppRuntime::new(app)
 }
-async fn fixture() -> (
+fn spawn_onboarding(
+    runtime: &Arc<MarmotAppRuntime>,
+    id: &str,
+) -> tokio::task::JoinHandle<Result<OnboardingSnapshot, AppError>> {
+    let runtime = runtime.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move { runtime.account_setup().run_onboarding(&id).await })
+}
+fn fresh_identity() -> (
     tempfile::TempDir,
     MarmotAppRuntime,
     Arc<Network>,
@@ -1612,6 +1620,16 @@ async fn fixture() -> (
     let runtime = runtime(dir.path(), network.clone());
     let keys = nostr::prelude::Keys::generate();
     let id = keys.public_key().to_hex();
+    (dir, runtime, network, keys, id)
+}
+async fn fixture() -> (
+    tempfile::TempDir,
+    MarmotAppRuntime,
+    Arc<Network>,
+    nostr::prelude::Keys,
+    String,
+) {
+    let (dir, runtime, network, keys, id) = fresh_identity();
     runtime
         .account_setup()
         .begin_onboarding(
@@ -12290,11 +12308,8 @@ async fn auto_inbox_external_signer_incomplete_freshness_retries_exact_bytes() {
 async fn auto_inbox_interrupted_route_check_persists_seen_list_and_retires_signed_candidate() {
     let now = unix_now_seconds();
     for with_signed_candidate in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let network = Arc::new(Network::default());
-        let first = Arc::new(self::runtime(dir.path(), network.clone()));
-        let keys = nostr::prelude::Keys::generate();
-        let id = keys.public_key().to_hex();
+        let (dir, first, network, keys, id) = fresh_identity();
+        let first = Arc::new(first);
         let mut events = auto_inbox_base_events(&keys, now);
         events.push(signed(
             &keys,
@@ -12325,10 +12340,7 @@ async fn auto_inbox_interrupted_route_check_persists_seen_list_and_retires_signe
             .block_inbox_route_check
             .store(true, Ordering::SeqCst);
         let entered = network.inbox_route_checking.notified();
-        let run_first = first.clone();
-        let run_id = id.clone();
-        let task =
-            tokio::spawn(async move { run_first.account_setup().run_onboarding(&run_id).await });
+        let task = spawn_onboarding(&first, &id);
         entered.await;
         // Interrupt onboarding while awaiting the kind-1059 route check.
         task.abort();
@@ -12518,11 +12530,8 @@ async fn signed_out_reimport_applies_incoming_opt_in_flags_and_unfinished_preser
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_inbox_resumes_route_check_from_accepted_event_without_republishing() {
     let now = unix_now_seconds();
-    let dir = tempfile::tempdir().unwrap();
-    let network = Arc::new(Network::default());
-    let first = Arc::new(self::runtime(dir.path(), network.clone()));
-    let keys = nostr::prelude::Keys::generate();
-    let id = keys.public_key().to_hex();
+    let (dir, first, network, keys, id) = fresh_identity();
+    let first = Arc::new(first);
     *network.events.lock() = auto_inbox_base_events(&keys, now);
     first
         .account_setup()
@@ -12535,9 +12544,7 @@ async fn auto_inbox_resumes_route_check_from_accepted_event_without_republishing
         .block_inbox_route_check
         .store(true, Ordering::SeqCst);
     let entered = network.inbox_route_checking.notified();
-    let run_first = first.clone();
-    let run_id = id.clone();
-    let task = tokio::spawn(async move { run_first.account_setup().run_onboarding(&run_id).await });
+    let task = spawn_onboarding(&first, &id);
     entered.await;
     task.abort();
     let _ = task.await;
@@ -12861,11 +12868,8 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
     //    even if a restart sees only definitive refusals, `Sending` stays active
     //    and EditRelays + CancelRepair remain blocked so Retry republishes exact signed bytes.
     {
-        let dir = tempfile::tempdir().unwrap();
-        let network = Arc::new(Network::default());
-        let first = Arc::new(self::runtime(dir.path(), network.clone()));
-        let keys = nostr::prelude::Keys::generate();
-        let id = keys.public_key().to_hex();
+        let (dir, first, network, keys, id) = fresh_identity();
+        let first = Arc::new(first);
         *network.events.lock() = auto_inbox_base_events(&keys, now);
         first
             .account_setup()
@@ -12874,10 +12878,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
             .unwrap();
 
         let hold = first.account_setup().install_onboarding_publication_hold();
-        let run_first = first.clone();
-        let run_id = id.clone();
-        let task =
-            tokio::spawn(async move { run_first.account_setup().run_onboarding(&run_id).await });
+        let task = spawn_onboarding(&first, &id);
         hold.entered.notified().await;
         task.abort();
         let _ = task.await;

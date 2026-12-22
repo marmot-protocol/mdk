@@ -3,9 +3,11 @@ use crate::{AppClient, AuditLogSettings, MarmotApp, MarmotAppConfig};
 use cgka_traits::transport::EncryptedPayload;
 use cgka_traits::{GroupId, MessageId, SystemWallClock, WelcomeMetadata};
 use cgka_traits::{group::ProtocolProfile, storage::GroupStorage};
-use marmot_account::AccountHome;
+use marmot_account::{AccountHome, AccountSummary};
+use nostr::prelude::{Keys, PublicKey};
 use nostr_sdk::local_relay::LocalRelay;
 use std::{path::Path, time::Duration};
+use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
 
 #[derive(Debug, Default)]
 struct DecryptGate {
@@ -13,7 +15,7 @@ struct DecryptGate {
     release: tokio::sync::Notify,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct OnceSigner {
     keys: nostr::prelude::Keys,
     consumed: Arc<Mutex<HashSet<String>>>,
@@ -21,67 +23,49 @@ struct OnceSigner {
     gate: Arc<Mutex<Option<Arc<DecryptGate>>>>,
 }
 
-impl transport_nostr_peeler::MarmotNostrSigner for OnceSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
+type Signed<'a, T> = SignerFuture<'a, Result<T, MarmotSignerError>>;
+
+impl MarmotNostrSigner for OnceSigner {
+    fn get_public_key(&self) -> Signed<'_, PublicKey> {
+        MarmotNostrSigner::get_public_key(&self.keys)
     }
 
     fn sign_event(
         &self,
         unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
+    ) -> Signed<'_, nostr::prelude::Event> {
+        MarmotNostrSigner::sign_event(&self.keys, unsigned)
     }
 
     fn nip04_encrypt<'a>(
         &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
+        public_key: &'a PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
+    ) -> Signed<'a, String> {
+        MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
     }
 
     fn nip04_decrypt<'a>(
         &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
+        public_key: &'a PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
+    ) -> Signed<'a, String> {
+        MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
     }
 
     fn nip44_encrypt<'a>(
         &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
+        public_key: &'a PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
+    ) -> Signed<'a, String> {
+        MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
     }
 
     fn nip44_decrypt<'a>(
         &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
+        public_key: &'a PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> Signed<'a, String> {
         // An external signer may issue a one-use decryption grant per layer.
         // Trial classification must not spend the grant before actual admission.
         if !self.consumed.lock().unwrap().insert(payload.to_owned()) {
@@ -90,10 +74,8 @@ impl transport_nostr_peeler::MarmotNostrSigner for OnceSigner {
         }
         let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
-            let plaintext = transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(
-                &self.keys, public_key, payload,
-            )
-            .await?;
+            let plaintext =
+                MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload).await?;
             if let Some(gate) = gate {
                 gate.entered.notify_one();
                 gate.release.notified().await;
@@ -106,7 +88,6 @@ impl transport_nostr_peeler::MarmotNostrSigner for OnceSigner {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_inbox_demux() {
     use cgka_traits::{GroupId, GroupRecoveryBody, GroupRecoveryMessage, PeeledContent};
-    use nostr::prelude::Keys;
     let sender = Keys::generate();
     let recipient = Keys::generate();
     let store = storage_sqlite::SqliteAccountStorage::in_memory().unwrap();
@@ -128,15 +109,7 @@ async fn blocked_inbox_demux() {
     let from = NostrInboxSealer::new(Arc::new(sender.clone()), clock.clone());
     let target = MemberId::new(recipient.public_key().to_bytes().to_vec());
     let sealer = ProbeSealer {
-        inner: NostrInboxSealer::new(
-            Arc::new(OnceSigner {
-                keys: recipient,
-                consumed: Arc::new(Mutex::new(HashSet::new())),
-                denied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                gate: Arc::default(),
-            }),
-            clock,
-        ),
+        inner: NostrInboxSealer::new(Arc::new(OnceSigner::new(recipient)), clock),
         slot: Arc::new(Mutex::new(PeelSlot::default())),
         storage: storage.clone(),
         account_storage: None,
@@ -175,14 +148,7 @@ async fn blocked_inbox_demux() {
         },
     };
     let wrapped = from.seal_group_recovery(&control, &target).await.unwrap();
-    let id: [u8; 32] = wrapped.id.as_slice().try_into().unwrap();
-    sealer.slot.lock().unwrap().arm(
-        &wrapped,
-        (
-            "33".repeat(16).try_into().unwrap(),
-            NostrEventRef::from_validated_event_id(&id),
-        ),
-    );
+    arm(&sealer.slot, &wrapped, "33");
     let peeled = sealer.unseal(&wrapped).await.unwrap();
     let PeeledContent::GroupRecovery { recovery } = peeled.content else {
         panic!("control must not become a Welcome");
@@ -232,41 +198,147 @@ impl marmot_session::AccountIdentityProofV3ClassicalSigner for OnceSigner {
     }
 }
 
+impl OnceSigner {
+    fn new(keys: Keys) -> Self {
+        Self {
+            keys,
+            consumed: Arc::default(),
+            denied: Arc::default(),
+            gate: Arc::default(),
+        }
+    }
+}
+
+struct ExternalInbox {
+    alice: AppClient,
+    bob: AppClient,
+    alice_app: MarmotApp,
+    bob_app: MarmotApp,
+    alice_account: AccountSummary,
+    bob_account: AccountSummary,
+    signer: OnceSigner,
+    url: String,
+    _alice_dir: tempfile::TempDir,
+    _bob_dir: tempfile::TempDir,
+    _relay: LocalRelay,
+}
+
+impl ExternalInbox {
+    fn new(
+        configure: impl FnOnce(MarmotApp) -> MarmotApp,
+        by_label: bool,
+    ) -> impl Future<Output = Self> {
+        crate::client::boxed(move || async move {
+            let relay = crate::tests::limited_relay::app_relay().await;
+            let url = relay.url().await.to_string();
+            let alice_dir = tempfile::tempdir().unwrap();
+            let bob_dir = tempfile::tempdir().unwrap();
+            let alice_account = AccountHome::open(alice_dir.path())
+                .create_account("alice")
+                .unwrap();
+            let signer = OnceSigner::new(Keys::generate());
+            let bob_account = AccountHome::open(bob_dir.path())
+                .add_external_signer_account(&signer.keys.public_key().to_hex())
+                .unwrap();
+            let alice_app = app(alice_dir.path(), &url);
+            let bob_app = configure(app(bob_dir.path(), &url));
+            bob_app
+                .register_external_signer(&bob_account.account_id_hex, signer.clone())
+                .await
+                .unwrap();
+            let alice = crate::client::boxed(|| alice_app.client("alice"))
+                .await
+                .unwrap();
+            let mut bob = crate::client::boxed(|| {
+                bob_app.client(if by_label {
+                    &bob_account.label
+                } else {
+                    &bob_account.account_id_hex
+                })
+            })
+            .await
+            .unwrap();
+            crate::client::boxed(|| bob.publish_key_package())
+                .await
+                .unwrap();
+            Self {
+                alice,
+                bob,
+                alice_app,
+                bob_app,
+                alice_account,
+                bob_account,
+                signer,
+                url,
+                _alice_dir: alice_dir,
+                _bob_dir: bob_dir,
+                _relay: relay,
+            }
+        })
+    }
+}
+
+fn found_group(
+    client: &mut AppClient,
+    name: &str,
+    members: &[&str],
+) -> impl Future<Output = GroupId> {
+    crate::client::boxed(move || async move {
+        client
+            .create_group_with_initial_source_and_optional_telemetry(
+                name,
+                members,
+                crate::AppCreateGroupOptions::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+            .group_id
+    })
+}
+
+async fn recover(
+    client: &AppClient,
+    url: &str,
+    event: NostrTransportEvent,
+    subscription_id: Option<String>,
+) -> cgka_traits::TransportDelivery {
+    let mut deliveries = client
+        .adapter
+        .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
+            endpoint: url.to_owned().into(),
+            subscription_id,
+            event,
+        })
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    deliveries.remove(0)
+}
+
+async fn route(client: &AppClient, url: &str, event: NostrTransportEvent) {
+    let delivery = recover(client, url, event, None).await;
+    client.relay_plane.route_account_delivery_for_test(delivery);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_inbox_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
         use cgka_traits::{GroupRecoveryBody, GroupRecoveryMessage};
-        use nostr::prelude::Keys;
-        let relay = crate::tests::limited_relay::app_relay().await;
-        let url = relay.url().await.to_string();
-        let alice_dir = tempfile::tempdir().unwrap();
-        let bob_dir = tempfile::tempdir().unwrap();
-        let alice_account = AccountHome::open(alice_dir.path())
-            .create_account("alice")
-            .unwrap();
-        let bob_keys = Keys::generate();
-        let bob_account = AccountHome::open(bob_dir.path())
-            .add_external_signer_account(&bob_keys.public_key().to_hex())
-            .unwrap();
-        let alice_app = app(alice_dir.path(), &url);
-        let bob_app = app(bob_dir.path(), &url);
-        let consumed = Arc::new(Mutex::new(HashSet::new()));
-        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        bob_app
-            .register_external_signer(
-                &bob_account.account_id_hex,
-                OnceSigner {
-                    keys: bob_keys,
-                    consumed: consumed.clone(),
-                    denied: denied.clone(),
-                    gate: Arc::default(),
-                },
-            )
-            .await
-            .unwrap();
-        let mut alice = alice_app.client("alice").await.unwrap();
-        let mut bob = bob_app.client(&bob_account.account_id_hex).await.unwrap();
-        bob.publish_key_package().await.unwrap();
+        let inbox = ExternalInbox::new(std::convert::identity, false).await;
+        let ExternalInbox {
+            mut alice,
+            mut bob,
+            alice_account,
+            bob_account,
+            signer,
+            url,
+            ..
+        } = inbox;
+        let bob_app = &inbox.bob_app;
         let storage = bob_app
             .account_storage(&bob_account.label)
             .unwrap()
@@ -284,33 +356,21 @@ async fn blocked_inbox_single_unseal() {
                 &|_, _| false,
             )
             .unwrap();
-        alice
-            .create_group_with_initial_source_and_optional_telemetry(
-                "blocked invitation",
-                &[&bob_account.account_id_hex],
-                crate::AppCreateGroupOptions::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        found_group(
+            &mut alice,
+            "blocked invitation",
+            &[&bob_account.account_id_hex],
+        )
+        .await;
         let retained = alice.runtime.outstanding_welcome_deliveries().unwrap();
         assert_eq!(retained.len(), 1);
         let welcome_id = hex::encode(retained[0].1.id.as_slice());
-        let mut deliveries = bob
-            .adapter
-            .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
-                endpoint: url.clone().into(),
-                subscription_id: None,
-                event: NostrTransportEvent::from_transport_message(&retained[0].1).unwrap(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(deliveries.len(), 1);
-        bob.relay_plane
-            .route_account_delivery_for_test(deliveries.remove(0));
+        route(
+            &bob,
+            &url,
+            NostrTransportEvent::from_transport_message(&retained[0].1).unwrap(),
+        )
+        .await;
         bob.sync().await.unwrap();
         assert!(
             storage.is_blocked_welcome_dismissed(&welcome_id).unwrap(),
@@ -318,7 +378,8 @@ async fn blocked_inbox_single_unseal() {
         );
         assert!(bob_app.groups(&bob_account.label).unwrap().is_empty());
 
-        let sender = alice_app
+        let sender = inbox
+            .alice_app
             .account_signer_for_summary(&alice_account)
             .unwrap()
             .as_nostr_signer();
@@ -343,25 +404,14 @@ async fn blocked_inbox_single_unseal() {
             .unwrap();
         let event = NostrTransportEvent::from_transport_message(&wrapped).unwrap();
         let outer_ciphertext = event.content.clone();
-        let mut deliveries = bob
-            .adapter
-            .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
-                endpoint: url.clone().into(),
-                subscription_id: None,
-                event,
-            })
-            .await
-            .unwrap();
-        assert_eq!(deliveries.len(), 1);
-        bob.relay_plane
-            .route_account_delivery_for_test(deliveries.remove(0));
+        route(&bob, &url, event).await;
         bob.sync().await.unwrap();
         assert!(
-            consumed.lock().unwrap().contains(&outer_ciphertext),
+            signer.consumed.lock().unwrap().contains(&outer_ciphertext),
             "the account signer consumed the recovery envelope's decryption grant"
         );
         assert!(
-            !denied.load(std::sync::atomic::Ordering::SeqCst),
+            !signer.denied.load(std::sync::atomic::Ordering::SeqCst),
             "inner dispatch must not request a second grant for either encrypted layer"
         );
         assert!(
@@ -379,44 +429,31 @@ async fn blocked_inbox_single_unseal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcome_policy_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        use nostr::prelude::Keys;
-        let relay = crate::tests::limited_relay::app_relay().await;
-        let url = relay.url().await.to_string();
-        let alice_dir = tempfile::tempdir().unwrap();
-        let bob_dir = tempfile::tempdir().unwrap();
-        let alice_account = AccountHome::open(alice_dir.path())
-            .create_account("alice")
-            .unwrap();
-        let bob_keys = Keys::generate();
-        let bob_account = AccountHome::open(bob_dir.path())
-            .add_external_signer_account(&bob_keys.public_key().to_hex())
-            .unwrap();
-        let alice_app = app(alice_dir.path(), &url);
-        let bob_app = app(bob_dir.path(), &url);
-        #[cfg(feature = "product-analytics-export")]
-        let bob_app = {
-            let mut bob_app = bob_app;
-            bob_app.inner_mut().product_analytics = marmot_observability::test_product_collector();
-            bob_app.set_usage_diagnostics_consent(true).unwrap();
-            bob_app
-        };
-        let consumed = Arc::new(Mutex::new(HashSet::new()));
-        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        bob_app
-            .register_external_signer(
-                &bob_account.account_id_hex,
-                OnceSigner {
-                    keys: bob_keys,
-                    consumed: consumed.clone(),
-                    denied: denied.clone(),
-                    gate: Arc::default(),
-                },
-            )
-            .await
-            .unwrap();
-        let mut alice = alice_app.client("alice").await.unwrap();
-        let mut bob = bob_app.client(&bob_account.account_id_hex).await.unwrap();
-        bob.publish_key_package().await.unwrap();
+        let inbox = ExternalInbox::new(
+            |bob_app| {
+                #[cfg(feature = "product-analytics-export")]
+                let bob_app = {
+                    let mut bob_app = bob_app;
+                    bob_app.inner_mut().product_analytics =
+                        marmot_observability::test_product_collector();
+                    bob_app.set_usage_diagnostics_consent(true).unwrap();
+                    bob_app
+                };
+                bob_app
+            },
+            false,
+        )
+        .await;
+        let ExternalInbox {
+            mut alice,
+            mut bob,
+            alice_account,
+            bob_account,
+            signer,
+            url,
+            ..
+        } = inbox;
+        let bob_app = &inbox.bob_app;
         let storage = bob_app
             .account_storage(&bob_account.label)
             .unwrap()
@@ -444,19 +481,12 @@ async fn welcome_policy_single_unseal() {
                     &|_, _| false,
                 )
                 .unwrap();
-            let group = alice
-                .create_group_with_initial_source_and_optional_telemetry(
-                    "single-unseal invitation",
-                    &[&bob_account.account_id_hex],
-                    crate::AppCreateGroupOptions::default(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members")
-                .group_id;
+            let group = found_group(
+                &mut alice,
+                "single-unseal invitation",
+                &[&bob_account.account_id_hex],
+            )
+            .await;
             let retained = alice.runtime.outstanding_welcome_deliveries().unwrap();
             let welcome = &retained
                 .iter()
@@ -465,22 +495,11 @@ async fn welcome_policy_single_unseal() {
                 .1;
             let event = NostrTransportEvent::from_transport_message(welcome).unwrap();
             let outer_ciphertext = event.content.clone();
-            let mut deliveries = bob
-                .adapter
-                .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
-                    endpoint: url.clone().into(),
-                    subscription_id: None,
-                    event,
-                })
-                .await
-                .unwrap();
-            assert_eq!(deliveries.len(), 1);
-            bob.relay_plane
-                .route_account_delivery_for_test(deliveries.remove(0));
+            route(&bob, &url, event).await;
             let summary = bob.sync().await.unwrap();
-            assert!(consumed.lock().unwrap().contains(&outer_ciphertext));
+            assert!(signer.consumed.lock().unwrap().contains(&outer_ciphertext));
             assert!(
-                !denied.load(std::sync::atomic::Ordering::SeqCst),
+                !signer.denied.load(std::sync::atomic::Ordering::SeqCst),
                 "invitation policy and MLS admission must share each layer's decryption grant"
             );
             assert_eq!(
@@ -566,68 +585,28 @@ mod rejoin_policy {
 
     async fn receive_welcome(client: &mut AppClient, message: &TransportMessage, url: &str) {
         let event = NostrTransportEvent::from_transport_message(message).unwrap();
-        let mut deliveries = client
-            .adapter
-            .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
-                endpoint: url.to_owned().into(),
-                subscription_id: None,
-                event,
-            })
-            .await
-            .unwrap();
-        assert_eq!(deliveries.len(), 1);
-        client
-            .ingest_received_delivery(deliveries.remove(0))
-            .await
-            .unwrap();
+        let delivery = recover(client, url, event, None).await;
+        client.ingest_received_delivery(delivery).await.unwrap();
     }
 
     async fn assert_rejoin_policy(path: RejoinPath) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let relay = crate::tests::limited_relay::app_relay().await;
-            let url = relay.url().await.to_string();
-            let alice_dir = tempfile::tempdir().unwrap();
-            let bob_dir = tempfile::tempdir().unwrap();
-            let alice_account = AccountHome::open(alice_dir.path())
-                .create_account("alice")
-                .unwrap();
-            let bob_keys = nostr::prelude::Keys::generate();
-            let bob_account = AccountHome::open(bob_dir.path())
-                .add_external_signer_account(&bob_keys.public_key().to_hex())
-                .unwrap();
-            let alice_app = app(alice_dir.path(), &url);
-            let bob_app = app(bob_dir.path(), &url);
-            let consumed = Arc::new(Mutex::new(HashSet::new()));
-            let gate_slot = Arc::new(Mutex::new(None));
-            let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            bob_app
-                .register_external_signer(
-                    &bob_account.account_id_hex,
-                    OnceSigner {
-                        keys: bob_keys.clone(),
-                        consumed: consumed.clone(),
-                        denied: denied.clone(),
-                        gate: gate_slot.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-            let mut alice = alice_app.client("alice").await.unwrap();
-            let mut bob = bob_app.client(&bob_account.label).await.unwrap();
-            bob.publish_key_package().await.unwrap();
-            let group = alice
-                .create_group_with_initial_source_and_optional_telemetry(
-                    "policy-serialized rejoin",
-                    &[&bob_account.account_id_hex],
-                    crate::AppCreateGroupOptions::default(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members")
-                .group_id;
+            let inbox = ExternalInbox::new(std::convert::identity, true).await;
+            let ExternalInbox {
+                mut alice,
+                mut bob,
+                alice_account,
+                bob_account,
+                signer,
+                url,
+                ..
+            } = inbox;
+            let group = found_group(
+                &mut alice,
+                "policy-serialized rejoin",
+                &[&bob_account.account_id_hex],
+            )
+            .await;
             let initial = alice.runtime.outstanding_welcome_deliveries().unwrap()[0]
                 .1
                 .clone();
@@ -649,7 +628,8 @@ mod rejoin_policy {
                 .runtime
                 .invite_key_package_requirements(&group)
                 .unwrap();
-            let fresh = alice_app
+            let fresh = inbox
+                .alice_app
                 .directory()
                 .resolve_compatible_member_key_packages(
                     vec![bob_account.account_id_hex.clone()],
@@ -688,7 +668,8 @@ mod rejoin_policy {
             let group_hex = hex::encode(group.as_slice());
             let welcome_hex = hex::encode(welcome.id.as_slice());
             assert_ne!(
-                bob_app
+                inbox
+                    .bob_app
                     .group(&bob_account.label, &group_hex)
                     .unwrap()
                     .unwrap()
@@ -698,9 +679,10 @@ mod rejoin_policy {
             );
             // Rejoin legitimately unwraps this stored offer again. Give it a
             // fresh grant and pause an actual decrypt, not a mocked admission.
-            consumed.lock().unwrap().clear();
+            signer.consumed.lock().unwrap().clear();
             let gate = Arc::new(DecryptGate::default());
-            *gate_slot.lock().unwrap() = Some(gate.clone());
+            *signer.gate.lock().unwrap() = Some(gate.clone());
+            let bob_app = inbox.bob_app;
             let mut admission = Box::pin(async {
                 match path {
                     RejoinPath::Confirm => {
@@ -718,7 +700,7 @@ mod rejoin_policy {
             let runtime = bob_app.runtime();
             let remote = EventBuilder::new(Kind::MuteList, "")
                 .tags([Tag::parse(["p", &alice_account.account_id_hex]).unwrap()])
-                .finalize(&bob_keys)
+                .finalize(&signer.keys)
                 .unwrap();
             let block_app = bob_app.clone();
             let block_label = bob_account.label.clone();
@@ -780,7 +762,7 @@ mod rejoin_policy {
                     .unwrap()
                     .is_empty()
             );
-            assert!(!denied.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!signer.denied.load(std::sync::atomic::Ordering::SeqCst));
         })
         .await
         .expect("bounded concurrent block/rejoin scenario");
@@ -945,19 +927,7 @@ async fn normal_opt_in_records_real_welcome_and_operational_v5_rows() {
         let mut alice = alice_app.client("alice").await.unwrap();
         let mut bob = bob_app.client("bob").await.unwrap();
         bob.publish_key_package().await.unwrap();
-        let group = alice
-            .create_group_with_initial_source_and_optional_telemetry(
-                "synthetic private group title",
-                &[&bob_id],
-                crate::AppCreateGroupOptions::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
+        let group = found_group(&mut alice, "synthetic private group title", &[&bob_id]).await;
         let retained = alice.runtime.outstanding_welcome_deliveries().unwrap();
         assert_eq!(retained.len(), 1);
         let outer_id = <[u8; 32]>::try_from(retained[0].1.id.as_slice()).unwrap();
@@ -1290,20 +1260,12 @@ impl Scenario {
     }
 
     async fn create(&mut self) -> cgka_traits::GroupId {
-        let group = self
-            .alice
-            .create_group_with_initial_source_and_optional_telemetry(
-                "synthetic private group title",
-                &[&self.bob_id],
-                crate::AppCreateGroupOptions::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
+        let group = found_group(
+            &mut self.alice,
+            "synthetic private group title",
+            &[&self.bob_id],
+        )
+        .await;
         // Independent product oracle at the post-canonical, pre-publish seam:
         // the engine retained the exact outbound artifact, not an app index.
         let retained = self.alice.runtime.outstanding_welcome_deliveries().unwrap();
@@ -1377,6 +1339,100 @@ impl Scenario {
             }
         }
     }
+    fn capture_mut(&mut self) -> &mut WelcomeProbe {
+        self.bob.audit_v5_probe.as_mut().unwrap()
+    }
+
+    fn observed(&self) -> &WelcomeObserved {
+        self.capture()
+            .rows
+            .iter()
+            .find_map(|r| match &r.fields().event {
+                Event::WelcomeObserved(event) => Some(event),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn unwrapped(&self) -> &WelcomeUnwrapped {
+        self.capture()
+            .rows
+            .iter()
+            .find_map(|r| match &r.fields().event {
+                Event::WelcomeUnwrapped(event) => Some(event),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn prepare_control_capture(&mut self, capture: bool) -> Option<usize> {
+        #[cfg(feature = "product-analytics-export")]
+        {
+            self.alice.app.inner_mut().product_analytics =
+                marmot_observability::test_product_collector();
+            self.alice.app.set_usage_diagnostics_consent(true).unwrap();
+        }
+        if !capture {
+            self.alice
+                .app
+                .set_audit_log_settings(AuditLogSettings { enabled: false })
+                .unwrap();
+            self.alice.audit_v5_probe = None;
+        }
+        self.alice
+            .audit_v5_probe
+            .as_ref()
+            .map(|probe| probe.rows.len())
+    }
+
+    fn assert_no_welcome_metrics(&self, before: Option<usize>) {
+        if let Some(before) = before {
+            assert_eq!(
+                self.sender_capture().rows.len(),
+                before,
+                "controls must emit neither WelcomeObserved nor WelcomeUnwrapped"
+            );
+        }
+        #[cfg(feature = "product-analytics-export")]
+        assert!(
+            self.alice
+                .app
+                .inner
+                .product_analytics
+                .test_payloads()
+                .iter()
+                .all(|event| event["eventName"] != "mdk_welcome_summary"),
+            "accepted, refused and failed controls are not invitation metrics"
+        );
+    }
+
+    fn bob_delivery(&self, message: TransportMessage) -> cgka_traits::TransportDelivery {
+        inbox_delivery(
+            MemberId::new(hex::decode(&self.bob_id).unwrap()),
+            message,
+            1_700_000_002,
+        )
+    }
+}
+
+fn inbox_delivery(
+    account_id: MemberId,
+    message: TransportMessage,
+    now: u64,
+) -> cgka_traits::TransportDelivery {
+    cgka_traits::TransportDelivery {
+        account_id,
+        group_id_hint: None,
+        message,
+        received_at: cgka_traits::transport::Timestamp(now),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".into()),
+            plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+            endpoint: None,
+            subscription_id: None,
+            wire: None,
+        },
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1389,29 +1445,7 @@ async fn recovery_inbox_audit_metrics() {
             let mut scenario = Scenario::new().await;
             let group = scenario.create().await;
             scenario.bob.sync().await.unwrap();
-            #[cfg(feature = "product-analytics-export")]
-            {
-                scenario.alice.app.inner_mut().product_analytics =
-                    marmot_observability::test_product_collector();
-                scenario
-                    .alice
-                    .app
-                    .set_usage_diagnostics_consent(true)
-                    .unwrap();
-            }
-            if !capture {
-                scenario
-                    .alice
-                    .app
-                    .set_audit_log_settings(AuditLogSettings { enabled: false })
-                    .unwrap();
-                scenario.alice.audit_v5_probe = None;
-            }
-            let before = scenario
-                .alice
-                .audit_v5_probe
-                .as_ref()
-                .map(|probe| probe.rows.len());
+            let before = scenario.prepare_control_capture(capture);
             let bob = scenario.bob.app.account_home().account("bob").unwrap();
             let signer = scenario.bob.app.account_signer_for_summary(&bob).unwrap();
             let sealer = NostrInboxSealer::new(signer.as_nostr_signer(), Arc::new(SystemWallClock));
@@ -1455,46 +1489,54 @@ async fn recovery_inbox_audit_metrics() {
                 storage_sqlite::SqlCipherHardening::cipher_only(),
             )
             .unwrap();
-            for mode in 0..3 {
+            enum Control {
+                Expired,
+                Valid,
+                CorruptJournal,
+            }
+            for mode in [Control::Expired, Control::Valid, Control::CorruptJournal] {
                 // The third delivery authenticates successfully, then fails in
                 // the recovery journal lookup, not in invitation/MLS processing.
-                if mode == 2 {
-                    connection
-                        .execute("UPDATE cgka_group_rejoin SET record = x'00'", [])
+                if matches!(mode, Control::CorruptJournal) {
+                    let changed = connection
+                        .execute(
+                            "UPDATE cgka_group_rejoin SET record = x'00'
+                         WHERE group_id = ?1 AND request_id = ?2 AND role = 1",
+                            rusqlite::params![
+                                request.group_id.as_slice(),
+                                request.request_id.as_slice()
+                            ],
+                        )
                         .unwrap();
+                    assert_eq!(changed, 1);
                 }
-                let control = GroupRecoveryMessage {
-                    expires_at: if mode == 1 {
-                        now - 1
-                    } else {
-                        request.expires_at
-                    },
-                    ..request.clone()
-                };
+                let mut control = request.clone();
+                if matches!(mode, Control::Expired) {
+                    control.request_id = [0x98; 32];
+                    control.expires_at = now - 1;
+                }
                 let message = sealer
                     .seal_group_recovery(&control, &scenario.alice.runtime.self_id())
                     .await
                     .unwrap();
                 let result = scenario
                     .alice
-                    .ingest_received_delivery(cgka_traits::TransportDelivery {
-                        account_id: scenario.alice.runtime.self_id(),
-                        group_id_hint: None,
+                    .ingest_received_delivery(inbox_delivery(
+                        scenario.alice.runtime.self_id(),
                         message,
-                        received_at: cgka_traits::transport::Timestamp(now),
-                        source: cgka_traits::TransportDeliverySource {
-                            transport: cgka_traits::transport::TransportSource("nostr".into()),
-                            plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
-                            endpoint: None,
-                            subscription_id: None,
-                            wire: None,
-                        },
-                    })
+                        now,
+                    ))
                     .await;
-                if mode == 2 {
+                if matches!(mode, Control::CorruptJournal) {
+                    let error = result.unwrap_err();
                     assert!(
-                        result.is_err(),
-                        "known control must retain real processing failure"
+                        matches!(
+                            error.as_engine_error(),
+                            Some(cgka_traits::EngineError::Storage(
+                                cgka_traits::StorageError::Serialization(_)
+                            ))
+                        ),
+                        "{error:?}"
                     );
                 } else {
                     let summary = result.unwrap();
@@ -1507,37 +1549,20 @@ async fn recovery_inbox_audit_metrics() {
                             .unwrap(),
                         marmot_session::GroupRejoinStatus::Inactive,
                     );
-                    if mode == 0 {
-                        let jobs = scenario
-                            .alice
-                            .engine_storage
-                            .list_group_recoveries()
-                            .unwrap();
-                        assert!(
-                            jobs.iter().any(|job| job.request_id == request.request_id),
-                            "the first control was accepted and persisted, not merely discarded"
-                        );
+                    let jobs = scenario
+                        .alice
+                        .engine_storage
+                        .list_group_recoveries()
+                        .unwrap();
+                    if matches!(mode, Control::Expired) {
+                        assert!(jobs.is_empty(), "expired request created a job");
+                    } else {
+                        assert_eq!(jobs.len(), 1);
+                        assert_eq!(jobs[0].request_id, request.request_id);
+                        assert_eq!(jobs[0].group_id, request.group_id);
                     }
                 }
-                if let Some(before) = before {
-                    assert_eq!(
-                        scenario.alice.audit_v5_probe.as_ref().unwrap().rows.len(),
-                        before,
-                        "controls must emit neither WelcomeObserved nor WelcomeUnwrapped"
-                    );
-                }
-                #[cfg(feature = "product-analytics-export")]
-                assert!(
-                    scenario
-                        .alice
-                        .app
-                        .inner
-                        .product_analytics
-                        .test_payloads()
-                        .iter()
-                        .all(|event| event["eventName"] != "mdk_welcome_summary"),
-                    "accepted, refused and failed controls are not invitation metrics"
-                );
+                scenario.assert_no_welcome_metrics(before);
             }
         }
     })
@@ -1552,29 +1577,7 @@ async fn pairing_inbox_audit_metrics() {
     tokio::time::timeout(Duration::from_secs(60), async {
         for capture in [true, false] {
             let mut scenario = Scenario::new().await;
-            #[cfg(feature = "product-analytics-export")]
-            {
-                scenario.alice.app.inner_mut().product_analytics =
-                    marmot_observability::test_product_collector();
-                scenario
-                    .alice
-                    .app
-                    .set_usage_diagnostics_consent(true)
-                    .unwrap();
-            }
-            if !capture {
-                scenario
-                    .alice
-                    .app
-                    .set_audit_log_settings(AuditLogSettings { enabled: false })
-                    .unwrap();
-                scenario.alice.audit_v5_probe = None;
-            }
-            let before = scenario
-                .alice
-                .audit_v5_probe
-                .as_ref()
-                .map(|probe| probe.rows.len());
+            let before = scenario.prepare_control_capture(capture);
             let account = scenario.alice.app.account_home().account("alice").unwrap();
             let signer = scenario
                 .alice
@@ -1621,39 +1624,15 @@ async fn pairing_inbox_audit_metrics() {
 
             let summary = scenario
                 .alice
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: scenario.alice.runtime.self_id(),
-                    group_id_hint: None,
+                .ingest_received_delivery(inbox_delivery(
+                    scenario.alice.runtime.self_id(),
                     message,
-                    received_at: cgka_traits::transport::Timestamp(now),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
+                    now,
+                ))
                 .await
                 .unwrap();
             assert!(summary.joined_groups.is_empty());
-            if let Some(before) = before {
-                assert_eq!(
-                    scenario.alice.audit_v5_probe.as_ref().unwrap().rows.len(),
-                    before
-                );
-            }
-            #[cfg(feature = "product-analytics-export")]
-            assert!(
-                scenario
-                    .alice
-                    .app
-                    .inner
-                    .product_analytics
-                    .test_payloads()
-                    .iter()
-                    .all(|event| event["eventName"] != "mdk_welcome_summary")
-            );
+            scenario.assert_no_welcome_metrics(before);
         }
     })
     .await
@@ -1668,19 +1647,7 @@ async fn duplicate_delivery_does_not_rejoin() {
         scenario.bob.sync().await.unwrap();
         let original_join = scenario.joins()[0].1.clone();
         let original_epoch = scenario.bob.runtime.group_record(&group).unwrap().epoch;
-        let delivery = cgka_traits::TransportDelivery {
-            account_id: cgka_traits::MemberId::new(hex::decode(&scenario.bob_id).unwrap()),
-            group_id_hint: None,
-            message: scenario.retained_welcome.clone().unwrap(),
-            received_at: cgka_traits::transport::Timestamp(1_700_000_002),
-            source: cgka_traits::TransportDeliverySource {
-                transport: cgka_traits::transport::TransportSource("nostr".into()),
-                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
-                endpoint: None,
-                subscription_id: None,
-                wire: None,
-            },
-        };
+        let delivery = scenario.bob_delivery(scenario.retained_welcome.clone().unwrap());
         let replay = scenario
             .bob
             .ingest_received_delivery(delivery)
@@ -1705,15 +1672,7 @@ async fn join_row_uses_install_anchor_and_omits_ambiguous_replacement() {
         let mut scenario = Scenario::new().await;
         let group = scenario.create().await;
         scenario.bob.sync().await.unwrap();
-        let observed = scenario
-            .capture()
-            .rows
-            .iter()
-            .find_map(|row| match &row.fields().event {
-                Event::WelcomeObserved(event) => Some(event),
-                _ => None,
-            })
-            .unwrap();
+        let observed = scenario.observed();
         let receive = (
             observed.receive_id.clone(),
             observed.outer_event_ref.clone(),
@@ -1742,6 +1701,26 @@ async fn join_row_uses_install_anchor_and_omits_ambiguous_replacement() {
     .expect("bounded join-anchor scenario");
 }
 
+fn checked_size(row: &Record, forbidden: &[&str]) -> (String, usize) {
+    let body = row.to_json().unwrap();
+    let kind = serde_json::to_value(&row.fields().event).unwrap()["type"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let text = std::str::from_utf8(&body).unwrap();
+    for &value in forbidden {
+        assert!(!text.contains(value));
+    }
+    (kind, body.len())
+}
+
+fn checked_sizes(rows: &[Record], forbidden: &[&str]) -> (usize, usize, Vec<(String, usize)>) {
+    let sizes: Vec<_> = rows.iter().map(|r| checked_size(r, forbidden)).collect();
+    let total = sizes.iter().map(|(_, size)| size).sum();
+    let largest = sizes.iter().map(|(_, size)| *size).max().unwrap();
+    (total, largest, sizes)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_welcome_pending_then_accepted_checkpoint_and_volume() {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -1758,25 +1737,9 @@ async fn real_welcome_pending_then_accepted_checkpoint_and_volume() {
             scenario.alice.group_mls_state(&group).unwrap().epoch,
             scenario.bob.group_mls_state(&group).unwrap().epoch
         );
-        let observed = scenario
-            .capture()
-            .rows
-            .iter()
-            .find_map(|r| match &r.fields().event {
-                Event::WelcomeObserved(e) => Some(e),
-                _ => None,
-            })
-            .unwrap();
+        let observed = scenario.observed();
         let outer = observed.outer_event_ref.clone();
-        let unwrapped = scenario
-            .capture()
-            .rows
-            .iter()
-            .find_map(|r| match &r.fields().event {
-                Event::WelcomeUnwrapped(e) => Some(e),
-                _ => None,
-            })
-            .unwrap();
+        let unwrapped = scenario.unwrapped();
         assert_eq!(unwrapped.receive_id, observed.receive_id);
         assert_eq!(unwrapped.outer_event_ref, outer);
         assert_eq!(unwrapped.result, UnwrapResult::Validated);
@@ -1910,26 +1873,22 @@ async fn real_welcome_pending_then_accepted_checkpoint_and_volume() {
         let mut total = 0;
         let mut largest = 0;
         let mut by_kind = std::collections::BTreeMap::<String, (usize, usize)>::new();
+        let key_package_id = hex::encode(scenario.key_package_event_id);
+        let forbidden = [
+            group_hex.as_str(),
+            &scenario.bob_id,
+            &key_package_id,
+            pending.via_welcome_message_id_hex.as_ref().unwrap(),
+            "synthetic private group title",
+            "synthetic content must never enter probe",
+        ];
         for row in &scenario.capture().rows {
-            let body = row.to_json().unwrap();
-            total += body.len();
-            largest = largest.max(body.len());
-            let value = serde_json::to_value(&row.fields().event).unwrap();
-            let kind = value["type"].as_str().unwrap().to_owned();
+            let (kind, size) = checked_size(row, &forbidden);
+            total += size;
+            largest = largest.max(size);
             let entry = by_kind.entry(kind).or_default();
             entry.0 += 1;
-            entry.1 += body.len();
-            let text = std::str::from_utf8(&body).unwrap();
-            for forbidden in [
-                &group_hex,
-                &scenario.bob_id,
-                &hex::encode(scenario.key_package_event_id),
-                pending.via_welcome_message_id_hex.as_ref().unwrap(),
-                "synthetic private group title",
-                "synthetic content must never enter probe",
-            ] {
-                assert!(!text.contains(forbidden));
-            }
+            entry.1 += size;
         }
         // A gross-regression bound for this local subset, not a bandwidth
         // target for the complete Welcome lifecycle or an upload measurement.
@@ -1941,37 +1900,7 @@ async fn real_welcome_pending_then_accepted_checkpoint_and_volume() {
             total + scenario.capture().rows.len()
         );
         let sender_rows = &scenario.sender_capture().rows;
-        let sender_body: usize = sender_rows
-            .iter()
-            .map(|row| row.to_json().unwrap().len())
-            .sum();
-        let sender_largest = sender_rows
-            .iter()
-            .map(|row| row.to_json().unwrap().len())
-            .max()
-            .unwrap();
-        let sender_by_kind = sender_rows
-            .iter()
-            .map(|row| {
-                let body = row.to_json().unwrap();
-                let kind = serde_json::to_value(&row.fields().event).unwrap()["type"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                let text = std::str::from_utf8(&body).unwrap();
-                for forbidden in [
-                    &group_hex,
-                    &scenario.bob_id,
-                    &hex::encode(scenario.key_package_event_id),
-                    pending.via_welcome_message_id_hex.as_ref().unwrap(),
-                    "synthetic private group title",
-                    "synthetic content must never enter probe",
-                ] {
-                    assert!(!text.contains(forbidden));
-                }
-                (kind, body.len())
-            })
-            .collect::<Vec<_>>();
+        let (sender_body, sender_largest, sender_by_kind) = checked_sizes(sender_rows, &forbidden);
         // The runtime records the founding Welcome's rows (checked above);
         // the probe records the new group's baseline.
         assert!(sender_body < 3000);
@@ -2015,20 +1944,12 @@ async fn founding_preparation_matches_two_recipients_without_order_inference() {
         carol.publish_key_package().await.unwrap();
         let carol_key_package_event_id: [u8; 32] = chat_key_package_event_id(&carol);
 
-        let group = scenario
-            .alice
-            .create_group_with_initial_source_and_optional_telemetry(
-                "two recipient preparation",
-                &[&scenario.bob_id, &carol_id],
-                crate::AppCreateGroupOptions::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
+        let group = found_group(
+            &mut scenario.alice,
+            "two recipient preparation",
+            &[&scenario.bob_id, &carol_id],
+        )
+        .await;
         assert_eq!(scenario.alice.members(&group).unwrap().len(), 3);
         let retained = scenario
             .alice
@@ -2164,20 +2085,12 @@ async fn founding_preparation_records_every_device_of_one_account() {
         bob_second.publish_key_package().await.unwrap();
         let second_key_package_event_id: [u8; 32] = chat_key_package_event_id(&bob_second);
 
-        let group = scenario
-            .alice
-            .create_group_with_initial_source_and_optional_telemetry(
-                "two device preparation",
-                &[&scenario.bob_id],
-                crate::AppCreateGroupOptions::default(),
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
+        let group = found_group(
+            &mut scenario.alice,
+            "two device preparation",
+            &[&scenario.bob_id],
+        )
+        .await;
         let retained = scenario
             .alice
             .runtime
@@ -2272,19 +2185,7 @@ async fn hash_valid_unsigned_gift_wrap_is_observed_then_rejected_without_inner_r
         };
         event.id = event.computed_id();
         let message = event.to_transport_message().unwrap();
-        let delivery = cgka_traits::TransportDelivery {
-            account_id: cgka_traits::MemberId::new(hex::decode(&scenario.bob_id).unwrap()),
-            group_id_hint: None,
-            message,
-            received_at: cgka_traits::transport::Timestamp(1_700_000_002),
-            source: cgka_traits::TransportDeliverySource {
-                transport: cgka_traits::transport::TransportSource("nostr".into()),
-                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
-                endpoint: None,
-                subscription_id: None,
-                wire: None,
-            },
-        };
+        let delivery = scenario.bob_delivery(message);
         let summary = scenario
             .bob
             .ingest_received_delivery(delivery)
@@ -2294,20 +2195,8 @@ async fn hash_valid_unsigned_gift_wrap_is_observed_then_rejected_without_inner_r
         assert!(summary.events.is_empty());
         assert!(scenario.bob_app.groups("bob").unwrap().is_empty());
         let rows = &scenario.capture().rows;
-        let observed = rows
-            .iter()
-            .find_map(|r| match &r.fields().event {
-                Event::WelcomeObserved(e) => Some(e),
-                _ => None,
-            })
-            .unwrap();
-        let rejected = rows
-            .iter()
-            .find_map(|r| match &r.fields().event {
-                Event::WelcomeUnwrapped(e) => Some(e),
-                _ => None,
-            })
-            .unwrap();
+        let observed = scenario.observed();
+        let rejected = scenario.unwrapped();
         assert_eq!(rejected.receive_id, observed.receive_id);
         assert_eq!(rejected.outer_event_ref, observed.outer_event_ref);
         assert_eq!(rejected.result, UnwrapResult::Rejected);
@@ -2321,28 +2210,10 @@ async fn hash_valid_unsigned_gift_wrap_is_observed_then_rejected_without_inner_r
                 .all(|r| !matches!(r.fields().event, Event::AppGroupUpdateFinished(_)))
         );
         scenario.assert_clean();
-        for row in rows {
-            let text = String::from_utf8(row.to_json().unwrap()).unwrap();
-            assert!(!text.contains(&scenario.bob_id));
-            assert!(!text.contains(&event.id));
-            assert!(!text.contains("synthetic invalid gift wrap"));
-        }
-        let body: usize = rows.iter().map(|r| r.to_json().unwrap().len()).sum();
-        let largest = rows
-            .iter()
-            .map(|r| r.to_json().unwrap().len())
-            .max()
-            .unwrap();
-        let by_kind = rows
-            .iter()
-            .map(|r| {
-                let value = serde_json::to_value(&r.fields().event).unwrap();
-                (
-                    value["type"].as_str().unwrap().to_owned(),
-                    r.to_json().unwrap().len(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let (body, largest, by_kind) = checked_sizes(
+            rows,
+            &[&scenario.bob_id, &event.id, "synthetic invalid gift wrap"],
+        );
         println!(
             "v5 rejected unwrap: rows={} body_bytes={body} jsonl_bytes={} \
              largest_body_bytes={largest} by_kind={by_kind:?}",
@@ -2354,56 +2225,58 @@ async fn hash_valid_unsigned_gift_wrap_is_observed_then_rejected_without_inner_r
     .expect("bounded invalid-signature scenario");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
-    let sender = nostr::prelude::Keys::generate();
-    let recipient = nostr::prelude::Keys::generate();
-    let wrong_key = nostr::prelude::Keys::generate();
+fn arm(slot: &Mutex<PeelSlot>, message: &TransportMessage, receive: &str) {
+    let id: [u8; 32] = message.id.as_slice().try_into().unwrap();
+    slot.lock().unwrap().arm(
+        message,
+        (
+            receive.repeat(16).try_into().unwrap(),
+            NostrEventRef::from_validated_event_id(&id),
+        ),
+    );
+}
+
+async fn sealed_fixture(
+    ciphertext: &[u8],
+    metadata: WelcomeMetadata,
+    receive: &str,
+    wrong_key: bool,
+) -> (TransportMessage, ProbeSealer) {
+    let sender = Keys::generate();
+    let recipient = Keys::generate();
     let clock = Arc::new(SystemWallClock);
     let message = NostrInboxSealer::new(Arc::new(sender), clock.clone())
         .seal_welcome(&OutboundWelcome {
             local_id: MessageId::new(Vec::new()),
             recipient: MemberId::new(recipient.public_key().to_bytes().to_vec()),
             payload: EncryptedPayload {
-                ciphertext: b"synthetic MLS bytes".to_vec(),
+                ciphertext: ciphertext.to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(WelcomeMetadata::published(
-                cgka_traits::MessageId::new(vec![0x44; 32]),
-                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
-            )),
+            metadata: Some(metadata),
         })
         .await
         .unwrap();
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default()));
-    let id: [u8; 32] = message.id.as_slice().try_into().unwrap();
-    slot.lock().unwrap().arm(
-        &message,
-        (
-            "33".repeat(16).try_into().unwrap(),
-            NostrEventRef::from_validated_event_id(&id),
-        ),
-    );
+    let slot = Arc::default();
+    arm(&slot, &message, receive);
+    let keys = if wrong_key {
+        Keys::generate()
+    } else {
+        recipient
+    };
     let sealer = ProbeSealer {
-        inner: NostrInboxSealer::new(Arc::new(wrong_key), clock),
-        slot: slot.clone(),
+        inner: NostrInboxSealer::new(Arc::new(keys), clock),
+        slot,
         storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
             .unwrap()
             .app_storage(),
         account_storage: None,
         pairing: None,
     };
-    assert!(matches!(
-        sealer.unseal(&message).await,
-        Err(PeelerError::DecryptFailed)
-    ));
-    let (is_recovery, completion) = slot.lock().unwrap().take();
-    assert!(!is_recovery);
-    let completion = completion.unwrap();
-    assert_eq!(completion.result, UnwrapResult::Failed);
-    assert_eq!(completion.reason, Some(UnwrapReason::UnwrapFailed));
-    assert!(completion.provenance.is_none());
-    let mut capture = probe();
+    (message, sealer)
+}
+
+fn unwrap_row(capture: &mut WelcomeProbe, completion: PeelCompletion) -> &WelcomeUnwrapped {
     capture.unwrapped(completion);
     assert_eq!(capture.invalid, 0);
     assert!(matches!(
@@ -2413,50 +2286,48 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
     let Event::WelcomeUnwrapped(row) = &capture.rows[1].fields().event else {
         panic!("expected unwrap row")
     };
+    row
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
+    let (message, sealer) = sealed_fixture(
+        b"synthetic MLS bytes",
+        WelcomeMetadata::published(
+            MessageId::new(vec![0x44; 32]),
+            vec!["wss://group.example".into()],
+        ),
+        "33",
+        true,
+    )
+    .await;
+    assert!(matches!(
+        sealer.unseal(&message).await,
+        Err(PeelerError::DecryptFailed)
+    ));
+    let (is_recovery, completion) = sealer.slot.lock().unwrap().take();
+    assert!(!is_recovery);
+    let completion = completion.unwrap();
+    assert_eq!(completion.result, UnwrapResult::Failed);
+    assert_eq!(completion.reason, Some(UnwrapReason::UnwrapFailed));
+    assert!(completion.provenance.is_none());
+    let mut capture = probe();
+    let row = unwrap_row(&mut capture, completion);
     assert!(row.rumor_event_ref.is_none());
     assert!(row.key_package_event_ref.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validated_reinit_welcome_without_key_package_event_id_records_welcome_unwrapped() {
-    let sender = nostr::prelude::Keys::generate();
-    let recipient = nostr::prelude::Keys::generate();
-    let clock = Arc::new(SystemWallClock);
-    let message = NostrInboxSealer::new(Arc::new(sender), clock.clone())
-        .seal_welcome(&OutboundWelcome {
-            local_id: MessageId::new(Vec::new()),
-            recipient: MemberId::new(recipient.public_key().to_bytes().to_vec()),
-            payload: EncryptedPayload {
-                ciphertext: b"synthetic ReInit MLS bytes".to_vec(),
-                aad: Vec::new(),
-            },
-            metadata: Some(WelcomeMetadata::reinit_offer(
-                vec![0x55; 32],
-                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
-            )),
-        })
-        .await
-        .unwrap();
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default()));
-    let id: [u8; 32] = message.id.as_slice().try_into().unwrap();
-    slot.lock().unwrap().arm(
-        &message,
-        (
-            "44".repeat(16).try_into().unwrap(),
-            NostrEventRef::from_validated_event_id(&id),
-        ),
-    );
-    let sealer = ProbeSealer {
-        inner: NostrInboxSealer::new(Arc::new(recipient), clock),
-        slot: slot.clone(),
-        storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
-            .unwrap()
-            .app_storage(),
-        account_storage: None,
-        pairing: None,
-    };
+    let (message, sealer) = sealed_fixture(
+        b"synthetic ReInit MLS bytes",
+        WelcomeMetadata::reinit_offer(vec![0x55; 32], vec!["wss://group.example".into()]),
+        "44",
+        false,
+    )
+    .await;
     let _peeled = sealer.unseal(&message).await.unwrap();
-    let (is_recovery, completion) = slot.lock().unwrap().take();
+    let (is_recovery, completion) = sealer.slot.lock().unwrap().take();
     assert!(!is_recovery);
     let completion = completion.unwrap();
     assert_eq!(completion.result, UnwrapResult::Validated);
@@ -2469,15 +2340,7 @@ async fn validated_reinit_welcome_without_key_package_event_id_records_welcome_u
     );
 
     let mut capture = probe();
-    capture.unwrapped(completion);
-    assert_eq!(capture.invalid, 0);
-    assert!(matches!(
-        capture.rows[0].fields().event,
-        Event::WelcomeObserved(_)
-    ));
-    let Event::WelcomeUnwrapped(row) = &capture.rows[1].fields().event else {
-        panic!("expected unwrap row")
-    };
+    let row = unwrap_row(&mut capture, completion);
     assert_eq!(row.result, UnwrapResult::Validated);
     assert!(row.rumor_event_ref.is_some());
     assert!(row.key_package_event_ref.is_none());
@@ -2489,12 +2352,7 @@ async fn engine_join_survives_app_checkpoint_failure_without_false_success() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut scenario = Scenario::new().await;
         let group = scenario.create().await;
-        scenario
-            .bob
-            .audit_v5_probe
-            .as_mut()
-            .unwrap()
-            .reject_checkpoints = true;
+        scenario.capture_mut().reject_checkpoints = true;
         assert!(scenario.bob.sync().await.is_err());
         // Actual canonical MLS state already exists even though the pending
         // invitation has not crossed the app checkpoint transaction.
@@ -2549,12 +2407,7 @@ async fn engine_join_survives_app_checkpoint_failure_without_false_success() {
         let first_update = failed.update_id.clone();
         let outer = failed.outer_event_ref.clone();
 
-        scenario
-            .bob
-            .audit_v5_probe
-            .as_mut()
-            .unwrap()
-            .reject_checkpoints = false;
+        scenario.capture_mut().reject_checkpoints = false;
         scenario.bob.sync().await.unwrap();
         assert!(
             scenario
@@ -2658,20 +2511,11 @@ async fn ignored_relay_replays_add_only_their_outcome_row() {
         let peer = sent(&mut scenario.alice, &group).await;
         let own = sent(&mut scenario.bob, &group).await;
         let mut deliver = async |message: &TransportMessage| {
-            let mut deliveries = scenario
-                .bob
-                .adapter
-                .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
-                    endpoint: url.clone().into(),
-                    subscription_id: Some("group".into()),
-                    event: NostrTransportEvent::from_transport_message(message).unwrap(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(deliveries.len(), 1);
+            let event = NostrTransportEvent::from_transport_message(message).unwrap();
+            let delivery = recover(&scenario.bob, &url, event, Some("group".into())).await;
             scenario
                 .bob
-                .ingest_received_delivery(deliveries.remove(0))
+                .ingest_received_delivery(delivery)
                 .await
                 .unwrap();
             actual_v5_lines(&scenario.bob_app, "bob")
@@ -2730,10 +2574,7 @@ async fn welcome_checkpoint_with_distinct_application_ack_keeps_generic_outcome(
         // actual join and receive paths. A single non-Welcome ack must not be
         // mistaken for the Welcome's own ack merely because its count is one.
         scenario
-            .bob
-            .audit_v5_probe
-            .as_mut()
-            .unwrap()
+            .capture_mut()
             .projected(&welcome_event, UpdateCause::WelcomeJoin);
         scenario
             .bob
@@ -2743,14 +2584,25 @@ async fn welcome_checkpoint_with_distinct_application_ack_keeps_generic_outcome(
             .bob
             .pending_group_projection_updates
             .insert(hex::encode(group.as_slice()));
+        let before = actual_v5_rows(&scenario.bob_app, "bob").len();
+        let updates = scenario.updates().len();
         scenario.bob.accept_group_invite(&group).unwrap();
+        let after = scenario.updates();
+        assert_eq!(after.len(), updates + 1);
+        assert_eq!(after[updates].cause, UpdateCause::InviteConfirmation);
+        assert_eq!(after[updates].checkpoint, Checkpoint::Committed);
+        assert_eq!(after[updates].invite_state, InviteState::Accepted);
         let message_ref = EngineMessageRef::from_message_id(message_id.as_slice()).unwrap();
-        assert!(actual_v5_rows(&scenario.bob_app, "bob").iter().any(|row| {
-            matches!(&row.fields().event, Event::AppUpdateOutcome(outcome)
+        assert!(
+            actual_v5_rows(&scenario.bob_app, "bob")[before..]
+                .iter()
+                .any(|row| {
+                    matches!(&row.fields().event, Event::AppUpdateOutcome(outcome)
                 if outcome.category == AppUpdateCategory::AccountProjectionCheckpoint
                     && outcome.transaction == AppUpdateTransaction::Committed
                     && outcome.message_ref.as_ref() == Some(&message_ref))
-        }));
+                })
+        );
         scenario.assert_clean();
     })
     .await
@@ -2770,7 +2622,7 @@ async fn failed_acceptance_has_one_checkpoint_result_and_restores_origin() {
             .unwrap();
         // Exercise an outstanding origin alongside a persisted pending row,
         // as may occur after an uncertain checkpoint result.
-        let capture = scenario.bob.audit_v5_probe.as_mut().unwrap();
+        let capture = scenario.capture_mut();
         capture.projected(event, UpdateCause::WelcomeJoin);
         capture.reject_checkpoints = true;
         let before = scenario.updates().len();
@@ -2797,12 +2649,7 @@ async fn failed_acceptance_has_one_checkpoint_result_and_restores_origin() {
                 .collect::<Vec<_>>(),
             vec![UpdateCause::WelcomeJoin]
         );
-        scenario
-            .bob
-            .audit_v5_probe
-            .as_mut()
-            .unwrap()
-            .reject_checkpoints = false;
+        scenario.capture_mut().reject_checkpoints = false;
         scenario.bob.accept_group_invite(&group).unwrap();
         assert_eq!(scenario.updates().len(), before + 2);
         let accepted = scenario.updates()[before + 1];

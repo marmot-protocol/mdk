@@ -1029,16 +1029,20 @@ async fn an_upload_whose_group_awaits_hydration_is_uploaded_again() {
     );
 }
 
-fn wait_for_release<'a>(
-    app: &'a MarmotApp,
-    connection: &'a rusqlite::Connection,
-) -> impl Future<Output = ()> + 'a {
-    boxed(move || async move {
+async fn await_release(
+    app: &MarmotApp,
+    connection: &rusqlite::Connection,
+    seconds: u64,
+    reason: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
         while count(connection, "outgoing_attachment_uploads") != 0 || media_files_on_disk(app) != 0
         {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
+    .await
+    .expect(reason);
 }
 
 /// A file upload dropped before its first poll, as when the account worker
@@ -1110,12 +1114,13 @@ async fn a_send_dropped_during_staging_releases_its_upload() {
         control.processed_bytes() < len,
         "the send was dropped while its body was staging"
     );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        wait_for_release(&app, &connection),
+    await_release(
+        &app,
+        &connection,
+        60,
+        "the dropped send's upload and staged file are released",
     )
-    .await
-    .expect("the dropped send's upload and staged file are released");
+    .await;
     assert_eq!(count(&connection, "media_files"), 0);
 }
 
@@ -1139,12 +1144,13 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
     assert_eq!(count(&connection, "outgoing_attachment_uploads"), 1);
     assert_eq!(media_files_on_disk(&app), 1);
     drop(uploads);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        wait_for_release(&app, &connection),
+    await_release(
+        &app,
+        &connection,
+        10,
+        "the unadmitted upload and its staged file are released",
     )
-    .await
-    .expect("the unadmitted upload and its staged file are released");
+    .await;
     server.abort();
     let _ = server.await;
 }
@@ -1171,12 +1177,13 @@ async fn an_undelivered_upload_only_result_is_released() {
     let handoff = handoff.expect("an upload-only result hands its uploads back armed");
     assert_eq!(count(&connection, "outgoing_attachment_uploads"), 1);
     drop(handoff);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        wait_for_release(&app, &connection),
+    await_release(
+        &app,
+        &connection,
+        10,
+        "the undelivered upload and its staged file are released",
     )
-    .await
-    .expect("the undelivered upload and its staged file are released");
+    .await;
 }
 
 /// Upload-only calls ignore token state, rejected tokens issue no PUT, and
@@ -1455,11 +1462,17 @@ impl UploadFixture {
         self.puts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn spawn_send(&self) -> tokio::task::JoinHandle<Result<MediaUploadResult, AppError>> {
+    async fn start_held_upload(
+        &self,
+        gate: &UploadGate,
+    ) -> tokio::task::JoinHandle<Result<MediaUploadResult, AppError>> {
         let runtime = self.runtime.clone();
         let group = self.group.clone();
         let request = self.request(1, true);
-        tokio::spawn(async move { runtime.upload_media("alice", &group, request).await })
+        let mut caller =
+            tokio::spawn(async move { runtime.upload_media("alice", &group, request).await });
+        gate.wait_for_first_put(&mut caller).await;
+        caller
     }
 
     /// Once a PUT waits at `gate`, commit a group change that advances the
@@ -1766,8 +1779,7 @@ async fn a_sending_upload_whose_caller_left_is_still_sent_at_the_new_epoch() {
     let gate = Arc::new(UploadGate::default());
     let f = UploadFixture::with_gate(Some(gate.clone())).await;
     let before = f.epoch();
-    let mut caller = f.spawn_send();
-    gate.wait_for_first_put(&mut caller).await;
+    let caller = f.start_held_upload(&gate).await;
     boxed(|| {
         f.runtime
             .update_group_profile("alice", &f.group, Some("renamed".into()), None)
@@ -1804,8 +1816,7 @@ async fn a_sending_upload_whose_caller_left_is_still_sent_at_the_new_epoch() {
 async fn a_sending_upload_whose_group_disbands_mid_put_fails_as_disbanding() {
     let gate = Arc::new(UploadGate::default());
     let f = UploadFixture::settling_at_once(Some(gate.clone())).await;
-    let mut upload = f.spawn_send();
-    gate.wait_for_first_put(&mut upload).await;
+    let upload = f.start_held_upload(&gate).await;
     boxed(|| f.runtime.disband_group("alice", &f.group))
         .await
         .unwrap();

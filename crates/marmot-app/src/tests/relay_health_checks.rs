@@ -2420,18 +2420,8 @@ async fn relay_repair_serializes_behind_pending_native_relay_list_setter() {
         .await
         .expect("native setter should send EVENT to gated relay");
 
-    // Start apply_relay_repair while the native setter is still waiting for OK.
-    let repair_task = tokio::spawn({
-        let runtime = runtime.clone();
-        let label = account.label.clone();
-        async move { runtime.apply_relay_repair(&label, proposal).await }
-    });
-
-    // Give the repair task scheduling turns and confirm it stays serialized
-    // behind the native setter instead of publishing a competing event.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let mut repair = std::pin::pin!(runtime.apply_relay_repair(&account.label, proposal));
+    assert!(futures::poll!(&mut repair).is_pending());
     assert_eq!(
         published_count.load(Ordering::SeqCst),
         1,
@@ -2448,8 +2438,13 @@ async fn relay_repair_serializes_behind_pending_native_relay_list_setter() {
         updated_status.inbox.relays.contains(&manual_relay.url),
         "native setter must commit manual relay edit"
     );
+    // Tokio hands the lock to the first waiter. Until we poll repair again,
+    // a later edit cannot acquire it even though the setter has returned.
+    let mut later = std::pin::pin!(app.lock_account_relay_list_edit(&account.account_id_hex));
+    assert!(futures::poll!(&mut later).is_pending());
+    let repair_result = repair.await;
+    drop(later.await);
 
-    let repair_result = repair_task.await.unwrap();
     assert!(
         matches!(
             repair_result,

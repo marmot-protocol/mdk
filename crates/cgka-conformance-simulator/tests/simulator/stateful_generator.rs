@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
+use super::{family_input, report_args};
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, GeneratedSubjectKind, HarnessStorageMode, ReportArgs, ReportInput,
-    STATEFUL_CHAT_JOURNEY_FAMILY, ScenarioStep, TraceExpectation, compile_scenario,
-    generate_stateful_chat_journey_family, run_report,
+    GeneratedScenarioInputV1, GeneratedSubjectKind, ReportInput, STATEFUL_CHAT_JOURNEY_FAMILY,
+    ScenarioStep, TraceExpectation, compile_scenario, generate_stateful_chat_journey_family,
+    run_report,
 };
 
 #[test]
@@ -82,18 +83,11 @@ async fn report_runner_executes_and_preserves_both_journey_profiles() {
         .prefix("stateful-journey-")
         .tempdir_in(&target)
         .expect("private report output under target");
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedFamily {
-            family: STATEFUL_CHAT_JOURNEY_FAMILY.into(),
-            seed: 42,
-            cases: 8,
-        },
-        out: output.path().to_path_buf(),
-        strict_oracle: true,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+    let summary = run_report(&report_args(
+        family_input(STATEFUL_CHAT_JOURNEY_FAMILY, 42, 8),
+        output.path(),
+        true,
+    ))
     .await
     .expect("representative journeys execute");
 
@@ -142,17 +136,14 @@ async fn report_runner_executes_and_preserves_both_journey_profiles() {
         .prefix("stateful-journey-replay-")
         .tempdir_in(&target)
         .expect("private replay output under target");
-    let replay = run_report(&ReportArgs {
-        input: ReportInput::GeneratedInputs {
+    let replay = run_report(&report_args(
+        ReportInput::GeneratedInputs {
             paths: vec![retained_input.expect("retained input was saved")],
             adapter: None,
         },
-        out: replay_output.path().to_path_buf(),
-        strict_oracle: true,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+        replay_output.path(),
+        true,
+    ))
     .await
     .expect("saved retained-relay input replays");
     assert_eq!(replay.total(), 1);

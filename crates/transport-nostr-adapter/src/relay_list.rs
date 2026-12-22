@@ -34,28 +34,18 @@ pub fn parse_nip65_relay_set(event: &NostrTransportEvent) -> NostrNip65RelaySet 
 
     let mut relays = NostrNip65RelaySet::default();
     for tag in &event.tags {
-        let (relay, read, write) = match tag.as_slice() {
-            [name, relay, marker_and_extensions @ ..]
-                if name == NIP65_RELAY_TAG && !relay.trim().is_empty() =>
-            {
-                match marker_and_extensions.first().map(String::as_str) {
-                    None => (relay.trim(), true, true),
-                    Some(marker) if marker.eq_ignore_ascii_case("read") => {
-                        (relay.trim(), true, false)
-                    }
-                    Some(marker) if marker.eq_ignore_ascii_case("write") => {
-                        (relay.trim(), false, true)
-                    }
-                    Some(_) => continue,
-                }
-            }
-            _ => continue,
+        let [name, relay, rest @ ..] = tag.as_slice() else {
+            continue;
         };
-
-        if read {
+        let relay = relay.trim();
+        if name != NIP65_RELAY_TAG || relay.is_empty() {
+            continue;
+        }
+        let marker = rest.first();
+        if marker.is_none_or(|value| value.eq_ignore_ascii_case("read")) {
             push_unique_endpoint(&mut relays.read_relays, relay);
         }
-        if write {
+        if marker.is_none_or(|value| value.eq_ignore_ascii_case("write")) {
             push_unique_endpoint(&mut relays.write_relays, relay);
         }
     }
@@ -63,7 +53,6 @@ pub fn parse_nip65_relay_set(event: &NostrTransportEvent) -> NostrNip65RelaySet 
 }
 
 fn push_unique_endpoint(endpoints: &mut Vec<TransportEndpoint>, relay: &str) {
-    let relay = relay.trim();
     if !endpoints.iter().any(|endpoint| endpoint.0 == relay) {
         endpoints.push(TransportEndpoint(relay.to_owned()));
     }
@@ -106,23 +95,30 @@ pub struct NostrAccountRelayListPublication {
     pub publish_endpoints: Vec<TransportEndpoint>,
 }
 
+fn validate_publication(
+    account: &MemberId,
+    no_relays: bool,
+    endpoints: &[TransportEndpoint],
+) -> Result<(), TransportAdapterError> {
+    let reason = if account.as_slice().len() != 32 {
+        "account relay-list author must be a 32-byte Nostr pubkey"
+    } else if no_relays {
+        "account relay-list relays must not be empty"
+    } else if endpoints.is_empty() {
+        "account relay-list publish endpoints must not be empty"
+    } else {
+        return Ok(());
+    };
+    Err(TransportAdapterError::Publish(reason.into()))
+}
+
 impl NostrAccountRelayListPublication {
     pub fn to_event(&self) -> Result<NostrTransportEvent, TransportAdapterError> {
-        if self.account_id.as_slice().len() != 32 {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list author must be a 32-byte Nostr pubkey".into(),
-            ));
-        }
-        if self.relays.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list relays must not be empty".into(),
-            ));
-        }
-        if self.publish_endpoints.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list publish endpoints must not be empty".into(),
-            ));
-        }
+        validate_publication(
+            &self.account_id,
+            self.relays.is_empty(),
+            &self.publish_endpoints,
+        )?;
 
         let relay_tag = self.list_kind.relay_tag();
         let tags = self
@@ -150,42 +146,22 @@ pub struct NostrNip65RelayListPublication {
 
 impl NostrNip65RelayListPublication {
     pub fn to_event(&self) -> Result<NostrTransportEvent, TransportAdapterError> {
-        if self.account_id.as_slice().len() != 32 {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list author must be a 32-byte Nostr pubkey".into(),
-            ));
-        }
-        if self.relays.read_relays.is_empty() && self.relays.write_relays.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list relays must not be empty".into(),
-            ));
-        }
-        if self.publish_endpoints.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "account relay-list publish endpoints must not be empty".into(),
-            ));
-        }
+        validate_publication(
+            &self.account_id,
+            self.relays.read_relays.is_empty() && self.relays.write_relays.is_empty(),
+            &self.publish_endpoints,
+        )?;
 
         let mut tags = Vec::new();
         for endpoint in &self.relays.read_relays {
-            let write = self
-                .relays
-                .write_relays
-                .iter()
-                .any(|candidate| candidate == endpoint);
             let mut tag = vec![NIP65_RELAY_TAG.into(), endpoint.0.clone()];
-            if !write {
+            if !self.relays.write_relays.contains(endpoint) {
                 tag.push("read".into());
             }
             tags.push(tag);
         }
         for endpoint in &self.relays.write_relays {
-            if self
-                .relays
-                .read_relays
-                .iter()
-                .any(|candidate| candidate == endpoint)
-            {
+            if self.relays.read_relays.contains(endpoint) {
                 continue;
             }
             tags.push(vec![

@@ -349,11 +349,11 @@ mod tests {
         let now = 100 * DAY;
         assert_eq!(advance_clock(None, now), clock(now, now));
         assert_eq!(
-            advance_clock(Some(clock(now - RUNNING_GAP_SECS, 10 * DAY)), now),
+            advance_clock(Some(clock(now - DAY, 10 * DAY)), now),
             clock(now, 10 * DAY)
         );
         assert_eq!(
-            advance_clock(Some(clock(now - RUNNING_GAP_SECS - 1, 10 * DAY)), now),
+            advance_clock(Some(clock(now - DAY - 1, 10 * DAY)), now),
             clock(now, now)
         );
         assert_eq!(

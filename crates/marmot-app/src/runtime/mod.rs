@@ -66,6 +66,14 @@ const MEDIA_REPLAY_LIMIT: usize = 4;
 /// Attachment downloads in flight at once across every account of a runtime.
 pub(crate) const ATTACHMENT_TRANSFER_LIMIT: usize = 4;
 
+fn drain_window_invalidations<T: Clone>(receiver: &mut broadcast::Receiver<T>) {
+    // Receiver::len includes messages already overwritten after lag. Bound drain
+    // attempts even when a paused consumer missed millions of invalidations.
+    const LIMIT: usize = 1024;
+    for _ in 0..receiver.len().min(LIMIT) {
+        let _ = receiver.try_recv();
+    }
+}
 mod account_attention;
 pub(crate) mod account_worker;
 mod audit_delivery_status;

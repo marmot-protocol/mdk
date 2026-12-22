@@ -7,8 +7,8 @@ use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, Tra
 use cgka_traits::types::{MemberId, MessageId};
 use nostr::prelude::Event;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::io::Write as _;
 
 /// Nostr event shape consumed and produced at the peeler boundary.
 ///
@@ -38,10 +38,12 @@ impl NostrTransportEvent {
         // telemetry, and the forensic `wire_id`, so bind it to the event hash
         // here rather than trusting the self-reported id. Signature
         // verification belongs to the ingest boundary, not group peeling.
-        if !self.id.eq_ignore_ascii_case(&self.computed_id()) {
+        let id_bytes =
+            decode_hex_array::<32>(&self.id).map_err(|_| NostrPeelerError::InvalidSignature)?;
+        if id_bytes != self.computed_id_bytes() {
             return Err(NostrPeelerError::InvalidSignature);
         }
-        let id = MessageId::new(decode_hex_exact("event id", &self.id, 32)?);
+        let id = MessageId::new(id_bytes.to_vec());
         let envelope = match self.kind {
             KIND_MARMOT_GROUP_MESSAGE => TransportEnvelope::GroupMessage {
                 transport_group_id: self.kind_445_transport_group_id()?,
@@ -156,9 +158,8 @@ impl NostrTransportEvent {
             kind: u64::from(event.kind.as_u16()),
             tags: event
                 .tags
-                .clone()
-                .into_iter()
-                .map(|tag| tag.to_vec())
+                .iter()
+                .map(|tag| tag.as_slice().to_vec())
                 .collect(),
             content: event.content.clone(),
             sig: Some(event.sig.to_string()),
@@ -170,7 +171,7 @@ impl NostrTransportEvent {
         let Some(signature) = self.sig.as_deref() else {
             return Err(NostrPeelerError::InvalidSignature);
         };
-        if decode_hex_exact("event signature", signature, 64).is_err() {
+        if decode_hex_array::<64>(signature).is_err() {
             return Err(NostrPeelerError::InvalidSignature);
         }
         // The SDK can discard extra hex digits when decoding into a 32-byte field.
@@ -238,7 +239,14 @@ impl NostrTransportEvent {
     /// computed from this event's own fields, independent of the self-reported
     /// `id` field.
     pub fn computed_id(&self) -> String {
-        pre_signing_id(
+        hex::encode(self.computed_id_bytes())
+    }
+
+    /// Raw 32-byte NIP-01 event id computed by streaming the canonical JSON
+    /// preimage directly into SHA-256 without intermediate DOM or buffer
+    /// allocations.
+    pub(crate) fn computed_id_bytes(&self) -> [u8; 32] {
+        pre_signing_id_bytes(
             &self.pubkey,
             self.created_at,
             self.kind,
@@ -268,7 +276,9 @@ impl NostrTransportEvent {
         content: String,
         created_at: u64,
     ) -> Self {
-        let id = pre_signing_id(&pubkey, created_at, kind, &tags, &content);
+        let id = hex::encode(pre_signing_id_bytes(
+            &pubkey, created_at, kind, &tags, &content,
+        ));
         Self {
             id,
             pubkey,
@@ -281,27 +291,37 @@ impl NostrTransportEvent {
     }
 }
 
-fn pre_signing_id(
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pre_signing_id_bytes(
     pubkey: &str,
     created_at: u64,
     kind: u64,
     tags: &[Vec<String>],
     content: &str,
-) -> String {
-    let preimage = Value::Array(vec![
-        Value::from(0u8),
-        Value::from(pubkey),
-        Value::from(created_at),
-        Value::from(kind),
-        Value::Array(
-            tags.iter()
-                .map(|tag| Value::Array(tag.iter().map(|v| Value::from(v.as_str())).collect()))
-                .collect(),
-        ),
-        Value::from(content),
-    ]);
-    let bytes = serde_json::to_vec(&preimage).expect("serializing Nostr event id should not fail");
-    hex::encode(Sha256::digest(bytes))
+) -> [u8; 32] {
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &(0u8, pubkey, created_at, kind, tags, content))
+        .expect("serializing Nostr event id should not fail");
+    let _ = writer.flush();
+    writer.0.finalize().into()
+}
+
+pub(crate) fn decode_hex_array<const N: usize>(value: &str) -> Result<[u8; N], hex::FromHexError> {
+    let mut bytes = [0u8; N];
+    hex::decode_to_slice(value, &mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) fn decode_hex(label: &str, value: &str) -> Result<Vec<u8>, NostrPeelerError> {
@@ -639,7 +659,14 @@ mod tests {
         let dto = NostrTransportEvent::from_nostr_event(&signed).unwrap();
 
         assert_eq!(dto.id, dto.computed_id());
+        assert_eq!(dto.computed_id_bytes(), *signed.id.as_bytes());
         assert!(dto.to_transport_message().is_ok());
+
+        // Uppercase hex id still matches case-insensitively without allocating a
+        // computed hex string.
+        let mut upper = dto;
+        upper.id = upper.id.to_ascii_uppercase();
+        assert!(upper.to_transport_message().is_ok());
     }
 
     #[test]

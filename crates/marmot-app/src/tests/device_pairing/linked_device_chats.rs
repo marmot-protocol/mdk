@@ -493,6 +493,34 @@ async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
     forwarded_invitation_case(true).await;
 }
 
+fn bob_inviting_alice(
+    relay: &Arc<ScriptedPushRelayClient>,
+    phone: &Device,
+) -> impl Future<Output = (tempfile::TempDir, AppClient, String, String)> {
+    boxed(move || async move {
+        let alice = phone.account_id();
+        let (dir, app, bob_id) = bob_account(relay);
+        remember_test_member_inbox(&app, &alice, "wss://relay.example");
+        let bob = app.client("bob").await.unwrap();
+        (dir, bob, alice, bob_id)
+    })
+}
+
+fn accept_from_bob(
+    relay: &Arc<ScriptedPushRelayClient>,
+    phone: &mut Device,
+    name: &str,
+) -> impl Future<Output = (tempfile::TempDir, AppClient, String, GroupId)> {
+    boxed(move || async move {
+        let (dir, mut bob, alice, bob_id) = bob_inviting_alice(relay, phone).await;
+        let chat = create_chat(&mut bob, name, &[&alice]).await;
+        deliver_new(&mut phone.client, relay, &mut phone.cursor).await;
+        phone.client.sync().await.unwrap();
+        phone.client.accept_group_invite(&chat).unwrap();
+        (dir, bob, bob_id, chat)
+    })
+}
+
 /// The laptop pinned another key for the inviter than the one in the chat,
 /// so an acceptance the phone made holds there as an invitation until the
 /// laptop's user confirms the key (mdk#4157).
@@ -500,14 +528,8 @@ async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
 async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
     crate::client::boxed(|| async {
         let (relay, [mut phone]) = alice_devices::<1>().await;
-        let alice = phone.account_id();
-        let (_bob_dir, bob_app, bob_id) = bob_account(&relay);
-        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-        let mut bob = bob_app.client("bob").await.unwrap();
-        let chat = create_chat(&mut bob, "pinned elsewhere", &[&alice]).await;
-        deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-        phone.client.sync().await.unwrap();
-        phone.client.accept_group_invite(&chat).unwrap();
+        let (_bob_dir, _bob, bob_id, chat) =
+            accept_from_bob(&relay, &mut phone, "pinned elsewhere").await;
 
         let mut laptop = another_alice_device(&relay, &phone).await;
         laptop
@@ -548,10 +570,7 @@ async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
 fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Future<Output = ()> {
     crate::client::boxed(move || async move {
         let (relay, [mut phone]) = alice_devices::<1>().await;
-        let alice = phone.account_id();
-        let (_bob_dir, bob_app, bob_id) = bob_account(&relay);
-        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-        let mut bob = bob_app.client("bob").await.unwrap();
+        let (_bob_dir, mut bob, alice, bob_id) = bob_inviting_alice(&relay, &phone).await;
         let mut invite = async |name: &str| create_chat(&mut bob, name, &[&alice]).await;
         let accepted_legacy = invite("accepted, legacy").await;
         let unanswered_legacy = invite("unanswered, legacy").await;
@@ -660,14 +679,8 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone.account_id();
-    let (_bob_dir, bob_app, _) = bob_account(&relay);
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = create_chat(&mut bob, "accepted, no decision", &[&alice]).await;
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) =
+        accept_from_bob(&relay, &mut phone, "accepted, no decision").await;
     account_database(&phone.app)
         .execute(
             "DELETE FROM invitation_decisions WHERE group_id_hex = ?1",
@@ -709,14 +722,7 @@ async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_linked_soon_after_another_gets_an_accepted_chat_accepted() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone.account_id();
-    let (_bob_dir, bob_app, _) = bob_account(&relay);
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = create_chat(&mut bob, "accepted", &[&alice]).await;
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) = accept_from_bob(&relay, &mut phone, "accepted").await;
     let mut laptop = another_alice_device(&relay, &phone).await;
     let mut tablet = another_alice_device(&relay, &phone).await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
@@ -762,14 +768,7 @@ async fn an_owed_decision_holds_its_chats_gap_fill_until_it_goes_out() {
 
 async fn owed_decision_case(gap_fill: bool) {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone.account_id();
-    let (_bob_dir, bob_app, _) = bob_account(&relay);
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = create_chat(&mut bob, "accepted", &[&alice]).await;
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) = accept_from_bob(&relay, &mut phone, "accepted").await;
     let mut laptop = another_alice_device(&relay, &phone).await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;

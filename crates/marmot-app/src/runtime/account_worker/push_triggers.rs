@@ -208,7 +208,7 @@ mod tests {
     /// insertion, concurrency, and queue caps under bursts (dropping oldest
     /// entries past capacity and releasing evicted lookup claims) and cleanly
     /// cancel/join all running tasks on `replace()` and `end()`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn push_trigger_runs_bounds_concurrency_and_cancels_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let alice = crate::AccountHome::open(dir.path())
@@ -220,6 +220,8 @@ mod tests {
         client.detach_push_triggers();
 
         let shared_hints: Arc<[String]> = vec!["wss://bounded.example".to_owned()].into();
+        let expired_start = TokioInstant::now();
+        tokio::time::advance(TRIGGER_RETRY_FRESHNESS_TTL + Duration::from_secs(5)).await;
         let now = TokioInstant::now();
 
         // TriggerFollowUp bounds retries and lookups AT INSERTION, and evicted
@@ -314,35 +316,29 @@ mod tests {
             MAX_IN_FLIGHT_TRIGGER_RETRIES,
             "in-flight retry tasks must stay capped at MAX_IN_FLIGHT_TRIGGER_RETRIES"
         );
-        assert!(
-            runs.pending_retries.len() <= MAX_PENDING_TRIGGER_RETRIES,
-            "pending retry queue must stay capped at MAX_PENDING_TRIGGER_RETRIES"
-        );
+        assert_eq!(runs.pending_retries.len(), MAX_PENDING_TRIGGER_RETRIES);
         assert!(runs.is_running());
 
         // Also ensure an expired retry is dropped rather than spawned.
-        if let Some(expired_start) =
-            now.checked_sub(TRIGGER_RETRY_FRESHNESS_TTL + Duration::from_secs(5))
-        {
-            let queued_before = runs.pending_retries.len();
-            let expired = client.prepare_trigger_retry(
-                &alice.account_id_hex,
-                &"cc".repeat(32),
-                Arc::clone(&shared_hints),
-                dummy_gift_wrap(999),
-                TriggerRetryMode::AfterTransientFailure {
-                    permanently_failed_endpoints: Vec::new(),
-                },
-                expired_start,
-            );
-            assert!(expired.is_expired(TokioInstant::now()));
-            runs.enqueue_retry(expired);
-            assert_eq!(
-                runs.pending_retries.len(),
-                queued_before,
-                "expired retry must be dropped before enqueueing"
-            );
-        }
+        let expired = client.prepare_trigger_retry(
+            &alice.account_id_hex,
+            &"cc".repeat(32),
+            Arc::clone(&shared_hints),
+            dummy_gift_wrap(999),
+            TriggerRetryMode::AfterTransientFailure {
+                permanently_failed_endpoints: Vec::new(),
+            },
+            expired_start,
+        );
+        assert!(expired.is_expired(TokioInstant::now()));
+        runs.enqueue_retry(expired);
+        assert_eq!(runs.pending_retries.len(), MAX_PENDING_TRIGGER_RETRIES);
+        assert!(
+            runs.pending_retries
+                .iter()
+                .all(|retry| !retry.is_expired(now)),
+            "expired work evicted a live retry"
+        );
 
         // Replace cancels and moves running tasks to retired; end joins promptly.
         struct OnDrop(Arc<AtomicUsize>);
@@ -361,6 +357,7 @@ mod tests {
         assert!(!runs.is_running());
         assert!(runs.pending_retries.is_empty());
 
+        tokio::time::resume();
         tokio::time::timeout(Duration::from_secs(2), runs.end())
             .await
             .expect("end() must cancel and join all running and retired tasks promptly");

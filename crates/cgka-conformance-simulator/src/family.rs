@@ -3,6 +3,7 @@
 //! Families produce ordinary [`ScenarioSpec`] values plus the metadata needed
 //! to replay or promote a generated case into a fixed vector.
 
+use crate::POST_QUANTUM_CIPHERSUITE;
 use crate::scenario::{
     run_scenario_report_with_outcomes_and_capture_with_profile,
     run_scenario_report_with_outcomes_and_profile, subject_setup_error,
@@ -13,6 +14,11 @@ use crate::{
     ScenarioRunError, ScenarioSpec, ScenarioStep, ScenarioTrace, ScenarioTransportClass,
     SubjectFailureCategory, SubjectOutboundOutcome, TraceExpectation, VectorFixture,
     fingerprint_report_failure, run_scenario_report_with_subject, stable_action_id,
+};
+use cgka_engine::DEFAULT_CIPHERSUITE;
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 };
 use cgka_traits::group::ProtocolProfile;
 use rand::rngs::StdRng;
@@ -459,24 +465,6 @@ pub fn generate_cross_route_restart_permutation_family(
         .collect()
 }
 
-fn cross_route_client_state(client: &str) -> [TraceExpectation; 2] {
-    [
-        TraceExpectation::ClientState {
-            client: client.to_owned(),
-            epoch: 5,
-            member_count: 4,
-            received_payloads: None,
-            added_members: None,
-            removed_members: None,
-        },
-        TraceExpectation::GroupProfile {
-            client: client.to_owned(),
-            name: "zeta-branch-depth-two".into(),
-            description: String::new(),
-        },
-    ]
-}
-
 /// Generate one indexed cross-route restart case without regenerating prior
 /// catalog entries.
 pub fn generate_cross_route_restart_permutation_case(
@@ -484,32 +472,7 @@ pub fn generate_cross_route_restart_permutation_case(
     case_index: u64,
 ) -> GeneratedScenarioCase {
     let scenario = crate::cross_route_restart_permutation_public_scenario(seed, case_index);
-    let clients = scenario.clients.clone();
-    let expected_payloads = clients
-        .iter()
-        .map(|sender| format!("probe-from-{sender}"))
-        .chain(std::iter::once("zeta-branch-witness".into()))
-        .collect::<Vec<_>>();
-
-    let mut expected_outcomes = vec![TraceExpectation::ClientsConverged {
-        clients: clients.clone(),
-        epoch: Some(5),
-        member_count: Some(4),
-    }];
-    for client in &clients {
-        expected_outcomes.extend(cross_route_client_state(client));
-        expected_outcomes.extend([
-            TraceExpectation::ApplicationPayloadMultiset {
-                client: client.clone(),
-                payloads: expected_payloads.clone(),
-            },
-            TraceExpectation::AdminPolicy {
-                client: client.clone(),
-                admins: vec!["alpha".into(), "yankee".into(), "zeta".into()],
-            },
-        ]);
-    }
-    push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
+    let expected_outcomes = restart_expectations(&scenario, false);
     GeneratedScenarioCase {
         family_name: "cross-route-restart-permutations/v1".into(),
         generator_version: "2".into(),
@@ -543,42 +506,7 @@ pub fn generate_cross_route_exact_restart_permutation_case(
     case_index: u64,
 ) -> GeneratedScenarioCase {
     let scenario = crate::cross_route_restart_permutation_exact_scenario(seed, case_index);
-    let clients = scenario.clients.clone();
-    let mut expected_outcomes = vec![
-        TraceExpectation::ClientsConverged {
-            clients: clients.clone(),
-            epoch: Some(5),
-            member_count: Some(4),
-        },
-        TraceExpectation::ClientsExactlyEquivalent {
-            clients: clients.clone(),
-        },
-        TraceExpectation::ClientsBidirectionallyDecryptable {
-            clients: clients.clone(),
-        },
-        TraceExpectation::NoPendingWork {
-            clients: clients.clone(),
-        },
-    ];
-    for client in &clients {
-        expected_outcomes.extend(cross_route_client_state(client));
-        expected_outcomes.extend([
-            // Public app-runtime projections include sender-visible accepted events and
-            // therefore expect all probes plus the witness. Exact retained-engine
-            // projections contain only payloads received/decrypted by this client, so
-            // they omit the client's own probe and Yankee's losing-branch witness.
-            TraceExpectation::ApplicationPayloadMultiset {
-                client: client.clone(),
-                payloads: clients
-                    .iter()
-                    .filter(|sender| *sender != client)
-                    .map(|sender| format!("probe-from-{sender}"))
-                    .chain((client != "yankee").then_some("zeta-branch-witness".into()))
-                    .collect(),
-            },
-        ]);
-    }
-    push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
+    let expected_outcomes = restart_expectations(&scenario, true);
     GeneratedScenarioCase {
         family_name: "cross-route-exact-restart-permutations/v1".into(),
         generator_version: "1".into(),
@@ -589,6 +517,62 @@ pub fn generate_cross_route_exact_restart_permutation_case(
         scenario,
         expected_outcomes,
     }
+}
+
+fn restart_expectations(scenario: &ScenarioSpec, exact: bool) -> Vec<TraceExpectation> {
+    let clients = &scenario.clients;
+    let mut expected = vec![clients_converged_vec(clients.clone(), Some(5), Some(4))];
+    if exact {
+        expected.extend([
+            TraceExpectation::ClientsExactlyEquivalent {
+                clients: clients.clone(),
+            },
+            TraceExpectation::ClientsBidirectionallyDecryptable {
+                clients: clients.clone(),
+            },
+            TraceExpectation::NoPendingWork {
+                clients: clients.clone(),
+            },
+        ]);
+    }
+    for client in clients {
+        expected.extend([
+            TraceExpectation::ClientState {
+                client: client.clone(),
+                epoch: 5,
+                member_count: 4,
+                received_payloads: None,
+                added_members: None,
+                removed_members: None,
+            },
+            TraceExpectation::GroupProfile {
+                client: client.clone(),
+                name: "zeta-branch-depth-two".into(),
+                description: String::new(),
+            },
+            // Public app-runtime projections include sender-visible accepted events and
+            // therefore expect all probes plus the witness. Exact retained-engine
+            // projections contain only payloads received/decrypted by this client, so
+            // they omit the client's own probe and Yankee's losing-branch witness.
+            TraceExpectation::ApplicationPayloadMultiset {
+                client: client.clone(),
+                payloads: clients
+                    .iter()
+                    .filter(|sender| !exact || *sender != client)
+                    .map(|sender| format!("probe-from-{sender}"))
+                    .chain((!exact || client != "yankee").then(|| "zeta-branch-witness".into()))
+                    .collect(),
+            },
+        ]);
+        if !exact {
+            expected.push(TraceExpectation::AdminPolicy {
+                client: client.clone(),
+                admins: labels(["alpha", "yankee", "zeta"]),
+            });
+        }
+    }
+    push_labelled_confirmation_expectations(scenario, &mut expected);
+    expected
 }
 
 /// Generate the adversarial reliability catalog. Case indices rotate through
@@ -607,20 +591,8 @@ pub fn generate_adversarial_reliability_family(
 /// index. This is the process-runner entry point for deterministic isolation.
 pub fn generate_adversarial_reliability_case(seed: u64, case_index: u64) -> GeneratedScenarioCase {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_4144_5645_5253 ^ case_index.rotate_left(17));
-    let (family_name, subject, mut scenario, mut expected_outcomes) =
-        adversarial_reliability_case(&mut rng, case_index);
-    push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
-    add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
-    GeneratedScenarioCase {
-        family_name,
-        generator_version: "4".into(),
-        seed,
-        case_index,
-        workload_profile: None,
-        subject,
-        scenario,
-        expected_outcomes,
-    }
+    let workload = adversarial_reliability_case(&mut rng, case_index);
+    workload.finish(seed, case_index, "4")
 }
 
 /// One-round form of the sustained mixed-traffic workload for normal
@@ -628,68 +600,81 @@ pub fn generate_adversarial_reliability_case(seed: u64, case_index: u64) -> Gene
 pub fn generate_adversarial_reliability_sustained_regression(seed: u64) -> GeneratedScenarioCase {
     let case_index = 1_u64;
     let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_4144_5645_5253 ^ case_index.rotate_left(17));
-    let (family_name, subject, mut scenario, mut expected_outcomes) =
+    let mut workload =
         adversarial_reliability_sustained_mixed_traffic_with_rounds(&mut rng, case_index, 1);
-    scenario.name = "adversarial-reliability/sustained-mixed-traffic/regression".into();
-    push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
-    add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
-    GeneratedScenarioCase {
-        family_name,
-        generator_version: "3-regression".into(),
-        seed,
-        case_index,
-        workload_profile: None,
-        subject,
-        scenario,
-        expected_outcomes,
-    }
+    workload.scenario.name = "adversarial-reliability/sustained-mixed-traffic/regression".into();
+    workload.finish(seed, case_index, "3-regression")
 }
 
 /// One-round offline catch-up form for normal regression suites. The catalog
 /// case retains the multi-round retained-history flood.
 pub fn generate_adversarial_reliability_offline_regression(seed: u64) -> GeneratedScenarioCase {
-    adversarial_reliability_regression_case(seed, 0, |_, case_index| {
-        adversarial_reliability_offline_retained_flood_with_rounds(case_index, 1)
-    })
+    adversarial_reliability_offline_retained_flood_with_rounds(0, 1).regression(seed, 0)
 }
 
 /// Two-update adversary for normal regression suites. The catalog case retains
 /// the sustained self-update stream before the privileged removal race.
 pub fn generate_adversarial_reliability_self_update_regression(seed: u64) -> GeneratedScenarioCase {
-    adversarial_reliability_regression_case(seed, 2, |_, case_index| {
-        adversarial_reliability_self_update_adversary_with_rounds(case_index, 2)
-    })
+    adversarial_reliability_self_update_adversary_with_rounds(2, 2).regression(seed, 2)
 }
 
-/// Build a reduced catalog case while preserving its deterministic identity
-/// and strict reliability oracle.
-fn adversarial_reliability_regression_case(
-    seed: u64,
-    case_index: u64,
-    build: impl FnOnce(
-        &mut StdRng,
-        u64,
-    ) -> (
-        String,
-        GeneratedSubjectKind,
-        ScenarioSpec,
-        Vec<TraceExpectation>,
-    ),
-) -> GeneratedScenarioCase {
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_4144_5645_5253 ^ case_index.rotate_left(17));
-    let (family_name, subject, mut scenario, mut expected_outcomes) = build(&mut rng, case_index);
-    scenario.name = format!("{family_name}/regression");
-    push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
-    add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
-    GeneratedScenarioCase {
-        family_name,
-        generator_version: "3-regression".into(),
-        seed,
-        case_index,
-        workload_profile: None,
-        subject,
-        scenario,
-        expected_outcomes,
+struct ReliabilityWorkload {
+    family_name: String,
+    subject: GeneratedSubjectKind,
+    scenario: ScenarioSpec,
+    expected_outcomes: Vec<TraceExpectation>,
+}
+
+impl ReliabilityWorkload {
+    fn new(
+        arm: &str,
+        case_index: u64,
+        subject: GeneratedSubjectKind,
+        clients: Vec<String>,
+        topology: crate::ScenarioTopologyV2,
+        steps: Vec<ScenarioStep>,
+        expected_outcomes: Vec<TraceExpectation>,
+    ) -> Self {
+        Self {
+            family_name: format!("adversarial-reliability/{arm}/v1"),
+            subject,
+            scenario: ScenarioSpec {
+                name: format!("adversarial-reliability/{arm}/case-{case_index}"),
+                spec_version: "2".into(),
+                clients,
+                topology,
+                steps,
+            },
+            expected_outcomes,
+        }
+    }
+
+    /// Build a reduced catalog case while preserving its deterministic identity
+    /// and strict reliability oracle.
+    fn regression(mut self, seed: u64, case_index: u64) -> GeneratedScenarioCase {
+        self.scenario.name = format!("{}/regression", self.family_name);
+        self.finish(seed, case_index, "3-regression")
+    }
+
+    fn finish(self, seed: u64, case_index: u64, version: &str) -> GeneratedScenarioCase {
+        let Self {
+            family_name,
+            subject,
+            mut scenario,
+            mut expected_outcomes,
+        } = self;
+        push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
+        add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
+        GeneratedScenarioCase {
+            family_name,
+            generator_version: version.into(),
+            seed,
+            case_index,
+            workload_profile: None,
+            subject,
+            scenario,
+            expected_outcomes,
+        }
     }
 }
 
@@ -1330,43 +1315,34 @@ fn convergence_chaos_case(
         3 => convergence_chaos_partition_leave(case_index),
         4 => convergence_chaos_delayed_past_epoch_app(case_index),
         5 => convergence_chaos_stable_queue_faults(case_index),
-        6 => convergence_chaos_large_message_storm(rng, case_index),
-        7 => convergence_chaos_large_partitioned_storm(rng, case_index),
-        8 => convergence_chaos_large_commit_storm(rng, case_index),
-        9 => convergence_chaos_large_mixed_message_commit_storm(rng, case_index),
+        6 => convergence_chaos_large_message_storm(rng, case_index, false),
+        7 => convergence_chaos_large_message_storm(rng, case_index, true),
+        8 => convergence_chaos_large_commit_storm(rng, case_index, false),
+        9 => convergence_chaos_large_commit_storm(rng, case_index, true),
         _ => convergence_chaos_restart_delivery_faults(case_index),
     }
 }
 
 fn convergence_chaos_invite_fork(case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob", "david", "eve"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("invite-fork-{case_index}"),
-                ["bob"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob"]),
-            clear(["alice", "bob", "david", "eve"]),
-            ScenarioStep::SetPartition {
-                allow: labels(["alice", "bob"]),
-            },
-            invite("alice", ["david"], "alice-invite"),
-            invite("bob", ["eve"], "bob-invite"),
-            confirmed_step("alice", "alice-invite"),
-            confirmed_step("bob", "bob-invite"),
-            ScenarioStep::DeliverAll,
-            tick(["alice", "bob"]),
-            observe(["alice", "bob"]),
-        ],
-    };
+    let clients = labels(["alice", "bob", "david", "eve"]);
+    let mut steps = group_setup(
+        format!("invite-fork-{case_index}"),
+        &clients,
+        &clients[1..2],
+    );
+    steps.extend([
+        ScenarioStep::SetPartition {
+            allow: labels(["alice", "bob"]),
+        },
+        invite("alice", ["david"], "alice-invite"),
+        invite("bob", ["eve"], "bob-invite"),
+        ScenarioStep::accept_publication("alice", "alice-invite"),
+        ScenarioStep::accept_publication("bob", "bob-invite"),
+        ScenarioStep::DeliverAll,
+        tick(["alice", "bob"]),
+        observe(["alice", "bob"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         confirmed(8, "alice", "alice-invite"),
@@ -1379,39 +1355,26 @@ fn convergence_chaos_invite_fork(case_index: u64) -> (ScenarioSpec, Vec<TraceExp
 }
 
 fn convergence_chaos_group_data_fork(case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("group-data-fork-{case_index}"),
-                ["bob"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob"]),
-            clear(["alice", "bob"]),
-            ScenarioStep::UpdateGroupData {
-                client: "alice".into(),
-                name: format!("alice branch {case_index}"),
-                pending: "alice-update".into(),
-            },
-            ScenarioStep::UpdateGroupData {
-                client: "bob".into(),
-                name: format!("bob branch {case_index}"),
-                pending: "bob-update".into(),
-            },
-            confirmed_step("alice", "alice-update"),
-            confirmed_step("bob", "bob-update"),
-            ScenarioStep::DeliverAll,
-            tick(["alice", "bob"]),
-            observe(["alice", "bob"]),
-        ],
-    };
+    let clients = labels(["alice", "bob"]);
+    let mut steps = group_setup(
+        format!("group-data-fork-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    steps.extend([
+        update_group(
+            "alice",
+            format!("alice branch {case_index}"),
+            "alice-update",
+        ),
+        update_group("bob", format!("bob branch {case_index}"), "bob-update"),
+        ScenarioStep::accept_publication("alice", "alice-update"),
+        ScenarioStep::accept_publication("bob", "bob-update"),
+        ScenarioStep::DeliverAll,
+        tick(["alice", "bob"]),
+        observe(["alice", "bob"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         confirmed(7, "alice", "alice-update"),
@@ -1440,32 +1403,20 @@ fn convergence_chaos_rollback_queue_faults(
         .iter()
         .map(|index| payloads[*index].clone())
         .collect::<Vec<_>>();
-    let order = app_order.clone();
 
-    let mut steps = vec![
-        create_group(
-            "alice",
-            format!("rollback-faults-{case_index}"),
-            ["bob"],
-            "create",
-        ),
-        confirmed_step("alice", "create"),
-        ScenarioStep::DeliverAll,
-        tick(["bob"]),
-        clear(["alice", "bob"]),
-        ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("rolled back {case_index}"),
-            pending: "update".into(),
-        },
-        acknowledged_step("alice", "update", SubjectOutboundOutcome::ReachedNoEndpoint),
-    ];
+    let clients = labels(["alice", "bob"]);
+    let mut steps = group_setup(
+        format!("rollback-faults-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    steps.extend([
+        update_group("alice", format!("rolled back {case_index}"), "update"),
+        ScenarioStep::fail_publication("alice", "update"),
+    ]);
     let mut app_selectors = Vec::with_capacity(payloads.len());
     for payload in &payloads {
-        let step = ScenarioStep::SendAppMessage {
-            sender: "bob".into(),
-            payload: payload.clone(),
-        };
+        let step = send_app("bob", payload.clone());
         app_selectors.push(action_selector(
             steps.len(),
             &step,
@@ -1474,7 +1425,7 @@ fn convergence_chaos_rollback_queue_faults(
         steps.push(step);
     }
     // Seed-driven delivery schedule for the post-rollback messages.
-    let reordered = reorder_selectors(&app_selectors, &order);
+    let reordered = reorder_selectors(&app_selectors, &app_order);
     let duplicated = reordered[0].clone();
     steps.push(ScenarioStep::ReorderMessages { order: reordered });
     // The original reaches alice in the first delivery pass; the delayed copy
@@ -1489,20 +1440,12 @@ fn convergence_chaos_rollback_queue_faults(
     });
     steps.push(ScenarioStep::DeliverAll);
     steps.push(tick(["alice"]));
-    steps.push(ScenarioStep::ReleaseWithheld {
-        label: "duplicate-app".into(),
-    });
+    steps.push(release("duplicate-app"));
     steps.push(ScenarioStep::DeliverAll);
     steps.push(tick(["alice"]));
     steps.push(observe(["alice", "bob"]));
 
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob"]),
-        steps,
-    };
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         rolled_back(6, "alice", "update"),
@@ -1516,50 +1459,33 @@ fn convergence_chaos_rollback_queue_faults(
 fn convergence_chaos_stable_queue_faults(case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let bob_payload = format!("bob-first-{case_index}");
     let carol_payload = format!("carol-second-{case_index}");
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob", "carol"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("stable-queue-faults-{case_index}"),
-                ["bob", "carol"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob", "carol"]),
-            clear(["alice", "bob", "carol"]),
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: bob_payload.clone(),
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "carol".into(),
-                payload: carol_payload.clone(),
-            },
-            ScenarioStep::DuplicateMessage {
-                selector: application_selector("bob"),
-            },
-            ScenarioStep::WithholdMessage {
-                selector: with_occurrence(application_selector("bob"), 1),
-                label: "delayed-copy".into(),
-            },
-            ScenarioStep::ReorderMessages {
-                order: vec![application_selector("carol"), application_selector("bob")],
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            ScenarioStep::ReleaseWithheld {
-                label: "delayed-copy".into(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            observe(["alice"]),
-        ],
-    };
+    let clients = labels(["alice", "bob", "carol"]);
+    let mut steps = group_setup(
+        format!("stable-queue-faults-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    steps.extend([
+        send_app("bob", bob_payload.clone()),
+        send_app("carol", carol_payload.clone()),
+        ScenarioStep::DuplicateMessage {
+            selector: application_selector("bob"),
+        },
+        ScenarioStep::WithholdMessage {
+            selector: with_occurrence(application_selector("bob"), 1),
+            label: "delayed-copy".into(),
+        },
+        ScenarioStep::ReorderMessages {
+            order: vec![application_selector("carol"), application_selector("bob")],
+        },
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        release("delayed-copy"),
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        observe(["alice"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         client_state("alice", 1, 3, vec![carol_payload, bob_payload]),
@@ -1569,49 +1495,34 @@ fn convergence_chaos_stable_queue_faults(case_index: u64) -> (ScenarioSpec, Vec<
 
 fn convergence_chaos_partition_leave(case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let visible_payload = format!("bob-visible-{case_index}");
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("partition-leave-{case_index}"),
-                ["bob"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob"]),
-            clear(["alice", "bob"]),
-            ScenarioStep::SetPartition {
-                allow: labels(["bob"]),
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: format!("bob-hidden-{case_index}"),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            ScenarioStep::ClearPartition,
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: visible_payload.clone(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            ScenarioStep::Leave {
-                client: "bob".into(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            accept_all_outbound("alice"),
-            ScenarioStep::DeliverAll,
-            tick(["bob"]),
-            observe(["alice"]),
-        ],
-    };
+    let clients = labels(["alice", "bob"]);
+    let mut steps = group_setup(
+        format!("partition-leave-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    steps.extend([
+        ScenarioStep::SetPartition {
+            allow: labels(["bob"]),
+        },
+        send_app("bob", format!("bob-hidden-{case_index}")),
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        ScenarioStep::ClearPartition,
+        send_app("bob", visible_payload.clone()),
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        ScenarioStep::Leave {
+            client: "bob".into(),
+        },
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        accept_all_outbound("alice"),
+        ScenarioStep::DeliverAll,
+        tick(["bob"]),
+        observe(["alice"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         TraceExpectation::ClientState {
@@ -1630,46 +1541,32 @@ fn convergence_chaos_delayed_past_epoch_app(
     case_index: u64,
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let payload = format!("epoch-one-delayed-{case_index}");
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob", "carol", "david"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("delayed-past-epoch-{case_index}"),
-                ["bob", "carol"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob", "carol"]),
-            clear(["alice", "bob", "carol", "david"]),
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: payload.clone(),
-            },
-            ScenarioStep::WithholdMessage {
-                selector: application_selector("bob"),
-                label: "old-app".into(),
-            },
-            invite("alice", ["david"], "invite-david"),
-            confirmed_step("alice", "invite-david"),
-            ScenarioStep::DeliverAll,
-            tick(["carol", "david"]),
-            ScenarioStep::ReleaseWithheld {
-                label: "old-app".into(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["carol", "david"]),
-            ScenarioStep::AdvanceTime {
-                delta_ms: 30 * 24 * 60 * 60 * 1_000 + 1,
-            },
-            tick(["david"]),
-            observe(["carol", "david"]),
-        ],
-    };
+    let clients = labels(["alice", "bob", "carol", "david"]);
+    let mut steps = group_setup(
+        format!("delayed-past-epoch-{case_index}"),
+        &clients,
+        &clients[1..3],
+    );
+    steps.extend([
+        send_app("bob", payload.clone()),
+        ScenarioStep::WithholdMessage {
+            selector: application_selector("bob"),
+            label: "old-app".into(),
+        },
+        invite("alice", ["david"], "invite-david"),
+        ScenarioStep::accept_publication("alice", "invite-david"),
+        ScenarioStep::DeliverAll,
+        tick(["carol", "david"]),
+        release("old-app"),
+        ScenarioStep::DeliverAll,
+        tick(["carol", "david"]),
+        ScenarioStep::AdvanceTime {
+            delta_ms: 30 * 24 * 60 * 60 * 1_000 + 1,
+        },
+        tick(["david"]),
+        observe(["carol", "david"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         confirmed(8, "alice", "invite-david"),
@@ -1684,127 +1581,116 @@ fn convergence_chaos_delayed_past_epoch_app(
     (scenario, expected)
 }
 
+fn shuffled_messages<'a>(
+    steps: &mut Vec<ScenarioStep>,
+    senders: &'a [String],
+    label: &str,
+    case_index: u64,
+    rng: &mut StdRng,
+) -> Vec<(&'a str, String)> {
+    let mut messages = senders
+        .iter()
+        .map(|sender| {
+            let payload = format!("{sender}:{label}:{case_index}");
+            steps.push(send_app(sender, payload.clone()));
+            (sender.as_str(), payload)
+        })
+        .collect::<Vec<_>>();
+    // FIFO delivery makes the observed payload order the seeded queue order.
+    shuffle(rng, &mut messages);
+    steps.push(ScenarioStep::ReorderMessages {
+        order: messages
+            .iter()
+            .map(|(sender, _)| application_selector(sender))
+            .collect(),
+    });
+    messages
+}
+
 fn convergence_chaos_large_message_storm(
     rng: &mut StdRng,
     case_index: u64,
+    partitioned: bool,
+) -> (ScenarioSpec, Vec<TraceExpectation>) {
+    let (members, group, label) = if partitioned {
+        (25, "large-partitioned-storm", "partitioned-storm")
+    } else {
+        (21, "large-message-storm", "large-storm")
+    };
+    let clients = large_clients(members);
+    let mut steps = group_setup(format!("{group}-{case_index}"), &clients, &clients[1..]);
+    if partitioned {
+        steps.push(ScenarioStep::SetPartition {
+            allow: labels(["alice"]),
+        });
+    }
+    let messages = shuffled_messages(&mut steps, &clients[1..], label, case_index, rng);
+    steps.push(ScenarioStep::DeliverAll);
+    steps.push(tick(["alice"]));
+    if partitioned {
+        steps.push(ScenarioStep::ClearPartition);
+    }
+    steps.push(observe(["alice"]));
+    let expected = vec![
+        confirmed(1, "alice", "create"),
+        client_state(
+            "alice",
+            1,
+            members,
+            messages.into_iter().map(|(_, payload)| payload).collect(),
+        ),
+    ];
+    (chaos_scenario(case_index, clients, steps), expected)
+}
+
+fn convergence_chaos_large_commit_storm(
+    rng: &mut StdRng,
+    case_index: u64,
+    mixed: bool,
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let clients = large_clients(21);
-    let invitees = clients[1..].to_vec();
-    let senders = clients[1..].to_vec();
-    let payloads = senders
-        .iter()
-        .map(|sender| format!("{sender}:large-storm:{case_index}"))
-        .collect::<Vec<_>>();
-    // Drive the delivery schedule from the seed so distinct seeds exercise
-    // distinct reorderings. FIFO delivery makes the observed payload order the
-    // permuted queue order, so recompute the expectation from the same order.
-    let order = shuffled_order(rng, senders.len());
-    let expected_payloads = order
-        .iter()
-        .map(|index| payloads[*index].clone())
-        .collect::<Vec<_>>();
-
-    let mut steps = large_group_setup(
-        format!("large-message-storm-{case_index}"),
-        clients.clone(),
-        invitees.clone(),
-    );
-    for (sender, payload) in senders.iter().zip(payloads.iter()) {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        });
-    }
-    steps.push(ScenarioStep::ReorderMessages {
-        order: order
-            .iter()
-            .map(|index| application_selector(&senders[*index]))
-            .collect(),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(vec!["alice".into()]));
-    steps.push(observe_vec(vec!["alice".into()]));
-
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
+    let committers = &clients[..8];
+    let group = if mixed {
+        "large-mixed-message-commit-storm"
+    } else {
+        "large-commit-storm"
     };
-    let expected = vec![
-        confirmed(1, "alice", "create"),
-        client_state("alice", 1, 21, expected_payloads),
-    ];
-    (scenario, expected)
-}
-
-fn convergence_chaos_large_partitioned_storm(
-    rng: &mut StdRng,
-    case_index: u64,
-) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let clients = large_clients(25);
-    let invitees = clients[1..].to_vec();
-    let senders = clients[1..].to_vec();
-    let payloads = senders
-        .iter()
-        .map(|sender| format!("{sender}:partitioned-storm:{case_index}"))
-        .collect::<Vec<_>>();
-
-    let mut steps = large_group_setup(
-        format!("large-partitioned-storm-{case_index}"),
-        clients.clone(),
-        invitees.clone(),
-    );
-    steps.push(ScenarioStep::SetPartition {
-        allow: vec!["alice".into()],
+    let mut steps = group_setup(format!("{group}-{case_index}"), &clients, &clients[1..]);
+    // Preserve the message phase through the commit storm to check both phases.
+    let messages = mixed.then(|| {
+        let messages = shuffled_messages(&mut steps, &clients[1..], "mixed-storm", case_index, rng);
+        deliver_and_tick(&mut steps, &clients);
+        messages
     });
-    for (sender, payload) in senders.iter().zip(payloads.iter()) {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        });
+    let branch = if mixed { "mixed branch" } else { "branch" };
+    let suffix = if mixed { "mixed-update" } else { "update" };
+    for committer in committers {
+        steps.push(update_group(
+            committer,
+            format!("{committer} {branch} {case_index}"),
+            format!("{committer}-{suffix}"),
+        ));
     }
-    // Vary the seeded delivery schedule. Only alice is un-partitioned, so it
-    // receives every payload; FIFO delivery makes the observed order the
-    // permuted queue order, so recompute the expectation from the same order.
-    let order = shuffled_order(rng, senders.len());
-    let expected_payloads = order
-        .iter()
-        .map(|index| payloads[*index].clone())
-        .collect::<Vec<_>>();
-    steps.push(ScenarioStep::ReorderMessages {
-        order: order
-            .iter()
-            .map(|index| application_selector(&senders[*index]))
-            .collect(),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(vec!["alice".into()]));
-    steps.push(ScenarioStep::ClearPartition);
-    steps.push(observe_vec(vec!["alice".into()]));
-
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    let expected = vec![
+    let mut expected = vec![
         confirmed(1, "alice", "create"),
-        client_state("alice", 1, 25, expected_payloads),
+        clients_converged_vec(committers.to_vec(), Some(2), Some(21)),
     ];
-    (scenario, expected)
-}
-
-fn finish_commit_storm(
-    rng: &mut StdRng,
-    case_index: u64,
-    clients: Vec<String>,
-    committers: &[String],
-    mut steps: Vec<ScenarioStep>,
-) -> (ScenarioSpec, Vec<TraceExpectation>) {
+    for committer in committers {
+        push_confirmed(
+            &mut steps,
+            &mut expected,
+            committer,
+            &format!("{committer}-{suffix}"),
+        );
+        if let Some(messages) = &messages {
+            let received = messages
+                .iter()
+                .filter(|(sender, _)| *sender != committer.as_str())
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            expected.push(client_state(committer, 2, 21, received));
+        }
+    }
     // Vary which queued commit is duplicated and how the queue is reordered
     // from the seed. Convergence and per-committer confirmation are invariant
     // under delivery schedule, so the expectations stay fixed while distinct
@@ -1822,176 +1708,45 @@ fn finish_commit_storm(
     steps.push(ScenarioStep::ReorderMessages {
         order: reorder_selectors(&queued, &shuffled_order(rng, queued.len())),
     });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(committers.to_vec()));
+    deliver_and_tick(&mut steps, committers);
     steps.push(observe_vec(committers.to_vec()));
-
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    let expected = vec![
-        confirmed(1, "alice", "create"),
-        clients_converged_vec(committers.to_vec(), Some(2), Some(21)),
-    ];
-    (scenario, expected)
-}
-
-fn convergence_chaos_large_commit_storm(
-    rng: &mut StdRng,
-    case_index: u64,
-) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let clients = large_clients(21);
-    let invitees = clients[1..].to_vec();
-    let committers = clients[..8].to_vec();
-    let mut steps = large_group_setup(
-        format!("large-commit-storm-{case_index}"),
-        clients.clone(),
-        invitees,
-    );
-
-    for committer in &committers {
-        steps.push(ScenarioStep::UpdateGroupData {
-            client: committer.clone(),
-            name: format!("{committer} branch {case_index}"),
-            pending: format!("{committer}-update"),
-        });
-    }
-    for committer in &committers {
-        steps.push(confirmed_step(committer, &format!("{committer}-update")));
-    }
-    let (scenario, mut expected) =
-        finish_commit_storm(rng, case_index, clients, &committers, steps);
-    for (offset, committer) in committers.iter().enumerate() {
-        expected.push(confirmed(
-            13 + offset,
-            committer,
-            &format!("{committer}-update"),
-        ));
-    }
-    (scenario, expected)
-}
-
-fn convergence_chaos_large_mixed_message_commit_storm(
-    rng: &mut StdRng,
-    case_index: u64,
-) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let clients = large_clients(21);
-    let invitees = clients[1..].to_vec();
-    let senders = clients[1..].to_vec();
-    let committers = clients[..8].to_vec();
-    let sender_payloads = senders
-        .iter()
-        .map(|sender| (sender.clone(), format!("{sender}:mixed-storm:{case_index}")))
-        .collect::<Vec<_>>();
-    let mut steps = large_group_setup(
-        format!("large-mixed-message-commit-storm-{case_index}"),
-        clients.clone(),
-        invitees,
-    );
-
-    for (sender, payload) in &sender_payloads {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        });
-    }
-    // Vary the message-phase schedule from the seed and preserve those events
-    // through the commit storm so the oracle checks both workload phases.
-    let message_order = shuffled_order(rng, senders.len());
-    steps.push(ScenarioStep::ReorderMessages {
-        order: message_order
-            .iter()
-            .map(|index| application_selector(&senders[*index]))
-            .collect(),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
-
-    for committer in &committers {
-        steps.push(ScenarioStep::UpdateGroupData {
-            client: committer.clone(),
-            name: format!("{committer} mixed branch {case_index}"),
-            pending: format!("{committer}-mixed-update"),
-        });
-    }
-    for committer in &committers {
-        steps.push(confirmed_step(
-            committer,
-            &format!("{committer}-mixed-update"),
-        ));
-    }
-    let (scenario, mut expected) =
-        finish_commit_storm(rng, case_index, clients, &committers, steps);
-    for (offset, committer) in committers.iter().enumerate() {
-        expected.push(confirmed(
-            36 + offset,
-            committer,
-            &format!("{committer}-mixed-update"),
-        ));
-        let received_payloads = message_order
-            .iter()
-            .filter_map(|index| {
-                let (sender, payload) = &sender_payloads[*index];
-                (sender != committer).then(|| payload.clone())
-            })
-            .collect();
-        expected.push(client_state(committer, 2, 21, received_payloads));
-    }
-    (scenario, expected)
+    (chaos_scenario(case_index, clients, steps), expected)
 }
 
 fn convergence_chaos_restart_delivery_faults(
     case_index: u64,
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let payload = format!("bob:restart-delivery:{case_index}");
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob", "carol"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("restart-delivery-{case_index}"),
-                ["bob", "carol"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob", "carol"]),
-            clear(["alice", "bob", "carol"]),
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: payload.clone(),
-            },
-            ScenarioStep::WithholdMessage {
-                selector: application_selector("bob"),
-                label: "restart-delayed".into(),
-            },
-            ScenarioStep::RestartClient {
-                client: "alice".into(),
-            },
-            ScenarioStep::ReleaseWithheld {
-                label: "restart-delayed".into(),
-            },
-            ScenarioStep::DuplicateMessage {
-                selector: application_selector("bob"),
-            },
-            ScenarioStep::ReorderMessages {
-                order: vec![
-                    with_occurrence(application_selector("bob"), 1),
-                    application_selector("bob"),
-                ],
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice"]),
-            observe(["alice"]),
-        ],
-    };
+    let clients = labels(["alice", "bob", "carol"]);
+    let mut steps = group_setup(
+        format!("restart-delivery-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    steps.extend([
+        send_app("bob", payload.clone()),
+        ScenarioStep::WithholdMessage {
+            selector: application_selector("bob"),
+            label: "restart-delayed".into(),
+        },
+        ScenarioStep::RestartClient {
+            client: "alice".into(),
+        },
+        release("restart-delayed"),
+        ScenarioStep::DuplicateMessage {
+            selector: application_selector("bob"),
+        },
+        ScenarioStep::ReorderMessages {
+            order: vec![
+                with_occurrence(application_selector("bob"), 1),
+                application_selector("bob"),
+            ],
+        },
+        ScenarioStep::DeliverAll,
+        tick(["alice"]),
+        observe(["alice"]),
+    ]);
+    let scenario = chaos_scenario(case_index, clients, steps);
     let expected = vec![
         confirmed(1, "alice", "create"),
         client_state("alice", 1, 3, vec![payload]),
@@ -2044,7 +1799,7 @@ fn bounded_convergence_pressure_case(
             initial_admins: Some(labels(["alice", "bob"])),
             pending: "create".into(),
         },
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
         tick(["bob", "carol", "dave"]),
         clear_vec(clients.clone()),
@@ -2055,18 +1810,10 @@ fn bounded_convergence_pressure_case(
         // *without* settling them.
         ScenarioStep::AdvanceTime { delta_ms: 1 },
         // Same-epoch rival commits from the two admins.
-        ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("alice branch {case_index}"),
-            pending: "alice-fork".into(),
-        },
-        ScenarioStep::UpdateGroupData {
-            client: "bob".into(),
-            name: format!("bob branch {case_index}"),
-            pending: "bob-fork".into(),
-        },
-        confirmed_step("alice", "alice-fork"),
-        confirmed_step("bob", "bob-fork"),
+        update_group("alice", format!("alice branch {case_index}"), "alice-fork"),
+        update_group("bob", format!("bob branch {case_index}"), "bob-fork"),
+        ScenarioStep::accept_publication("alice", "alice-fork"),
+        ScenarioStep::accept_publication("bob", "bob-fork"),
         ScenarioStep::WithholdMessage {
             selector: publication_selector("alice-fork", ScenarioTransportClass::Commit),
             label: "alice-fork-commit".into(),
@@ -2083,9 +1830,7 @@ fn bounded_convergence_pressure_case(
         ["bob-fork-commit", "alice-fork-commit"]
     };
     for label in release_order {
-        steps.push(ScenarioStep::ReleaseWithheld {
-            label: label.into(),
-        });
+        steps.push(release(label));
     }
     steps.push(ScenarioStep::DeliverAll);
     // Wake every member on the rival branch without settling: this is what opens
@@ -2093,14 +1838,8 @@ fn bounded_convergence_pressure_case(
     steps.push(tick_vec(clients.clone()));
 
     // Application traffic issued while fork resolution is pending.
-    let mut window_payloads = Vec::new();
     for sender in &window_senders {
-        let payload = format!("window:{sender}:{case_index}");
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        });
-        window_payloads.push((sender.clone(), payload));
+        steps.push(send_app(sender, format!("window:{sender}:{case_index}")));
     }
     // Restart one committer mid-resolution: it must re-derive the fork from
     // durable storage rather than from live in-memory candidate state.
@@ -2110,14 +1849,11 @@ fn bounded_convergence_pressure_case(
     let post_restart_sender = clients
         .iter()
         .find(|client| client.as_str() != restart_committer)
-        .expect("a non-restarted client exists")
-        .clone();
-    let post_restart_payload = format!("post-restart:{post_restart_sender}:{case_index}");
-    steps.push(ScenarioStep::SendAppMessage {
-        sender: post_restart_sender.clone(),
-        payload: post_restart_payload.clone(),
-    });
-    window_payloads.push((post_restart_sender, post_restart_payload));
+        .expect("a non-restarted client exists");
+    steps.push(send_app(
+        post_restart_sender,
+        format!("post-restart:{post_restart_sender}:{case_index}"),
+    ));
 
     steps.push(ScenarioStep::Assert {
         assertion: crate::ScenarioAssertionV2::Resource {
@@ -2126,8 +1862,7 @@ fn bounded_convergence_pressure_case(
             value: BOUNDED_PRESSURE_MAX_PENDING_INPUTS,
         },
     });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
     steps.push(ScenarioStep::AwaitQuiescence {
         policy: crate::QuiescencePolicy::default(),
     });
@@ -2141,7 +1876,10 @@ fn bounded_convergence_pressure_case(
             client: self_update_client.into(),
             pending: pending.clone(),
         });
-        self_update_steps.push(confirmed_step(self_update_client, &pending));
+        self_update_steps.push(ScenarioStep::accept_publication(
+            self_update_client,
+            &pending,
+        ));
         self_update_steps.push(ScenarioStep::AwaitQuiescence {
             policy: crate::QuiescencePolicy::default(),
         });
@@ -2149,12 +1887,8 @@ fn bounded_convergence_pressure_case(
     let pressure_profile_name = format!("bounded-pressure settled {case_index}");
     let pressure_admins = labels(["alice", "bob", "carol"]);
     let commit_steps = vec![
-        ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: pressure_profile_name.clone(),
-            pending: "pressure-profile".into(),
-        },
-        confirmed_step("alice", "pressure-profile"),
+        update_group("alice", pressure_profile_name.clone(), "pressure-profile"),
+        ScenarioStep::accept_publication("alice", "pressure-profile"),
         ScenarioStep::AwaitQuiescence {
             policy: crate::QuiescencePolicy::default(),
         },
@@ -2163,7 +1897,7 @@ fn bounded_convergence_pressure_case(
             admins: pressure_admins.clone(),
             pending: "pressure-admin".into(),
         },
-        confirmed_step("alice", "pressure-admin"),
+        ScenarioStep::accept_publication("alice", "pressure-admin"),
         ScenarioStep::AwaitQuiescence {
             policy: crate::QuiescencePolicy::default(),
         },
@@ -2226,7 +1960,20 @@ fn bounded_convergence_pressure_case(
     )
 }
 
-/// Select one of the twelve adversarial workload shapes by stable case index.
+fn admin_churn_scenario(
+    case_index: u64,
+    clients: Vec<String>,
+    steps: Vec<ScenarioStep>,
+) -> ScenarioSpec {
+    ScenarioSpec {
+        name: format!("admin-churn/v1/case-{case_index}"),
+        spec_version: "2".into(),
+        topology: Default::default(),
+        clients,
+        steps,
+    }
+}
+
 fn admin_churn_case(rng: &mut StdRng, case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
     match case_index % 4 {
         0 => admin_churn_seeded_churn(rng, case_index),
@@ -2251,11 +1998,11 @@ fn admin_policy_step(client: &str, admins: Vec<String>, pending: &str) -> Scenar
     }
 }
 
-fn payload_absent_assert(client: &str, payload: &str) -> ScenarioStep {
-    payload_count_assert(client, payload, 0)
-}
-
-fn payload_count_assert(client: &str, payload: &str, count: usize) -> ScenarioStep {
+pub(super) fn payload_count_assert(
+    client: &str,
+    payload: impl Into<String>,
+    count: usize,
+) -> ScenarioStep {
     ScenarioStep::Assert {
         assertion: crate::ScenarioAssertionV2::Exactly {
             predicate: crate::ScenarioPredicateV2::PayloadCount {
@@ -2276,7 +2023,7 @@ fn push_confirmed(
     pending: &str,
 ) {
     expected.push(confirmed(steps.len(), client, pending));
-    steps.push(confirmed_step(client, pending));
+    steps.push(ScenarioStep::accept_publication(client, pending));
 }
 
 /// Sequential admin churn: every commit settles before the next, but the
@@ -2288,61 +2035,47 @@ fn admin_churn_seeded_churn(
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let clients = labels(["alice", "bob", "carol", "dave"]);
     let rounds = 4_u64;
-    let mut expected = Vec::new();
-    let mut steps = vec![create_group_vec(
-        "alice",
-        format!("admin-churn-{case_index}"),
-        clients[1..].to_vec(),
-        "create",
-    )];
-    push_confirmed(&mut steps, &mut expected, "alice", "create");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
-    steps.push(clear_vec(clients.clone()));
+    let mut expected = vec![confirmed(1, "alice", "create")];
+    let mut steps = group_setup(format!("admin-churn-{case_index}"), &clients, &clients[1..]);
 
     steps.push(admin_policy_step("alice", clients.clone(), "promote-all"));
     push_confirmed(&mut steps, &mut expected, "alice", "promote-all");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
+    deliver_and_tick(&mut steps, &clients[1..]);
 
     let mut admins: Vec<String> = clients.clone();
     for round in 0..rounds {
         let actor = admins[rng.gen_range(0..admins.len())].clone();
         let pending = format!("churn-{round}");
         if rng.gen_range(0..100_u32) < 50 || admins.len() == 1 {
-            steps.push(ScenarioStep::UpdateGroupData {
-                client: actor.clone(),
-                name: format!("admin-churn-{case_index}-r{round}"),
-                pending: pending.clone(),
-            });
+            steps.push(update_group(
+                &actor,
+                format!("admin-churn-{case_index}-r{round}"),
+                pending.clone(),
+            ));
         } else {
             // Toggle a non-alice member in or out of the admin set so alice
             // always retains authority and the set never empties.
-            let candidates: Vec<String> =
-                clients.iter().filter(|c| *c != "alice").cloned().collect();
-            let target = candidates[rng.gen_range(0..candidates.len())].clone();
-            if admins.contains(&target) {
-                admins.retain(|admin| admin != &target);
+            let position = 1 + rng.gen_range(0..clients.len() - 1);
+            let target = &clients[position];
+            if admins.contains(target) {
+                admins.retain(|admin| admin != target);
             } else {
-                let position = clients.iter().position(|c| c == &target).unwrap_or(0);
-                admins.insert(admins.len().min(position), target);
+                admins.insert(admins.len().min(position), target.clone());
             }
             // The actor may have demoted itself; the commit is still issued
             // from its pre-commit authority.
             steps.push(admin_policy_step(&actor, admins.clone(), &pending));
         }
         push_confirmed(&mut steps, &mut expected, &actor, &pending);
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(tick_vec(clients.clone()));
+        deliver_and_tick(&mut steps, &clients);
 
         for sender in &clients {
-            steps.push(ScenarioStep::SendAppMessage {
-                sender: sender.clone(),
-                payload: format!("admin-churn:{case_index}:r{round}:{sender}"),
-            });
+            steps.push(send_app(
+                sender,
+                format!("admin-churn:{case_index}:r{round}:{sender}"),
+            ));
         }
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(tick_vec(clients.clone()));
+        deliver_and_tick(&mut steps, &clients);
     }
     steps.push(observe_vec(clients.clone()));
 
@@ -2365,14 +2098,7 @@ fn admin_churn_seeded_churn(
         expected.push(client_state(client, final_epoch, clients.len(), received));
     }
 
-    let scenario = ScenarioSpec {
-        name: format!("admin-churn/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    (scenario, expected)
+    (admin_churn_scenario(case_index, clients, steps), expected)
 }
 
 /// Two admins race admin-policy commits from the same epoch; delivery order is
@@ -2384,15 +2110,14 @@ fn admin_churn_competing_admin_commits(
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let clients = labels(["alice", "bob", "carol", "dave"]);
     let mut expected = Vec::new();
-    let mut steps = vec![create_group_vec(
+    let mut steps = vec![create_group(
         "alice",
         format!("admin-race-{case_index}"),
         clients[1..].to_vec(),
         "create",
     )];
     push_confirmed(&mut steps, &mut expected, "alice", "create");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
+    deliver_and_tick(&mut steps, &clients[1..]);
 
     steps.push(admin_policy_step(
         "alice",
@@ -2400,8 +2125,7 @@ fn admin_churn_competing_admin_commits(
         "promote-core",
     ));
     push_confirmed(&mut steps, &mut expected, "alice", "promote-core");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
+    deliver_and_tick(&mut steps, &clients[1..]);
     steps.push(clear_vec(clients.clone()));
 
     steps.push(admin_policy_step(
@@ -2420,8 +2144,7 @@ fn admin_churn_competing_admin_commits(
     steps.push(ScenarioStep::ReorderMessages {
         order: reorder_selectors(&racers, &shuffled_order(rng, racers.len())),
     });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
 
     // The same-epoch race winner is schedule-dependent, so pin the admin set
     // deterministically before asserting authority: bob is an admin under both
@@ -2433,8 +2156,7 @@ fn admin_churn_competing_admin_commits(
         "pin-core",
     ));
     push_confirmed(&mut steps, &mut expected, "bob", "pin-core");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
 
     // Authority enforcement: under the pinned set, carol and dave are
     // non-admins regardless of which racer won, so their privileged updates
@@ -2451,13 +2173,12 @@ fn admin_churn_competing_admin_commits(
     });
 
     for sender in &clients {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: format!("admin-churn:{case_index}:probe:{sender}"),
-        });
+        steps.push(send_app(
+            sender,
+            format!("admin-churn:{case_index}:probe:{sender}"),
+        ));
     }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
     steps.push(ScenarioStep::ObserveAdminPolicy {
         clients: clients.clone(),
     });
@@ -2481,14 +2202,7 @@ fn admin_churn_competing_admin_commits(
         expected.push(client_state(client, 4, clients.len(), received));
     }
 
-    let scenario = ScenarioSpec {
-        name: format!("admin-churn/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    (scenario, expected)
+    (admin_churn_scenario(case_index, clients, steps), expected)
 }
 
 /// A seeded victim restarts between publishing a rename commit and its
@@ -2500,47 +2214,39 @@ fn admin_churn_restart_recovery(
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
     let clients = labels(["alice", "bob", "carol"]);
     let victim = clients[rng.gen_range(0..clients.len())].clone();
-    let mut expected = Vec::new();
-    let mut steps = vec![create_group_vec(
-        "alice",
+    let mut expected = vec![confirmed(1, "alice", "create")];
+    let mut steps = group_setup(
         format!("admin-restart-{case_index}"),
-        clients[1..].to_vec(),
-        "create",
-    )];
-    push_confirmed(&mut steps, &mut expected, "alice", "create");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
-    steps.push(clear_vec(clients.clone()));
+        &clients,
+        &clients[1..],
+    );
 
     steps.push(admin_policy_step("alice", clients.clone(), "promote-all"));
     push_confirmed(&mut steps, &mut expected, "alice", "promote-all");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
+    deliver_and_tick(&mut steps, &clients[1..]);
 
-    steps.push(ScenarioStep::UpdateGroupData {
-        client: victim.clone(),
-        name: format!("admin-restart-{case_index}-renamed"),
-        pending: "victim-rename".into(),
-    });
+    steps.push(update_group(
+        &victim,
+        format!("admin-restart-{case_index}-renamed"),
+        "victim-rename",
+    ));
     push_confirmed(&mut steps, &mut expected, &victim, "victim-rename");
     steps.push(ScenarioStep::RestartClient {
         client: victim.clone(),
     });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
 
-    steps.push(ScenarioStep::SendAppMessage {
-        sender: victim.clone(),
-        payload: format!("admin-churn:{case_index}:recovered:{victim}"),
-    });
+    steps.push(send_app(
+        &victim,
+        format!("admin-churn:{case_index}:recovered:{victim}"),
+    ));
     for sender in clients.iter().filter(|sender| **sender != victim) {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: format!("admin-churn:{case_index}:after:{sender}"),
-        });
+        steps.push(send_app(
+            sender,
+            format!("admin-churn:{case_index}:after:{sender}"),
+        ));
     }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
     steps.push(observe_vec(clients.clone()));
 
     expected.push(clients_converged_vec(
@@ -2561,14 +2267,7 @@ fn admin_churn_restart_recovery(
         expected.push(client_state(client, 3, clients.len(), received));
     }
 
-    let scenario = ScenarioSpec {
-        name: format!("admin-churn/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    (scenario, expected)
+    (admin_churn_scenario(case_index, clients, steps), expected)
 }
 
 /// A latecomer joins while the founder keeps commit pressure up; the latecomer
@@ -2580,17 +2279,8 @@ fn admin_churn_latecomer_under_pressure(case_index: u64) -> (ScenarioSpec, Vec<T
         format!("admin-churn:{case_index}:pre:bob"),
         format!("admin-churn:{case_index}:pre:carol"),
     ];
-    let mut expected = Vec::new();
-    let mut steps = vec![create_group_vec(
-        "alice",
-        format!("admin-late-{case_index}"),
-        core[1..].to_vec(),
-        "create",
-    )];
-    push_confirmed(&mut steps, &mut expected, "alice", "create");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(core[1..].to_vec()));
-    steps.push(clear_vec(clients.clone()));
+    let mut expected = vec![confirmed(1, "alice", "create")];
+    let mut steps = group_setup(format!("admin-late-{case_index}"), &clients, &core[1..]);
     // The latecomer's process is not subscribed before its invite; pre-join
     // traffic must not accumulate in its mailbox. Ciphertext-exposure forward
     // secrecy is covered by the latecomer-forward-secrecy/v1 vector.
@@ -2598,27 +2288,19 @@ fn admin_churn_latecomer_under_pressure(case_index: u64) -> (ScenarioSpec, Vec<T
         allow: core.clone(),
     });
 
-    steps.push(ScenarioStep::SendAppMessage {
-        sender: "bob".into(),
-        payload: pre_payloads[0].clone(),
-    });
-    steps.push(ScenarioStep::SendAppMessage {
-        sender: "carol".into(),
-        payload: pre_payloads[1].clone(),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(core.clone()));
+    steps.push(send_app("bob", pre_payloads[0].clone()));
+    steps.push(send_app("carol", pre_payloads[1].clone()));
+    deliver_and_tick(&mut steps, &core);
 
     for sprint in 0..2_u64 {
         let pending = format!("sprint-{sprint}");
-        steps.push(ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("admin-late-{case_index}-s{sprint}"),
-            pending: pending.clone(),
-        });
+        steps.push(update_group(
+            "alice",
+            format!("admin-late-{case_index}-s{sprint}"),
+            pending.clone(),
+        ));
         push_confirmed(&mut steps, &mut expected, "alice", &pending);
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(tick_vec(core[1..].to_vec()));
+        deliver_and_tick(&mut steps, &core[1..]);
     }
 
     steps.push(ScenarioStep::ClearPartition);
@@ -2627,25 +2309,23 @@ fn admin_churn_latecomer_under_pressure(case_index: u64) -> (ScenarioSpec, Vec<T
     // Publish the rename before the delivery round that completes Dave's
     // join: his welcome and the founder's next commit travel in the same
     // flight, so the join genuinely races the ongoing commit pressure.
-    steps.push(ScenarioStep::UpdateGroupData {
-        client: "alice".into(),
-        name: format!("admin-late-{case_index}-post"),
-        pending: "post-invite-rename".into(),
-    });
+    steps.push(update_group(
+        "alice",
+        format!("admin-late-{case_index}-post"),
+        "post-invite-rename",
+    ));
     push_confirmed(&mut steps, &mut expected, "alice", "post-invite-rename");
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients[1..].to_vec()));
+    deliver_and_tick(&mut steps, &clients[1..]);
 
     for sender in &clients {
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: format!("admin-churn:{case_index}:post:{sender}"),
-        });
+        steps.push(send_app(
+            sender,
+            format!("admin-churn:{case_index}:post:{sender}"),
+        ));
     }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(clients.clone()));
+    deliver_and_tick(&mut steps, &clients);
     for pre in &pre_payloads {
-        steps.push(payload_absent_assert("dave", pre));
+        steps.push(payload_count_assert("dave", pre, 0));
     }
     steps.push(observe_vec(clients.clone()));
 
@@ -2655,35 +2335,15 @@ fn admin_churn_latecomer_under_pressure(case_index: u64) -> (ScenarioSpec, Vec<T
         Some(final_epoch),
         Some(clients.len()),
     ));
-    let dave_received = clients
-        .iter()
-        .filter(|sender| *sender != "dave")
-        .map(|sender| format!("admin-churn:{case_index}:post:{sender}"))
-        .collect();
-    expected.push(client_state(
-        "dave",
-        final_epoch,
-        clients.len(),
-        dave_received,
-    ));
-    let mut alice_received = pre_payloads.to_vec();
-    alice_received.extend(
-        clients
-            .iter()
-            .filter(|sender| *sender != "alice")
-            .map(|sender| format!("admin-churn:{case_index}:post:{sender}")),
-    );
-    expected.push(client_state(
-        "alice",
-        final_epoch,
-        clients.len(),
-        alice_received,
-    ));
     // Bob and Carol carry both pre-join and post-join traffic; exact
     // transcripts for them catch missing, duplicated, or unexpected payloads
     // that canonical-state equivalence alone cannot.
-    for (member, other_pre) in [("bob", &pre_payloads[1]), ("carol", &pre_payloads[0])] {
-        let mut received = vec![other_pre.clone()];
+    for (member, mut received) in [
+        ("dave", vec![]),
+        ("alice", pre_payloads.to_vec()),
+        ("bob", vec![pre_payloads[1].clone()]),
+        ("carol", vec![pre_payloads[0].clone()]),
+    ] {
         received.extend(
             clients
                 .iter()
@@ -2693,25 +2353,10 @@ fn admin_churn_latecomer_under_pressure(case_index: u64) -> (ScenarioSpec, Vec<T
         expected.push(client_state(member, final_epoch, clients.len(), received));
     }
 
-    let scenario = ScenarioSpec {
-        name: format!("admin-churn/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    (scenario, expected)
+    (admin_churn_scenario(case_index, clients, steps), expected)
 }
 
-fn adversarial_reliability_case(
-    rng: &mut StdRng,
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_case(rng: &mut StdRng, case_index: u64) -> ReliabilityWorkload {
     match case_index % 12 {
         0 => adversarial_reliability_offline_retained_flood(case_index),
         1 => adversarial_reliability_sustained_mixed_traffic(rng, case_index),
@@ -2721,13 +2366,14 @@ fn adversarial_reliability_case(
         5 => adversarial_reliability_restart_boundaries(case_index),
         6 => adversarial_reliability_multi_group_noisy_neighbor(case_index),
         7 => {
-            let (mut scenario, expected) = convergence_chaos_large_commit_storm(rng, case_index);
-            scenario.name =
-                format!("adversarial-reliability/candidate-replay-pressure/case-{case_index}");
-            (
-                "adversarial-reliability/candidate-replay-pressure/v1".into(),
+            let (scenario, expected) = convergence_chaos_large_commit_storm(rng, case_index, false);
+            ReliabilityWorkload::new(
+                "candidate-replay-pressure",
+                case_index,
                 GeneratedSubjectKind::Engine,
-                scenario,
+                scenario.clients,
+                scenario.topology,
+                scenario.steps,
                 expected,
             )
         }
@@ -2739,14 +2385,7 @@ fn adversarial_reliability_case(
 }
 
 /// Build the full retained-history flood, scaling its rounds by catalog cycle.
-fn adversarial_reliability_offline_retained_flood(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_offline_retained_flood(case_index: u64) -> ReliabilityWorkload {
     let rounds = 3 + usize::try_from((case_index / 12) % 3).unwrap_or(0);
     adversarial_reliability_offline_retained_flood_with_rounds(case_index, rounds)
 }
@@ -2755,12 +2394,7 @@ fn adversarial_reliability_offline_retained_flood(
 fn adversarial_reliability_offline_retained_flood_with_rounds(
     case_index: u64,
     rounds: usize,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "carol", "david"]);
     let mut steps = vec![
         ScenarioStep::CreateGroup {
@@ -2771,7 +2405,7 @@ fn adversarial_reliability_offline_retained_flood_with_rounds(
             initial_admins: Some(vec!["alice".into()]),
             pending: "create".into(),
         },
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
         tick(["bob", "carol"]),
         ScenarioStep::SetClientOffline {
@@ -2781,29 +2415,29 @@ fn adversarial_reliability_offline_retained_flood_with_rounds(
     let mut bob_payloads = Vec::with_capacity(rounds + 1);
     for round in 0..rounds {
         bob_payloads.push(format!("offline-flood-{case_index}-{round}"));
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: "alice".into(),
-            payload: format!("offline-flood-{case_index}-{round}"),
-        });
+        steps.push(send_app(
+            "alice",
+            format!("offline-flood-{case_index}-{round}"),
+        ));
         steps.push(accept_all_outbound("alice"));
-        steps.push(ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("offline-state-{case_index}-{round}"),
-            pending: format!("state-{round}"),
-        });
-        steps.push(confirmed_step("alice", &format!("state-{round}")));
+        steps.push(update_group(
+            "alice",
+            format!("offline-state-{case_index}-{round}"),
+            format!("state-{round}"),
+        ));
+        steps.push(ScenarioStep::accept_publication(
+            "alice",
+            format!("state-{round}"),
+        ));
         steps.push(ScenarioStep::DeliverAll);
         steps.push(tick(["carol"]));
     }
     steps.extend([
         invite("alice", ["david"], "invite-david"),
-        confirmed_step("alice", "invite-david"),
+        ScenarioStep::accept_publication("alice", "invite-david"),
         ScenarioStep::DeliverAll,
         tick(["carol", "david"]),
-        ScenarioStep::SendAppMessage {
-            sender: "david".into(),
-            payload: format!("membership-window-{case_index}"),
-        },
+        send_app("david", format!("membership-window-{case_index}")),
         accept_all_outbound("david"),
         ScenarioStep::DeliverAll,
         tick(["alice", "carol"]),
@@ -2812,7 +2446,7 @@ fn adversarial_reliability_offline_retained_flood_with_rounds(
             members: vec!["david".into()],
             pending: "remove-david".into(),
         },
-        confirmed_step("alice", "remove-david"),
+        ScenarioStep::accept_publication("alice", "remove-david"),
         ScenarioStep::DeliverAll,
         tick(["carol", "david"]),
         ScenarioStep::ReconnectClient {
@@ -2833,20 +2467,14 @@ fn adversarial_reliability_offline_retained_flood_with_rounds(
         clients_converged(["alice", "bob", "carol"], None, Some(3)),
         client_state("bob", final_epoch, 3, bob_payloads),
     ];
-    (
-        "adversarial-reliability/offline-retained-history-flood/v1".into(),
+    let topology = adversarial_reliability_single_relay_topology(&clients);
+    ReliabilityWorkload::new(
+        "offline-retained-history-flood",
+        case_index,
         GeneratedSubjectKind::RetainedRelay,
-        ScenarioSpec {
-            name: format!(
-                "adversarial-reliability/offline-retained-history-flood/case-{case_index}"
-            ),
-            spec_version: "2".into(),
-            clients,
-            topology: adversarial_reliability_single_relay_topology(&labels([
-                "alice", "bob", "carol", "david",
-            ])),
-            steps,
-        },
+        clients,
+        topology,
+        steps,
         expected,
     )
 }
@@ -2855,12 +2483,7 @@ fn adversarial_reliability_offline_retained_flood_with_rounds(
 fn adversarial_reliability_sustained_mixed_traffic(
     rng: &mut StdRng,
     case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+) -> ReliabilityWorkload {
     let rounds = 4 + usize::try_from((case_index / 12) % 4).unwrap_or(0);
     adversarial_reliability_sustained_mixed_traffic_with_rounds(rng, case_index, rounds)
 }
@@ -2870,32 +2493,27 @@ fn adversarial_reliability_sustained_mixed_traffic_with_rounds(
     rng: &mut StdRng,
     case_index: u64,
     rounds: usize,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "carol", "david"]);
-    let active = labels(["alice", "bob", "carol", "david"]);
-    let mut steps = large_group_setup(
+
+    let mut steps = group_setup(
         format!("sustained-mixed-{case_index}"),
-        clients.clone(),
-        labels(["bob", "carol", "david"]),
+        &clients,
+        &clients[1..],
     );
     let mut carol_payloads = Vec::with_capacity(rounds * 3);
     for round in 0..rounds {
-        let mut senders = labels(["alice", "bob", "carol", "david"]);
+        let mut senders = clients.iter().collect::<Vec<_>>();
         let sender_count = senders.len();
         senders.rotate_left(rng.gen_range(0..sender_count));
-        for sender in &senders {
+        for sender in senders {
             if sender != "carol" {
                 carol_payloads.push(format!("mixed-{case_index}-{round}-{sender}"));
             }
-            steps.push(ScenarioStep::SendAppMessage {
-                sender: sender.clone(),
-                payload: format!("mixed-{case_index}-{round}-{sender}"),
-            });
+            steps.push(send_app(
+                sender,
+                format!("mixed-{case_index}-{round}-{sender}"),
+            ));
             steps.push(accept_all_outbound(sender));
         }
         let committer = if round % 2 == 0 { "alice" } else { "bob" };
@@ -2903,9 +2521,11 @@ fn adversarial_reliability_sustained_mixed_traffic_with_rounds(
             client: committer.into(),
             pending: format!("self-{round}"),
         });
-        steps.push(confirmed_step(committer, &format!("self-{round}")));
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(tick_vec(active.clone()));
+        steps.push(ScenarioStep::accept_publication(
+            committer,
+            format!("self-{round}"),
+        ));
+        deliver_and_tick(&mut steps, &clients);
     }
     steps.extend([
         ScenarioStep::Leave {
@@ -2925,16 +2545,13 @@ fn adversarial_reliability_sustained_mixed_traffic_with_rounds(
     // every other sender's payload in send order, at the deterministic
     // post-leave epoch.
     let final_epoch = 2 + u64::try_from(rounds).expect("rounds fit u64");
-    (
-        "adversarial-reliability/sustained-mixed-traffic/v1".into(),
+    ReliabilityWorkload::new(
+        "sustained-mixed-traffic",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/sustained-mixed-traffic/case-{case_index}"),
-            spec_version: "2".into(),
-            clients,
-            topology: Default::default(),
-            steps,
-        },
+        clients,
+        Default::default(),
+        steps,
         vec![
             clients_converged(["alice", "bob", "carol"], None, Some(3)),
             client_state("carol", final_epoch, 3, carol_payloads),
@@ -2943,14 +2560,7 @@ fn adversarial_reliability_sustained_mixed_traffic_with_rounds(
 }
 
 /// Build the full self-update stream followed by an administrative race.
-fn adversarial_reliability_self_update_adversary(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_self_update_adversary(case_index: u64) -> ReliabilityWorkload {
     adversarial_reliability_self_update_adversary_with_rounds(case_index, 12)
 }
 
@@ -2958,17 +2568,12 @@ fn adversarial_reliability_self_update_adversary(
 fn adversarial_reliability_self_update_adversary_with_rounds(
     case_index: u64,
     rounds: usize,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "carol"]);
-    let mut steps = large_group_setup(
+    let mut steps = group_setup(
         format!("self-update-adversary-{case_index}"),
-        clients.clone(),
-        labels(["bob", "carol"]),
+        &clients,
+        &clients[1..],
     );
     for round in 0..rounds {
         steps.extend([
@@ -2976,7 +2581,7 @@ fn adversarial_reliability_self_update_adversary_with_rounds(
                 client: "bob".into(),
                 pending: format!("grind-{round}"),
             },
-            confirmed_step("bob", &format!("grind-{round}")),
+            ScenarioStep::accept_publication("bob", format!("grind-{round}")),
             ScenarioStep::DeliverAll,
             tick(["alice", "carol"]),
         ]);
@@ -2991,34 +2596,24 @@ fn adversarial_reliability_self_update_adversary_with_rounds(
             members: vec!["bob".into()],
             pending: "privileged-remove".into(),
         },
-        confirmed_step("bob", "racing-self-update"),
-        confirmed_step("alice", "privileged-remove"),
+        ScenarioStep::accept_publication("bob", "racing-self-update"),
+        ScenarioStep::accept_publication("alice", "privileged-remove"),
         ScenarioStep::DeliverAll,
         tick(["alice", "bob", "carol"]),
     ]);
-    (
-        "adversarial-reliability/self-update-admin-race/v1".into(),
+    ReliabilityWorkload::new(
+        "self-update-admin-race",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/self-update-admin-race/case-{case_index}"),
-            spec_version: "2".into(),
-            clients,
-            topology: Default::default(),
-            steps,
-        },
+        clients,
+        Default::default(),
+        steps,
         vec![clients_converged(["alice", "carol"], None, Some(2))],
     )
 }
 
 /// Build an invite from a losing branch and require its named terminal outcome.
-fn adversarial_reliability_losing_invite_outcome(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_losing_invite_outcome(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "david", "eve"]);
     let steps = vec![
         ScenarioStep::CreateGroup {
@@ -3029,13 +2624,13 @@ fn adversarial_reliability_losing_invite_outcome(
             initial_admins: Some(labels(["alice", "bob"])),
             pending: "create".into(),
         },
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
         tick(["bob"]),
         invite("alice", ["david"], "winning-invite"),
         invite("bob", ["eve"], "losing-invite"),
-        confirmed_step("alice", "winning-invite"),
-        confirmed_step("bob", "losing-invite"),
+        ScenarioStep::accept_publication("alice", "winning-invite"),
+        ScenarioStep::accept_publication("bob", "losing-invite"),
         ScenarioStep::WithholdMessage {
             selector: commit_selector("alice"),
             label: "alice-commit".into(),
@@ -3046,12 +2641,8 @@ fn adversarial_reliability_losing_invite_outcome(
         },
         ScenarioStep::DeliverAll,
         tick(["david", "eve"]),
-        ScenarioStep::ReleaseWithheld {
-            label: "alice-commit".into(),
-        },
-        ScenarioStep::ReleaseWithheld {
-            label: "bob-commit".into(),
-        },
+        release("alice-commit"),
+        release("bob-commit"),
         ScenarioStep::DeliverAll,
         tick(["alice", "bob"]),
         // A same-device re-invite is not a valid repair here: both branch-only
@@ -3067,35 +2658,27 @@ fn adversarial_reliability_losing_invite_outcome(
             clients: labels(["david", "eve"]),
         },
     ];
-    (
-        "adversarial-reliability/losing-invite-unrecoverable/v1".into(),
+    ReliabilityWorkload::new(
+        "losing-invite-unrecoverable",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/losing-invite-unrecoverable/case-{case_index}"),
-            spec_version: "2".into(),
-            clients: clients.clone(),
-            topology: Default::default(),
-            steps,
-        },
+        clients,
+        Default::default(),
+        steps,
         vec![
             clients_converged(["alice", "bob"], Some(2), Some(3)),
             TraceExpectation::ClientsNotEquivalent {
                 clients: labels(["david", "eve"]),
-                reason: "branch-only devices remain non-equivalent; the losing device requires explicit local reset/rejoin with fresh state".into(),
+                reason: "branch-only devices remain non-equivalent; \
+                         the losing device requires explicit local reset/rejoin with fresh state"
+                    .into(),
             },
         ],
     )
 }
 
 /// Build split relay histories that must reconcile after set equalization.
-fn adversarial_reliability_unequal_relay_reconciliation(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_unequal_relay_reconciliation(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob"]);
     let steps = vec![
         ScenarioStep::CreateGroup {
@@ -3106,7 +2689,7 @@ fn adversarial_reliability_unequal_relay_reconciliation(
             initial_admins: Some(vec!["alice".into()]),
             pending: "create".into(),
         },
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::ReconcileRelayHistories {
             relays: labels(["relay:a", "relay:b"]),
         },
@@ -3118,12 +2701,12 @@ fn adversarial_reliability_unequal_relay_reconciliation(
         ScenarioStep::SetClientOffline {
             client: "bob".into(),
         },
-        ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("unequal-relays-after-{case_index}"),
-            pending: "rename".into(),
-        },
-        confirmed_step("alice", "rename"),
+        update_group(
+            "alice",
+            format!("unequal-relays-after-{case_index}"),
+            "rename",
+        ),
+        ScenarioStep::accept_publication("alice", "rename"),
         ScenarioStep::ReconnectClient {
             client: "bob".into(),
         },
@@ -3141,49 +2724,40 @@ fn adversarial_reliability_unequal_relay_reconciliation(
         },
         tick(["bob"]),
     ];
-    (
-        "adversarial-reliability/unequal-relay-reconciliation/v1".into(),
+    let topology = adversarial_reliability_split_relay_topology(&clients);
+    ReliabilityWorkload::new(
+        "unequal-relay-reconciliation",
+        case_index,
         GeneratedSubjectKind::RetainedRelay,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/unequal-relay-reconciliation/case-{case_index}"),
-            spec_version: "2".into(),
-            clients: clients.clone(),
-            topology: adversarial_reliability_split_relay_topology(&clients),
-            steps,
-        },
+        clients,
+        topology,
+        steps,
         vec![clients_converged(["alice", "bob"], None, Some(2))],
     )
 }
 
 /// Build restart transitions around durable convergence-phase boundaries.
-fn adversarial_reliability_restart_boundaries(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_restart_boundaries(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "carol"]);
     let steps = vec![
         create_group(
             "alice",
             format!("restart-boundaries-{case_index}"),
-            ["bob", "carol"],
+            labels(["bob", "carol"]),
             "create",
         ),
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
         tick(["bob", "carol"]),
         ScenarioStep::RestartClient {
             client: "bob".into(),
         },
-        ScenarioStep::UpdateGroupData {
-            client: "alice".into(),
-            name: format!("restart-boundaries-after-{case_index}"),
-            pending: "update".into(),
-        },
-        confirmed_step("alice", "update"),
+        update_group(
+            "alice",
+            format!("restart-boundaries-after-{case_index}"),
+            "update",
+        ),
+        ScenarioStep::accept_publication("alice", "update"),
         ScenarioStep::RestartClient {
             client: "carol".into(),
         },
@@ -3193,29 +2767,19 @@ fn adversarial_reliability_restart_boundaries(
             client: "alice".into(),
         },
     ];
-    (
-        "adversarial-reliability/restart-boundaries/v1".into(),
+    ReliabilityWorkload::new(
+        "restart-boundaries",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/restart-boundaries/case-{case_index}"),
-            spec_version: "2".into(),
-            clients,
-            topology: Default::default(),
-            steps,
-        },
+        clients,
+        Default::default(),
+        steps,
         vec![clients_converged(["alice", "bob", "carol"], None, Some(3))],
     )
 }
 
 /// Build concurrent groups to verify noisy-neighbor workload isolation.
-fn adversarial_reliability_multi_group_noisy_neighbor(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_multi_group_noisy_neighbor(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob", "carol"]);
     let in_group = |group: &str, action: ScenarioStep| ScenarioStep::InGroup {
         group: group.into(),
@@ -3233,7 +2797,7 @@ fn adversarial_reliability_multi_group_noisy_neighbor(
                 pending: "quiet-create".into(),
             },
         ),
-        confirmed_step("alice", "quiet-create"),
+        ScenarioStep::accept_publication("alice", "quiet-create"),
         ScenarioStep::DeliverAll,
         tick(["bob"]),
         in_group(
@@ -3247,27 +2811,21 @@ fn adversarial_reliability_multi_group_noisy_neighbor(
                 pending: "noisy-create".into(),
             },
         ),
-        confirmed_step("alice", "noisy-create"),
+        ScenarioStep::accept_publication("alice", "noisy-create"),
         ScenarioStep::DeliverAll,
         tick(["carol"]),
     ];
     for index in 0..10 {
         steps.push(in_group(
             "noisy",
-            ScenarioStep::SendAppMessage {
-                sender: "carol".into(),
-                payload: format!("noise-{case_index}-{index}"),
-            },
+            send_app("carol", format!("noise-{case_index}-{index}")),
         ));
         steps.push(accept_all_outbound("carol"));
     }
     steps.extend([
         in_group(
             "quiet",
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: format!("quiet-progress-{case_index}"),
-            },
+            send_app("alice", format!("quiet-progress-{case_index}")),
         ),
         accept_all_outbound("alice"),
         ScenarioStep::DeliverAll,
@@ -3279,16 +2837,13 @@ fn adversarial_reliability_multi_group_noisy_neighbor(
             },
         ),
     ]);
-    (
-        "adversarial-reliability/multi-group-noisy-neighbor/v1".into(),
+    ReliabilityWorkload::new(
+        "multi-group-noisy-neighbor",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/multi-group-noisy-neighbor/case-{case_index}"),
-            spec_version: "2".into(),
-            clients,
-            topology: Default::default(),
-            steps,
-        },
+        clients,
+        Default::default(),
+        steps,
         vec![
             clients_converged(["alice", "bob"], Some(1), Some(2)),
             // Bob sits only in the quiet group, so his transcript is the
@@ -3300,14 +2855,7 @@ fn adversarial_reliability_multi_group_noisy_neighbor(
 }
 
 /// Build a shared-account, multi-device witness topology and workload.
-fn adversarial_reliability_multi_device_account(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_multi_device_account(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice-phone", "alice-laptop", "bob"]);
     let topology = adversarial_reliability_account_topology(&[
         ("alice-phone", "account:alice", "build-a"),
@@ -3323,32 +2871,23 @@ fn adversarial_reliability_multi_device_account(
             initial_admins: Some(vec!["alice-phone".into()]),
             pending: "create".into(),
         },
-        confirmed_step("alice-phone", "create"),
+        ScenarioStep::accept_publication("alice-phone", "create"),
         ScenarioStep::DeliverAll,
         tick(["alice-laptop", "bob"]),
-        ScenarioStep::SendAppMessage {
-            sender: "alice-phone".into(),
-            payload: format!("phone-{case_index}"),
-        },
+        send_app("alice-phone", format!("phone-{case_index}")),
         accept_all_outbound("alice-phone"),
-        ScenarioStep::SendAppMessage {
-            sender: "alice-laptop".into(),
-            payload: format!("laptop-{case_index}"),
-        },
+        send_app("alice-laptop", format!("laptop-{case_index}")),
         accept_all_outbound("alice-laptop"),
         ScenarioStep::DeliverAll,
         tick(["alice-phone", "alice-laptop", "bob"]),
     ];
-    (
-        "adversarial-reliability/multi-device-account/v1".into(),
+    ReliabilityWorkload::new(
+        "multi-device-account",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/multi-device-account/case-{case_index}"),
-            spec_version: "2".into(),
-            clients: clients.clone(),
-            topology,
-            steps,
-        },
+        clients.clone(),
+        topology,
+        steps,
         vec![
             clients_converged_vec(clients, Some(1), Some(3)),
             // Bob is the cross-account observer: both same-account device
@@ -3367,81 +2906,59 @@ fn adversarial_reliability_multi_device_account(
 }
 
 /// Build competing branches whose selection depends on application witnesses.
-fn adversarial_reliability_app_witness_value(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
-    let scenario = ScenarioSpec {
-        name: format!("adversarial-reliability/app-witness-value/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: labels(["alice", "bob", "carol", "david", "eve", "frank"]),
-        steps: vec![
-            create_group(
-                "alice",
-                format!("witness-value-{case_index}"),
-                ["bob", "carol"],
-                "create",
-            ),
-            confirmed_step("alice", "create"),
-            ScenarioStep::DeliverAll,
-            tick(["bob", "carol"]),
-            invite("alice", ["david"], "alice-branch"),
-            invite("bob", ["eve", "frank"], "bob-branch"),
-            confirmed_step("alice", "alice-branch"),
-            confirmed_step("bob", "bob-branch"),
-            ScenarioStep::WithholdMessage {
-                selector: commit_selector("alice"),
-                label: "alice-branch-commit".into(),
-            },
-            ScenarioStep::WithholdMessage {
-                selector: commit_selector("bob"),
-                label: "bob-branch-commit".into(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["david", "eve", "frank"]),
-            ScenarioStep::SendAppMessage {
-                sender: "david".into(),
-                payload: format!("david-witness-{case_index}"),
-            },
-            accept_all_outbound("david"),
-            ScenarioStep::SendAppMessage {
-                sender: "eve".into(),
-                payload: format!("eve-witness-{case_index}"),
-            },
-            accept_all_outbound("eve"),
-            ScenarioStep::SendAppMessage {
-                sender: "frank".into(),
-                payload: format!("frank-witness-{case_index}"),
-            },
-            accept_all_outbound("frank"),
-            ScenarioStep::ReleaseWithheld {
-                label: "alice-branch-commit".into(),
-            },
-            ScenarioStep::ReleaseWithheld {
-                label: "bob-branch-commit".into(),
-            },
-            ScenarioStep::DeliverAll,
-            tick(["alice", "bob", "carol"]),
-            ScenarioStep::AdvanceTime {
-                delta_ms: 30 * 24 * 60 * 60 * 1_000 + 1,
-            },
-            tick(["alice", "bob", "carol", "david", "eve", "frank"]),
-            // MLS does not define an order between different senders. Pin the
-            // exact payload multiset without inventing a cross-sender order.
-            payload_count_assert("carol", &format!("eve-witness-{case_index}"), 1),
-            payload_count_assert("carol", &format!("frank-witness-{case_index}"), 1),
-            payload_count_assert("carol", &format!("david-witness-{case_index}"), 0),
-        ],
-    };
-    (
-        "adversarial-reliability/app-witness-value/v1".into(),
+fn adversarial_reliability_app_witness_value(case_index: u64) -> ReliabilityWorkload {
+    let clients = labels(["alice", "bob", "carol", "david", "eve", "frank"]);
+    let steps = vec![
+        create_group(
+            "alice",
+            format!("witness-value-{case_index}"),
+            labels(["bob", "carol"]),
+            "create",
+        ),
+        ScenarioStep::accept_publication("alice", "create"),
+        ScenarioStep::DeliverAll,
+        tick(["bob", "carol"]),
+        invite("alice", ["david"], "alice-branch"),
+        invite("bob", ["eve", "frank"], "bob-branch"),
+        ScenarioStep::accept_publication("alice", "alice-branch"),
+        ScenarioStep::accept_publication("bob", "bob-branch"),
+        ScenarioStep::WithholdMessage {
+            selector: commit_selector("alice"),
+            label: "alice-branch-commit".into(),
+        },
+        ScenarioStep::WithholdMessage {
+            selector: commit_selector("bob"),
+            label: "bob-branch-commit".into(),
+        },
+        ScenarioStep::DeliverAll,
+        tick(["david", "eve", "frank"]),
+        send_app("david", format!("david-witness-{case_index}")),
+        accept_all_outbound("david"),
+        send_app("eve", format!("eve-witness-{case_index}")),
+        accept_all_outbound("eve"),
+        send_app("frank", format!("frank-witness-{case_index}")),
+        accept_all_outbound("frank"),
+        release("alice-branch-commit"),
+        release("bob-branch-commit"),
+        ScenarioStep::DeliverAll,
+        tick(["alice", "bob", "carol"]),
+        ScenarioStep::AdvanceTime {
+            delta_ms: 30 * 24 * 60 * 60 * 1_000 + 1,
+        },
+        tick(["alice", "bob", "carol", "david", "eve", "frank"]),
+        // MLS does not define an order between different senders. Pin the
+        // exact payload multiset without inventing a cross-sender order.
+        payload_count_assert("carol", format!("eve-witness-{case_index}"), 1),
+        payload_count_assert("carol", format!("frank-witness-{case_index}"), 1),
+        payload_count_assert("carol", format!("david-witness-{case_index}"), 0),
+    ];
+    ReliabilityWorkload::new(
+        "app-witness-value",
+        case_index,
         GeneratedSubjectKind::Engine,
-        scenario,
+        clients,
+        Default::default(),
+        steps,
         vec![
             clients_converged(["alice", "bob", "carol"], None, None),
             // Bob's branch carries two app witnesses against alice's one, so
@@ -3460,54 +2977,35 @@ fn adversarial_reliability_app_witness_value(
 }
 
 /// Build a mixed-binary compatibility case with policy preflight constraints.
-fn adversarial_reliability_mixed_binary_compatibility(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_mixed_binary_compatibility(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob"]);
     let topology = adversarial_reliability_account_topology(&[
         ("alice", "account:alice", "mdk-previous"),
         ("bob", "account:bob", "mdk-current"),
     ]);
-    (
-        "adversarial-reliability/mixed-binary-compatibility-preflight/v1".into(),
+    ReliabilityWorkload::new(
+        "mixed-binary-compatibility-preflight",
+        case_index,
         GeneratedSubjectKind::Engine,
-        ScenarioSpec {
-            name: format!(
-                "adversarial-reliability/mixed-binary-compatibility-preflight/case-{case_index}"
+        clients,
+        topology,
+        vec![
+            create_group(
+                "alice",
+                format!("mixed-binary-{case_index}"),
+                labels(["bob"]),
+                "create",
             ),
-            spec_version: "2".into(),
-            clients,
-            topology,
-            steps: vec![
-                create_group(
-                    "alice",
-                    format!("mixed-binary-{case_index}"),
-                    ["bob"],
-                    "create",
-                ),
-                confirmed_step("alice", "create"),
-                ScenarioStep::DeliverAll,
-                tick(["bob"]),
-            ],
-        },
+            ScenarioStep::accept_publication("alice", "create"),
+            ScenarioStep::DeliverAll,
+            tick(["bob"]),
+        ],
         vec![clients_converged(["alice", "bob"], Some(1), Some(2))],
     )
 }
 
 /// Build clock, scheduler, timestamp, and relay-cursor adversarial inputs.
-fn adversarial_reliability_clock_cursor_attack(
-    case_index: u64,
-) -> (
-    String,
-    GeneratedSubjectKind,
-    ScenarioSpec,
-    Vec<TraceExpectation>,
-) {
+fn adversarial_reliability_clock_cursor_attack(case_index: u64) -> ReliabilityWorkload {
     let clients = labels(["alice", "bob"]);
     let steps = vec![
         ScenarioStep::CreateGroup {
@@ -3518,16 +3016,13 @@ fn adversarial_reliability_clock_cursor_attack(
             initial_admins: Some(vec!["alice".into()]),
             pending: "create".into(),
         },
-        confirmed_step("alice", "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
         tick(["bob"]),
         ScenarioStep::SetClientOffline {
             client: "bob".into(),
         },
-        ScenarioStep::SendAppMessage {
-            sender: "alice".into(),
-            payload: format!("before-clock-jump-{case_index}"),
-        },
+        send_app("alice", format!("before-clock-jump-{case_index}")),
         accept_all_outbound("alice"),
         ScenarioStep::AdvanceTime {
             delta_ms: 365 * 24 * 60 * 60 * 1_000,
@@ -3550,16 +3045,14 @@ fn adversarial_reliability_clock_cursor_attack(
         },
         tick(["bob"]),
     ];
-    (
-        "adversarial-reliability/clock-scheduler-cursor/v1".into(),
+    let topology = adversarial_reliability_single_relay_topology(&clients);
+    ReliabilityWorkload::new(
+        "clock-scheduler-cursor",
+        case_index,
         GeneratedSubjectKind::RetainedRelay,
-        ScenarioSpec {
-            name: format!("adversarial-reliability/clock-scheduler-cursor/case-{case_index}"),
-            spec_version: "2".into(),
-            clients: clients.clone(),
-            topology: adversarial_reliability_single_relay_topology(&clients),
-            steps,
-        },
+        clients,
+        topology,
+        steps,
         vec![
             clients_converged(["alice", "bob"], Some(1), Some(2)),
             // Reverse-ordered, duplicated relay history plus the year-long
@@ -3655,8 +3148,14 @@ fn adversarial_reliability_split_relay_topology(clients: &[String]) -> crate::Sc
     topology
 }
 
-fn labels<const N: usize>(items: [&str; N]) -> Vec<String> {
+pub(super) fn labels<const N: usize>(items: [&str; N]) -> Vec<String> {
     items.into_iter().map(String::from).collect()
+}
+
+fn release(label: &str) -> ScenarioStep {
+    ScenarioStep::ReleaseWithheld {
+        label: label.into(),
+    }
 }
 
 fn application_selector(sender: &str) -> ScenarioMessageSelectorV2 {
@@ -3687,7 +3186,7 @@ fn action_selector(
     }
 }
 
-fn publication_selector(
+pub(super) fn publication_selector(
     publication: &str,
     class: ScenarioTransportClass,
 ) -> ScenarioMessageSelectorV2 {
@@ -3698,7 +3197,7 @@ fn publication_selector(
     }
 }
 
-fn with_occurrence(
+pub(super) fn with_occurrence(
     mut selector: ScenarioMessageSelectorV2,
     occurrence: usize,
 ) -> ScenarioMessageSelectorV2 {
@@ -3725,42 +3224,132 @@ fn large_clients(count: usize) -> Vec<String> {
     clients
 }
 
-fn large_group_setup(
-    name: String,
-    clients: Vec<String>,
-    invitees: Vec<String>,
-) -> Vec<ScenarioStep> {
+fn chaos_scenario(case_index: u64, clients: Vec<String>, steps: Vec<ScenarioStep>) -> ScenarioSpec {
+    ScenarioSpec {
+        name: format!("convergence-chaos/v1/case-{case_index}"),
+        spec_version: "2".into(),
+        topology: Default::default(),
+        clients,
+        steps,
+    }
+}
+
+fn group_setup(name: String, clients: &[String], invitees: &[String]) -> Vec<ScenarioStep> {
     vec![
-        create_group_vec("alice", name, invitees.clone(), "create"),
-        confirmed_step("alice", "create"),
+        create_group("alice", name, invitees.to_vec(), "create"),
+        ScenarioStep::accept_publication("alice", "create"),
         ScenarioStep::DeliverAll,
-        tick_vec(invitees),
-        clear_vec(clients),
+        tick_vec(invitees.to_vec()),
+        clear_vec(clients.to_vec()),
     ]
 }
 
-fn create_group<const N: usize>(
-    creator: &str,
+pub(super) fn pressure_setup(
     name: String,
-    invitees: [&str; N],
-    pending: &str,
-) -> ScenarioStep {
-    ScenarioStep::CreateGroup {
-        creator: creator.into(),
+    clients: &[String],
+    founding: &[String],
+    admins: &[String],
+    pq: bool,
+) -> Vec<ScenarioStep> {
+    let mut steps = Vec::new();
+    if pq {
+        let supported = vec![
+            u16::from(DEFAULT_CIPHERSUITE),
+            u16::from(POST_QUANTUM_CIPHERSUITE),
+        ];
+        for client in clients {
+            steps.push(ScenarioStep::ConfigureClientCapabilities {
+                client: client.clone(),
+                ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
+                supported_ciphersuites: Some(supported.clone()),
+                reinit_supported: Some(true),
+                welcome_wrap_key_supported: Some(true),
+                account_identity_proof_v3_supported: Some(true),
+            });
+        }
+    }
+    let initial_admins = if founding.len() == clients.len() {
+        admins.to_vec()
+    } else {
+        admins
+            .iter()
+            .filter(|admin| founding.contains(admin))
+            .cloned()
+            .collect()
+    };
+    steps.push(ScenarioStep::CreateGroup {
+        creator: "alice".into(),
         name,
-        invitees: labels(invitees),
+        invitees: founding[1..].to_vec(),
         required_features: vec![],
-        initial_admins: None,
+        initial_admins: Some(initial_admins),
+        pending: "create".into(),
+    });
+    steps.push(if pq {
+        ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: ScenarioOutboundSelection::Welcome,
+            outcome: SubjectOutboundOutcome::Accepted,
+        }
+    } else {
+        ScenarioStep::accept_publication("alice", "create")
+    });
+    deliver_and_tick(&mut steps, &founding[1..]);
+    steps
+}
+
+pub(super) fn pq_group_expectation(client: &str) -> TraceExpectation {
+    TraceExpectation::GroupCiphersuite {
+        client: client.into(),
+        ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),
+        is_post_quantum: Some(true),
+        required_app_components: vec![ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
+        leaf_advertised_app_components: vec![
+            GROUP_REINIT_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        ],
+    }
+}
+
+pub(super) fn send_app(sender: &str, payload: String) -> ScenarioStep {
+    ScenarioStep::SendAppMessage {
+        sender: sender.into(),
+        payload,
+    }
+}
+
+fn update_group(client: &str, name: String, pending: impl Into<String>) -> ScenarioStep {
+    ScenarioStep::UpdateGroupData {
+        client: client.into(),
+        name,
         pending: pending.into(),
     }
 }
 
-fn create_group_vec(
-    creator: &str,
-    name: String,
-    invitees: Vec<String>,
-    pending: &str,
-) -> ScenarioStep {
+pub(super) fn remove_member(remover: &str, member: &str, pending: &str) -> ScenarioStep {
+    ScenarioStep::RemoveMembers {
+        remover: remover.into(),
+        members: vec![member.into()],
+        pending: pending.into(),
+    }
+}
+
+pub(super) fn deliver_and_tick(steps: &mut Vec<ScenarioStep>, clients: &[String]) {
+    steps.push(ScenarioStep::DeliverAll);
+    steps.push(ScenarioStep::Tick {
+        clients: clients.to_vec(),
+    });
+}
+
+pub(super) fn drain_outbound(steps: &mut Vec<ScenarioStep>, clients: &[String]) {
+    deliver_and_tick(steps, clients);
+    steps.extend(clients.iter().map(|client| accept_all_outbound(client)));
+    deliver_and_tick(steps, clients);
+}
+
+fn create_group(creator: &str, name: String, invitees: Vec<String>, pending: &str) -> ScenarioStep {
     ScenarioStep::CreateGroup {
         creator: creator.into(),
         name,
@@ -3771,7 +3360,11 @@ fn create_group_vec(
     }
 }
 
-fn invite<const N: usize>(inviter: &str, invitees: [&str; N], pending: &str) -> ScenarioStep {
+pub(super) fn invite<const N: usize>(
+    inviter: &str,
+    invitees: [&str; N],
+    pending: &str,
+) -> ScenarioStep {
     ScenarioStep::InviteMembers {
         inviter: inviter.into(),
         invitees: labels(invitees),
@@ -3779,24 +3372,7 @@ fn invite<const N: usize>(inviter: &str, invitees: [&str; N], pending: &str) -> 
     }
 }
 
-fn confirmed_step(client: &str, pending: &str) -> ScenarioStep {
-    acknowledged_step(client, pending, SubjectOutboundOutcome::Accepted)
-}
-
-fn acknowledged_step(
-    client: &str,
-    publication: &str,
-    outcome: SubjectOutboundOutcome,
-) -> ScenarioStep {
-    ScenarioStep::AcknowledgeOutbound {
-        client: client.into(),
-        publication: Some(publication.into()),
-        selection: ScenarioOutboundSelection::All,
-        outcome,
-    }
-}
-
-fn accept_all_outbound(client: &str) -> ScenarioStep {
+pub(super) fn accept_all_outbound(client: &str) -> ScenarioStep {
     ScenarioStep::AcknowledgeOutbound {
         client: client.into(),
         publication: None,
@@ -3813,12 +3389,6 @@ fn tick<const N: usize>(clients: [&str; N]) -> ScenarioStep {
 
 fn tick_vec(clients: Vec<String>) -> ScenarioStep {
     ScenarioStep::Tick { clients }
-}
-
-fn clear<const N: usize>(clients: [&str; N]) -> ScenarioStep {
-    ScenarioStep::ClearEvents {
-        clients: labels(clients),
-    }
 }
 
 fn clear_vec(clients: Vec<String>) -> ScenarioStep {
@@ -3853,21 +3423,28 @@ pub(crate) fn push_labelled_confirmation_expectations(
     scenario: &ScenarioSpec,
     expected: &mut Vec<TraceExpectation>,
 ) {
-    for (step_index, step) in scenario.steps.iter().enumerate() {
-        let ScenarioStep::AcknowledgeOutbound {
-            client,
-            publication: Some(publication),
-            outcome: SubjectOutboundOutcome::Accepted,
-            ..
-        } = step
-        else {
-            continue;
-        };
-        let expectation = confirmed(step_index, client, publication);
+    for expectation in labelled_confirmations(&scenario.steps) {
         if !expected.contains(&expectation) {
             expected.push(expectation);
         }
     }
+}
+
+pub(super) fn labelled_confirmations(
+    steps: &[ScenarioStep],
+) -> impl Iterator<Item = TraceExpectation> + '_ {
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| match step {
+            ScenarioStep::AcknowledgeOutbound {
+                client,
+                publication: Some(publication),
+                outcome: SubjectOutboundOutcome::Accepted,
+                ..
+            } => Some(confirmed(index, client, publication)),
+            _ => None,
+        })
 }
 
 fn rolled_back(step_index: usize, client: &str, pending: &str) -> TraceExpectation {
@@ -3923,97 +3500,48 @@ fn convergence_e2e_delivery_case(
     rng: &mut StdRng,
     case_index: u64,
 ) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let clients = vec![
-        "alice".to_string(),
-        "bob".to_string(),
-        "carol".to_string(),
-        "frank".to_string(),
-        "david".to_string(),
-        "eve".to_string(),
-        "grace".to_string(),
-    ];
+    let clients = labels(["alice", "bob", "carol", "frank", "david", "eve", "grace"]);
     let mut steps = convergence_e2e_prefix_steps(case_index);
     let mut queue = convergence_e2e_queue_selectors(&steps);
-    let split_delivery = match rng.gen_range(0..=6) {
-        0 => false,
-        1 => {
-            let order = reversed_order(queue.len());
-            queue = reorder_selectors(&queue, &order);
-            steps.push(ScenarioStep::ReorderMessages {
-                order: queue.clone(),
-            });
-            false
-        }
-        2 => {
-            let index = relevant_queue_index(rng, queue.len());
-            let selector = queue[index].clone();
-            steps.push(ScenarioStep::DuplicateMessage {
-                selector: selector.clone(),
-            });
+    let variant = rng.gen_range(0..=6);
+    if matches!(variant, 2 | 6) {
+        let index = relevant_queue_index(rng, queue.len());
+        let selector = queue[index].clone();
+        steps.push(ScenarioStep::DuplicateMessage {
+            selector: selector.clone(),
+        });
+        if variant == 6 {
             queue.insert(index + 1, with_occurrence(selector, 1));
-            false
         }
-        3 => {
+    }
+    match variant {
+        1 | 6 => {
+            queue.reverse();
+            steps.push(ScenarioStep::ReorderMessages { order: queue });
+        }
+        3 | 4 => {
             let index = relevant_queue_index(rng, queue.len());
-            let selector = queue.remove(index);
             steps.push(ScenarioStep::WithholdMessage {
-                selector: selector.clone(),
+                selector: queue.remove(index),
                 label: "delayed-input".into(),
             });
+            if variant == 4 {
+                steps.push(ScenarioStep::DeliverAll);
+            }
             steps.push(ScenarioStep::ReleaseWithheld {
                 label: "delayed-input".into(),
             });
-            queue.push(with_occurrence(selector, 0));
-            false
-        }
-        4 => {
-            let index = relevant_queue_index(rng, queue.len());
-            let selector = queue.remove(index);
-            steps.push(ScenarioStep::WithholdMessage {
-                selector,
-                label: "delayed-input".into(),
-            });
-            true
         }
         5 => {
-            let order = rotated_order(queue.len(), rng.gen_range(1..queue.len()));
-            queue = reorder_selectors(&queue, &order);
-            steps.push(ScenarioStep::ReorderMessages {
-                order: queue.clone(),
-            });
-            false
+            let offset = rng.gen_range(1..queue.len());
+            queue.rotate_left(offset);
+            steps.push(ScenarioStep::ReorderMessages { order: queue });
         }
-        _ => {
-            let index = relevant_queue_index(rng, queue.len());
-            let selector = queue[index].clone();
-            steps.push(ScenarioStep::DuplicateMessage {
-                selector: selector.clone(),
-            });
-            queue.insert(index + 1, with_occurrence(selector, 1));
-            let order = reversed_order(queue.len());
-            queue = reorder_selectors(&queue, &order);
-            steps.push(ScenarioStep::ReorderMessages {
-                order: queue.clone(),
-            });
-            false
-        }
-    };
-
-    if split_delivery {
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(ScenarioStep::ReleaseWithheld {
-            label: "delayed-input".into(),
-        });
-        steps.push(ScenarioStep::DeliverAll);
-    } else {
-        steps.push(ScenarioStep::DeliverAll);
+        _ => {}
     }
-    steps.push(ScenarioStep::Tick {
-        clients: vec!["carol".into(), "frank".into()],
-    });
-    steps.push(ScenarioStep::Observe {
-        clients: vec!["carol".into(), "frank".into()],
-    });
+    steps.push(ScenarioStep::DeliverAll);
+    steps.push(tick(["carol", "frank"]));
+    steps.push(observe(["carol", "frank"]));
 
     // Settle the founders on the canonical branch, then actively prove
     // post-selection application delivery in every direction and exact
@@ -4025,23 +3553,8 @@ fn convergence_e2e_delivery_case(
     // final epoch/member-count and no-pending-work schedule-DEPENDENT, so this
     // family pins agreement, exact equivalence, and active bidirectional
     // decryptability instead of the standard strict reliability tail.
-    let founders = vec![
-        "alice".to_string(),
-        "bob".to_string(),
-        "carol".to_string(),
-        "frank".to_string(),
-    ];
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(ScenarioStep::Tick {
-        clients: founders.clone(),
-    });
-    for founder in &founders {
-        steps.push(accept_all_outbound(founder));
-    }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(ScenarioStep::Tick {
-        clients: founders.clone(),
-    });
+    let founders = clients[..4].to_vec();
+    drain_outbound(&mut steps, &founders);
     steps.push(ScenarioStep::ProbeBidirectionalDecryptability {
         clients: founders.clone(),
     });
@@ -4074,50 +3587,23 @@ fn convergence_e2e_delivery_case(
 }
 
 fn convergence_e2e_prefix_steps(case_index: u64) -> Vec<ScenarioStep> {
-    vec![
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: format!("convergence-e2e-delivery-{case_index}"),
-            invitees: vec!["bob".into(), "carol".into(), "frank".into()],
-            required_features: vec![],
-            initial_admins: None,
-            pending: "create".into(),
-        },
-        confirmed_step("alice", "create"),
-        ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["bob".into(), "carol".into(), "frank".into()],
-        },
-        ScenarioStep::ClearEvents {
-            clients: vec!["alice".into(), "bob".into(), "carol".into(), "frank".into()],
-        },
-        ScenarioStep::InviteMembers {
-            inviter: "alice".into(),
-            invitees: vec!["david".into()],
-            pending: "alice-invite-david".into(),
-        },
-        confirmed_step("alice", "alice-invite-david"),
-        ScenarioStep::InviteMembers {
-            inviter: "alice".into(),
-            invitees: vec!["grace".into()],
-            pending: "alice-invite-grace".into(),
-        },
-        confirmed_step("alice", "alice-invite-grace"),
-        ScenarioStep::InviteMembers {
-            inviter: "bob".into(),
-            invitees: vec!["eve".into()],
-            pending: "bob-invite-eve".into(),
-        },
-        confirmed_step("bob", "bob-invite-eve"),
-        ScenarioStep::SendAppMessage {
-            sender: "alice".into(),
-            payload: "alice canonical payload".into(),
-        },
-        ScenarioStep::SendAppMessage {
-            sender: "bob".into(),
-            payload: "bob losing payload".into(),
-        },
-    ]
+    let clients = labels(["alice", "bob", "carol", "frank"]);
+    let mut steps = group_setup(
+        format!("convergence-e2e-delivery-{case_index}"),
+        &clients,
+        &clients[1..],
+    );
+    for (inviter, invitee, pending) in [
+        ("alice", "david", "alice-invite-david"),
+        ("alice", "grace", "alice-invite-grace"),
+        ("bob", "eve", "bob-invite-eve"),
+    ] {
+        steps.push(invite(inviter, [invitee], pending));
+        steps.push(ScenarioStep::accept_publication(inviter, pending));
+    }
+    steps.push(send_app("alice", "alice canonical payload".into()));
+    steps.push(send_app("bob", "bob losing payload".into()));
+    steps
 }
 
 fn convergence_e2e_queue_selectors(steps: &[ScenarioStep]) -> Vec<ScenarioMessageSelectorV2> {
@@ -4146,19 +3632,8 @@ fn convergence_e2e_queue_selectors(steps: &[ScenarioStep]) -> Vec<ScenarioMessag
 
 fn relevant_queue_index(rng: &mut StdRng, queue_len: usize) -> usize {
     const RELEVANT_BASE_INDICES: [usize; 5] = [1, 3, 5, 6, 7];
-    let usable: Vec<usize> = RELEVANT_BASE_INDICES
-        .into_iter()
-        .filter(|index| *index < queue_len)
-        .collect();
-    usable[rng.gen_range(0..usable.len())]
-}
-
-fn reversed_order(len: usize) -> Vec<usize> {
-    (0..len).rev().collect()
-}
-
-fn rotated_order(len: usize, left_by: usize) -> Vec<usize> {
-    (0..len).map(|index| (index + left_by) % len).collect()
+    let usable = RELEVANT_BASE_INDICES.partition_point(|&index| index < queue_len);
+    RELEVANT_BASE_INDICES[rng.gen_range(0..usable)]
 }
 
 /// Seed-driven permutation of `0..len`. Distinct seeds produce distinct
@@ -4167,31 +3642,30 @@ fn rotated_order(len: usize, left_by: usize) -> Vec<usize> {
 /// always a valid permutation consumed by semantic selector reordering.
 fn shuffled_order(rng: &mut StdRng, len: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..len).collect();
-    // Fisher-Yates: deterministic for a fixed rng state.
-    for i in (1..len).rev() {
-        let j = rng.gen_range(0..=i);
-        order.swap(i, j);
-    }
+    shuffle(rng, &mut order);
     order
 }
 
+fn shuffle<T>(rng: &mut StdRng, order: &mut [T]) {
+    // Fisher-Yates: deterministic for a fixed rng state.
+    for i in (1..order.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        order.swap(i, j);
+    }
+}
+
 fn send_leave_case(rng: &mut StdRng, case_index: u64) -> (ScenarioSpec, Vec<TraceExpectation>) {
-    let clients = vec!["alice".to_string(), "bob".to_string(), "carol".to_string()];
+    let clients = labels(["alice", "bob", "carol"]);
     let mut steps = vec![
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: format!("send-leave-{case_index}"),
-            invitees: vec!["bob".into(), "carol".into()],
-            required_features: vec![],
-            initial_admins: None,
-            pending: "create".into(),
-        },
-        confirmed_step("alice", "create"),
-        ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["bob".into(), "carol".into()],
-        },
+        create_group(
+            "alice",
+            format!("send-leave-{case_index}"),
+            clients[1..].to_vec(),
+            "create",
+        ),
+        ScenarioStep::accept_publication("alice", "create"),
     ];
+    deliver_and_tick(&mut steps, &clients[1..]);
 
     let send_count = 2 + rng.gen_range(0..=2);
     let mut sends = Vec::with_capacity(send_count);
@@ -4200,10 +3674,7 @@ fn send_leave_case(rng: &mut StdRng, case_index: u64) -> (ScenarioSpec, Vec<Trac
         let sender = clients[rng.gen_range(0..clients.len())].clone();
         let marker: u16 = rng.r#gen();
         let payload = format!("case-{case_index}:send-{send_index}:{sender}:{marker}");
-        let step = ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        };
+        let step = send_app(&sender, payload.clone());
         send_selectors.push(action_selector(
             steps.len(),
             &step,
@@ -4213,7 +3684,7 @@ fn send_leave_case(rng: &mut StdRng, case_index: u64) -> (ScenarioSpec, Vec<Trac
         sends.push((sender, payload));
     }
 
-    if send_count > 1 && rng.gen_bool(0.5) {
+    if rng.gen_bool(0.5) {
         steps.push(ScenarioStep::ReorderMessages {
             order: send_selectors.into_iter().rev().collect(),
         });
@@ -4257,7 +3728,7 @@ fn send_leave_case(rng: &mut StdRng, case_index: u64) -> (ScenarioSpec, Vec<Trac
     });
 
     let epoch = u64::from(leaver.is_some()) + 1;
-    let member_count = clients.len() - usize::from(leaver.is_some());
+    let member_count = observe_clients.len();
     let mut expected = vec![confirmed(1, "alice", "create")];
     for client in &observe_clients {
         expected.push(client_state(
@@ -4348,26 +3819,17 @@ fn add_reliability_oracle(
         ScenarioStep::InGroup { group, .. } => Some(group.clone()),
         _ => None,
     });
-    scenario.steps.push(ScenarioStep::DeliverAll);
-    scenario.steps.push(ScenarioStep::Tick {
-        clients: scenario.clients.clone(),
-    });
-    for client in &scenario.clients {
-        scenario.steps.push(accept_all_outbound(client));
-    }
-    scenario.steps.push(ScenarioStep::DeliverAll);
-    scenario.steps.push(ScenarioStep::Tick {
-        clients: scenario.clients.clone(),
-    });
+    drain_outbound(&mut scenario.steps, &scenario.clients);
     let observe = ScenarioStep::ObserveExact {
         clients: exact_clients.clone(),
     };
-    scenario.steps.push(
-        final_group.map_or(observe.clone(), |group| ScenarioStep::InGroup {
+    scenario.steps.push(match final_group {
+        Some(group) => ScenarioStep::InGroup {
             group,
             action: Box::new(observe),
-        }),
-    );
+        },
+        None => observe,
+    });
 
     if exact_clients.len() >= 2 {
         expected.push(TraceExpectation::ClientsExactlyEquivalent {

@@ -30,6 +30,10 @@ fn rejects_null_output_before_touching_inputs_and_bounds_borrowed_arrays() {
         },
         MarmotStatus::NullPointer
     );
+    assert_eq!(
+        crate::status::take_last_error().as_deref(),
+        Some("out-pointer argument was NULL")
+    );
     let input = MarmotAccountAttachmentQuery {
         groups: std::ptr::null(),
         groups_len: 101,

@@ -160,7 +160,26 @@ async fn push_batch_case(tokens: usize, mode: PushRelay, repeats: usize) {
         let mut expected = expected.clone();
         let mut expected_chunks = tokens.div_ceil(18);
         if matches!(mode, PushRelay::RejectFirstChunk) {
-            assert!(result.is_err(), "the rejected chunk must be reported");
+            let error = result.expect_err("the rejected chunk must be reported");
+            let AppError::Transport(cgka_traits::TransportAdapterError::PublishEndpoints(failure)) =
+                error
+            else {
+                panic!("expected a relay refusal, got {error:?}");
+            };
+            assert_eq!(failure.endpoint_failures.len(), 1);
+            let refusal = &failure.endpoint_failures[0];
+            assert_eq!(
+                refusal.endpoint.as_str().trim_end_matches('/'),
+                url.trim_end_matches('/')
+            );
+            assert_eq!(
+                refusal.kind,
+                cgka_traits::TransportEndpointFailureKind::TerminalRejected
+            );
+            assert_eq!(
+                refusal.rejection_category,
+                Some(cgka_traits::TransportEndpointRejectionCategory::Blocked)
+            );
             let rejected = rejection.0.get().unwrap();
             let gift = nostr::nips::nip59::extract_rumor(&server, rejected).unwrap();
             let content = BASE64_STANDARD.decode(gift.rumor.content).unwrap();
@@ -662,7 +681,7 @@ async fn spawn_flaky_push_relay(
 ) -> (
     String,
     Arc<std::sync::atomic::AtomicUsize>,
-    Arc<tokio::sync::Mutex<Vec<(u64, String, bool)>>>,
+    tokio::sync::watch::Receiver<Vec<(u64, String, bool)>>,
     tokio::task::JoinHandle<()>,
 ) {
     use futures::{SinkExt, StreamExt};
@@ -672,9 +691,8 @@ async fn spawn_flaky_push_relay(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let attempts = Arc::new(AtomicUsize::new(0));
-    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let (events_sink, events) = tokio::sync::watch::channel(Vec::new());
     let attempts_sink = attempts.clone();
-    let events_sink = events.clone();
     let server = tokio::spawn(async move {
         let mut sockets = tokio::task::JoinSet::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -696,7 +714,7 @@ async fn spawn_flaky_push_relay(
                         let kind = value[1]["kind"].as_u64().unwrap_or_default();
                         let prior = attempts_sink.fetch_add(1, Ordering::SeqCst);
                         let accepted = prior >= fail_count;
-                        events_sink.lock().await.push((kind, id.clone(), accepted));
+                        events_sink.send_modify(|events| events.push((kind, id.clone(), accepted)));
                         let ok = if accepted {
                             serde_json::json!(["OK", id, true, ""])
                         } else {
@@ -853,7 +871,7 @@ async fn push_trigger_retries_transient_failure_and_recovers() {
         3,
         "trigger must retry twice after two transient rejections and stop on the 3rd acceptance"
     );
-    let observed = events.lock().await.clone();
+    let observed = events.borrow().clone();
     assert_eq!(observed.len(), 3);
     assert!(observed.iter().all(|(kind, _, _)| *kind == 1059));
     assert_eq!(
@@ -1498,7 +1516,7 @@ fn two_member_runtime_push_fixture<'a>(
 async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown() {
     let group_relay = crate::tests::limited_relay::app_relay().await;
     let group_url = group_relay.url().await.to_string();
-    let (flaky_url, attempts, _events, flaky_server) =
+    let (flaky_url, attempts, mut events, flaky_server) =
         spawn_flaky_push_relay(100, "rate-limited: slow down").await;
     let server_hex = Keys::generate().public_key().to_hex();
 
@@ -1529,6 +1547,12 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
         "send took too long: {:?}",
         send_started.elapsed()
     );
+    let (first_id, initial_len) = {
+        let frames = events.borrow();
+        let (kind, id, accepted) = frames.first().expect("first send must reach the relay");
+        assert_eq!((*kind, *accepted), (1059, false));
+        (id.clone(), frames.len())
+    };
 
     // 2. Subsequent worker command runs immediately on the serialized lane
     // while the first send's retry sleeps off-lane.
@@ -1544,7 +1568,24 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
     .await
     .expect("serialized worker lane must stay responsive while trigger retry sleeps")
     .unwrap();
-
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|(kind, id, accepted)| *kind == 1059 && *id != first_id && !accepted),
+        "both sends must reach the relay"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        events.wait_for(|frames| {
+            frames[initial_len..]
+                .iter()
+                .any(|(kind, id, accepted)| *kind == 1059 && id == &first_id && !accepted)
+        }),
+    )
+    .await
+    .expect("the worker must retry the first rejected wrap")
+    .unwrap();
     // 3. Shutdown cancels the sleeping retries promptly rather than waiting
     // out the 11-second production backoff schedule.
     let shutdown_started = std::time::Instant::now();
@@ -1557,15 +1598,19 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
         "shutdown took too long: {:?}",
         shutdown_started.elapsed()
     );
-    // `sdk_client` sends 2 frames per publish attempt on `rate-limited:`.
-    // Two sends running Attempt 1 + 3 retries each would send 16 frames across
-    // 11+ seconds; shutdown must stop them well before the 3s/7s retries fire
-    // (at most initial attempts + at most one 1s retry per send = 8 frames).
-    let total_attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    let stopped = attempts.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
-        (2..=8).contains(&total_attempts),
-        "expected initial attempts to run and retries to cancel before 3s/7s backoffs, got {total_attempts}"
+        (3..=8).contains(&stopped),
+        "unexpected frame count {stopped}"
     );
+    events.borrow_and_update();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(12), events.changed())
+            .await
+            .is_err(),
+        "relay received a trigger after shutdown"
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), stopped);
 
     flaky_server.abort();
 }
@@ -1579,14 +1624,49 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
 async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() {
     use nostr::prelude::{EventBuilder, FinalizeEvent, Tag};
 
-    let inbox_relay = crate::tests::limited_relay::app_relay().await;
+    use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+    #[derive(Debug)]
+    struct HoldDiscovery {
+        server: nostr::prelude::PublicKey,
+        reached: Arc<tokio::sync::Notify>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+    impl QueryPolicy for HoldDiscovery {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _: &'a std::net::SocketAddr,
+        ) -> BoxFuture<'a, QueryPolicyResult> {
+            Box::pin(async move {
+                if query
+                    .authors
+                    .as_ref()
+                    .is_some_and(|authors| authors.contains(&self.server))
+                {
+                    self.reached.notify_one();
+                    self.release.clone().wait_for(|ready| *ready).await.unwrap();
+                }
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = tokio::sync::watch::channel(false);
+    let push_server = Keys::generate();
+    let inbox_relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(HoldDiscovery {
+            server: push_server.public_key(),
+            reached: reached.clone(),
+            release: held,
+        })
+        .build();
+    inbox_relay.run().await.unwrap();
     let inbox_url = inbox_relay.url().await.to_string();
-    let (auth_hint_url, _auth_events, _auth_pubkeys, auth_server) =
+    let (auth_hint_url, auth_events, _auth_pubkeys, auth_server) =
         spawn_auth_required_push_relay().await;
 
     // Publish the push server's kind-10050 inbox relay list on `inbox_relay`
     // (never pre-seeded into Alice's local directory cache).
-    let push_server = Keys::generate();
     let server_hex = push_server.public_key().to_hex();
     let relay_list_event = EventBuilder::new(
         Kind::Custom(notifications::KIND_MARMOT_NOTIFICATION_SERVER_RELAYS as u16),
@@ -1680,16 +1760,24 @@ async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() 
     // Send 1: hinted token fails on auth_hint_url while queuing 10050
     // discovery; hintless token queues both 10050 discovery and a discovery
     // retry that delivers automatically once 10050 lands.
-    runtime
-        .send_tagged_text(
-            "alice",
-            &group,
-            "first send triggers 10050 discovery".to_owned(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-
+    tokio::time::timeout(Duration::from_secs(5), async {
+        runtime
+            .send_tagged_text(
+                "alice",
+                &group,
+                "first send triggers 10050 discovery".to_owned(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        reached.notified().await;
+        crate::worker_fences::worker_round_trip(&runtime, "alice")
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("worker must answer while server lookup is held");
+    release.send(true).unwrap();
     // Wait for background kind-10050 discovery to populate the directory cache
     // and for the hintless server's discovery retry to deliver Send 1's trigger.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1718,11 +1806,25 @@ async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() 
             .timeout(Duration::from_secs(5))
             .await
             .unwrap();
-        if existing.is_empty() {
-            while let Some(notification) = notifications.next().await {
+        if let Some(event) = existing.iter().next() {
+            assert_eq!(
+                nostr::nips::nip59::extract_rumor(&hintless_server, event)
+                    .unwrap()
+                    .rumor
+                    .kind,
+                Kind::Custom(446)
+            );
+        } else {
+            loop {
+                let notification = notifications
+                    .next()
+                    .await
+                    .expect("relay closed before hintless delivery");
                 if let nostr_sdk::prelude::ClientNotification::Event { event, .. } = notification
                     && event.kind == Kind::GiftWrap
+                    && let Ok(gift) = nostr::nips::nip59::extract_rumor(&hintless_server, &event)
                 {
+                    assert_eq!(gift.rumor.kind, Kind::Custom(446));
                     break;
                 }
             }
@@ -1730,6 +1832,35 @@ async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() 
     })
     .await
     .expect("background lookup must cache 10050 and deliver the hintless trigger retry");
+
+    let hinted_wraps = || async {
+        reader
+            .fetch_events(nostr_sdk::prelude::ReqTarget::single(
+                &inbox_url,
+                [Filter::new()
+                    .kind(Kind::GiftWrap)
+                    .pubkey(push_server.public_key())],
+            ))
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap()
+    };
+    let first_id = {
+        let attempts = auth_events.lock().await;
+        let (kind, id) = attempts.first().expect("send 1 must try the failing hint");
+        assert_eq!(*kind, 1059);
+        assert!(attempts.iter().all(|(_, other)| other == id));
+        id.clone()
+    };
+    reader
+        .subscribe(
+            Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(push_server.public_key()),
+        )
+        .await
+        .unwrap();
+    let before = hinted_wraps().await;
 
     // Send 2: with the hinted server's kind-10050 now cached, sending succeeds
     // in delivering the kind-446 trigger to `inbox_relay` despite the failing hint.
@@ -1743,20 +1874,34 @@ async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() 
         .await
         .unwrap();
 
-    let events = reader
-        .fetch_events(nostr_sdk::prelude::ReqTarget::single(
-            &inbox_url,
-            [Filter::new()
-                .kind(Kind::GiftWrap)
-                .pubkey(push_server.public_key())],
-        ))
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert!(
-        !events.is_empty(),
-        "trigger must reach the discovered kind-10050 inbox relay even though relay_hint fails"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let is_new = |event: &Event| {
+            event.kind == Kind::GiftWrap
+                && event.id.to_hex() != first_id
+                && !before.iter().any(|old| old.id == event.id)
+        };
+        let events = hinted_wraps().await;
+        if let Some(delivered) = events.iter().find(|event| is_new(event)) {
+            let gift = nostr::nips::nip59::extract_rumor(&push_server, delivered).unwrap();
+            assert_eq!(gift.rumor.kind, Kind::Custom(446));
+            return;
+        }
+        loop {
+            let notification = notifications
+                .next()
+                .await
+                .expect("relay closed before send 2 delivery");
+            if let nostr_sdk::prelude::ClientNotification::Event { event, .. } = notification
+                && is_new(&event)
+                && let Ok(gift) = nostr::nips::nip59::extract_rumor(&push_server, &event)
+            {
+                assert_eq!(gift.rumor.kind, Kind::Custom(446));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("send 2 must deliver a new wrap to the discovered inbox");
 
     reader.shutdown().await;
     runtime.shutdown_and_close().await.unwrap();

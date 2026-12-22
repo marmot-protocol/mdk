@@ -94,6 +94,16 @@ enum GroupReadVersionError {
     /// The read's own failure: counted as its answer would be.
     Answer(AppError),
 }
+fn group_options(
+    description: Option<String>,
+    initial_image: Option<crate::AppInitialGroupImage>,
+) -> AppCreateGroupOptions {
+    AppCreateGroupOptions {
+        description: description.unwrap_or_default(),
+        initial_image,
+        ..Default::default()
+    }
+}
 
 impl WorkerCommands {
     async fn request<T>(
@@ -588,16 +598,8 @@ impl AccountManager {
         members: &[String],
         description: Option<String>,
     ) -> Result<crate::GroupMemberResult<GroupId>, AppError> {
-        self.create_group_with_options(
-            account_ref,
-            name,
-            members,
-            AppCreateGroupOptions {
-                description: description.unwrap_or_default(),
-                ..Default::default()
-            },
-        )
-        .await
+        self.create_group_with_options(account_ref, name, members, group_options(description, None))
+            .await
     }
 
     /// Prewarm the current group-composition roster outside the account-worker
@@ -639,10 +641,7 @@ impl AccountManager {
             account_ref,
             name,
             members,
-            AppCreateGroupOptions {
-                description: description.unwrap_or_default(),
-                ..Default::default()
-            },
+            group_options(description, None),
         )
         .await
     }
@@ -659,11 +658,7 @@ impl AccountManager {
             account_ref,
             name,
             members,
-            AppCreateGroupOptions {
-                description: description.unwrap_or_default(),
-                initial_image,
-                ..Default::default()
-            },
+            group_options(description, initial_image),
         )
         .await
     }
@@ -867,10 +862,7 @@ impl AccountManager {
                 members: members.to_vec(),
                 prepared_image_upload_id: Some(upload_id),
             },
-            AppCreateGroupOptions {
-                description: description.unwrap_or_default(),
-                ..Default::default()
-            },
+            group_options(description, None),
         )
         .await
     }
@@ -887,11 +879,7 @@ impl AccountManager {
             account_ref,
             name,
             members,
-            AppCreateGroupOptions {
-                description: description.unwrap_or_default(),
-                initial_image,
-                ..Default::default()
-            },
+            group_options(description, initial_image),
         )
         .await
     }

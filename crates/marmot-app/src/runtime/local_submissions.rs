@@ -271,11 +271,7 @@ fn capture_media_reply(tags: &[Vec<String>]) -> Result<Option<String>, AppError>
         }
         target = Some(candidate);
     }
-    Ok(target.map(|target| {
-        let mut target = target.to_owned();
-        target.make_ascii_lowercase();
-        target
-    }))
+    Ok(target.map(str::to_ascii_lowercase))
 }
 
 fn capture_media_submission(
@@ -773,7 +769,6 @@ impl MarmotAppRuntime {
             client_token,
             LocalMessageRequest {
                 content: caption.unwrap_or_default(),
-                reply_to: None,
                 attachments,
                 ..Default::default()
             },
@@ -1039,8 +1034,6 @@ impl MarmotAppRuntime {
             group,
             client_token,
             LocalMessageRequest {
-                content: String::new(),
-                reply_to: None,
                 attachments,
                 ..Default::default()
             },
@@ -1163,13 +1156,12 @@ impl MarmotAppRuntime {
         edit_of_client_token: Option<String>,
     ) -> Result<crate::LocalSendAcceptance, AppError> {
         let accounts = self.accounts.clone();
-        let app = self.accounts.app.clone();
-        let shared = self.accounts.shared.clone();
-        let events = self.accounts.events.clone();
         let group = group.clone();
         // The task outlives cancellation of the host's wait. Wakeup and
         // projection publication belong inside the same owned task.
         blocking_app_task(move || {
+            let app = &accounts.app;
+            let shared = &accounts.shared;
             // This blocking task holds only its account's admission gate.
             // The worker cannot select a commit before any timing registration.
             let gate = shared.local_submission_gate(&account.account_id_hex);
@@ -1207,7 +1199,7 @@ impl MarmotAppRuntime {
             if let Some(update) = update {
                 account_worker::publish_app_runtime_projection_update(
                     account_worker::Emit::Unpublished(account_worker::Unpublished::OffWorker),
-                    &events,
+                    &accounts.events,
                     &account.account_id_hex,
                     &account.label,
                     update,

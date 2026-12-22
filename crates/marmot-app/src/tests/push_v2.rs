@@ -788,15 +788,9 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
     let (group, group_hex) = alice.create_pair_group(&bob, "leaf reuse v2").await;
     bob.join(&relay, &group).await;
 
-    // Before post-join SelfUpdate, Bob lacks LeafNode[0x8013] so v2 signing refuses and coexistence emits v1 only.
-    assert!(
-        bob.client
-            .runtime
-            .group_push_v2_context(&group)
-            .unwrap()
-            .own_leaf_instance_id
-            .is_none()
-    );
+    let context = bob.client.runtime.group_push_v2_context(&group).unwrap();
+    assert!(context.is_pq_ciphersuite);
+    assert!(context.own_leaf_instance_id.is_none());
     assert!(
         bob.client
             .runtime
@@ -812,16 +806,14 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
     );
     app.set_native_push_enabled("bob", true).unwrap();
     let gossip_before = bob.client.test_sent_push_gossip.len();
-    bob.share(PushPlatform::Fcm, "bob-tok", &server_hex, Some(&pk))
+    let result = bob
+        .share(PushPlatform::Fcm, "bob-tok", &server_hex, Some(&pk))
         .await;
+    assert_eq!(result.share.attempted_groups, 1);
+    assert_eq!(result.share.succeeded_groups, 0);
     assert!(
-        bob.client.test_sent_push_gossip[gossip_before..]
-            .iter()
-            .all(
-                |(_, ev)| serde_json::from_str::<serde_json::Value>(&ev.content).unwrap()["v"]
-                    == notifications::PUSH_VERSION
-            ),
-        "pre-0x8013 share in coexistence falls back to v1"
+        bob.client.test_sent_push_gossip[gossip_before..].is_empty(),
+        "a post-quantum group must not fall back to v1 before SelfUpdate"
     );
 
     // Post-join SelfUpdate establishes instance_id #1 and shares v2 automatically.
@@ -2480,6 +2472,11 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
 
     // Alice receives Dave's actual ask and repairs with the v2 records and
     // tombstones she holds (accelerated repair slots via test-policy-overrides).
+    assert!(
+        app.active_group_push_token_tombstones_v2("dave", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
     {
         let reply_before = alice.client.test_sent_push_gossip.len();
         alice.deliver(&relay).await;
@@ -2500,6 +2497,16 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
                 && v["v"] == PUSH_VERSION_V2
         }));
     }
+    dave.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("dave", &group_hex).unwrap(),
+        carol_tokens
+    );
+    assert_eq!(
+        app.active_group_push_token_tombstones_v2("dave", &group_hex)
+            .unwrap(),
+        carol_tombs
+    );
 }
 
 /// Regression: a device sharing the same platform token across two groups (or

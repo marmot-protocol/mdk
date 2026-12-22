@@ -568,7 +568,11 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
         Some("wss://relay.example")
     );
     assert_eq!(
-        record.owner_proof_event().unwrap().kind,
+        record
+            .owner_proof()
+            .event(PUSH_OWNER_PROOF_EVENT_KIND)
+            .unwrap()
+            .kind,
         Kind::Custom(PUSH_OWNER_PROOF_EVENT_KIND)
     );
     assert!(record.verify_owner_sig(ProtocolProfile::Current));
@@ -3395,7 +3399,7 @@ fn signed_removal_record(
 }
 
 fn sign_token_record_with_event_kind(record: &mut GroupPushTokenRecord, keys: &Keys, kind: u16) {
-    let proof_event = record.owner_proof_event_with_kind(kind).unwrap();
+    let proof_event = record.owner_proof().event(kind).unwrap();
     let signed = nostr::prelude::SignEvent::sign_event(keys, proof_event.clone()).unwrap();
     record.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed).unwrap();
 }
@@ -3406,15 +3410,13 @@ fn sign_removal_record_with_event_kind(
     keys: &Keys,
     kind: u16,
 ) {
-    let proof_event = record
-        .owner_proof_event_with_kind(group_id_hex, kind)
-        .unwrap();
+    let proof_event = record.owner_proof(group_id_hex).event(kind).unwrap();
     let signed = nostr::prelude::SignEvent::sign_event(keys, proof_event.clone()).unwrap();
     record.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed).unwrap();
 }
 
 fn sign_token_record_raw_legacy(record: &mut GroupPushTokenRecord, keys: &Keys) {
-    let message = record.signing_digest().unwrap();
+    let message = record.owner_proof().signing_digest().unwrap();
     let keypair = Keypair::from_secret_key(&Secp256k1::new(), keys.secret_key());
     record.owner_sig = hex::encode(
         Secp256k1::new()
@@ -3428,7 +3430,7 @@ fn sign_removal_record_raw_legacy(
     group_id_hex: &str,
     keys: &Keys,
 ) {
-    let message = record.signing_digest(group_id_hex).unwrap();
+    let message = record.owner_proof(group_id_hex).signing_digest().unwrap();
     let keypair = Keypair::from_secret_key(&Secp256k1::new(), keys.secret_key());
     record.owner_sig = hex::encode(
         Secp256k1::new()
@@ -3575,7 +3577,10 @@ fn removal_kind_451_vector_matches_the_adopted_spec() {
                 .to_owned(),
     };
 
-    let event = record.owner_proof_event(&group_id_hex).unwrap();
+    let event = record
+        .owner_proof(&group_id_hex)
+        .event(PUSH_OWNER_PROOF_EVENT_KIND)
+        .unwrap();
     assert_eq!(event.kind, Kind::Custom(PUSH_OWNER_PROOF_EVENT_KIND));
     assert_eq!(
         event.id.expect("owner-proof event id is computed").to_hex(),

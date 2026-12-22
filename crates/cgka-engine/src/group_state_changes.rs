@@ -139,6 +139,15 @@ mod tests {
                 GroupStateChange::GroupAvatarChanged,
             ]
         );
+        assert_eq!(
+            profile_changes(
+                Some("new"),
+                Some("new"),
+                &[None, Some(vec![1])],
+                &[None, Some(vec![2])],
+            ),
+            vec![GroupStateChange::GroupAvatarChanged]
+        );
     }
 
     #[test]

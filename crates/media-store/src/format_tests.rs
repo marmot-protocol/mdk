@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::format::*;
 
-const FILE_ID: [u8; FILE_ID_BYTES] = [7; FILE_ID_BYTES];
+const FILE_ID: [u8; FILE_ID_BYTES] = *b"0123456789abcdef";
 const OTHER_ID: [u8; FILE_ID_BYTES] = [8; FILE_ID_BYTES];
 const SEGMENT: usize = SEGMENT_PLAINTEXT_BYTES;
 
@@ -167,7 +167,7 @@ fn round_trips_at_segment_boundaries() {
 #[test]
 fn header_binds_magic_version_and_file_id() {
     let file = seal(b"body");
-    assert_eq!(file[..HEADER_BYTES], header_bytes(&FILE_ID));
+    assert_eq!(&file[..HEADER_BYTES], b"mdkmedia\x010123456789abcdef");
     assert!(matches!(
         MediaFileReader::open(Cursor::new(file.clone()), &key(), &OTHER_ID),
         Err(MediaFormatError::FileIdMismatch)
@@ -179,7 +179,7 @@ fn header_binds_magic_version_and_file_id() {
         Err(MediaFormatError::InvalidHeader)
     ));
     let mut wrong_version = file.clone();
-    wrong_version[8] = FORMAT_VERSION + 1;
+    wrong_version[8] = 2;
     assert!(matches!(
         open_reader(wrong_version),
         Err(MediaFormatError::UnsupportedVersion)

@@ -1,12 +1,15 @@
 use super::*;
-use crate::published_records::key_package_fixtures::{
-    engine_builder, key_package_record, signed_key_package,
+use crate::test_support::fixtures::{
+    config, engine_builder, publication, relay_record, sign_package,
 };
 use crate::{DirectoryAccount, DirectoryConfig, DirectoryState};
+use cgka_traits::engine::{CgkaEngine as _, KeyPackage};
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 use storage_sqlite::PublicDirectoryUserRecord;
 use transport_nostr::MarmotRelayPlane;
+use transport_nostr_peeler::NostrTransportEvent;
 
 type ChangeCallback = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -20,38 +23,46 @@ struct Resources {
 }
 
 impl Resources {
-    fn new(
-        account_id_hex: String,
-        label: &str,
-        cache: DirectoryCache,
-        shared: SqliteSharedStorage,
-    ) -> Self {
+    fn new(account_id: &str, cache: &DirectoryCache, shared: &SqliteSharedStorage) -> Self {
         Self {
             account: DirectoryAccount {
-                account_id_hex,
-                label: label.into(),
+                account_id_hex: account_id.to_owned(),
+                label: "fixture".into(),
                 local_signing: true,
                 active_signing: true,
             },
-            cache,
-            shared,
+            cache: cache.clone(),
+            shared: shared.clone(),
             changed: None,
             opening_shared: None,
         }
     }
+
+    fn directory(self, plane: &MarmotRelayPlane) -> Directory<Self> {
+        Directory::new(self, config(), plane.clone(), DirectoryState::default())
+    }
 }
 
-fn directory_config() -> DirectoryConfig {
-    DirectoryConfig {
-        directory_relays: vec![],
-        default_relays: vec![],
-        discovery_indexers: vec![],
-        max_future_skew: Duration::from_secs(60),
-        open_ranking: None,
-        fallback_seeds: vec![],
-        http_builder: Ok,
-        test_clock: None,
-    }
+fn open_cache(temp: &tempfile::TempDir, byte: u8) -> DirectoryCache {
+    DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([byte; 32]),
+    )
+    .unwrap()
+}
+
+fn cached_package(cache: &DirectoryCache, author: &str) -> Option<DirectoryKeyPackage> {
+    cache.entry(author).unwrap().unwrap().key_package
+}
+
+fn signed_package(
+    keys: &Keys,
+    package: KeyPackage,
+    slot: &str,
+    created_at: u64,
+) -> (String, RelayEventRecord) {
+    let signed = sign_package(keys, publication(keys, package, slot), created_at);
+    (signed.id.to_hex(), relay_record(&signed))
 }
 
 impl DirectoryResources for Resources {
@@ -178,8 +189,8 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
     let cache = DirectoryCache::open(cache_path.clone(), &key).unwrap();
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let account_id = nostr::prelude::Keys::generate().public_key().to_hex();
-    let resources = Resources::new(account_id.clone(), "fixture", cache.clone(), shared.clone());
-    let config = directory_config();
+    let resources = Resources::new(&account_id, &cache, &shared);
+    let config = config();
     let plane = MarmotRelayPlane::full_history();
     let state = DirectoryState::default();
     let mut failures = Vec::new();
@@ -282,24 +293,13 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() {
     let temp = tempfile::tempdir().unwrap();
-    let key = storage_sqlite::SqlCipherKey::raw([0x32; 32]);
-    let cache = DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap();
+    let cache = open_cache(&temp, 0x32);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let account_id = nostr::prelude::Keys::generate().public_key().to_hex();
     let changed = Arc::new(Mutex::new(None));
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: account_id.clone(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache.clone(),
-        shared: shared.clone(),
-        changed: Some(changed.clone()),
-        opening_shared: None,
-    };
-    let config = directory_config();
+    let mut resources = Resources::new(&account_id, &cache, &shared);
+    resources.changed = Some(changed.clone());
+    let config = config();
     let plane = MarmotRelayPlane::full_history();
     let state = DirectoryState::default();
     let directory = Directory::new(
@@ -405,9 +405,6 @@ async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_ingress_authenticates_before_writing_either_store() {
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
-    use transport_nostr_peeler::NostrTransportEvent;
-
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("directory.sqlite3");
     let key = storage_sqlite::SqlCipherKey::raw([0x25; 32]);
@@ -415,14 +412,8 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let keys = Keys::generate();
     let author = keys.public_key().to_hex();
-    let resources = Resources::new(author.clone(), "fixture", cache.clone(), shared.clone());
     let plane = MarmotRelayPlane::full_history();
-    let directory = Directory::new(
-        resources,
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = Resources::new(&author, &cache, &shared).directory(&plane);
     let record = |event| RelayEventRecord {
         endpoints: vec![cgka_traits::TransportEndpoint(
             "wss://source.example".into(),
@@ -535,9 +526,6 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
 /// a stale same-second relay echo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
-    use transport_nostr_peeler::NostrTransportEvent;
-
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("directory.sqlite3");
     let key = storage_sqlite::SqlCipherKey::raw([0x35; 32]);
@@ -551,87 +539,74 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
     let carol = Keys::generate().public_key().to_hex();
     let dave = Keys::generate().public_key().to_hex();
 
-    let resources = Resources::new(
-        local_author.clone(),
-        "fixture",
-        cache.clone(),
-        shared.clone(),
-    );
+    let resources = Resources::new(&local_author, &cache, &shared);
     let plane = MarmotRelayPlane::full_history();
-    let directory = Directory::new(
-        resources.clone(),
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = resources.clone().directory(&plane);
     let kind3 = |keys: &Keys, created_at: u64, follow: &str| {
         let event = EventBuilder::new(Kind::ContactList, "")
             .tags([Tag::parse(["p", follow]).unwrap()])
             .custom_created_at(Timestamp::from_secs(created_at))
             .finalize(keys)
             .unwrap();
-        RelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: NostrTransportEvent::from_nostr_event(&event).unwrap(),
-        }
+        relay_record(&event)
+    };
+    let ingest = |keys, created_at, follow: &str| {
+        directory
+            .ingest_directory_relay_event(kind3(keys, created_at, follow))
+            .unwrap();
+    };
+    let follows = |follow: &str, created_at| FetchedFollowList {
+        follows: vec![follow.to_owned()],
+        source_relays: vec!["wss://relay.example".into()],
+        created_at,
+    };
+    let check_graph = |cache: &DirectoryCache, author: &str, follow: &str| {
+        assert_eq!(
+            cache.search_graph_follows(author).unwrap(),
+            Some(vec![follow.to_owned()])
+        );
+    };
+    let check_cache = |cache: &DirectoryCache, author: &str, follow: &str| {
+        assert_eq!(cache.entry(author).unwrap().unwrap().follows, [follow]);
+    };
+    let check_stamp = |cache: &DirectoryCache, author: &str, stamp| {
+        assert_eq!(
+            cache.entry(author).unwrap().unwrap().follows_created_at,
+            stamp
+        );
+    };
+    let check_shared = |author: &str, follow: &str| {
+        assert_eq!(
+            shared
+                .public_directory_user(author)
+                .unwrap()
+                .unwrap()
+                .follows,
+            [follow]
+        );
     };
 
     // Un-promoted author: newer kind-3 populates search graph without promoting,
     // and an older kind-3 replay cannot overwrite it.
-    directory
-        .ingest_directory_relay_event(kind3(&unknown_keys, 200, &bob))
-        .unwrap();
+    ingest(&unknown_keys, 200, &bob);
     assert!(cache.entry(&unknown_author).unwrap().is_none());
-    assert_eq!(
-        cache.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![bob.clone()])
-    );
-    directory
-        .ingest_directory_relay_event(kind3(&unknown_keys, 100, &carol))
-        .unwrap();
-    assert_eq!(
-        cache.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![bob.clone()])
-    );
+    check_graph(&cache, &unknown_author, &bob);
+    ingest(&unknown_keys, 100, &carol);
+    check_graph(&cache, &unknown_author, &bob);
 
     // Promoted local account: explicit same-second publish wins, while an
     // equal-second or older live relay echo cannot overwrite it.
     directory.remember_directory_user(&local_author).unwrap();
+    ingest(&local_keys, 200, &bob);
+    check_cache(&cache, &local_author, &bob);
     directory
-        .ingest_directory_relay_event(kind3(&local_keys, 200, &bob))
+        .remember_directory_follow_edges_for_search(&local_author, &follows(&dave, 200))
         .unwrap();
-    assert_eq!(
-        cache.entry(&local_author).unwrap().unwrap().follows,
-        vec![bob.clone()]
-    );
-    directory
-        .remember_directory_follow_edges_for_search(
-            &local_author,
-            &FetchedFollowList {
-                follows: vec![dave.clone()],
-                source_relays: vec!["wss://relay.example".into()],
-                created_at: 200,
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        cache.entry(&local_author).unwrap().unwrap().follows,
-        vec![dave.clone()]
-    );
-    directory
-        .ingest_directory_relay_event(kind3(&local_keys, 200, &bob))
-        .unwrap();
-    directory
-        .ingest_directory_relay_event(kind3(&local_keys, 150, &carol))
-        .unwrap();
-    assert_eq!(
-        cache.entry(&local_author).unwrap().unwrap().follows,
-        vec![dave.clone()]
-    );
-    assert_eq!(
-        cache.search_graph_follows(&local_author).unwrap(),
-        Some(vec![dave.clone()])
-    );
+    check_cache(&cache, &local_author, &dave);
+    ingest(&local_keys, 200, &bob);
+    ingest(&local_keys, 150, &carol);
+    check_cache(&cache, &local_author, &dave);
+    check_graph(&cache, &local_author, &dave);
 
     // Promote the graph-only author: promotion seeds both `directory_users` and
     // `shared_storage` from the already-accepted search-graph contact list (200),
@@ -640,60 +615,19 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
     directory
         .remember_directory_message_sender(&unknown_author)
         .unwrap();
-    assert_eq!(
-        cache.entry(&unknown_author).unwrap().unwrap().follows,
-        vec![bob.clone()]
-    );
-    assert_eq!(
-        cache
-            .entry(&unknown_author)
-            .unwrap()
-            .unwrap()
-            .follows_created_at,
-        200
-    );
-    assert_eq!(
-        shared
-            .public_directory_user(&unknown_author)
-            .unwrap()
-            .unwrap()
-            .follows,
-        vec![bob.clone()]
-    );
+    check_cache(&cache, &unknown_author, &bob);
+    check_stamp(&cache, &unknown_author, 200);
+    check_shared(&unknown_author, &bob);
     // First equal-timestamp live event after promotion carries conflicting follows
     // ([carol] at 200) and must be rejected without touching either tier.
+    ingest(&unknown_keys, 200, &carol);
+    ingest(&unknown_keys, 100, &carol);
     directory
-        .ingest_directory_relay_event(kind3(&unknown_keys, 200, &carol))
+        .remember_directory_follow_list(&unknown_author, &follows(&carol, 100))
         .unwrap();
-    directory
-        .ingest_directory_relay_event(kind3(&unknown_keys, 100, &carol))
-        .unwrap();
-    directory
-        .remember_directory_follow_list(
-            &unknown_author,
-            &FetchedFollowList {
-                follows: vec![carol.clone()],
-                source_relays: vec!["wss://relay.example".into()],
-                created_at: 100,
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        cache.entry(&unknown_author).unwrap().unwrap().follows,
-        vec![bob.clone()]
-    );
-    assert_eq!(
-        shared
-            .public_directory_user(&unknown_author)
-            .unwrap()
-            .unwrap()
-            .follows,
-        vec![bob.clone()]
-    );
-    assert_eq!(
-        cache.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![bob.clone()])
-    );
+    check_cache(&cache, &unknown_author, &bob);
+    check_shared(&unknown_author, &bob);
+    check_graph(&cache, &unknown_author, &bob);
 
     // Pre-existing lagging promoted row (e.g. upgraded DB where `directory_users`
     // has follows_created_at = 0 while search graph already holds [bob] at 200):
@@ -711,33 +645,11 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
             false,
         )
         .unwrap();
-    directory
-        .ingest_directory_relay_event(kind3(&legacy_keys, 200, &carol))
-        .unwrap();
-    assert_eq!(
-        cache.entry(&legacy_author).unwrap().unwrap().follows,
-        vec![bob.clone()]
-    );
-    assert_eq!(
-        cache
-            .entry(&legacy_author)
-            .unwrap()
-            .unwrap()
-            .follows_created_at,
-        200
-    );
-    assert_eq!(
-        shared
-            .public_directory_user(&legacy_author)
-            .unwrap()
-            .unwrap()
-            .follows,
-        vec![bob.clone()]
-    );
-    assert_eq!(
-        cache.search_graph_follows(&legacy_author).unwrap(),
-        Some(vec![bob.clone()])
-    );
+    ingest(&legacy_keys, 200, &carol);
+    check_cache(&cache, &legacy_author, &bob);
+    check_stamp(&cache, &legacy_author, 200);
+    check_shared(&legacy_author, &bob);
+    check_graph(&cache, &legacy_author, &bob);
 
     // Partial write failure after `shared_storage` commits (cache write fails):
     // `shared_storage` advances to [dave] at 300 while the account cache still holds
@@ -759,66 +671,33 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         )
         .unwrap();
     }
-    let partial_failure_directory = Directory::new(
-        Resources {
-            cache: failing_cache.clone(),
-            ..resources.clone()
-        },
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let partial_failure_directory = Resources {
+        cache: failing_cache.clone(),
+        ..resources.clone()
+    }
+    .directory(&plane);
     assert!(
         partial_failure_directory
             .ingest_directory_relay_event(kind3(&unknown_keys, 300, &dave))
             .is_err()
     );
-    assert_eq!(
-        shared
-            .public_directory_user(&unknown_author)
-            .unwrap()
-            .unwrap()
-            .follows,
-        vec![dave.clone()]
-    );
-    assert_eq!(
-        cache.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![bob.clone()])
-    );
+    check_shared(&unknown_author, &dave);
+    check_graph(&cache, &unknown_author, &bob);
     failing_cache.close().unwrap();
-    directory
-        .ingest_directory_relay_event(kind3(&unknown_keys, 300, &carol))
-        .unwrap();
-    assert_eq!(
-        cache.entry(&unknown_author).unwrap().unwrap().follows,
-        vec![dave.clone()]
-    );
-    assert_eq!(
-        cache
-            .entry(&unknown_author)
-            .unwrap()
-            .unwrap()
-            .follows_created_at,
-        300
-    );
-    assert_eq!(
-        cache.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![dave.clone()])
-    );
+    ingest(&unknown_keys, 300, &carol);
+    check_cache(&cache, &unknown_author, &dave);
+    check_stamp(&cache, &unknown_author, 300);
+    check_graph(&cache, &unknown_author, &dave);
 
     // Reopen cache: durable follows_created_at still blocks older replays for both
     // known and promoted graph-only authors.
     cache.close().unwrap();
     let reopened = DirectoryCache::open(path, &key).unwrap();
-    let reopened_directory = Directory::new(
-        Resources {
-            cache: reopened.clone(),
-            ..resources
-        },
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let reopened_directory = Resources {
+        cache: reopened.clone(),
+        ..resources
+    }
+    .directory(&plane);
     reopened_directory
         .ingest_directory_relay_event(kind3(&local_keys, 180, &carol))
         .unwrap();
@@ -826,35 +705,12 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         .ingest_directory_relay_event(kind3(&unknown_keys, 250, &carol))
         .unwrap();
     reopened_directory
-        .remember_directory_follow_list(
-            &unknown_author,
-            &FetchedFollowList {
-                follows: vec![carol.clone()],
-                source_relays: vec!["wss://relay.example".into()],
-                created_at: 250,
-            },
-        )
+        .remember_directory_follow_list(&unknown_author, &follows(&carol, 250))
         .unwrap();
-    assert_eq!(
-        reopened.entry(&local_author).unwrap().unwrap().follows,
-        vec![dave.clone()]
-    );
-    assert_eq!(
-        reopened
-            .entry(&local_author)
-            .unwrap()
-            .unwrap()
-            .follows_created_at,
-        200
-    );
-    assert_eq!(
-        reopened.entry(&unknown_author).unwrap().unwrap().follows,
-        vec![dave.clone()]
-    );
-    assert_eq!(
-        reopened.search_graph_follows(&unknown_author).unwrap(),
-        Some(vec![dave])
-    );
+    check_cache(&reopened, &local_author, &dave);
+    check_stamp(&reopened, &local_author, 200);
+    check_cache(&reopened, &unknown_author, &dave);
+    check_graph(&reopened, &unknown_author, &dave);
 
     reopened.close().unwrap();
     shared.close().unwrap();
@@ -867,10 +723,6 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
 /// across both tiers, and replayed deleted KeyPackages stay rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
-    use cgka_traits::engine::KeyPackage;
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
-    use transport_nostr_peeler::NostrTransportEvent;
-
     let temp = tempfile::tempdir().unwrap();
     let cache_a = DirectoryCache::open(
         temp.path().join("cache-a.sqlite3"),
@@ -886,15 +738,13 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     let unknown_keys = Keys::generate();
     let unknown_author = unknown_keys.public_key().to_hex();
 
-    let resources = Resources::new(author.clone(), "fixture", cache_a.clone(), shared.clone());
     let plane = MarmotRelayPlane::full_history();
-    let config = directory_config();
-    let directory = Directory::new(
-        resources.clone(),
-        config.clone(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = Resources::new(&author, &cache_a, &shared).directory(&plane);
+    let cached_id = |author: &str| {
+        cached_package(&cache_a, author)
+            .unwrap()
+            .key_package_event_id
+    };
 
     let make_fetched = |slot: &str, event_id: &str, created_at: u64, byte: u8| FetchedKeyPackage {
         account_id_hex: author.clone(),
@@ -926,33 +776,20 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     directory
         .remember_directory_key_package(&kp_tie_higher_id)
         .unwrap();
-    assert_eq!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .as_ref()
-            .unwrap()
-            .key_package_event_id,
-        kp_newer.key_package_event_id
-    );
+    assert_eq!(cached_id(&author), kp_newer.key_package_event_id);
 
     // Live relay ingest of a real signed older-slot kind-30443 event through
     // `ingest_directory_relay_event` must NOT regress a newer cached slot.
     {
-        use cgka_traits::engine::CgkaEngine as _;
-
         let live_keys = Keys::generate();
         let live_author = live_keys.public_key().to_hex();
         let mut engine = engine_builder(&live_keys).build().unwrap();
         let newer_kp = engine.fresh_key_package().unwrap();
         let older_kp = engine.fresh_key_package().unwrap();
-        let newer = signed_key_package(&live_keys, newer_kp, "live-slot-2", now - 250, false);
-        let older = signed_key_package(&live_keys, older_kp, "live-slot-1", now - 350, false);
-        let newer_id = newer.id.to_hex();
-        let newer_record = key_package_record(&newer);
-        let older_record = key_package_record(&older);
+        let (newer_id, newer_record) =
+            signed_package(&live_keys, newer_kp, "live-slot-2", now - 250);
+        let (_older_id, older_record) =
+            signed_package(&live_keys, older_kp, "live-slot-1", now - 350);
         check_late_package_evidence(&newer_record, directory.directory_freshness());
         directory
             .ingest_directory_relay_event(newer_record)
@@ -960,17 +797,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         directory
             .ingest_directory_relay_event(older_record)
             .unwrap();
-        assert_eq!(
-            cache_a
-                .entry(&live_author)
-                .unwrap()
-                .unwrap()
-                .key_package
-                .as_ref()
-                .unwrap()
-                .key_package_event_id,
-            newer_id
-        );
+        assert_eq!(cached_id(&live_author), newer_id);
     }
 
     // Explicitly remembering a different valid slot (e.g. selector choosing a non-last-resort
@@ -978,54 +805,27 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     directory
         .remember_directory_key_package(&kp_other_slot)
         .unwrap();
-    assert_eq!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .as_ref()
-            .unwrap()
-            .key_package_event_id,
-        kp_other_slot.key_package_event_id
-    );
+    assert_eq!(cached_id(&author), kp_other_slot.key_package_event_id);
     // Restore `slot-1` as the cached KeyPackage before exercising live kind-5 deletion.
     directory.remember_directory_key_package(&kp_newer).unwrap();
-    assert_eq!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .as_ref()
-            .unwrap()
-            .key_package_event_id,
-        kp_newer.key_package_event_id
-    );
+    assert_eq!(cached_id(&author), kp_newer.key_package_event_id);
 
     // Live kind-5 targeting the cached slot clears `entry.key_package` in both tiers.
-    let delete_slot = EventBuilder::new(Kind::EventDeletion, "")
-        .tags([
-            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-            Tag::parse(["a", &format!("{KIND_MARMOT_KEY_PACKAGE}:{author}:slot-1")]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::from_secs(now - 200))
-        .finalize(&keys)
-        .unwrap();
-    directory
-        .ingest_directory_relay_event(RelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: NostrTransportEvent::from_nostr_event(&delete_slot).unwrap(),
-        })
-        .unwrap();
-    assert!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none()
-    );
+    let delete_slot = |keys: &Keys, author: &str, slot: &str| {
+        let event = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([
+                Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+                Tag::parse(["a", &format!("{KIND_MARMOT_KEY_PACKAGE}:{author}:{slot}")]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from_secs(now - 200))
+            .finalize(keys)
+            .unwrap();
+        directory
+            .ingest_directory_relay_event(relay_record(&event))
+            .unwrap();
+    };
+    delete_slot(&keys, &author, "slot-1");
+    assert!(cached_package(&cache_a, &author).is_none());
     assert!(
         shared
             .public_directory_user(&author)
@@ -1052,34 +852,10 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
 
     // A replayed copy of the deleted KeyPackage must stay rejected.
     directory.remember_directory_key_package(&kp_newer).unwrap();
-    assert!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none()
-    );
+    assert!(cached_package(&cache_a, &author).is_none());
 
     // Live kind-5 for an unknown author records the barrier without promoting them.
-    let delete_unknown = EventBuilder::new(Kind::EventDeletion, "")
-        .tags([
-            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-            Tag::parse([
-                "a",
-                &format!("{KIND_MARMOT_KEY_PACKAGE}:{unknown_author}:slot-x"),
-            ])
-            .unwrap(),
-        ])
-        .custom_created_at(Timestamp::from_secs(now - 200))
-        .finalize(&unknown_keys)
-        .unwrap();
-    directory
-        .ingest_directory_relay_event(RelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: NostrTransportEvent::from_nostr_event(&delete_unknown).unwrap(),
-        })
-        .unwrap();
+    delete_slot(&unknown_keys, &unknown_author, "slot-x");
     assert!(cache_a.entry(&unknown_author).unwrap().is_none());
     assert!(
         shared
@@ -1092,17 +868,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     // live kind-30443 for that same slot supersedes and clears it.
     let kp_fresh = make_fetched("slot-1", &"cc".repeat(32), now - 100, 0x33);
     directory.remember_directory_key_package(&kp_fresh).unwrap();
-    assert_eq!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .as_ref()
-            .unwrap()
-            .key_package_event_id,
-        kp_fresh.key_package_event_id
-    );
+    assert_eq!(cached_id(&author), kp_fresh.key_package_event_id);
     let malformed_replacement = EventBuilder::new(
         Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
         "not-valid-base64!!!",
@@ -1113,20 +879,10 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     .unwrap();
     assert!(
         directory
-            .ingest_directory_relay_event(RelayEventRecord {
-                endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&malformed_replacement).unwrap(),
-            })
+            .ingest_directory_relay_event(relay_record(&malformed_replacement))
             .is_err()
     );
-    assert!(
-        cache_a
-            .entry(&author)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none()
-    );
+    assert!(cached_package(&cache_a, &author).is_none());
 
     cache_a.close().unwrap();
     shared.close().unwrap();
@@ -1223,12 +979,10 @@ fn check_late_package_evidence(record: &RelayEventRecord, freshness: DirectoryFr
 
 #[tokio::test]
 async fn reply_keeps_late_deletion() {
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use transport_nostr_peeler::NostrTransportEvent;
 
     let temp = tempfile::tempdir().unwrap();
-    let key = storage_sqlite::SqlCipherKey::raw([0x31; 32]);
+    let cache = open_cache(&temp, 0x31);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let first = Keys::generate();
     let second = Keys::generate();
@@ -1236,24 +990,14 @@ async fn reply_keeps_late_deletion() {
     let clock = Arc::new(AtomicU64::new(now));
     let advance = clock.clone();
     let opening_shared = Box::new(move || advance.store(now + 1, Ordering::SeqCst));
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: first.public_key().to_hex(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap(),
-        shared: shared.clone(),
-        changed: None,
-        opening_shared: Some(Arc::new(Mutex::new(Some(opening_shared)))),
-    };
+    let mut resources = Resources::new(&first.public_key().to_hex(), &cache, &shared);
+    resources.opening_shared = Some(Arc::new(Mutex::new(Some(opening_shared))));
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
         resources,
         DirectoryConfig {
             test_clock: Some(clock),
-            ..directory_config()
+            ..config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -1299,24 +1043,14 @@ async fn reply_keeps_late_deletion() {
 
 #[tokio::test]
 async fn projection_ignores_eviction() {
-    use cgka_traits::engine::KeyPackage;
     use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
 
     let temp = tempfile::tempdir().unwrap();
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x38; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x38);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let account = "aa".repeat(32);
     let plane = MarmotRelayPlane::full_history();
-    let directory = Directory::new(
-        Resources::new(account.clone(), "fixture", cache.clone(), shared.clone()),
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = Resources::new(&account, &cache, &shared).directory(&plane);
 
     let now = crate::unix_now_seconds();
     let deletion = |index| PublicKeyPackageBarrierRecord {
@@ -1355,14 +1089,7 @@ async fn projection_ignores_eviction() {
             .map(|package| &package.key_package_event_id),
         Some(&event_id)
     );
-    assert!(
-        cache
-            .entry(&account)
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none()
-    );
+    assert!(cached_package(&cache, &account).is_none());
 
     // A deletion that still names the event must fence the network result too.
     shared
@@ -1381,16 +1108,10 @@ async fn projection_ignores_eviction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
     use tokio::sync::mpsc;
-    use transport_nostr_peeler::NostrTransportEvent;
 
     let temp = tempfile::tempdir().unwrap();
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x39);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let keys = Keys::generate();
     let author = keys.public_key().to_hex();
@@ -1405,24 +1126,27 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
     *state.sync_handle.write().unwrap() = Some(handle.clone());
 
     let directory = Directory::new(
-        Resources::new(author.clone(), "fixture", cache.clone(), shared.clone()),
-        directory_config(),
+        Resources::new(&author, &cache, &shared),
+        config(),
         plane.clone(),
         state,
     );
 
     let now = crate::unix_now_seconds();
     // Creating a new watched directory user must enqueue a sync rebuild.
-    directory
-        .remember_directory_profile_if_newer(
-            &author,
-            &UserProfileMetadata {
-                name: Some("first".into()),
-                created_at: now - 20,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let update = |name: &str, created_at| {
+        directory
+            .remember_directory_profile_if_newer(
+                &author,
+                &UserProfileMetadata {
+                    name: Some(name.into()),
+                    created_at,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    update("first", now - 20);
     assert!(
         handle.rebuild_queued(),
         "adding a new directory user must enqueue a sync rebuild"
@@ -1435,26 +1159,14 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
 
     // Updating an already-watched user (profile, relay list, KeyPackage) must not
     // enqueue a sync rebuild because the watched author set did not change.
-    directory
-        .remember_directory_profile_if_newer(
-            &author,
-            &UserProfileMetadata {
-                name: Some("second".into()),
-                created_at: now - 10,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    update("second", now - 10);
     let relay_list_event = EventBuilder::new(Kind::from(10002), "")
         .tags([Tag::parse(["r", "wss://relay.example"]).unwrap()])
         .custom_created_at(Timestamp::from_secs(now - 9))
         .finalize(&keys)
         .unwrap();
     directory
-        .ingest_directory_relay_event(RelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: NostrTransportEvent::from_nostr_event(&relay_list_event).unwrap(),
-        })
+        .ingest_directory_relay_event(relay_record(&relay_list_event))
         .unwrap();
     let kp = FetchedKeyPackage {
         account_id_hex: author.clone(),
@@ -1485,23 +1197,12 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
 
 #[tokio::test]
 async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
-    use cgka_traits::engine::KeyPackage;
-
     let temp = tempfile::tempdir().unwrap();
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x39);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let account = "aa".repeat(32);
     let plane = MarmotRelayPlane::full_history();
-    let directory = Directory::new(
-        Resources::new(account.clone(), "fixture", cache.clone(), shared),
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = Resources::new(&account, &cache, &shared).directory(&plane);
 
     let now = crate::unix_now_seconds();
     let sha384_ref_hex = "de".repeat(48);
@@ -1524,10 +1225,7 @@ async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
 
 #[tokio::test]
 async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_transactions() {
-    use cgka_traits::engine::CgkaEngine as _;
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use transport_nostr_peeler::NostrTransportEvent;
 
     #[derive(Clone)]
     struct CountingResources {
@@ -1670,11 +1368,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     let temp = tempfile::tempdir().unwrap();
     let local_keys = Keys::generate();
     let local_author = local_keys.public_key().to_hex();
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x39);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let now = crate::unix_now_seconds();
     let test_clock = Arc::new(AtomicU64::new(now));
@@ -1685,12 +1379,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
         CountingResources {
-            inner: Resources::new(
-                local_author.clone(),
-                "fixture",
-                cache.clone(),
-                shared.clone(),
-            ),
+            inner: Resources::new(&local_author, &cache, &shared),
             local_accounts_calls: local_accounts_calls.clone(),
             current_caches_calls: current_caches_calls.clone(),
             shared_storage_calls: shared_storage_calls.clone(),
@@ -1699,7 +1388,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         },
         DirectoryConfig {
             test_clock: Some(test_clock),
-            ..directory_config()
+            ..config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -1713,10 +1402,10 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         let author = keys.public_key().to_hex();
         let mut engine = engine_builder(&keys).build().unwrap();
         let kp = engine.fresh_key_package().unwrap();
-        let signed = signed_key_package(&keys, kp, &format!("slot-{i}"), now - 100 + i, false);
+        let (event_id, record) = signed_package(&keys, kp, &format!("slot-{i}"), now - 100 + i);
         authors.push(author);
         keys_list.push(keys);
-        kps.push((signed.id.to_hex(), key_package_record(&signed)));
+        kps.push((event_id, record));
     }
 
     // Seed pre-existing relay lists for `authors[0]` to prove skipping the redundant
@@ -1737,15 +1426,34 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     // 1. Single live ingest must write replacement evidence once in one evidence transaction
     //    without an extra `cached_relay_list_status` pre-read (`2` shared_storage calls and
     //    `1` local_accounts / current_caches call, not 3 / 2 / 2).
-    local_accounts_calls.store(0, Ordering::SeqCst);
-    current_caches_calls.store(0, Ordering::SeqCst);
-    shared_storage_calls.store(0, Ordering::SeqCst);
-    let (evidence_txs, replacement_inserts, barrier_inserts) =
-        trace_evidence_transactions(&shared, || {
-            directory
-                .ingest_directory_relay_event(kps[0].1.clone())
-                .unwrap();
-        });
+    let reset_calls = || {
+        local_accounts_calls.store(0, Ordering::SeqCst);
+        current_caches_calls.store(0, Ordering::SeqCst);
+        shared_storage_calls.store(0, Ordering::SeqCst);
+    };
+    let check_replacement = |idx: usize| {
+        assert_eq!(
+            shared
+                .public_key_package_replacements(&authors[idx])
+                .unwrap()
+                .len(),
+            1
+        );
+    };
+    let check_package = |idx: usize| {
+        assert_eq!(
+            cached_package(&cache, &authors[idx])
+                .unwrap()
+                .key_package_event_id,
+            kps[idx].0
+        );
+    };
+    reset_calls();
+    let writes = trace_evidence_transactions(&shared, || {
+        directory
+            .ingest_directory_relay_event(kps[0].1.clone())
+            .unwrap();
+    });
     assert_eq!(local_accounts_calls.load(Ordering::SeqCst), 1);
     assert_eq!(current_caches_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1754,7 +1462,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         "single ingest_directory_relay_event must write replacement evidence without redundant pre-read"
     );
     assert_eq!(
-        (evidence_txs, replacement_inserts, barrier_inserts),
+        writes,
         (1, 1, 0),
         "single ingest_directory_relay_event must write replacement evidence once in 1 transaction"
     );
@@ -1767,23 +1475,14 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         projected0.relay_lists, seeded_relay_lists,
         "live KeyPackage ingest must preserve existing cached relay lists"
     );
-    assert_eq!(
-        shared
-            .public_key_package_replacements(&authors[0])
-            .unwrap()
-            .len(),
-        1
-    );
+    check_replacement(0);
 
     // 2. Batch live ingest commits all KeyPackage replacement evidence in one transaction
     //    (3 shared_storage calls total: 1 batch evidence + 2 per-event projections).
-    local_accounts_calls.store(0, Ordering::SeqCst);
-    current_caches_calls.store(0, Ordering::SeqCst);
-    shared_storage_calls.store(0, Ordering::SeqCst);
-    let (evidence_txs, replacement_inserts, barrier_inserts) =
-        trace_evidence_transactions(&shared, || {
-            directory.ingest_directory_relay_events(vec![kps[1].1.clone(), kps[2].1.clone()]);
-        });
+    reset_calls();
+    let writes = trace_evidence_transactions(&shared, || {
+        directory.ingest_directory_relay_events(vec![kps[1].1.clone(), kps[2].1.clone()]);
+    });
     assert_eq!(local_accounts_calls.load(Ordering::SeqCst), 2);
     assert_eq!(current_caches_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
@@ -1792,59 +1491,40 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         "batched ingest_directory_relay_events must batch evidence into one transaction"
     );
     assert_eq!(
-        (evidence_txs, replacement_inserts, barrier_inserts),
+        writes,
         (1, 2, 0),
         "batched ingest_directory_relay_events must commit both replacements in 1 transaction"
     );
     for idx in [1, 2] {
-        assert_eq!(
-            cache
-                .entry(&authors[idx])
-                .unwrap()
-                .unwrap()
-                .key_package
-                .unwrap()
-                .key_package_event_id,
-            kps[idx].0
-        );
-        assert_eq!(
-            shared
-                .public_key_package_replacements(&authors[idx])
-                .unwrap()
-                .len(),
-            1
-        );
+        check_package(idx);
+        check_replacement(idx);
     }
 
     // 3. Batch containing a KeyPackage and a subsequent kind-5 deletion for that event commits both
     //    in one evidence transaction and clears the projected key package.
-    let deletion = |index: usize, created_at| {
-        let signed = EventBuilder::new(Kind::from(5), "")
+    let deletion = |idx: usize, created_at| {
+        let event = EventBuilder::new(Kind::from(5), "")
             .tags([
-                Tag::parse(["e", &kps[index].0]).unwrap(),
+                Tag::parse(["e", &kps[idx].0]).unwrap(),
                 Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
             ])
             .custom_created_at(Timestamp::from_secs(created_at))
-            .finalize(&keys_list[index])
+            .finalize(&keys_list[idx])
             .unwrap();
-        RelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-        }
+        relay_record(&event)
     };
     let del3_record = deletion(3, now - 90);
     shared_storage_calls.store(0, Ordering::SeqCst);
-    let (evidence_txs, replacement_inserts, barrier_inserts) =
-        trace_evidence_transactions(&shared, || {
-            directory.ingest_directory_relay_events(vec![kps[3].1.clone(), del3_record]);
-        });
+    let writes = trace_evidence_transactions(&shared, || {
+        directory.ingest_directory_relay_events(vec![kps[3].1.clone(), del3_record]);
+    });
     assert_eq!(
         shared_storage_calls.load(Ordering::SeqCst),
         3,
         "batched KeyPackage + deletion ingest must share one evidence transaction"
     );
     assert_eq!(
-        (evidence_txs, replacement_inserts, barrier_inserts),
+        writes,
         (1, 1, 1),
         "batched KeyPackage + deletion ingest must commit both evidence writes in 1 transaction"
     );
@@ -1856,13 +1536,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
             .is_none(),
         "deletion barrier committed in the same batch must fence the deleted KeyPackage"
     );
-    assert_eq!(
-        shared
-            .public_key_package_replacements(&authors[3])
-            .unwrap()
-            .len(),
-        1
-    );
+    check_replacement(3);
     assert_eq!(
         shared
             .public_key_package_barriers(&authors[3])
@@ -1874,22 +1548,16 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     // 3b. A kind-5 deletion for a previously cached user (`authors[0]`) clears the cached
     //     KeyPackage on batch ingest (1 evidence transaction with 1 barrier write).
     let del0_record = deletion(0, now - 90);
-    let (evidence_txs, replacement_inserts, barrier_inserts) =
-        trace_evidence_transactions(&shared, || {
-            directory.ingest_directory_relay_events(vec![del0_record]);
-        });
+    let writes = trace_evidence_transactions(&shared, || {
+        directory.ingest_directory_relay_events(vec![del0_record]);
+    });
     assert_eq!(
-        (evidence_txs, replacement_inserts, barrier_inserts),
+        writes,
         (1, 0, 1),
         "kind-5 batch ingest must commit barrier evidence in 1 transaction"
     );
     assert!(
-        cache
-            .entry(&authors[0])
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none(),
+        cached_package(&cache, &authors[0]).is_none(),
         "batch kind-5 deletion must clear previously cached KeyPackage"
     );
 
@@ -1898,9 +1566,9 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     let direct_author = direct_keys.public_key().to_hex();
     let mut direct_engine = engine_builder(&direct_keys).build().unwrap();
     let direct_kp = direct_engine.fresh_key_package().unwrap();
-    let direct = signed_key_package(&direct_keys, direct_kp, "direct-slot", now - 50, false);
-    let direct_event_id = direct.id.to_hex();
-    let direct_fetched = key_package_from_record(key_package_record(&direct)).unwrap();
+    let (direct_event_id, direct_record) =
+        signed_package(&direct_keys, direct_kp, "direct-slot", now - 50);
+    let direct_fetched = key_package_from_record(direct_record).unwrap();
     directory
         .remember_directory_key_package(&direct_fetched)
         .unwrap();
@@ -1924,16 +1592,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         now + 10,
         "fallback evidence write must stamp commit-time observed_at"
     );
-    assert_eq!(
-        cache
-            .entry(&authors[4])
-            .unwrap()
-            .unwrap()
-            .key_package
-            .unwrap()
-            .key_package_event_id,
-        kps[4].0
-    );
+    check_package(4);
     let barriers1 = shared.public_key_package_barriers(&authors[1]).unwrap();
     assert_eq!(barriers1.len(), 1);
     assert_eq!(
@@ -1942,12 +1601,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         "fallback deletion barrier write must stamp commit-time observed_at"
     );
     assert!(
-        cache
-            .entry(&authors[1])
-            .unwrap()
-            .unwrap()
-            .key_package
-            .is_none(),
+        cached_package(&cache, &authors[1]).is_none(),
         "fallback kind-5 deletion must clear cached KeyPackage for other author"
     );
 
@@ -1968,18 +1622,16 @@ async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
 
     let temp = tempfile::tempdir().unwrap();
     let local_author = "10".repeat(32);
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x3b; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x3b);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let plane = MarmotRelayPlane::full_history();
+    let mut resources = Resources::new(&local_author, &cache, &shared);
+    resources.account.label = "local".into();
     let directory = Directory::new(
-        Resources::new(local_author.clone(), "local", cache.clone(), shared.clone()),
+        resources,
         DirectoryConfig {
             default_relays: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            ..directory_config()
+            ..config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -2118,26 +1770,22 @@ async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
 #[tokio::test]
 async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ingest_rejects_forgery()
  {
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
     use std::sync::atomic::AtomicU64;
-    use transport_nostr_peeler::NostrTransportEvent;
 
     let temp = tempfile::tempdir().unwrap();
     let local_author = "10".repeat(32);
-    let cache = DirectoryCache::open(
-        temp.path().join("directory.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x3c; 32]),
-    )
-    .unwrap();
+    let cache = open_cache(&temp, 0x3c);
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let now = crate::unix_now_seconds();
     let test_clock = Arc::new(AtomicU64::new(now));
     let plane = MarmotRelayPlane::full_history();
+    let mut resources = Resources::new(&local_author, &cache, &shared);
+    resources.account.label = "local".into();
     let directory = Directory::new(
-        Resources::new(local_author, "local", cache.clone(), shared.clone()),
+        resources,
         DirectoryConfig {
             test_clock: Some(test_clock),
-            ..directory_config()
+            ..config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -2174,14 +1822,14 @@ async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ing
     )
     .unwrap();
     directory.ingest_verified_directory_relay_events(vec![valid_verified]);
-    assert_eq!(
+    let cached_name = || {
         cache
             .entry(&valid_author)
             .unwrap()
             .and_then(|entry| entry.profile)
-            .and_then(|profile| profile.name),
-        Some("verified".to_owned())
-    );
+            .and_then(|profile| profile.name)
+    };
+    assert_eq!(cached_name().as_deref(), Some("verified"));
 
     // Raw batch ingestion (`ingest_directory_relay_events`, used by recovery
     // fetches and unverified callers) must still reject forged events.
@@ -2194,12 +1842,8 @@ async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ing
     };
     directory.ingest_directory_relay_events(vec![forged_raw]);
     assert_eq!(
-        cache
-            .entry(&valid_author)
-            .unwrap()
-            .and_then(|entry| entry.profile)
-            .and_then(|profile| profile.name),
-        Some("verified".to_owned()),
+        cached_name().as_deref(),
+        Some("verified"),
         "raw batch ingest must reject tampered events even when fresh"
     );
 

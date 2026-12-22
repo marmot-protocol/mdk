@@ -2306,20 +2306,24 @@ mod tests {
             .build()
             .unwrap();
 
-        let assert_rolled_back = |engine: &mut Engine<storage_sqlite::SqliteAccountStorage>| {
-            assert!(matches!(
-                engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
-                Err(EngineError::Storage(_))
-            ));
+        let mut assert_rolled_back = |fault: &str| {
+            let error = engine
+                .fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE)
+                .unwrap_err();
+            assert!(
+                matches!(&error, EngineError::Storage(cgka_traits::storage::StorageError::Backend(reason)) if reason.contains(fault)),
+                "expected {fault}, got {error:?}"
+            );
             assert!(engine.durably_owned_key_packages().unwrap().is_empty());
             assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+            assert!(storage.list_welcome_wrap_keys().unwrap().is_empty());
         };
 
         // 1. Cutoff lookup error fails before/without persisting any OpenMLS bundle.
         storage
             .execute_batch_for_test("CREATE TEMP TABLE locally_forgotten_groups (broken INTEGER);")
             .unwrap();
-        assert_rolled_back(&mut engine);
+        assert_rolled_back("no such column: forgotten_at");
         storage
             .execute_batch_for_test("DROP TABLE temp.locally_forgotten_groups;")
             .unwrap();
@@ -2332,9 +2336,19 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'injected wrap key write fault'); END;",
             )
             .unwrap();
-        assert_rolled_back(&mut engine);
+        assert_rolled_back("injected wrap key write fault");
         storage
             .execute_batch_for_test("DROP TRIGGER fail_wrap_key_insert;")
             .unwrap();
+
+        let issued = engine
+            .fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let reference = key_package_ref(&decode_key_package(&issued).unwrap()).unwrap();
+        assert_eq!(engine.durably_owned_key_packages().unwrap(), [issued]);
+        assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 1);
+        let wraps = storage.list_welcome_wrap_keys().unwrap();
+        assert_eq!(wraps.len(), 1);
+        assert_eq!(wraps[0].key_package_ref, reference.as_slice());
     }
 }

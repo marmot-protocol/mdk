@@ -543,19 +543,9 @@ impl AccountReplayCoverage {
                 <[u8; 32]>::try_from(delivery.message.id.as_slice()).expect("buffered event id");
             let since = delivery.message.timestamp.0;
             let claimed = group.live.insert(id);
-            match group.events.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().owners += usize::from(claimed);
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(BufferedReplay {
-                        delivery,
-                        owners: 1,
-                        retained: false,
-                    });
-                    self.buffered_items += 1;
-                    self.buffered_bytes += bytes;
-                }
+            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Remote) {
+                self.buffered_items += 1;
+                self.buffered_bytes += bytes;
             }
             if held {
                 let from = carried.from[&group_id];
@@ -901,22 +891,6 @@ mod tests {
         }
     }
 
-    fn add_two_relay_batch(
-        coverage: &mut AccountReplayCoverage,
-        id: String,
-        batch: &NostrSubscription,
-    ) {
-        coverage.add_subscription(
-            id,
-            batch,
-            HashMap::from([
-                (RelayIndex(1), RelayReplay::Awaiting),
-                (RelayIndex(2), RelayReplay::Awaiting),
-            ]),
-            &HashMap::new(),
-        );
-    }
-
     /// One batch REQ for groups 0 and 1 on relays 1 and 2, with fencing as
     /// given and no native ingress.
     fn fenced_coverage(fencing: bool) -> (AccountReplayCoverage, String, Arc<ReplayLosses>) {
@@ -927,11 +901,10 @@ mod tests {
             0,
         )
         .remove(0);
-        let id = batch.subscription_id();
         let losses = Arc::new(ReplayLosses::default());
         let mut coverage = AccountReplayCoverage::new(account(), losses.clone(), Arc::default());
         coverage.fencing = fencing;
-        add_two_relay_batch(&mut coverage, id.clone(), &batch);
+        let id = coverage.add_replay_batch(&batch, &HashMap::new());
         (coverage, id, losses)
     }
 
@@ -962,28 +935,6 @@ mod tests {
         }
     }
 
-    #[track_caller]
-    fn stage_history(
-        coverage: &mut AccountReplayCoverage,
-        id: &str,
-        relay: RelayIndex,
-        group: u8,
-        at: u64,
-        seed: u8,
-        tx: &mpsc::Sender<TransportDelivery>,
-    ) {
-        coverage.record_stored_event(id, relay, at);
-        coverage
-            .stage_delivery(
-                delivery(group, at, seed, id, 1),
-                Some(relay),
-                ReplayInput::History,
-                tx,
-            )
-            .unwrap();
-    }
-
-    #[track_caller]
     fn stage_live(
         coverage: &mut AccountReplayCoverage,
         frame: TransportDelivery,
@@ -992,6 +943,13 @@ mod tests {
         coverage
             .stage_delivery(frame, Some(RelayIndex(1)), ReplayInput::Live, tx)
             .unwrap();
+    }
+
+    fn group_time(delivery: TransportDelivery) -> (u8, u64) {
+        (
+            delivery.group_id_hint.unwrap().as_slice()[0],
+            delivery.message.timestamp.0,
+        )
     }
 
     /// Relay 1 replays `stored` (group, created_at) before its EOSE; relay 2
@@ -1003,17 +961,14 @@ mod tests {
         tx: &mpsc::Sender<TransportDelivery>,
     ) {
         for (seed, &(group, at)) in stored.iter().enumerate() {
-            stage_history(coverage, id, RelayIndex(1), group, at, seed as u8 + 1, tx);
+            coverage.stage_history(
+                RelayIndex(1),
+                delivery(group, at, seed as u8 + 1, id, 1),
+                tx,
+            );
         }
         coverage.record_eose(id, RelayIndex(1));
         coverage.record_eose(id, RelayIndex(2));
-    }
-
-    fn group_and_time(delivery: TransportDelivery) -> (u8, u64) {
-        (
-            delivery.group_id_hint.unwrap().as_slice()[0],
-            delivery.message.timestamp.0,
-        )
     }
 
     /// What the next drain releases, as (group, created_at), oldest first.
@@ -1021,7 +976,7 @@ mod tests {
         let mut released = coverage
             .take_ready_deliveries()
             .into_iter()
-            .map(group_and_time)
+            .map(group_time)
             .collect::<Vec<_>>();
         released.sort_unstable_by_key(|(group, at)| (*at, *group));
         released
@@ -1029,7 +984,7 @@ mod tests {
 
     fn sent(rx: &mut mpsc::Receiver<TransportDelivery>) -> Vec<(u8, u64)> {
         std::iter::from_fn(|| rx.try_recv().ok())
-            .map(group_and_time)
+            .map(group_time)
             .collect()
     }
 
@@ -1083,7 +1038,7 @@ mod tests {
     async fn admitting_a_fence_wakes_the_replay_watch() {
         let (mut coverage, id, _) = fenced_coverage(true);
         let (tx, _rx) = mpsc::channel(8);
-        stage_history(&mut coverage, &id, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(1));
         let endpoint = &coverage.endpoint_deadlines[&id][&RelayIndex(1)];
         let (serial, count) = (endpoint.serial, endpoint.count_id);
@@ -1161,7 +1116,7 @@ mod tests {
     async fn a_relay_that_never_sends_eose_fails_after_one_deadline() {
         let (mut coverage, id, losses) = fenced_coverage(true);
         let (tx, mut rx) = mpsc::channel(8);
-        stage_history(&mut coverage, &id, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(2));
         assert!(
             released(&mut coverage).is_empty(),
@@ -1191,14 +1146,7 @@ mod tests {
     /// fresh REQs routing `routed`. Both coverages share one loss record and
     /// one ticket clock, as in the adapter; the new one has seen its EOSE.
     fn replace(held: (AccountReplayCoverage, Arc<ReplayLosses>), routed: &[u8]) -> AdapterState {
-        let (coverage, losses) = held;
-        let mut state = AdapterState {
-            replay_losses: losses,
-            source_clock: coverage.changes.clock.clone(),
-            ..AdapterState::default()
-        };
-        state.replay_fencing.insert(account());
-        state.account_replay_coverage.insert(account(), coverage);
+        let mut state = fenced_state(held.0, held.1);
         let routes = routed.iter().map(|&group| route(group)).collect::<Vec<_>>();
         let batch = pack_group_batches(&account(), &routes, SubscriptionAttempt::INITIAL.next(), 0)
             .remove(0);
@@ -1211,6 +1159,17 @@ mod tests {
             .get_mut(&account())
             .unwrap()
             .record_eose(&batch.subscription_id(), relay);
+        state
+    }
+
+    fn fenced_state(coverage: AccountReplayCoverage, losses: Arc<ReplayLosses>) -> AdapterState {
+        let mut state = AdapterState {
+            replay_losses: losses,
+            source_clock: coverage.changes.clock.clone(),
+            ..AdapterState::default()
+        };
+        state.replay_fencing.insert(account());
+        state.account_replay_coverage.insert(account(), coverage);
         state
     }
 
@@ -1296,15 +1255,9 @@ mod tests {
         then: impl FnOnce(&mut AccountReplayCoverage, &str),
     ) -> AdapterState {
         let (mut coverage, id, losses) = fenced_coverage(true);
-        stage_history(&mut coverage, &id, relay, 0, 150, 1, tx);
+        coverage.stage_history(relay, delivery(0, 150, 1, &id, 1), tx);
         then(&mut coverage, &id);
-        let mut state = AdapterState {
-            replay_losses: losses,
-            source_clock: coverage.changes.clock.clone(),
-            ..AdapterState::default()
-        };
-        state.replay_fencing.insert(account());
-        state.account_replay_coverage.insert(account(), coverage);
+        let mut state = fenced_state(coverage, losses);
         // The replaced REQ went out with the fresh REQs' relay as relay 1.
         state
             .relay_index
@@ -1356,7 +1309,7 @@ mod tests {
                 continue;
             }
             let coverage = state.account_replay_coverage.get_mut(&account()).unwrap();
-            stage_history(coverage, &fresh, RelayIndex(1), 0, 150, 1, &tx);
+            coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &fresh, 1), &tx);
             coverage.record_eose(&fresh, RelayIndex(1));
             coverage.apply_fence_plan(&plan(coverage, &[]));
             let placed = coverage.take_ready_deliveries();
@@ -1425,17 +1378,11 @@ mod tests {
         let (mut state, fresh) = replaying_history_when_replaced(RelayIndex(1), SINCE, &tx);
         let coverage = state.account_replay_coverage.get_mut(&account()).unwrap();
         coverage.record_stored_event(&fresh, RelayIndex(1), 120);
-        coverage.restart_relay(
-            RelayIndex(1),
-            ReplayRestart::Connection,
-            ReplayOrigin::Changed,
-            None,
-            None,
-        );
+        coverage.reconnect(RelayIndex(1), None);
         assert_eq!(pending_loss(&state.replay_losses), None);
         let coverage = state.account_replay_coverage.get_mut(&account()).unwrap();
         assert!(coverage.admission_pending(), "still owed");
-        stage_history(coverage, &fresh, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &fresh, 1), &tx);
         coverage.record_eose(&fresh, RelayIndex(1));
         assert_eq!(pending_loss(&state.replay_losses), None);
     }
@@ -1473,14 +1420,8 @@ mod tests {
         let mut state = replaying_history(RelayIndex(1), &tx, |coverage, id| {
             coverage.record_eose(id, RelayIndex(1));
             coverage.apply_fence_plan(&plan(coverage, &[]));
-            coverage.restart_relay(
-                RelayIndex(1),
-                ReplayRestart::Connection,
-                ReplayOrigin::Changed,
-                None,
-                None,
-            );
-            stage_history(coverage, id, RelayIndex(1), 0, 150, 1, &tx);
+            coverage.reconnect(RelayIndex(1), None);
+            coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, id, 1), &tx);
         });
         assert_eq!(pending_loss(&state.replay_losses), None);
         let fresh = reactivate(&mut state, SINCE, 1, &[0]);
@@ -1506,15 +1447,11 @@ mod tests {
         let fresh = reactivate(&mut state, 120, 1, &[0, 1]);
         let coverage = state.account_replay_coverage.get_mut(&account()).unwrap();
         // Group 1's stored copy has no room: its history is lost from 120.
-        coverage.record_stored_event(&fresh, RelayIndex(1), 130);
-        coverage
-            .stage_delivery(
-                delivery(1, 130, 2, &fresh, REPLAY_BUFFER_MAX_BYTES + 1),
-                Some(RelayIndex(1)),
-                ReplayInput::History,
-                &tx,
-            )
-            .unwrap();
+        coverage.stage_history(
+            RelayIndex(1),
+            delivery(1, 130, 2, &fresh, REPLAY_BUFFER_MAX_BYTES + 1),
+            &tx,
+        );
         assert_eq!(
             pending_loss(&state.replay_losses),
             Some(NostrNotificationLossFloor::Since(120))
@@ -1544,13 +1481,9 @@ mod tests {
             for index in 0..events {
                 let group = (index / 250) as u8;
                 let at = SINCE + index as u64;
-                stage_history(
-                    &mut coverage,
-                    &id,
+                coverage.stage_history(
                     relay,
-                    group,
-                    at,
-                    (index % 250 + 1) as u8,
+                    delivery(group, at, (index % 250 + 1) as u8, &id, 1),
                     &tx,
                 );
             }
@@ -1576,7 +1509,7 @@ mod tests {
             if !intact {
                 // A second peer still supplies and admits history. A discarded
                 // reply leaves the uncompleted streams waiting for their lease.
-                stage_history(&mut coverage, &id, RelayIndex(2), 0, healthy, 251, &tx);
+                coverage.stage_history(RelayIndex(2), delivery(0, healthy, 251, &id, 1), &tx);
             }
             coverage.record_eose(&id, relay);
             coverage.record_eose(&id, RelayIndex(2));
@@ -1656,7 +1589,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         // Relay 2 is still replaying, so relay 1's boundary waits for it.
         coverage.record_stored_event(&id, RelayIndex(2), 140);
-        stage_history(&mut coverage, &id, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE), "armed at its EOSE");
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
@@ -1673,7 +1606,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         // Relay 2 is still replaying, so relay 1's boundary waits for it.
         coverage.record_stored_event(&id, RelayIndex(2), 140);
-        stage_history(&mut coverage, &id, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
@@ -1698,7 +1631,7 @@ mod tests {
         let (mut coverage, id, _) = fenced_coverage(true);
         let (tx, _rx) = mpsc::channel(8);
         coverage.record_stored_event(&id, RelayIndex(2), 140);
-        stage_history(&mut coverage, &id, RelayIndex(1), 0, 150, 1, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         // The count ends with nothing pruning at once.
@@ -1724,14 +1657,8 @@ mod tests {
             replay(&mut coverage, &id, &[(0, 150)], &tx);
             coverage.apply_fence_plan(&plan(&coverage, &[]));
             assert_eq!(released(&mut coverage), vec![(0, 150)]);
-            coverage.restart_relay(
-                RelayIndex(1),
-                ReplayRestart::Connection,
-                ReplayOrigin::Changed,
-                None,
-                None,
-            );
-            stage_history(&mut coverage, &id, RelayIndex(1), 0, 160, 2, &tx);
+            coverage.reconnect(RelayIndex(1), None);
+            coverage.stage_history(RelayIndex(1), delivery(0, 160, 2, &id, 1), &tx);
             coverage.record_eose(&id, RelayIndex(1));
             assert_eq!(held_from(&coverage, 0), Some(SINCE));
             assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
@@ -1925,13 +1852,7 @@ mod tests {
         assert!(coverage.request_groups_placed(&id, true));
         assert!(!coverage.request_groups_placed(&id, false));
         // A new count's boundary is admitted past the held pin.
-        coverage.restart_relay(
-            RelayIndex(2),
-            ReplayRestart::Connection,
-            ReplayOrigin::Changed,
-            None,
-            None,
-        );
+        coverage.reconnect(RelayIndex(2), None);
         coverage.record_eose(&id, RelayIndex(2));
         assert!(coverage.endpoint_deadlines[&id][&RelayIndex(2)].boundary_admitted);
         coverage.apply_fence_plan(&plan(&coverage, &[]));
@@ -1949,14 +1870,8 @@ mod tests {
         replay(&mut coverage, &id, &[(0, 150)], &tx);
         coverage.apply_fence_plan(&plan(&coverage, &[]));
         assert_eq!(released(&mut coverage), vec![(0, 150)]);
-        coverage.restart_relay(
-            RelayIndex(2),
-            ReplayRestart::Connection,
-            ReplayOrigin::Changed,
-            None,
-            None,
-        );
-        stage_history(&mut coverage, &id, RelayIndex(2), 0, 150, 1, &tx);
+        coverage.reconnect(RelayIndex(2), None);
+        coverage.stage_history(RelayIndex(2), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(2));
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert_eq!(coverage.fence_held_items(), 1);
@@ -2036,7 +1951,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
 
         // Old batch receives a stored history copy on relay 1 before EOSE.
-        stage_history(&mut coverage, &old_id, RelayIndex(1), 0, 150, 7, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 7, &old_id, 1), &tx);
 
         // A committed repack installs a new batch (batch 1) covering the same
         // group 0 on relay 1 from the same floor (`SINCE`), before retiring
@@ -2048,8 +1963,7 @@ mod tests {
             1,
         )
         .remove(0);
-        let new_id = new_batch.subscription_id();
-        add_two_relay_batch(&mut coverage, new_id.clone(), &new_batch);
+        let new_id = coverage.add_replay_batch(&new_batch, &HashMap::new());
         coverage.remove_subscription(&old_id);
 
         assert!(
@@ -2062,7 +1976,7 @@ mod tests {
         );
 
         // Replacement delivers the copy and finishes EOSE: zero loss.
-        stage_history(&mut coverage, &new_id, RelayIndex(1), 0, 150, 7, &tx);
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 7, &new_id, 1), &tx);
         coverage.record_eose(&new_id, RelayIndex(1));
         coverage.record_eose(&new_id, RelayIndex(2));
         assert!(
@@ -2074,8 +1988,8 @@ mod tests {
         // owed copy, the retired stream's floor is charged as loss.
         let (mut coverage2, old_id2, losses2) = fenced_coverage(true);
         let (tx2, _rx2) = mpsc::channel(8);
-        stage_history(&mut coverage2, &old_id2, RelayIndex(1), 0, 150, 8, &tx2);
-        add_two_relay_batch(&mut coverage2, new_id.clone(), &new_batch);
+        coverage2.stage_history(RelayIndex(1), delivery(0, 150, 8, &old_id2, 1), &tx2);
+        coverage2.add_replay_batch(&new_batch, &HashMap::new());
         coverage2.remove_subscription(&old_id2);
         assert!(losses2.pending.lock().unwrap().remove(&account()).is_none());
         coverage2.record_eose(&new_id, RelayIndex(1));

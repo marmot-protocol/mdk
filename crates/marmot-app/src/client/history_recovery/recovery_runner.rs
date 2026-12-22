@@ -1042,6 +1042,23 @@ fn track_begun_debt(
     )
 }
 
+fn charge_batch_bytes(
+    turn: &WorkerTurn<'_>,
+    batch_bytes: u64,
+    routes: &[(&TransportReconciliationRoute, u64)],
+) -> bool {
+    match turn.app.with_savepoint(|| {
+        turn.app
+            .charge_recovery_batch_bytes(batch_bytes, routes, turn.now)
+    }) {
+        Ok(()) => true,
+        Err(error) => {
+            log_failure("batch_charge_bytes", error);
+            false
+        }
+    }
+}
+
 /// Record one unit's settlement against `OpenAttempts` and `FetchAudit`.
 /// Passing `settled_outcome = Some(outcome)` marks the attempt settled; `None`
 /// leaves `OpenAttempts` untouched (retaining the attempt for stop-time refund
@@ -1200,15 +1217,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 .iter()
                                 .map(|(route, bytes)| (route, *bytes))
                                 .collect();
-                            if let Err(error) = turn.app.with_savepoint(|| {
-                                turn.app.charge_recovery_batch_bytes(
-                                    *batch_bytes,
-                                    &route_refs,
-                                    turn.now,
-                                )
-                            }) {
-                                log_failure("batch_charge_bytes", error);
-                            }
+                            charge_batch_bytes(turn, *batch_bytes, &route_refs);
                         }
                         let settled = turn
                             .app
@@ -1305,19 +1314,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 .zip(&staged_routes)
                                 .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
                                 .collect();
-                            match turn.app.with_savepoint(|| {
-                                turn.app.charge_recovery_batch_bytes(
-                                    batch_bytes,
-                                    &route_refs,
-                                    turn.now,
-                                )
-                            }) {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    log_failure("batch_charge_bytes", error);
-                                    false
-                                }
-                            }
+                            charge_batch_bytes(turn, batch_bytes, &route_refs)
                         } else {
                             true
                         };
@@ -1354,103 +1351,62 @@ impl<H: RunnerHost> LaneContext<H> {
                         observed_cap: staged_input.observed_cap,
                         stop: Some(quantum::SinkStop::Local),
                     };
-                let mut results = Vec::with_capacity(entries.len());
-                match batch_outcomes {
-                    Ok(outcomes) => {
-                        for (index, ((((entry, staged_input), fetch_audit), raced), res)) in entries
-                            .into_iter()
-                            .zip(staged_routes)
-                            .zip(audits)
-                            .zip(raced_counts)
-                            .zip(outcomes)
-                            .enumerate()
-                        {
-                            match res {
-                                Ok((report, outcome, after)) => {
-                                    finish_settled_debt(
-                                        turn,
-                                        &open,
-                                        &entry.plan,
-                                        entry.candidate.group_id.as_deref(),
-                                        &report,
-                                        &Ok((outcome, after)),
-                                        FetchAuditFinish {
-                                            audit: fetch_audit,
-                                            end: audit::sweep_end(report.end),
-                                            duration_ms,
-                                            late_findings: 0,
-                                            raced,
-                                        },
-                                    );
-                                    results.push(SettledUnit {
-                                        candidate: entry.candidate,
-                                        report: Some(report),
-                                        outcome,
-                                        recheck_moved: false,
-                                        mark_served: index > 0,
-                                    });
-                                }
-                                Err(error) => {
-                                    log_failure("batch_settle", error);
-                                    let fallback_report = fallback_for(&staged_input);
-                                    finish_settled_attempt(
-                                        turn,
-                                        &open,
-                                        &entry.plan.key,
-                                        &fallback_report,
-                                        None,
-                                        FetchAuditFinish {
-                                            audit: fetch_audit,
-                                            end: audit::sweep_end(SweepEnd::SinkFailed),
-                                            duration_ms,
-                                            late_findings: 0,
-                                            raced,
-                                        },
-                                    );
-                                    results.push(SettledUnit {
-                                        candidate: entry.candidate,
-                                        report: None,
-                                        outcome: RecoveryUnitOutcome::LocalFailure,
-                                        recheck_moved: false,
-                                        mark_served: index > 0,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
+                let mut outcomes = batch_outcomes
+                    .unwrap_or_else(|error| {
                         log_failure("batch_settle", error);
-                        for (index, (((entry, staged_input), fetch_audit), raced)) in entries
-                            .into_iter()
-                            .zip(staged_routes)
-                            .zip(audits)
-                            .zip(raced_counts)
-                            .enumerate()
-                        {
-                            let fallback_report = fallback_for(&staged_input);
+                        Vec::new()
+                    })
+                    .into_iter();
+                let mut results = Vec::with_capacity(entries.len());
+                for (index, (((entry, staged_input), fetch_audit), raced)) in entries
+                    .into_iter()
+                    .zip(staged_routes)
+                    .zip(audits)
+                    .zip(raced_counts)
+                    .enumerate()
+                {
+                    let finish = |end| FetchAuditFinish {
+                        audit: fetch_audit,
+                        end: audit::sweep_end(end),
+                        duration_ms,
+                        late_findings: 0,
+                        raced,
+                    };
+                    let (report, outcome) = match outcomes.next() {
+                        Some(Ok((report, outcome, after))) => {
+                            finish_settled_debt(
+                                turn,
+                                &open,
+                                &entry.plan,
+                                entry.candidate.group_id.as_deref(),
+                                &report,
+                                &Ok((outcome, after)),
+                                finish(report.end),
+                            );
+                            (Some(report), outcome)
+                        }
+                        failed => {
+                            if let Some(Err(error)) = failed {
+                                log_failure("batch_settle", error);
+                            }
                             finish_settled_attempt(
                                 turn,
                                 &open,
                                 &entry.plan.key,
-                                &fallback_report,
+                                &fallback_for(&staged_input),
                                 None,
-                                FetchAuditFinish {
-                                    audit: fetch_audit,
-                                    end: audit::sweep_end(SweepEnd::SinkFailed),
-                                    duration_ms,
-                                    late_findings: 0,
-                                    raced,
-                                },
+                                finish(SweepEnd::SinkFailed),
                             );
-                            results.push(SettledUnit {
-                                candidate: entry.candidate,
-                                report: None,
-                                outcome: RecoveryUnitOutcome::LocalFailure,
-                                recheck_moved: false,
-                                mark_served: index > 0,
-                            });
+                            (None, RecoveryUnitOutcome::LocalFailure)
                         }
-                    }
+                    };
+                    results.push(SettledUnit {
+                        candidate: entry.candidate,
+                        report,
+                        outcome,
+                        recheck_moved: false,
+                        mark_served: index > 0,
+                    });
                 }
                 results
             })
@@ -1568,10 +1524,6 @@ impl<H: RunnerHost> LaneContext<H> {
             audit::compare_end(facts.end)
         });
         let end_label = facts.map_or(quantum::end_label(report.end), |facts| facts.end.label());
-        let requests = report.requests;
-        let answers = report.answers;
-        let newly_covered_seconds = report.newly_covered_seconds;
-        let proved_events = report.proved_events;
         let lane_outcome = self
             .settle_single_debt(SingleDebtSettle {
                 meta,
@@ -1597,10 +1549,10 @@ impl<H: RunnerHost> LaneContext<H> {
                 compared = facts.is_some(),
                 best_effort,
                 ranges,
-                requests,
-                answers,
-                newly_covered_seconds,
-                proved_events,
+                requests = report.requests,
+                answers = report.answers,
+                newly_covered_seconds = report.newly_covered_seconds,
+                proved_events = report.proved_events,
             );
         }
         lane_outcome
@@ -1857,11 +1809,9 @@ impl<H: RunnerHost> LaneContext<H> {
         let open = self.open.clone();
         let (plan, fetch_audit) = match self
             .begin_turn(req.pass.as_ref(), move |turn, admission| {
-                let plan = recheck::begin(turn, admission, &key, caps, &policy, probe_since);
-                if let Ok(Some(plan)) = &plan {
+                let plan = recheck::begin(turn, admission, &key, caps, &policy, probe_since)?;
+                Ok(plan.map(|plan| {
                     open.begun(&plan.compare.key, AttemptKind::Recheck);
-                }
-                Ok(plan?.map(|plan| {
                     let fetch_audit = build_fetch_audit(
                         turn,
                         &key,
@@ -2710,15 +2660,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let mut relays = match active.as_ref() {
             Some((_, in_flight)) => {
                 let mut guard = self.reconnected();
-                let mut ready = BTreeSet::new();
-                let mut busy = BTreeSet::new();
-                for relay in std::mem::take(&mut *guard) {
-                    if in_flight.relays.contains(&relay) {
-                        busy.insert(relay);
-                    } else {
-                        ready.insert(relay);
-                    }
-                }
+                let (busy, ready) = std::mem::take(&mut *guard)
+                    .into_iter()
+                    .partition(|relay| in_flight.relays.contains(relay));
                 *guard = busy;
                 ready
             }
@@ -2728,8 +2672,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let caps_outcome = match active.as_mut() {
                 Some((lanes, in_flight)) => {
                     let host = Arc::clone(&self.host);
-                    let relay_for_caps = relay.clone();
-                    let read = host.relay_caps(&relay_for_caps);
+                    let read = host.relay_caps(&relay);
                     tokio::pin!(read);
                     loop {
                         tokio::select! {
@@ -2844,13 +2787,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let moved = match self.connections.as_mut() {
             Some(connections) => connections.moved(),
             None => {
-                self.connections = self.host.relay_connections().map(|feed| {
-                    let mut connections = Connections {
-                        feed,
-                        seen: BTreeMap::new(),
-                    };
-                    connections.moved();
-                    connections
+                self.connections = self.host.relay_connections().map(|mut feed| {
+                    let seen = feed.borrow_and_update().clone();
+                    Connections { feed, seen }
                 });
                 return;
             }

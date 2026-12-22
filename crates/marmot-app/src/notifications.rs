@@ -879,72 +879,7 @@ pub(crate) fn normalized_relay_hint(relay_hint: Option<&str>) -> Option<&str> {
     relay_hint.map(str::trim).filter(|hint| !hint.is_empty())
 }
 
-/// Canonical `SignedRecord` bytes from the spec's "Owner authentication" section.
-/// `encrypted_token` is `Some` for token entries (kinds 447/448, `PUSH_RECORD_DOMAIN`)
-/// and `None` for removals (kind 449, `PUSH_REMOVAL_DOMAIN`), which omit the field.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per field of the signed record encoding"
-)]
-fn push_signed_record_bytes(
-    domain: &[u8],
-    group_id_hex: &str,
-    member_id_hex: &str,
-    leaf_index: u32,
-    platform_byte: u8,
-    server_pubkey_hex: &str,
-    token_fingerprint: &str,
-    owner_ts: i64,
-    relay_hint: Option<&str>,
-    encrypted_token: Option<&[u8]>,
-) -> Result<Vec<u8>, AppError> {
-    // `group_id` is the MLS group id and is variable-length (16 bytes for the
-    // current Nostr binding, but the protocol does not fix it), so it is
-    // length-prefixed. `member_id` and `server_pubkey` are Nostr x-only keys and
-    // are always 32 bytes.
-    let group_id = hex::decode(group_id_hex)
-        .map_err(|_| AppError::InvalidPushGossip("group id must be hex".into()))?;
-    let member_id = decode_hex_32(member_id_hex, "member id")?;
-    let server_pubkey = decode_hex_32(server_pubkey_hex, "server pubkey")?;
-    let fingerprint = fingerprint_bytes(token_fingerprint)?;
-    let group_id_len = u16::try_from(group_id.len())
-        .map_err(|_| AppError::InvalidPushGossip("group id too long".into()))?;
-    // Blank/whitespace-only hints sign as absent so signer and verifier agree.
-    let relay = normalized_relay_hint(relay_hint).unwrap_or("");
-    let relay_bytes = relay.as_bytes();
-    let relay_len = u16::try_from(relay_bytes.len())
-        .map_err(|_| AppError::InvalidPushGossip("relay hint too long".into()))?;
-
-    let mut buf = Vec::with_capacity(
-        domain.len() + 91 + group_id.len() + relay_bytes.len() + PUSH_ENCRYPTED_TOKEN_LEN,
-    );
-    buf.extend_from_slice(domain);
-    buf.extend_from_slice(&group_id_len.to_be_bytes());
-    buf.extend_from_slice(&group_id);
-    buf.extend_from_slice(&member_id);
-    buf.extend_from_slice(&leaf_index.to_be_bytes());
-    buf.push(platform_byte);
-    buf.extend_from_slice(&server_pubkey);
-    buf.extend_from_slice(&fingerprint);
-    // owner_ts is i64 throughout (codebase timestamp convention + SQLite INTEGER).
-    // For a non-negative millisecond timestamp its two's-complement big-endian
-    // bytes are identical to the spec's `u64` encoding, so no cast is needed.
-    buf.extend_from_slice(&owner_ts.to_be_bytes());
-    buf.extend_from_slice(&relay_len.to_be_bytes());
-    buf.extend_from_slice(relay_bytes);
-    if let Some(token) = encrypted_token {
-        buf.extend_from_slice(token);
-    }
-    Ok(buf)
-}
-
-fn push_digest(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
-
-struct PushOwnerProofEvent<'a> {
+struct PushOwnerProof<'a> {
     domain: &'a str,
     group_id_hex: &'a str,
     member_id_hex: &'a str,
@@ -957,40 +892,126 @@ struct PushOwnerProofEvent<'a> {
     encrypted_token: Option<&'a [u8]>,
 }
 
-fn push_owner_proof_event(
-    input: PushOwnerProofEvent<'_>,
-    kind: u16,
-) -> Result<UnsignedEvent, AppError> {
-    let member_pubkey = PublicKey::parse(input.member_id_hex)
-        .map_err(|_| AppError::InvalidPushGossip("member id must be a Nostr pubkey".into()))?;
-    let relay = normalized_relay_hint(input.relay_hint).unwrap_or("");
-    let mut tags = vec![
-        Tag::custom("d", [input.domain.to_owned()]),
-        Tag::custom("group_id", [input.group_id_hex.to_owned()]),
-        Tag::custom("member_id", [input.member_id_hex.to_owned()]),
-        Tag::custom("leaf_index", [input.leaf_index.to_string()]),
-        Tag::custom("platform", [input.platform.as_str().to_owned()]),
-        Tag::custom("server_pubkey", [input.server_pubkey_hex.to_owned()]),
-        Tag::custom("token_fingerprint", [input.token_fingerprint.to_owned()]),
-        Tag::custom("owner_ts", [input.owner_ts.to_string()]),
-        Tag::custom("relay_hint", [relay.to_owned()]),
-    ];
-    if input.encrypted_token.is_some() {
-        tags.push(Tag::custom(
-            "encrypted_token_encoding",
-            ["base64".to_owned()],
-        ));
+impl PushOwnerProof<'_> {
+    /// Hash the canonical `SignedRecord` bytes from the spec's "Owner authentication" section.
+    /// `encrypted_token` is `Some` for token entries (kinds 447/448, `PUSH_RECORD_DOMAIN`)
+    /// and `None` for removals (kind 449, `PUSH_REMOVAL_DOMAIN`), which omit the field.
+    fn signing_digest(&self) -> Result<[u8; 32], AppError> {
+        // `group_id` is the MLS group id and is variable-length (16 bytes for the
+        // current Nostr binding, but the protocol does not fix it), so it is
+        // length-prefixed. `member_id` and `server_pubkey` are Nostr x-only keys and
+        // are always 32 bytes.
+        let group_id = hex::decode(self.group_id_hex)
+            .map_err(|_| AppError::InvalidPushGossip("group id must be hex".into()))?;
+        let member_id = decode_hex_32(self.member_id_hex, "member id")?;
+        let server_pubkey = decode_hex_32(self.server_pubkey_hex, "server pubkey")?;
+        let fingerprint = fingerprint_bytes(self.token_fingerprint)?;
+        let group_id_len = u16::try_from(group_id.len())
+            .map_err(|_| AppError::InvalidPushGossip("group id too long".into()))?;
+        // Blank/whitespace-only hints sign as absent so signer and verifier agree.
+        let relay = normalized_relay_hint(self.relay_hint).unwrap_or("");
+        let relay_bytes = relay.as_bytes();
+        let relay_len = u16::try_from(relay_bytes.len())
+            .map_err(|_| AppError::InvalidPushGossip("relay hint too long".into()))?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(self.domain.as_bytes());
+        hasher.update(group_id_len.to_be_bytes());
+        hasher.update(group_id);
+        hasher.update(member_id);
+        hasher.update(self.leaf_index.to_be_bytes());
+        hasher.update([self.platform.platform_byte()]);
+        hasher.update(server_pubkey);
+        hasher.update(fingerprint);
+        // owner_ts is i64 throughout (codebase timestamp convention + SQLite INTEGER).
+        // For a non-negative millisecond timestamp its two's-complement big-endian
+        // bytes are identical to the spec's `u64` encoding, so no cast is needed.
+        hasher.update(self.owner_ts.to_be_bytes());
+        hasher.update(relay_len.to_be_bytes());
+        hasher.update(relay_bytes);
+        if let Some(token) = self.encrypted_token {
+            hasher.update(token);
+        }
+        Ok(hasher.finalize().into())
     }
-    let content = input
-        .encrypted_token
-        .map(|token| BASE64_STANDARD.encode(token))
-        .unwrap_or_default();
-    let mut event = EventBuilder::new(Kind::Custom(kind), content)
-        .tags(tags)
-        .custom_created_at(Timestamp::zero())
-        .finalize_unsigned(member_pubkey);
-    event.ensure_id();
-    Ok(event)
+
+    fn event(&self, kind: u16) -> Result<UnsignedEvent, AppError> {
+        let member_pubkey = PublicKey::parse(self.member_id_hex)
+            .map_err(|_| AppError::InvalidPushGossip("member id must be a Nostr pubkey".into()))?;
+        let relay = normalized_relay_hint(self.relay_hint).unwrap_or("");
+        let mut tags = vec![
+            Tag::custom("d", [self.domain.to_owned()]),
+            Tag::custom("group_id", [self.group_id_hex.to_owned()]),
+            Tag::custom("member_id", [self.member_id_hex.to_owned()]),
+            Tag::custom("leaf_index", [self.leaf_index.to_string()]),
+            Tag::custom("platform", [self.platform.as_str().to_owned()]),
+            Tag::custom("server_pubkey", [self.server_pubkey_hex.to_owned()]),
+            Tag::custom("token_fingerprint", [self.token_fingerprint.to_owned()]),
+            Tag::custom("owner_ts", [self.owner_ts.to_string()]),
+            Tag::custom("relay_hint", [relay.to_owned()]),
+        ];
+        if self.encrypted_token.is_some() {
+            tags.push(Tag::custom(
+                "encrypted_token_encoding",
+                ["base64".to_owned()],
+            ));
+        }
+        let content = self
+            .encrypted_token
+            .map(|token| BASE64_STANDARD.encode(token))
+            .unwrap_or_default();
+        let mut event = EventBuilder::new(Kind::Custom(kind), content)
+            .tags(tags)
+            .custom_created_at(Timestamp::zero())
+            .finalize_unsigned(member_pubkey);
+        event.ensure_id();
+        Ok(event)
+    }
+
+    fn verify(&self, profile: ProtocolProfile, signature: &str) -> bool {
+        let verifies = |kind| {
+            self.event(kind)
+                .is_ok_and(|event| verify_push_owner_sig(event, signature))
+        };
+        if verifies(PUSH_OWNER_PROOF_EVENT_KIND) {
+            return true;
+        }
+        if profile == ProtocolProfile::Current {
+            return false;
+        }
+        // Verification-only raw legacy fallback for already-deployed groups.
+        verifies(LEGACY_PUSH_OWNER_PROOF_EVENT_KIND)
+            || self.signing_digest().is_ok_and(|digest| {
+                verify_push_owner_sig_legacy(digest, self.member_id_hex, signature)
+            })
+    }
+
+    fn context(&self) -> &'static str {
+        if self.encrypted_token.is_some() {
+            "push owner proof"
+        } else {
+            "push removal owner proof"
+        }
+    }
+
+    #[cfg(test)]
+    fn sign(&self, keys: &Keys) -> Result<String, AppError> {
+        let event = self.event(PUSH_OWNER_PROOF_EVENT_KIND)?;
+        let signed = event
+            .clone()
+            .finalize(keys)
+            .map_err(|err| AppError::Publish(format!("{}: {err}", self.context())))?;
+        push_owner_sig_from_signed_event(&event, signed)
+    }
+
+    async fn sign_with(&self, signer: &dyn MarmotNostrSigner) -> Result<String, AppError> {
+        let event = self.event(PUSH_OWNER_PROOF_EVENT_KIND)?;
+        let signed = signer
+            .sign_event(event.clone())
+            .await
+            .map_err(|err| crate::external_signer_error(err, self.context()))?;
+        push_owner_sig_from_signed_event(&event, signed)
+    }
 }
 
 fn push_owner_sig_from_signed_event(
@@ -1065,57 +1086,30 @@ fn verify_push_owner_sig_legacy(
 }
 
 impl GroupPushTokenRecord {
-    fn signing_digest(&self) -> Result<[u8; 32], AppError> {
-        let bytes = push_signed_record_bytes(
-            PUSH_RECORD_DOMAIN.as_bytes(),
-            &self.group_id_hex,
-            &self.member_id_hex,
-            self.leaf_index,
-            self.platform.platform_byte(),
-            &self.server_pubkey_hex,
-            &self.token_fingerprint,
-            self.owner_ts,
-            self.relay_hint.as_deref(),
-            Some(&self.encrypted_token),
-        )?;
-        Ok(push_digest(&bytes))
+    fn owner_proof(&self) -> PushOwnerProof<'_> {
+        PushOwnerProof {
+            domain: PUSH_RECORD_DOMAIN,
+            group_id_hex: &self.group_id_hex,
+            member_id_hex: &self.member_id_hex,
+            leaf_index: self.leaf_index,
+            platform: self.platform,
+            server_pubkey_hex: &self.server_pubkey_hex,
+            token_fingerprint: &self.token_fingerprint,
+            owner_ts: self.owner_ts,
+            relay_hint: self.relay_hint.as_deref(),
+            encrypted_token: Some(&self.encrypted_token),
+        }
     }
 
     /// `SHA-256(SignedRecord)` as lowercase hex: the ordering-primitive tie-breaker.
     pub(crate) fn record_digest(&self) -> Result<String, AppError> {
-        Ok(hex::encode(self.signing_digest()?))
-    }
-
-    fn owner_proof_event(&self) -> Result<UnsignedEvent, AppError> {
-        self.owner_proof_event_with_kind(PUSH_OWNER_PROOF_EVENT_KIND)
-    }
-
-    fn owner_proof_event_with_kind(&self, kind: u16) -> Result<UnsignedEvent, AppError> {
-        push_owner_proof_event(
-            PushOwnerProofEvent {
-                domain: PUSH_RECORD_DOMAIN,
-                group_id_hex: &self.group_id_hex,
-                member_id_hex: &self.member_id_hex,
-                leaf_index: self.leaf_index,
-                platform: self.platform,
-                server_pubkey_hex: &self.server_pubkey_hex,
-                token_fingerprint: &self.token_fingerprint,
-                owner_ts: self.owner_ts,
-                relay_hint: self.relay_hint.as_deref(),
-                encrypted_token: Some(&self.encrypted_token),
-            },
-            kind,
-        )
+        Ok(hex::encode(self.owner_proof().signing_digest()?))
     }
 
     /// Sign this record with the owner account `keys`, populating `owner_sig`.
     #[cfg(test)]
     pub(crate) fn sign_owner(&mut self, keys: &Keys) -> Result<(), AppError> {
-        let proof_event = self.owner_proof_event()?;
-        let signed = proof_event
-            .finalize(keys)
-            .map_err(|err| AppError::Publish(format!("push owner proof: {err}")))?;
-        self.owner_sig = push_owner_sig_from_signed_event(&self.owner_proof_event()?, signed)?;
+        self.owner_sig = self.owner_proof().sign(keys)?;
         Ok(())
     }
 
@@ -1123,96 +1117,41 @@ impl GroupPushTokenRecord {
         &mut self,
         signer: &dyn MarmotNostrSigner,
     ) -> Result<(), AppError> {
-        let proof_event = self.owner_proof_event()?;
-        let signed = signer
-            .sign_event(proof_event.clone())
-            .await
-            .map_err(|err| crate::external_signer_error(err, "push owner proof"))?;
-        self.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed)?;
+        self.owner_sig = self.owner_proof().sign_with(signer).await?;
         Ok(())
     }
 
     /// True when `owner_sig` is a valid Nostr signature by `member_id_hex`.
     pub(crate) fn verify_owner_sig(&self, profile: ProtocolProfile) -> bool {
-        if let Ok(proof_event) = self.owner_proof_event()
-            && verify_push_owner_sig(proof_event, &self.owner_sig)
-        {
-            return true;
-        }
-        if profile == ProtocolProfile::Current {
-            return false;
-        }
-        if let Ok(proof_event) =
-            self.owner_proof_event_with_kind(LEGACY_PUSH_OWNER_PROOF_EVENT_KIND)
-            && verify_push_owner_sig(proof_event, &self.owner_sig)
-        {
-            return true;
-        }
-        // Verification-only raw legacy fallback for already-deployed groups.
-        match self.signing_digest() {
-            Ok(digest) => {
-                verify_push_owner_sig_legacy(digest, &self.member_id_hex, &self.owner_sig)
-            }
-            Err(_) => false,
-        }
+        self.owner_proof().verify(profile, &self.owner_sig)
     }
 }
 
 impl PushTokenRemovalRecord {
-    fn signing_digest(&self, group_id_hex: &str) -> Result<[u8; 32], AppError> {
-        let bytes = push_signed_record_bytes(
-            PUSH_REMOVAL_DOMAIN.as_bytes(),
+    fn owner_proof<'a>(&'a self, group_id_hex: &'a str) -> PushOwnerProof<'a> {
+        PushOwnerProof {
+            domain: PUSH_REMOVAL_DOMAIN,
             group_id_hex,
-            &self.member_id_hex,
-            self.leaf_index,
-            self.platform.platform_byte(),
-            &self.server_pubkey_hex,
-            &self.token_fingerprint,
-            self.owner_ts,
-            None,
-            None,
-        )?;
-        Ok(push_digest(&bytes))
+            member_id_hex: &self.member_id_hex,
+            leaf_index: self.leaf_index,
+            platform: self.platform,
+            server_pubkey_hex: &self.server_pubkey_hex,
+            token_fingerprint: &self.token_fingerprint,
+            owner_ts: self.owner_ts,
+            relay_hint: None,
+            encrypted_token: None,
+        }
     }
 
     pub(crate) fn record_digest(&self, group_id_hex: &str) -> Result<String, AppError> {
-        Ok(hex::encode(self.signing_digest(group_id_hex)?))
-    }
-
-    fn owner_proof_event(&self, group_id_hex: &str) -> Result<UnsignedEvent, AppError> {
-        self.owner_proof_event_with_kind(group_id_hex, PUSH_OWNER_PROOF_EVENT_KIND)
-    }
-
-    fn owner_proof_event_with_kind(
-        &self,
-        group_id_hex: &str,
-        kind: u16,
-    ) -> Result<UnsignedEvent, AppError> {
-        push_owner_proof_event(
-            PushOwnerProofEvent {
-                domain: PUSH_REMOVAL_DOMAIN,
-                group_id_hex,
-                member_id_hex: &self.member_id_hex,
-                leaf_index: self.leaf_index,
-                platform: self.platform,
-                server_pubkey_hex: &self.server_pubkey_hex,
-                token_fingerprint: &self.token_fingerprint,
-                owner_ts: self.owner_ts,
-                relay_hint: None,
-                encrypted_token: None,
-            },
-            kind,
-        )
+        Ok(hex::encode(
+            self.owner_proof(group_id_hex).signing_digest()?,
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn sign_owner(&mut self, group_id_hex: &str, keys: &Keys) -> Result<(), AppError> {
-        let proof_event = self.owner_proof_event(group_id_hex)?;
-        let signed = proof_event
-            .clone()
-            .finalize(keys)
-            .map_err(|err| AppError::Publish(format!("push removal owner proof: {err}")))?;
-        self.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed)?;
+        self.owner_sig = self.owner_proof(group_id_hex).sign(keys)?;
         Ok(())
     }
 
@@ -1221,56 +1160,31 @@ impl PushTokenRemovalRecord {
         group_id_hex: &str,
         signer: &dyn MarmotNostrSigner,
     ) -> Result<(), AppError> {
-        let proof_event = self.owner_proof_event(group_id_hex)?;
-        let signed = signer
-            .sign_event(proof_event.clone())
-            .await
-            .map_err(|err| crate::external_signer_error(err, "push removal owner proof"))?;
-        self.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed)?;
+        self.owner_sig = self.owner_proof(group_id_hex).sign_with(signer).await?;
         Ok(())
     }
 
     pub(crate) fn verify_owner_sig(&self, group_id_hex: &str, profile: ProtocolProfile) -> bool {
-        if let Ok(proof_event) = self.owner_proof_event(group_id_hex)
-            && verify_push_owner_sig(proof_event, &self.owner_sig)
-        {
-            return true;
-        }
-        if profile == ProtocolProfile::Current {
-            return false;
-        }
-        if let Ok(proof_event) =
-            self.owner_proof_event_with_kind(group_id_hex, LEGACY_PUSH_OWNER_PROOF_EVENT_KIND)
-            && verify_push_owner_sig(proof_event, &self.owner_sig)
-        {
-            return true;
-        }
-        // Verification-only raw legacy fallback for already-deployed groups.
-        match self.signing_digest(group_id_hex) {
-            Ok(digest) => {
-                verify_push_owner_sig_legacy(digest, &self.member_id_hex, &self.owner_sig)
-            }
-            Err(_) => false,
-        }
+        self.owner_proof(group_id_hex)
+            .verify(profile, &self.owner_sig)
     }
 }
 
 pub fn build_notification_rumor_content(tokens: &[Vec<u8>]) -> Result<String, AppError> {
-    if tokens.is_empty()
-        || tokens.len() > PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS
-        || tokens
-            .iter()
-            .any(|token| token.len() != PUSH_ENCRYPTED_TOKEN_LEN)
+    rumor_content(
+        tokens,
+        PUSH_ENCRYPTED_TOKEN_LEN,
+        "notification rumor requires marmot-push-v1 encrypted tokens",
+    )
+}
+
+fn rumor_content(tokens: &[Vec<u8>], token_len: usize, invalid: &str) -> Result<String, AppError> {
+    if !(1..=PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS).contains(&tokens.len())
+        || tokens.iter().any(|token| token.len() != token_len)
     {
-        return Err(AppError::InvalidPushToken(
-            "notification rumor requires marmot-push-v1 encrypted tokens".into(),
-        ));
+        return Err(AppError::InvalidPushToken(invalid.into()));
     }
-    let mut joined = Vec::with_capacity(tokens.len() * PUSH_ENCRYPTED_TOKEN_LEN);
-    for token in tokens {
-        joined.extend_from_slice(token);
-    }
-    Ok(BASE64_STANDARD.encode(joined))
+    Ok(BASE64_STANDARD.encode(tokens.concat()))
 }
 
 /// Splits a trigger's tokens into gift-wrap chunks, each ending in one fresh
@@ -1280,14 +1194,35 @@ pub fn build_notification_rumor_content(tokens: &[Vec<u8>]) -> Result<String, Ap
 pub(crate) fn padded_notification_trigger_chunks(
     tokens: &[Vec<u8>],
 ) -> impl Iterator<Item = Vec<Vec<u8>>> + '_ {
-    tokens.chunks(PUSH_GIFT_WRAP_TOKEN_LIMIT - 1).map(|chunk| {
-        let mut padding = vec![0_u8; PUSH_ENCRYPTED_TOKEN_LEN];
+    padded_chunks(tokens, PUSH_GIFT_WRAP_TOKEN_LIMIT, PUSH_ENCRYPTED_TOKEN_LEN)
+}
+
+fn padded_chunks(
+    tokens: &[Vec<u8>],
+    limit: usize,
+    token_len: usize,
+) -> impl Iterator<Item = Vec<Vec<u8>>> + '_ {
+    tokens.chunks(limit - 1).map(move |chunk| {
+        let mut padding = vec![0_u8; token_len];
         OsRng.fill_bytes(&mut padding);
         let mut padded = Vec::with_capacity(chunk.len() + 1);
         padded.extend_from_slice(chunk);
         padded.push(padding);
         padded
     })
+}
+
+fn notification_rumor(
+    seal_pubkey: PublicKey,
+    version: PushGossipVersion,
+    content: String,
+) -> UnsignedEvent {
+    EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
+        .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [version.as_str()])])
+        .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(
+            Timestamp::now().as_secs(),
+        ))
+        .finalize_unsigned(seal_pubkey)
 }
 
 pub async fn build_notification_gift_wrap(
@@ -1299,13 +1234,7 @@ pub async fn build_notification_gift_wrap(
     })?;
     let content = build_notification_rumor_content(tokens)?;
     let seal_keys = Keys::generate();
-    let rumor: UnsignedEvent =
-        EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
-            .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION])])
-            .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(
-                Timestamp::now().as_secs(),
-            ))
-            .finalize_unsigned(seal_keys.public_key());
+    let rumor = notification_rumor(seal_keys.public_key(), PushGossipVersion::V1, content);
     let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
         .finalize_async(&seal_keys)
         .await
@@ -1382,11 +1311,9 @@ pub(crate) fn push_have_element(record_digest_hex: &str) -> Option<String> {
 /// `SHA-256(SignedRecord)` is `record_digest_hex`. `None` unless the digest is
 /// 64 hex characters.
 pub(crate) fn push_have_prefix(record_digest_hex: &str) -> Option<[u8; 8]> {
-    if record_digest_hex.len() != 64 {
-        return None;
-    }
-    let digest = hex::decode(record_digest_hex).ok()?;
-    <[u8; 8]>::try_from(&digest[..8]).ok()
+    let mut digest = [0; 32];
+    hex::decode_to_slice(record_digest_hex, &mut digest).ok()?;
+    Some(push_v2_have_prefix(&digest))
 }
 
 /// The `have` of a kind 447 that asks members for what its sender lacks: the
@@ -2572,26 +2499,20 @@ fn notification_update_from_group_join(
     let receiver = resolver.user(app, account_id_hex)?;
     let sender_id = group
         .as_ref()
-        .and_then(|group| group.welcomer_account_id_hex.clone())
-        .unwrap_or_else(|| account_id_hex.to_owned());
+        .and_then(|group| group.welcomer_account_id_hex.as_deref())
+        .unwrap_or(account_id_hex);
+    let invite_ref = group
+        .as_ref()
+        .and_then(|group| group.via_welcome_message_id_hex.as_deref())
+        .unwrap_or(&group_id_hex);
     if storage.suppress_blocked_notification(
-        &sender_id,
+        sender_id,
         &group_id_hex,
-        &format!(
-            "invite:{}",
-            group
-                .as_ref()
-                .and_then(|g| g.via_welcome_message_id_hex.as_deref())
-                .unwrap_or(&group_id_hex)
-        ),
+        &format!("invite:{invite_ref}"),
     )? {
         return Ok(None);
     }
-    let sender = resolver.user(app, &sender_id)?;
-    let invite_ref = group
-        .as_ref()
-        .and_then(|group| group.via_welcome_message_id_hex.clone())
-        .unwrap_or_else(|| group_id_hex.clone());
+    let sender = resolver.user(app, sender_id)?;
     let notification_key = format!("invite:{account_id_hex}:{invite_ref}");
     Ok(Some(NotificationUpdate {
         delivery_key: notification_key.clone(),
@@ -3018,7 +2939,7 @@ pub(crate) fn dedup_non_empty_relays_iter<'a>(
         .into_iter()
         .map(str::trim)
         .filter(|relay| !relay.is_empty())
-        .filter(|relay| seen.insert((*relay).to_owned()))
+        .filter(|relay| seen.insert(*relay))
         .map(str::to_owned)
         .collect()
 }
@@ -3478,21 +3399,14 @@ pub(crate) mod push_v2 {
     }
 
     pub fn decode_lowercase_hex_32(value: &str, name: &str) -> Result<[u8; 32], AppError> {
-        if value.len() != 64
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(AppError::InvalidPushGossip(format!(
-                "{name} must be 32-byte lowercase hex"
-            )));
+        let invalid =
+            || AppError::InvalidPushGossip(format!("{name} must be 32-byte lowercase hex"));
+        if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err(invalid());
         }
-        let decoded = hex::decode(value).map_err(|_| {
-            AppError::InvalidPushGossip(format!("{name} must be 32-byte lowercase hex"))
-        })?;
-        decoded.try_into().map_err(|_| {
-            AppError::InvalidPushGossip(format!("{name} must be 32-byte lowercase hex"))
-        })
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(value, &mut bytes).map_err(|_| invalid())?;
+        Ok(bytes)
     }
 
     fn normalize_v2_relay_hint(relay_hint: Option<String>) -> Result<Option<String>, AppError> {
@@ -3521,6 +3435,28 @@ pub(crate) mod push_v2 {
     /// for `marmot-push-v2` kind `447` `have` arrays.
     pub fn push_v2_have_element(record_digest: &[u8; 32]) -> String {
         BASE64_STANDARD.encode(push_v2_have_prefix(record_digest))
+    }
+
+    fn decode_owner_signature(owner_ts: u64, owner_sig: &str) -> Result<Vec<u8>, AppError> {
+        if owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
+            return Err(AppError::InvalidPushGossip(
+                "owner_ts exceeds 2^53 - 1".into(),
+            ));
+        }
+        if owner_sig.is_empty() {
+            return Err(AppError::InvalidPushGossip(
+                "owner_sig must not be empty".into(),
+            ));
+        }
+        let owner_sig = BASE64_STANDARD
+            .decode(owner_sig)
+            .map_err(|_| AppError::InvalidPushGossip("invalid owner_sig base64".into()))?;
+        if !(1..=PUSH_RECORD_V2_MAX_SIG_LEN).contains(&owner_sig.len()) {
+            return Err(AppError::InvalidPushGossip(
+                "owner_sig length out of bounds (1..=8192)".into(),
+            ));
+        }
+        Ok(owner_sig)
     }
 
     impl PushTokenGossipEntryV2 {
@@ -3565,24 +3501,7 @@ pub(crate) mod push_v2 {
                     "unsupported encrypted_token v2 KEM".into(),
                 ));
             }
-            if self.owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_ts exceeds 2^53 - 1".into(),
-                ));
-            }
-            if self.owner_sig.is_empty() {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_sig must not be empty".into(),
-                ));
-            }
-            let owner_sig = BASE64_STANDARD
-                .decode(&self.owner_sig)
-                .map_err(|_| AppError::InvalidPushGossip("invalid owner_sig base64".into()))?;
-            if !(1..=PUSH_RECORD_V2_MAX_SIG_LEN).contains(&owner_sig.len()) {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_sig length out of bounds (1..=8192)".into(),
-                ));
-            }
+            let owner_sig = decode_owner_signature(self.owner_ts, &self.owner_sig)?;
             Ok(GroupPushTokenRecordV2 {
                 group_id_hex: group_id_hex.to_owned(),
                 member_id_hex: self.member_id_hex,
@@ -3620,24 +3539,7 @@ pub(crate) mod push_v2 {
             let platform = PushPlatform::from_str(&self.platform)?;
             validate_fingerprint(&self.token_fingerprint)?;
             let _ = decode_lowercase_hex_32(&self.server_pubkey_hex, "server_pubkey_hex")?;
-            if self.owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_ts exceeds 2^53 - 1".into(),
-                ));
-            }
-            if self.owner_sig.is_empty() {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_sig must not be empty".into(),
-                ));
-            }
-            let owner_sig = BASE64_STANDARD
-                .decode(&self.owner_sig)
-                .map_err(|_| AppError::InvalidPushGossip("invalid owner_sig base64".into()))?;
-            if !(1..=PUSH_RECORD_V2_MAX_SIG_LEN).contains(&owner_sig.len()) {
-                return Err(AppError::InvalidPushGossip(
-                    "owner_sig length out of bounds (1..=8192)".into(),
-                ));
-            }
+            let owner_sig = decode_owner_signature(self.owner_ts, &self.owner_sig)?;
             Ok(PushTokenRemovalRecordV2 {
                 member_id_hex: self.member_id_hex,
                 leaf_index: self.leaf_index,
@@ -3730,189 +3632,107 @@ pub(crate) mod push_v2 {
 
     /// Reject non-matching scalar types without recursing into nested JSON arrays
     /// or objects; syntax errors still propagate immediately.
-    struct LenientString;
-
-    impl<'de> Visitor<'de> for LenientString {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(v.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
+    enum EntryField<'a> {
+        Text(&'a mut Option<String>),
+        Hint(&'a mut Option<Option<String>>),
+        Index(&'a mut Option<u32>),
+        Timestamp(&'a mut Option<u64>),
     }
 
-    impl<'de> serde::de::DeserializeSeed<'de> for LenientString {
-        type Value = Option<String>;
+    impl<'de> serde::de::DeserializeSeed<'de> for EntryField<'_> {
+        type Value = bool;
 
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+            let duplicate = match &self {
+                Self::Text(slot) => slot.is_some(),
+                Self::Hint(slot) => slot.is_some(),
+                Self::Index(slot) => slot.is_some(),
+                Self::Timestamp(slot) => slot.is_some(),
+            };
+            if duplicate {
+                IgnoredAny::deserialize(deserializer)?;
+                return Ok(false);
+            }
             deserializer.deserialize_any(self)
         }
     }
 
-    struct LenientOptionalString;
-
-    impl<'de> Visitor<'de> for LenientOptionalString {
-        type Value = Option<Option<String>>;
+    impl<'de> Visitor<'de> for EntryField<'_> {
+        type Value = bool;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional string")
+            f.write_str(match self {
+                Self::Text(_) => "a string",
+                Self::Hint(_) => "an optional string",
+                Self::Index(_) | Self::Timestamp(_) => "an unsigned integer",
+            })
         }
 
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(Some(None))
+        fn visit_str<E>(self, value: &str) -> Result<bool, E> {
+            match self {
+                Self::Text(slot) => *slot = Some(value.to_owned()),
+                Self::Hint(slot) => *slot = Some(Some(value.to_owned())),
+                _ => return Ok(false),
+            }
+            Ok(true)
         }
 
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(Some(None))
+        fn visit_string<E>(self, value: String) -> Result<bool, E> {
+            match self {
+                Self::Text(slot) => *slot = Some(value),
+                Self::Hint(slot) => *slot = Some(Some(value)),
+                _ => return Ok(false),
+            }
+            Ok(true)
         }
 
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(Some(v.to_owned())))
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            if let Self::Hint(slot) = self {
+                *slot = Some(None);
+                return Ok(true);
+            }
+            Ok(false)
         }
 
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-            Ok(Some(Some(v)))
+        fn visit_none<E: serde::de::Error>(self) -> Result<bool, E> {
+            self.visit_unit()
         }
 
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
+        fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
+            match self {
+                Self::Index(slot) => {
+                    *slot = u32::try_from(value).ok();
+                    return Ok(slot.is_some());
+                }
+                Self::Timestamp(slot) => *slot = Some(value),
+                _ => return Ok(false),
+            }
+            Ok(true)
         }
 
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<bool, E> {
+            match u64::try_from(value) {
+                Ok(value) => self.visit_u64(value),
+                Err(_) => Ok(false),
+            }
         }
 
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
+        fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+            Ok(false)
         }
 
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
+        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+            Ok(false)
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
+            Ok(false)
         }
 
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-
-    impl<'de> serde::de::DeserializeSeed<'de> for LenientOptionalString {
-        type Value = Option<Option<String>>;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
-        }
-    }
-
-    struct LenientU64;
-
-    impl<'de> Visitor<'de> for LenientU64 {
-        type Value = Option<u64>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an unsigned integer")
-        }
-
-        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-
-        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(u64::try_from(v).ok())
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-
-    impl<'de> serde::de::DeserializeSeed<'de> for LenientU64 {
-        type Value = Option<u64>;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
+            Ok(false)
         }
     }
 
@@ -3938,81 +3758,23 @@ pub(crate) mod push_v2 {
         let mut invalid = false;
 
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            match key.as_ref() {
-                "member_id_hex" if member_id_hex.is_none() => {
-                    match map.next_value_seed(LenientString)? {
-                        Some(v) => member_id_hex = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "leaf_index" if leaf_index.is_none() => match map.next_value_seed(LenientU64)? {
-                    Some(v) => match u32::try_from(v) {
-                        Ok(idx) => leaf_index = Some(idx),
-                        Err(_) => invalid = true,
-                    },
-                    None => invalid = true,
-                },
-                "leaf_instance_id_hex" if leaf_instance_id_hex.is_none() => {
-                    match map.next_value_seed(LenientString)? {
-                        Some(v) => leaf_instance_id_hex = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "platform" if platform.is_none() => match map.next_value_seed(LenientString)? {
-                    Some(v) => platform = Some(v),
-                    None => invalid = true,
-                },
-                "token_fingerprint" if token_fingerprint.is_none() => {
-                    match map.next_value_seed(LenientString)? {
-                        Some(v) => token_fingerprint = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "server_pubkey_hex" if server_pubkey_hex.is_none() => {
-                    match map.next_value_seed(LenientString)? {
-                        Some(v) => server_pubkey_hex = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "relay_hint" if is_token && relay_hint.is_none() => {
-                    match map.next_value_seed(LenientOptionalString)? {
-                        Some(v) => relay_hint = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "encrypted_token" if is_token && encrypted_token.is_none() => {
-                    match map.next_value_seed(LenientString)? {
-                        Some(v) => encrypted_token = Some(v),
-                        None => invalid = true,
-                    }
-                }
-                "owner_ts" if owner_ts.is_none() => match map.next_value_seed(LenientU64)? {
-                    Some(v) => owner_ts = Some(v),
-                    None => invalid = true,
-                },
-                "owner_sig" if owner_sig.is_none() => match map.next_value_seed(LenientString)? {
-                    Some(v) => owner_sig = Some(v),
-                    None => invalid = true,
-                },
-                "member_id_hex"
-                | "leaf_index"
-                | "leaf_instance_id_hex"
-                | "platform"
-                | "token_fingerprint"
-                | "server_pubkey_hex"
-                | "owner_ts"
-                | "owner_sig" => {
-                    let _ = map.next_value::<IgnoredAny>()?;
-                    invalid = true;
-                }
-                "relay_hint" | "encrypted_token" if is_token => {
-                    let _ = map.next_value::<IgnoredAny>()?;
-                    invalid = true;
-                }
+            let field = match key.as_ref() {
+                "member_id_hex" => EntryField::Text(&mut member_id_hex),
+                "leaf_index" => EntryField::Index(&mut leaf_index),
+                "leaf_instance_id_hex" => EntryField::Text(&mut leaf_instance_id_hex),
+                "platform" => EntryField::Text(&mut platform),
+                "token_fingerprint" => EntryField::Text(&mut token_fingerprint),
+                "server_pubkey_hex" => EntryField::Text(&mut server_pubkey_hex),
+                "relay_hint" if is_token => EntryField::Hint(&mut relay_hint),
+                "encrypted_token" if is_token => EntryField::Text(&mut encrypted_token),
+                "owner_ts" => EntryField::Timestamp(&mut owner_ts),
+                "owner_sig" => EntryField::Text(&mut owner_sig),
                 _ => {
-                    let _ = map.next_value::<IgnoredAny>()?;
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
                 }
-            }
+            };
+            invalid |= !map.next_value_seed(field)?;
         }
 
         if invalid {
@@ -4327,21 +4089,11 @@ pub(crate) mod push_v2 {
 
     /// Encode 1..=32 exact `2,170`-byte chunks as the `marmot-push-v2` kind `446` rumor content.
     pub fn build_notification_rumor_content_v2(tokens: &[Vec<u8>]) -> Result<String, AppError> {
-        if tokens.is_empty()
-            || tokens.len() > PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS
-            || tokens
-                .iter()
-                .any(|token| token.len() != PUSH_ENCRYPTED_TOKEN_V2_LEN)
-        {
-            return Err(AppError::InvalidPushToken(
-                "notification rumor requires 1..=32 2170-byte marmot-push-v2 chunks".into(),
-            ));
-        }
-        let mut joined = Vec::with_capacity(tokens.len() * PUSH_ENCRYPTED_TOKEN_V2_LEN);
-        for token in tokens {
-            joined.extend_from_slice(token);
-        }
-        Ok(BASE64_STANDARD.encode(joined))
+        rumor_content(
+            tokens,
+            PUSH_ENCRYPTED_TOKEN_V2_LEN,
+            "notification rumor requires 1..=32 2170-byte marmot-push-v2 chunks",
+        )
     }
 
     /// Split `tokens` into NIP-59 batches of at most `8` real `EncryptedTokenV2`
@@ -4349,16 +4101,11 @@ pub(crate) mod push_v2 {
     pub fn padded_notification_trigger_chunks_v2(
         tokens: &[Vec<u8>],
     ) -> impl Iterator<Item = Vec<Vec<u8>>> + '_ {
-        tokens
-            .chunks(PUSH_V2_GIFT_WRAP_TOKEN_LIMIT - 1)
-            .map(|chunk| {
-                let mut padding = vec![0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
-                OsRng.fill_bytes(&mut padding);
-                let mut padded = Vec::with_capacity(chunk.len() + 1);
-                padded.extend_from_slice(chunk);
-                padded.push(padding);
-                padded
-            })
+        padded_chunks(
+            tokens,
+            PUSH_V2_GIFT_WRAP_TOKEN_LIMIT,
+            PUSH_ENCRYPTED_TOKEN_V2_LEN,
+        )
     }
 
     /// Construct an unsigned `marmot-push-v2` kind `446` rumor carrying only `["v", "marmot-push-v2"]`.
@@ -4367,14 +4114,11 @@ pub(crate) mod push_v2 {
         tokens: &[Vec<u8>],
     ) -> Result<UnsignedEvent, AppError> {
         let content = build_notification_rumor_content_v2(tokens)?;
-        Ok(
-            EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
-                .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION_V2])])
-                .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(
-                    Timestamp::now().as_secs(),
-                ))
-                .finalize_unsigned(seal_pubkey),
-        )
+        Ok(notification_rumor(
+            seal_pubkey,
+            PushGossipVersion::V2,
+            content,
+        ))
     }
 
     /// Build a NIP-59 gift wrap carrying a `marmot-push-v2` kind `446` rumor addressed to `server_pubkey_hex`.

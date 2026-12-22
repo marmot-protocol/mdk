@@ -137,14 +137,6 @@ fn write_with_public_key(
     Written { head, blobs }
 }
 
-fn write_v1(
-    words: &[u8; RECOVERY_V1_ENTROPY_LEN],
-    chats: &[(&[u8], Vec<HistoryBundle>)],
-    items: &[SmallStateItem],
-) -> Written {
-    write_with_public_key(RecoveryKeyVersion::V1, &public_half_v1(words), chats, items)
-}
-
 fn write_v2(
     words: &[u8; RECOVERY_V2_ENTROPY_LEN],
     chats: &[(&[u8], Vec<HistoryBundle>)],
@@ -194,13 +186,22 @@ fn book_club_history() -> Vec<HistoryBundle> {
 }
 
 fn assert_backup_round_trip(
-    head: &BackupHead,
-    index: &BackupIndex,
-    archive_key: &ArchiveKey,
-    written: &Written,
+    version: RecoveryKeyVersion,
+    public_key: &[u8],
+    open_key: impl FnOnce(&BackupHead) -> Option<ArchiveKey>,
     book_club: &[HistoryBundle],
     family: &[HistoryBundle],
 ) {
+    let written = write_with_public_key(
+        version,
+        public_key,
+        &[(&BOOK_CLUB, book_club.to_vec()), (&FAMILY, family.to_vec())],
+        &items(),
+    );
+    let head = BackupHead::decode(&written.head).unwrap();
+    assert_eq!(head.version, version);
+    let index = head.open_index(public_key).unwrap();
+    let archive_key = open_key(&head).expect("words open the archive key");
     assert_eq!(index.v, 1);
     assert_eq!(index.written_at, 1_700_000_000);
     assert_eq!(index.writer, hex::encode(WRITER));
@@ -212,7 +213,7 @@ fn assert_backup_round_trip(
     let mut opened = BTreeMap::<String, Vec<HistoryBundle>>::new();
     for (number, chat, blob) in index.blobs() {
         let bundle = open_backup_bundle(
-            archive_key,
+            &archive_key,
             number,
             chat,
             blob,
@@ -239,40 +240,17 @@ fn a_backup_opens_with_its_words_to_exactly_what_was_written() {
     let book_club = book_club_history();
     let family = vec![bundle(&FAMILY, vec![bundled(5, 50, Some(0))])];
 
-    let v2_written = write_v2(
-        &V2_WORDS,
-        &[(&BOOK_CLUB, book_club.clone()), (&FAMILY, family.clone())],
-        &items(),
-    );
-    let v2_head = BackupHead::decode(&v2_written.head).unwrap();
-    assert_eq!(v2_head.version, RecoveryKeyVersion::V2);
-    let v2_index = v2_head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
-    let v2_archive_key =
-        open_archive_key_v2(&v2_head, &V2_WORDS).expect("v2 words open the archive key");
     assert_backup_round_trip(
-        &v2_head,
-        &v2_index,
-        &v2_archive_key,
-        &v2_written,
+        RecoveryKeyVersion::V2,
+        &public_half_v2(&V2_WORDS),
+        |head| open_archive_key_v2(head, &V2_WORDS),
         &book_club,
         &family,
     );
-
-    let v1_written = write_v1(
-        &V1_WORDS,
-        &[(&BOOK_CLUB, book_club.clone()), (&FAMILY, family.clone())],
-        &items(),
-    );
-    let v1_head = BackupHead::decode(&v1_written.head).unwrap();
-    assert_eq!(v1_head.version, RecoveryKeyVersion::V1);
-    let v1_index = v1_head.open_index(&public_half_v1(&V1_WORDS)).unwrap();
-    let v1_archive_key =
-        open_archive_key_v1(&v1_head, &V1_WORDS).expect("v1 words open the archive key");
     assert_backup_round_trip(
-        &v1_head,
-        &v1_index,
-        &v1_archive_key,
-        &v1_written,
+        RecoveryKeyVersion::V1,
+        &public_half_v1(&V1_WORDS),
+        |head| open_archive_key_v1(head, &V1_WORDS),
         &book_club,
         &family,
     );
@@ -310,7 +288,12 @@ fn the_public_half_reads_the_index_but_only_the_words_open_the_archive_key() {
     assert!(open_archive_key_v2(&head, &V2_OTHER_WORDS).is_none());
     assert!(open_archive_key_v2(&head, &V2_WORDS).is_some());
 
-    let v1_written = write_v1(&V1_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
+    let v1_written = write_with_public_key(
+        RecoveryKeyVersion::V1,
+        &public_half_v1(&V1_WORDS),
+        &[(&BOOK_CLUB, book_club_history())],
+        &[],
+    );
     let v1_head = BackupHead::decode(&v1_written.head).unwrap();
     assert_eq!(
         refusal(v1_head.open_index(&public_half_v2(&V2_WORDS))),
@@ -326,9 +309,11 @@ fn the_public_half_reads_the_index_but_only_the_words_open_the_archive_key() {
 /// archive key opens with: the seal binds the index ciphertext and the id.
 #[test]
 fn an_altered_or_moved_index_leaves_the_archive_key_sealed() {
-    let first =
+    let fresh_head = || {
         BackupHead::decode(&write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head)
-            .unwrap();
+            .unwrap()
+    };
+    let first = fresh_head();
     let mut altered_index = first.open_index(&public_half_v2(&V2_WORDS)).unwrap();
     altered_index.chats[0].blobs.pop();
     let altered = BackupHead {
@@ -353,9 +338,7 @@ fn an_altered_or_moved_index_leaves_the_archive_key_sealed() {
     );
     assert!(open_archive_key_v2(&altered, &V2_WORDS).is_none());
 
-    let second =
-        BackupHead::decode(&write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]).head)
-            .unwrap();
+    let second = fresh_head();
     let moved = BackupHead {
         index: second.index.clone(),
         ..first.clone()
@@ -381,20 +364,17 @@ fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
     let (first, second) = (&chat.blobs[0], &chat.blobs[1]);
     let first_blob = written.blob(&first.locator());
 
-    assert_eq!(
+    let rejected = |number, chat: &IndexChat, entry: &IndexBlob| {
         refusal(open_backup_bundle(
             &archive_key,
-            1,
+            number,
             chat,
-            second,
-            first_blob
-        )),
-        "backup_blob_hash"
-    );
-    assert_eq!(
-        refusal(open_backup_bundle(&archive_key, 1, chat, first, first_blob)),
-        "history_bundle_decrypt"
-    );
+            entry,
+            first_blob,
+        ))
+    };
+    assert_eq!(rejected(1, chat, second), "backup_blob_hash");
+    assert_eq!(rejected(1, chat, first), "history_bundle_decrypt");
     let other = write_v2(&V2_WORDS, &[(&BOOK_CLUB, book_club_history())], &[]);
     let other_head = BackupHead::decode(&other.head).unwrap();
     let other_index = other_head.open_index(&public_half_v2(&V2_WORDS)).unwrap();
@@ -414,30 +394,12 @@ fn a_blob_opens_only_as_the_blob_its_index_entry_names() {
         chat: hex::encode(FAMILY),
         blobs: chat.blobs.clone(),
     };
-    assert_eq!(
-        refusal(open_backup_bundle(
-            &archive_key,
-            0,
-            &elsewhere,
-            first,
-            first_blob
-        )),
-        "backup_blob_mismatch"
-    );
+    assert_eq!(rejected(0, &elsewhere, first), "backup_blob_mismatch");
     let shorter = IndexBlob {
         to: first.from.clone(),
         ..first.clone()
     };
-    assert_eq!(
-        refusal(open_backup_bundle(
-            &archive_key,
-            0,
-            chat,
-            &shorter,
-            first_blob
-        )),
-        "backup_blob_mismatch"
-    );
+    assert_eq!(rejected(0, chat, &shorter), "backup_blob_mismatch");
 
     let small_state = index.small_state.as_ref().unwrap();
     assert!(!small_state.names(first_blob));
@@ -584,18 +546,31 @@ fn a_head_that_breaks_the_format_is_refused() {
     );
 }
 
+fn blob(bundle: &HistoryBundle) -> IndexBlob {
+    IndexBlob::new(
+        bundle,
+        &SealedBlob {
+            ciphertext: vec![0; 32],
+            sha256: [0x11; 32],
+        },
+        SERVER.into(),
+    )
+}
+
+fn assert_bad_index(case: &str, broken: &BackupIndex) {
+    assert_eq!(
+        refusal(BackupIndex::decode(&broken.encode().unwrap())),
+        "backup_format",
+        "{case}"
+    );
+}
+
 #[test]
 fn an_index_that_breaks_the_format_is_refused_whole() {
     let mut index = BackupIndex::new(10, &WRITER);
     let book_club = book_club_history();
     for bundle in &book_club {
-        let sealed = SealedBlob {
-            ciphertext: vec![0; 32],
-            sha256: [0x11; 32],
-        };
-        index
-            .push_blob(&BOOK_CLUB, IndexBlob::new(bundle, &sealed, SERVER.into()))
-            .unwrap();
+        index.push_blob(&BOOK_CLUB, blob(bundle)).unwrap();
     }
     assert_eq!(
         BackupIndex::decode(&index.encode().unwrap()).unwrap(),
@@ -635,11 +610,7 @@ fn an_index_that_breaks_the_format_is_refused_whole() {
     for (case, break_it) in broken {
         let mut broken = index.clone();
         break_it(&mut broken);
-        assert_eq!(
-            refusal(BackupIndex::decode(&broken.encode().unwrap())),
-            "backup_format",
-            "{case}"
-        );
+        assert_bad_index(case, &broken);
     }
     let null_expiry = String::from_utf8(index.encode().unwrap())
         .unwrap()
@@ -708,27 +679,13 @@ fn an_index_carries_reinit_lineage_only_as_v2_and_refuses_broken_chains() {
         let mut broken = index.clone();
         broken.v = v;
         broken.lineage = lineage;
-        assert_eq!(
-            refusal(BackupIndex::decode(&broken.encode().unwrap())),
-            "backup_format",
-            "{case}"
-        );
+        assert_bad_index(case, &broken);
     }
 }
 
 #[test]
 fn a_chats_blobs_are_numbered_in_index_order_and_added_together() {
     let mut index = BackupIndex::new(10, &WRITER);
-    let blob = |bundle: &HistoryBundle| {
-        IndexBlob::new(
-            bundle,
-            &SealedBlob {
-                ciphertext: vec![0; 32],
-                sha256: [0x11; 32],
-            },
-            SERVER.into(),
-        )
-    };
     let book_club = book_club_history();
     let family = bundle(&FAMILY, vec![bundled(5, 50, None)]);
     index.push_blob(&BOOK_CLUB, blob(&book_club[0])).unwrap();
@@ -757,18 +714,16 @@ fn a_chats_blobs_are_numbered_in_index_order_and_added_together() {
 #[test]
 fn a_blob_expires_once_everything_in_it_has() {
     let expires = |events| bundle_expires(&bundle(&BOOK_CLUB, events));
-    assert_eq!(
-        expires(vec![bundled(1, 10, Some(60)), bundled(1, 20, Some(5))]),
-        Some(70)
-    );
-    assert_eq!(
-        expires(vec![bundled(1, 10, Some(60)), bundled(1, 20, None)]),
-        None
-    );
-    assert_eq!(
-        expires(vec![bundled(1, 10, Some(0)), bundled(1, 20, Some(5))]),
-        None
-    );
+    for (first, second, expected) in [
+        (Some(60), Some(5), Some(70)),
+        (Some(60), None, None),
+        (Some(0), Some(5), None),
+    ] {
+        assert_eq!(
+            expires(vec![bundled(1, 10, first), bundled(1, 20, second)]),
+            expected
+        );
+    }
     assert_eq!(
         expires(vec![bundled(1, MAX_INTEGER, Some(MAX_INTEGER))]),
         Some(MAX_INTEGER)
@@ -864,39 +819,15 @@ fn a_full_pointer_opens_to_itself_and_fits_a_default_relay() {
 #[test]
 fn a_pointer_that_breaks_the_format_is_refused_whole() {
     let v2_key = public_half_v2(&V2_WORDS);
-    let listing_v = |v: u64, entries: Vec<PointerEntry>| {
-        serde_json::to_string(&BackupPointer {
-            v,
-            backups: entries,
-        })
-        .unwrap()
+    let listing = |backups| serde_json::to_string(&BackupPointer { v: 2, backups }).unwrap();
+    let fine = listing(vec![entry(2, 20, SERVER), entry(1, 10, SERVER)]);
+    let sealed = |text: &str, aad: &[u8]| {
+        sealed_pointer_with(RecoveryKeyVersion::V2, aad, text.as_bytes(), &v2_key)
     };
-    let fine = listing_v(2, vec![entry(2, 20, SERVER), entry(1, 10, SERVER)]);
-    assert!(
-        BackupPointer::open(
-            &sealed_pointer_with(
-                RecoveryKeyVersion::V2,
-                POINTER_AAD_V2,
-                fine.as_bytes(),
-                &v2_key
-            ),
-            &v2_key
-        )
-        .is_ok()
-    );
+    let open = |text: &str, aad: &[u8]| BackupPointer::open(&sealed(text, aad), &v2_key);
+    assert!(open(&fine, POINTER_AAD_V2).is_ok());
     // Pointer sealed with v1 AAD under a v2 key must not open.
-    assert_eq!(
-        refusal(BackupPointer::open(
-            &sealed_pointer_with(
-                RecoveryKeyVersion::V2,
-                POINTER_AAD_V1,
-                fine.as_bytes(),
-                &v2_key
-            ),
-            &v2_key
-        )),
-        "backup_decrypt"
-    );
+    assert_eq!(refusal(open(&fine, POINTER_AAD_V1)), "backup_decrypt");
 
     let mut upper = entry(0xab, 20, SERVER);
     upper.id = upper.id.to_uppercase();
@@ -909,30 +840,21 @@ fn a_pointer_that_breaks_the_format_is_refused_whole() {
         fine.replacen(r#""v":2"#, r#""v":3"#, 1),
         fine.replacen(r#""v":2,"#, "", 1),
         fine.replacen(r#""v":2"#, r#""v":2,"more":1"#, 1),
-        listing_v(2, vec![entry(1, 10, SERVER), entry(2, 20, SERVER)]),
-        listing_v(2, vec![entry(1, 20, SERVER), entry(1, 10, SERVER)]),
-        listing_v(2, vec![upper]),
-        listing_v(2, vec![short]),
-        listing_v(2, vec![oversized]),
-        listing_v(2, vec![entry(1, MAX_INTEGER + 1, SERVER)]),
-        listing_v(2, vec![entry(1, 10, "https://blossom.example")]),
-        listing_v(
-            2,
+        listing(vec![entry(1, 10, SERVER), entry(2, 20, SERVER)]),
+        listing(vec![entry(1, 20, SERVER), entry(1, 10, SERVER)]),
+        listing(vec![upper]),
+        listing(vec![short]),
+        listing(vec![oversized]),
+        listing(vec![entry(1, MAX_INTEGER + 1, SERVER)]),
+        listing(vec![entry(1, 10, "https://blossom.example")]),
+        listing(
             (0..=MAX_POINTER_BACKUPS as u8)
                 .map(|id| entry(id, 0, SERVER))
                 .collect(),
         ),
     ] {
         assert_eq!(
-            refusal(BackupPointer::open(
-                &sealed_pointer_with(
-                    RecoveryKeyVersion::V2,
-                    POINTER_AAD_V2,
-                    broken.as_bytes(),
-                    &v2_key
-                ),
-                &v2_key
-            )),
+            refusal(open(&broken, POINTER_AAD_V2)),
             "backup_format",
             "{broken}"
         );
@@ -940,7 +862,7 @@ fn a_pointer_that_breaks_the_format_is_refused_whole() {
 
     // Legacy v1 rejects "v": 2 inside a v1 pointer.
     let v1_key = public_half_v1(&V1_WORDS);
-    let v1_with_v2 = listing_v(2, vec![entry(1, 10, SERVER)]);
+    let v1_with_v2 = listing(vec![entry(1, 10, SERVER)]);
     assert_eq!(
         refusal(BackupPointer::open(
             &sealed_pointer_with(
@@ -960,12 +882,7 @@ fn a_pointer_that_breaks_the_format_is_refused_whole() {
     );
     assert_eq!(
         refusal(BackupPointer::open(
-            &sealed_pointer_with(
-                RecoveryKeyVersion::V2,
-                POINTER_AAD_V2,
-                fine.as_bytes(),
-                &v2_key
-            ),
+            &sealed(&fine, POINTER_AAD_V2),
             &[0x04; 33]
         )),
         "backup_recovery_key"

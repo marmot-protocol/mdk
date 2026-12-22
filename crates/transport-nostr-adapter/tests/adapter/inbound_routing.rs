@@ -24,8 +24,28 @@ use transport_nostr_adapter::{
 };
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
 
+fn inbox_endpoint() -> TransportEndpoint {
+    TransportEndpoint("wss://inbox.example".into())
+}
+
+fn group_endpoint() -> TransportEndpoint {
+    TransportEndpoint("wss://group.example".into())
+}
+
+async fn activate_with_inbox(
+    adapter: &NostrTransportAdapter,
+    account: &MemberId,
+    groups: Vec<TransportGroupSubscription>,
+    since: Option<Timestamp>,
+) {
+    adapter
+        .activate_account(activation(account.clone(), default_inbox(), groups, since))
+        .await
+        .expect("activation succeeds");
+}
+
 fn default_inbox() -> Vec<TransportEndpoint> {
-    vec![TransportEndpoint("wss://inbox.example".into())]
+    vec![inbox_endpoint()]
 }
 
 fn activation(
@@ -67,12 +87,32 @@ fn group_route(
     }
 }
 
+fn short_route(
+    group: u8,
+    route: u8,
+    endpoints: Vec<TransportEndpoint>,
+) -> TransportGroupSubscription {
+    group_route(GroupId::new(vec![group; 16]), vec![route; 32], endpoints)
+}
+
 fn standard_group(group: u8, route: u8) -> TransportGroupSubscription {
     group_route(
         GroupId::new(vec![group; 32]),
         vec![route; 32],
-        vec![TransportEndpoint("wss://group.example".into())],
+        vec![group_endpoint()],
     )
+}
+
+async fn activate_groups(
+    adapter: &NostrTransportAdapter,
+    account: &MemberId,
+    groups: Vec<TransportGroupSubscription>,
+    since: Option<Timestamp>,
+) {
+    adapter
+        .activate_account(activation(account.clone(), vec![], groups, since))
+        .await
+        .unwrap();
 }
 
 async fn activate_replay(
@@ -81,15 +121,7 @@ async fn activate_replay(
     group: &TransportGroupSubscription,
     since: Option<Timestamp>,
 ) {
-    adapter
-        .activate_account(activation(
-            account.clone(),
-            vec![],
-            vec![group.clone()],
-            since,
-        ))
-        .await
-        .unwrap();
+    activate_groups(adapter, account, vec![group.clone()], since).await;
 }
 
 const DEFAULT_CONCURRENT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -105,7 +137,7 @@ async fn unchanged_sync_latency() {
                 group_route(
                     GroupId::new(index.to_be_bytes().to_vec()),
                     [index.to_be_bytes().as_slice(), &[0; 28]].concat(),
-                    vec![TransportEndpoint("wss://group.example".into())],
+                    vec![group_endpoint()],
                 )
             })
             .collect::<Vec<_>>();
@@ -750,7 +782,7 @@ async fn group_replay_fans_out() {
     let bob = MemberId::new(vec![0xB2; 32]);
     let group_id = GroupId::new(vec![0xC3; 32]);
     let transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let subscription = group_route(
         group_id.clone(),
         transport_group_id.clone(),
@@ -871,15 +903,7 @@ async fn sync_account_groups_issues_added_group_subscriptions_concurrently() {
     relay.expect_concurrent_subscribes(1);
     let account_id = MemberId::new(vec![0xA1; 32]);
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![], None).await;
 
     relay.expect_concurrent_subscribes(2);
     adapter
@@ -912,21 +936,19 @@ async fn subscribed_group_event_becomes_account_scoped_delivery() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group_id = GroupId::new(vec![0xB2; 32]);
     let transport_group_id = vec![0xC3; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
 
     let event = group_event("11", &transport_group_id);
 
@@ -964,21 +986,19 @@ async fn stored_event_replayed_during_activation_subscribe_is_delivered() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group_id = GroupId::new(vec![0xB2; 32]);
     let transport_group_id = vec![0xC3; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
 
     assert_eq!(
         relay.replayed_deliveries.load(Ordering::SeqCst),
@@ -1009,17 +1029,9 @@ async fn stored_events_replayed_during_group_sync_subscribe_are_delivered() {
     let old_transport_group_id = vec![0xC3; 32];
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![], None).await;
     adapter
         .sync_account_groups(sync_request(
             account_id.clone(),
@@ -1100,7 +1112,7 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
     let group_id = GroupId::new(vec![0xB2; 32]);
     let old_transport_group_id = vec![0xC3; 32];
     let new_transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let old_group = group_route(
         group_id.clone(),
         old_transport_group_id.clone(),
@@ -1109,15 +1121,13 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
 
     // Floored, so the sync that retains the old route widens it to a full
     // backfill (its switch time is unknown) and reissues it.
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![old_group.clone()],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![old_group.clone()],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
     let initial = receive(&adapter).await;
     assert_eq!(initial.account_id, account_id);
     assert_eq!(initial.group_id_hint, Some(group_id.clone()));
@@ -1193,12 +1203,11 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
         adapter.subscription_synced(&new_subscription_id).await,
         Some(true)
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "each synchronous route replay is delivered exactly once"
-    );
+    expect_no_delivery(
+        &adapter,
+        "each synchronous route replay is delivered exactly once",
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1210,7 +1219,7 @@ async fn failed_group_sync_rolls_back_staged_routes_and_telemetry() {
     let group_id = GroupId::new(vec![0xB2; 32]);
     let old_transport_group_id = vec![0xC3; 32];
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let old_group = group_route(
         group_id.clone(),
         old_transport_group_id.clone(),
@@ -1231,15 +1240,13 @@ async fn failed_group_sync_rolls_back_staged_routes_and_telemetry() {
 
     // Floored, so the sync that retains the old route widens it to a full
     // backfill (its switch time is unknown) and reissues it.
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![old_group],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![old_group],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
     let old_subscription_id = adapter
         .group_route_subscription_id(&account_id, &old_transport_group_id)
         .await
@@ -1322,22 +1329,14 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
     let old_transport_group_id = vec![0xC3; 32];
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let old_group = group_route(
         old_group_id.clone(),
         old_transport_group_id.clone(),
         vec![endpoint.clone()],
     );
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![old_group.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![old_group.clone()], None).await;
     let old_subscription_id = group_subscription_id(&adapter, &account_id, &old_group).await;
     let relay_sync_before = adapter.relay_sync().await;
     // The sync repacks its one route into batch 1, after the activation's
@@ -1376,12 +1375,7 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
     );
     observe_copy(&adapter, &staged_event).await;
     assert_eq!(adapter.handle_relay_event(staged_event).await.unwrap(), 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "a staged replay cannot admit history before EOSE"
-    );
+    expect_no_delivery(&adapter, "a staged replay cannot admit history before EOSE").await;
 
     cancelled_sync.abort();
     assert!(cancelled_sync.await.unwrap_err().is_cancelled());
@@ -1394,12 +1388,11 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
         .expect("sync after cancellation succeeds");
 
     assert_eq!(adapter.relay_sync().await, relay_sync_before);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "cancellation discards the abandoned route's staged history"
-    );
+    expect_no_delivery(
+        &adapter,
+        "cancellation discards the abandoned route's staged history",
+    )
+    .await;
     adapter
         .handle_relay_eose(endpoint.clone(), old_subscription_id.clone())
         .await;
@@ -1456,15 +1449,13 @@ async fn cancelled_reissues_preserve_live_gates_and_apply_eose_on_rollback() {
     );
     // Floored, so the sync that retains both old routes widens them to a full
     // backfill (their switch times are unknown) and issues them again.
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![synced_old.clone(), unsynced_old.clone()],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![synced_old.clone(), unsynced_old.clone()],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
     let synced_old_subscription_id =
         group_subscription_id(&adapter, &account_id, &synced_old).await;
     let unsynced_old_subscription_id =
@@ -1707,21 +1698,19 @@ async fn forged_event_id_fails_closed_before_ingest() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group_id = GroupId::new(vec![0xB2; 32]);
     let transport_group_id = vec![0xC3; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id,
-                transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id,
+            transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
 
     let mut forged = group_event("11", &transport_group_id);
     forged.id = "77".repeat(32);
@@ -1742,11 +1731,7 @@ async fn forged_event_id_fails_closed_before_ingest() {
 async fn unsigned_and_tampered_group_events_fail_before_ingest() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account = MemberId::new(vec![0xa1; 32]);
-    let group = group_route(
-        GroupId::new(vec![0xb2; 16]),
-        vec![0xc3; 32],
-        vec![TransportEndpoint("wss://group.example".into())],
-    );
+    let group = short_route(0xb2, 0xc3, vec![group_endpoint()]);
     adapter
         .activate_account(activation(
             account.clone(),
@@ -1795,11 +1780,7 @@ async fn non_exact_kind_445_shape_is_typed_invalid_encoding() {
     event = sign_group_event(event);
 
     let error = adapter
-        .handle_relay_event(relay_event(
-            TransportEndpoint("wss://group.example".into()),
-            "group-sub",
-            event,
-        ))
+        .handle_relay_event(relay_event(group_endpoint(), "group-sub", event))
         .await
         .expect_err("extra kind-445 tag must fail before routing");
     assert!(matches!(
@@ -1819,19 +1800,17 @@ async fn initial_sync_gate_closes_only_after_every_endpoint_eoses() {
     let endpoint_a = TransportEndpoint("wss://group-a.example".into());
     let endpoint_b = TransportEndpoint("wss://group-b.example".into());
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![endpoint_a.clone(), endpoint_b.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![endpoint_a.clone(), endpoint_b.clone()],
+        )],
+        None,
+    )
+    .await;
 
     // The id of the batch REQ the adapter issued for the group's route.
     let sub_id = adapter
@@ -1879,21 +1858,19 @@ async fn synced_group_subscriptions_replace_old_routes() {
     let old_transport_group_id = vec![0xC3; 32];
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                old_group_id,
-                old_transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            old_group_id,
+            old_transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
     adapter
         .sync_account_groups(sync_request(
             account_id,
@@ -1930,7 +1907,7 @@ async fn synced_group_subscriptions_replace_old_routes() {
                 group_id: GroupId::new(vec![0xB2; 32]),
                 transport_group_id: old_transport_group_id,
             }],
-            endpoints: vec![TransportEndpoint("wss://group.example".into())],
+            endpoints: vec![group_endpoint()],
             since: None,
             attempt,
             batch: 0,
@@ -2210,15 +2187,13 @@ async fn a_live_retained_route_is_reissued_only_to_widen_it() {
     let sync = |routes: Vec<TransportGroupSubscription>, since: u64| {
         sync_request(account_id.clone(), routes, Some(Timestamp(since)))
     };
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![floored_route(&group_id, 1, None)],
-            Some(Timestamp(cursor)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![floored_route(&group_id, 1, None)],
+        Some(Timestamp(cursor)),
+    )
+    .await;
     relay.take_issued_subscriptions();
 
     // Route 1 was replaced after the REQ it is live on was issued. That REQ
@@ -2272,11 +2247,7 @@ async fn a_live_retained_route_is_reissued_only_to_widen_it() {
 }
 
 fn relay_route(id: u8, relay: &str) -> TransportGroupSubscription {
-    group_route(
-        GroupId::new(vec![id; 16]),
-        vec![id; 32],
-        vec![TransportEndpoint(relay.into())],
-    )
+    short_route(id, id, vec![TransportEndpoint(relay.into())])
 }
 
 /// `(relay, route id bytes)` of each group batch REQ in `issued`.
@@ -2324,15 +2295,13 @@ async fn a_group_sync_repacks_only_the_families_it_changes() {
     );
     let sync =
         |routes: Vec<TransportGroupSubscription>| sync_request(account_id.clone(), routes, since);
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![a1.clone(), a2.clone(), b1.clone()],
-            since,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![a1.clone(), a2.clone(), b1.clone()],
+        since,
+    )
+    .await;
     let a_batch = group_subscription_id(&adapter, &account_id, &a1).await;
     let b_batch = group_subscription_id(&adapter, &account_id, &b1).await;
     relay.take_issued_subscriptions();
@@ -2458,15 +2427,7 @@ async fn a_failed_family_leaves_the_other_families_committed() {
         relay_route(3, B),
         relay_route(4, B),
     );
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![a1.clone(), b1.clone()],
-            since,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![a1.clone(), b1.clone()], since).await;
     let a_batch = group_subscription_id(&adapter, &account_id, &a1).await;
     let b_batch = group_subscription_id(&adapter, &account_id, &b1).await;
     let mut issued = take_subscriptions(&relay.subscriptions);
@@ -2578,15 +2539,13 @@ async fn a_failed_widening_is_tried_again_by_the_next_sync() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group_id = GroupId::new(vec![0xB2; 16]);
     let since = Some(Timestamp(1_800_000_000));
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![floored_route(&group_id, 1, None)],
-            since,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![floored_route(&group_id, 1, None)],
+        since,
+    )
+    .await;
     let rotated = sync_request(
         account_id.clone(),
         vec![
@@ -2692,15 +2651,13 @@ async fn ensure_account_group_subscribed_skips_unrelated_dirty_families_and_unsu
     );
 
     // Activate with A, B_live, C, and STALE.
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![a.clone(), b_live.clone(), c.clone(), stale.clone()],
-            since,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![a.clone(), b_live.clone(), c.clone(), stale.clone()],
+        since,
+    )
+    .await;
     let stale_batch = group_subscription_id(&adapter, &account_id, &stale).await;
     let c_batch = group_subscription_id(&adapter, &account_id, &c).await;
     take_subscriptions(&relay.subscriptions);
@@ -2829,15 +2786,7 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
     let (a1, b1, b2) = (relay_route(1, A), relay_route(3, B), relay_route(4, B));
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![a1.clone(), b1.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![a1.clone(), b1.clone()], None).await;
     for _ in 0..2 {
         let delivery = receive(&adapter).await;
         adapter
@@ -2913,21 +2862,19 @@ async fn sync_with_failed_unsubscribe_returns_ok_and_routes_reflect_intent() {
     let old_transport_group_id = vec![0xC3; 32];
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                GroupId::new(vec![0xB2; 32]),
-                old_transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            GroupId::new(vec![0xB2; 32]),
+            old_transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
     relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
     adapter
         .sync_account_groups(sync_request(
@@ -2965,26 +2912,24 @@ async fn failed_unsubscribe_is_retried_and_drained_on_next_sync() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let old_group_id = GroupId::new(vec![0xB2; 32]);
     let old_transport_group_id = vec![0xC3; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let new_group = group_route(
         GroupId::new(vec![0xD4; 32]),
         vec![0xE5; 32],
         vec![endpoint.clone()],
     );
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                old_group_id.clone(),
-                old_transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            old_group_id.clone(),
+            old_transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
     relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
     adapter
         .sync_account_groups(sync_request(
@@ -3048,7 +2993,7 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
     );
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let new_group = group_route(
         new_group_id.clone(),
         new_transport_group_id.clone(),
@@ -3072,15 +3017,13 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
             .collect::<Vec<_>>()
     };
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![old_group_a.clone(), old_group_b.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![old_group_a.clone(), old_group_b.clone()],
+        None,
+    )
+    .await;
 
     let old_b_event = |byte| {
         relay_event(
@@ -3210,15 +3153,7 @@ async fn pending_unsubscribe_closes_only_the_replaced_batch() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group = standard_group(0xB2, 0xC3);
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![group.clone()], None).await;
 
     // Remove the group; the relay-side unsubscribe fails and is queued.
     relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
@@ -3267,7 +3202,7 @@ async fn pending_unsubscribe_closes_only_the_replaced_batch() {
 
     let delivered = adapter
         .handle_relay_event(relay_event(
-            TransportEndpoint("wss://group.example".into()),
+            group_endpoint(),
             "group-sub",
             group_event("23", &group.transport_group_id),
         ))
@@ -3282,15 +3217,13 @@ async fn deactivate_account_clears_pending_unsubscribes() {
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![standard_group(0xB2, 0xC3)],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![standard_group(0xB2, 0xC3)],
+        None,
+    )
+    .await;
     relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
     adapter
         .sync_account_groups(sync_request(account_id.clone(), vec![], None))
@@ -3319,21 +3252,19 @@ async fn adapter_metrics_record_routing_publish_and_stale_cleanup() {
     let group_id = GroupId::new(vec![0xB2; 32]);
     let old_transport_group_id = vec![0xC3; 32];
     let new_transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                old_transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            old_transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
     adapter
         .handle_relay_event(relay_event(
             endpoint.clone(),
@@ -3401,19 +3332,17 @@ async fn group_sync_treats_endpoint_order_as_the_same_subscription() {
     let endpoint_a = TransportEndpoint("wss://a.example".into());
     let endpoint_b = TransportEndpoint("wss://b.example".into());
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![endpoint_a.clone(), endpoint_b.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![endpoint_a.clone(), endpoint_b.clone()],
+        )],
+        None,
+    )
+    .await;
     adapter
         .sync_account_groups(sync_request(
             account_id,
@@ -3442,7 +3371,7 @@ async fn activating_existing_account_replaces_old_relay_state() {
     let old_transport_group_id = vec![0xC3; 32];
     let new_group_id = GroupId::new(vec![0xD4; 32]);
     let new_transport_group_id = vec![0xE5; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
 
     adapter
         .activate_account(activation(
@@ -3497,23 +3426,21 @@ async fn publish_group_message_sends_nostr_event_to_target_endpoints() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let group_id = GroupId::new(vec![0xB2; 32]);
     let transport_group_id = vec![0xC3; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let event = group_event("14", &transport_group_id);
     let message = event.to_transport_message().expect("event maps");
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![endpoint.clone()],
-            )],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![endpoint.clone()],
+        )],
+        None,
+    )
+    .await;
 
     let report = adapter
         .publish(TransportPublishRequest {
@@ -3561,7 +3488,7 @@ fn signed_welcome() -> (MemberId, NostrTransportEvent) {
 async fn signed_welcome_event_becomes_account_inbox_delivery() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let (account_id, event) = signed_welcome();
-    let inbox_endpoint = TransportEndpoint("wss://inbox.example".into());
+    let inbox_endpoint = inbox_endpoint();
 
     adapter
         .activate_account(activation(
@@ -3606,7 +3533,7 @@ async fn recovery_account_inbox() {
     let receiver = nostr::prelude::Keys::generate();
     let sender_id = MemberId::new(sender.public_key().to_bytes().to_vec());
     let receiver_id = MemberId::new(receiver.public_key().to_bytes().to_vec());
-    let endpoint = TransportEndpoint("wss://inbox.example".into());
+    let endpoint = inbox_endpoint();
     for account_id in [&sender_id, &receiver_id] {
         adapter
             .activate_account(activation(
@@ -3700,15 +3627,13 @@ async fn inbox_subscription_since_is_widened_by_the_nip59_tweak_window() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let cursor = 1_700_000_000_u64;
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![standard_group(0xC3, 0xD4)],
-            Some(Timestamp(cursor)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![standard_group(0xC3, 0xD4)],
+        Some(Timestamp(cursor)),
+    )
+    .await;
 
     let issued = relay.take_issued_subscriptions();
     let inbox_since = issued_inbox_since(&issued);
@@ -3764,7 +3689,7 @@ async fn group_event_routes_despite_trailing_slash_mismatch() {
     let group_id = GroupId::new(vec![0xB2; 32]);
     let transport_group_id = vec![0xC3; 32];
     // Stored verbatim, NOT url-canonical (no trailing slash).
-    let stored_endpoint = TransportEndpoint("wss://group.example".into());
+    let stored_endpoint = group_endpoint();
     // Inbound endpoint as a parsed RelayUrl would serialize it (trailing slash).
     let inbound_endpoint = TransportEndpoint("wss://group.example/".into());
     assert_ne!(
@@ -3772,19 +3697,17 @@ async fn group_event_routes_despite_trailing_slash_mismatch() {
         "inputs must differ byte-wise"
     );
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_route(
-                group_id.clone(),
-                transport_group_id.clone(),
-                vec![stored_endpoint],
-            )],
-            Some(Timestamp(1_700_000_000)),
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(
+        &adapter,
+        &account_id,
+        vec![group_route(
+            group_id.clone(),
+            transport_group_id.clone(),
+            vec![stored_endpoint],
+        )],
+        Some(Timestamp(1_700_000_000)),
+    )
+    .await;
 
     let delivered = adapter
         .handle_relay_event(relay_event(
@@ -3813,7 +3736,7 @@ async fn welcome_event_routes_despite_trailing_slash_mismatch() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let (account_id, event) = signed_welcome();
     // Stored verbatim (no trailing slash); inbound carries the RelayUrl slash.
-    let stored_inbox = TransportEndpoint("wss://inbox.example".into());
+    let stored_inbox = inbox_endpoint();
     let inbound_inbox = TransportEndpoint("wss://inbox.example/".into());
     assert_ne!(stored_inbox, inbound_inbox, "inputs must differ byte-wise");
 
@@ -3854,15 +3777,7 @@ async fn sync_telemetry_tracks_only_live_subscriptions_across_churn() {
         )
     };
 
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![group_for(1)],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![group_for(1)], None).await;
     assert_eq!(adapter.relay_sync().await.tracked_subscriptions, 2);
     let stale_group_id = group_subscription_id(&adapter, &account_id, &group_for(1)).await;
 
@@ -3918,7 +3833,7 @@ async fn sync_telemetry_tracks_only_live_subscriptions_across_churn() {
 async fn account_subscription_eose_follows_the_latest_activation_snapshot() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account_id = MemberId::new(vec![0xB2; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
+    let inbox = inbox_endpoint();
     let group_for = |index: u8| {
         group_route(
             GroupId::new(vec![index; 32]),
@@ -4083,11 +3998,7 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
         RelayUrl::parse(group_b_inbound.as_str()).expect("inbound B parses"),
         "the spellings must identify the same relay"
     );
-    let group = group_route(
-        GroupId::new(vec![0x33; 16]),
-        vec![0x44; 32],
-        vec![group_a.clone(), group_b.clone()],
-    );
+    let group = short_route(0x33, 0x44, vec![group_a.clone(), group_b.clone()]);
     let (inbox_id, group_id) = activate_inbox_and_group(
         &adapter,
         &account_id,
@@ -4132,12 +4043,11 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
             .expect("B's stored event is accepted"),
         1
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "A's empty and duplicate EOSE cannot release B's observed history"
-    );
+    expect_no_delivery(
+        &adapter,
+        "A's empty and duplicate EOSE cannot release B's observed history",
+    )
+    .await;
     adapter
         .handle_relay_eose(inbox_b.clone(), inbox_id.clone())
         .await;
@@ -4158,11 +4068,7 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
     // A sync that joins a group on the same two relays repacks their
     // family. The still-wanted group keeps both relays, so A answering the
     // repacked batch cannot substitute for B serving the successor request.
-    let joined = group_route(
-        GroupId::new(vec![0x55; 16]),
-        vec![0x66; 32],
-        vec![group_b.clone(), group_a.clone()],
-    );
+    let joined = short_route(0x55, 0x66, vec![group_b.clone(), group_a.clone()]);
     adapter
         .sync_account_groups(sync_request(
             account_id.clone(),
@@ -4223,12 +4129,11 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
             .complete(),
         "the coverage completes once B serves the batch now carrying the route"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "repack preserves B's exact history without duplicate delivery"
-    );
+    expect_no_delivery(
+        &adapter,
+        "repack preserves B's exact history without duplicate delivery",
+    )
+    .await;
 }
 
 /// The id of the issued batch REQ carrying a route of `group`.
@@ -4252,15 +4157,7 @@ async fn source_change_wakes_owner() {
     let account = MemberId::new(vec![0xE1; 32]);
     let group = sync_fixture_group(0xE2);
     let floor = 1_700_000_000;
-    adapter
-        .activate_account(activation(
-            account.clone(),
-            vec![],
-            vec![group.clone()],
-            Some(Timestamp(floor)),
-        ))
-        .await
-        .unwrap();
+    activate_replay(&adapter, &account, &group, Some(Timestamp(floor))).await;
     let mut changes = adapter.replay_changes(&account).await.unwrap();
     let before = *changes.borrow_and_update();
     let joined = sync_fixture_group(0xE3);
@@ -4309,13 +4206,9 @@ async fn source_change_wakes_owner() {
 async fn superseded_activation_eose_does_not_satisfy_the_replay_gate() {
     let (relay, adapter) = fake_relay();
     let account_id = MemberId::new(vec![0xD4; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    let group = group_route(
-        GroupId::new(vec![0x55; 16]),
-        vec![0x66; 32],
-        vec![group_endpoint.clone()],
-    );
+    let inbox = inbox_endpoint();
+    let group_endpoint = group_endpoint();
+    let group = short_route(0x55, 0x66, vec![group_endpoint.clone()]);
     let activate = |since: Option<Timestamp>| {
         adapter.activate_account(activation(
             account_id.clone(),
@@ -4388,7 +4281,7 @@ async fn superseded_activation_eose_does_not_satisfy_the_replay_gate() {
 async fn superseded_replay_is_dropped() {
     let (relay, adapter) = fake_relay();
     let account = MemberId::new(vec![0xD5; 32]);
-    let endpoint = TransportEndpoint("wss://group.example".into());
+    let endpoint = group_endpoint();
     let group = TransportGroupSubscription {
         group_id: GroupId::new(vec![0x56; 16]),
         transport_group_id: vec![0x67; 32],
@@ -4405,23 +4298,17 @@ async fn superseded_replay_is_dropped() {
     let old_event = relay_event(endpoint.clone(), old.clone(), event.clone());
     observe_copy(&adapter, &old_event).await;
     adapter.handle_relay_event(old_event).await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "stored history is held until its replay range is known"
-    );
+    expect_no_delivery(
+        &adapter,
+        "stored history is held until its replay range is known",
+    )
+    .await;
 
     adapter.activate_account(activation).await.unwrap();
     let fresh = issued_group_id(&relay.take_issued_subscriptions(), &group.group_id);
     assert_ne!(old, fresh);
     adapter.handle_relay_eose(endpoint.clone(), old).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "a stale EOSE cannot release an abandoned buffer"
-    );
+    expect_no_delivery(&adapter, "a stale EOSE cannot release an abandoned buffer").await;
     let fresh_event = relay_event(endpoint.clone(), fresh.clone(), event.clone());
     observe_copy(&adapter, &fresh_event).await;
     adapter.handle_relay_event(fresh_event).await.unwrap();
@@ -4439,12 +4326,11 @@ async fn superseded_replay_is_dropped() {
         !adapter.account_subscription_eose(&account).await.complete(),
         "empty-peer expiry releases available history without certifying that peer"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-            .await
-            .is_err(),
-        "the abandoned attempt must not produce a duplicate"
-    );
+    expect_no_delivery(
+        &adapter,
+        "the abandoned attempt must not produce a duplicate",
+    )
+    .await;
 }
 
 /// Deactivation does not close the relay sockets, so an EOSE for the
@@ -4455,13 +4341,9 @@ async fn superseded_replay_is_dropped() {
 async fn eose_from_a_deactivated_attempt_does_not_satisfy_the_next_activation() {
     let (relay, adapter) = fake_relay();
     let account_id = MemberId::new(vec![0xD5; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    let group = group_route(
-        GroupId::new(vec![0x57; 16]),
-        vec![0x67; 32],
-        vec![group_endpoint.clone()],
-    );
+    let inbox = inbox_endpoint();
+    let group_endpoint = group_endpoint();
+    let group = short_route(0x57, 0x67, vec![group_endpoint.clone()]);
     let activate = |since: Option<Timestamp>| {
         adapter.activate_account(activation(
             account_id.clone(),
@@ -4512,13 +4394,9 @@ async fn eose_from_a_rolled_back_activation_does_not_satisfy_the_retry() {
     let relay = &client.script;
     relay.fail_group_subscribes.store(true, Ordering::SeqCst);
     let account_id = MemberId::new(vec![0xD6; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    let group = group_route(
-        GroupId::new(vec![0x58; 16]),
-        vec![0x68; 32],
-        vec![group_endpoint.clone()],
-    );
+    let inbox = inbox_endpoint();
+    let group_endpoint = group_endpoint();
+    let group = short_route(0x58, 0x68, vec![group_endpoint.clone()]);
     let activate = |since: Option<Timestamp>| {
         adapter.activate_account(activation(
             account_id.clone(),
@@ -4831,15 +4709,7 @@ async fn oversized_replay_is_withheld() {
             .collect();
         let mut small = sync_fixture_group(0x72);
         small.endpoints = vec![TransportEndpoint("wss://healthy.example".into())];
-        adapter
-            .activate_account(activation(
-                account.clone(),
-                vec![],
-                vec![large.clone(), small.clone()],
-                None,
-            ))
-            .await
-            .unwrap();
+        activate_groups(&adapter, &account, vec![large.clone(), small.clone()], None).await;
         let large_id = group_subscription_id(&adapter, &account, &large).await;
         let small_id = group_subscription_id(&adapter, &account, &small).await;
         let body = "x".repeat(payload_bytes);
@@ -4884,12 +4754,11 @@ async fn oversized_replay_is_withheld() {
         .await
         .expect("all healthy source histories survive another source's overflow");
         assert!(!adapter.account_subscription_eose(&account).await.complete());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-                .await
-                .is_err(),
-            "an abandoned source cannot admit its newer partial suffix"
-        );
+        expect_no_delivery(
+            &adapter,
+            "an abandoned source cannot admit its newer partial suffix",
+        )
+        .await;
         assert!(adapter.take_replay_status(&account).await.loss.is_some());
         let live = group_event_at("live after replay saturation", &large, 1_700_100_000);
         route_group_copy(&adapter, &large, &large_id, &live).await;
@@ -5011,18 +4880,12 @@ async fn relay_closed_settles_coverage_without_completing_it() {
     use SubscriptionRefusalDisposition::{Dropped, Pending};
     use TransportEndpointRejectionCategory::{AuthRequired, Restricted};
 
-    let relay = Arc::new(FakeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay);
+    let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account_id = MemberId::new(vec![0xD4; 32]);
     let inbox_a = TransportEndpoint("wss://inbox-a.example".to_owned());
     let inbox_b = TransportEndpoint("wss://inbox-b.example".to_owned());
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![0x55; 16]),
-        transport_group_id: vec![0x66; 32],
-        endpoints: vec![group_endpoint.clone()],
-        retained_since: None,
-    };
+    let group_endpoint = group_endpoint();
+    let group = short_route(0x55, 0x66, vec![group_endpoint.clone()]);
     let (inbox_id, group_id) = activate_inbox_and_group(
         &adapter,
         &account_id,
@@ -5094,7 +4957,7 @@ async fn relay_closed_settles_coverage_without_completing_it() {
 async fn relay_closed_for_an_unknown_subscription_is_ignored() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account_id = MemberId::new(vec![0xD5; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
+    let inbox = inbox_endpoint();
     let activate = || {
         adapter.activate_account(activation(
             account_id.clone(),
@@ -5153,13 +5016,9 @@ async fn relay_closed_reaches_telemetry_and_per_account_reports() {
 
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account_id = MemberId::new(vec![0xD6; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".to_owned());
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    let group = group_route(
-        GroupId::new(vec![0x77; 16]),
-        vec![0x88; 32],
-        vec![group_endpoint.clone()],
-    );
+    let inbox = inbox_endpoint();
+    let group_endpoint = group_endpoint();
+    let group = short_route(0x77, 0x88, vec![group_endpoint.clone()]);
     adapter
         .activate_account(activation(
             account_id.clone(),
@@ -5263,9 +5122,9 @@ async fn relay_closed_reaches_telemetry_and_per_account_reports() {
     // Many distinct refusals overflow the bounded queue; the excess is
     // counted rather than kept.
     for index in 0..(SUBSCRIPTION_REFUSAL_REPORT_LIMIT + 3) {
-        let group = group_route(
-            GroupId::new(vec![0x77; 16]),
-            vec![0x88; 32],
+        let group = short_route(
+            0x77,
+            0x88,
             vec![TransportEndpoint(format!("wss://group-{index}.example"))],
         );
         adapter
@@ -5328,24 +5187,12 @@ async fn relay_closed_during_group_sync_subscribe_is_recorded() {
     let relay = &client.script;
     *relay.adapter.lock().unwrap() = Some(adapter.clone());
     let account_id = MemberId::new(vec![0xD7; 32]);
-    let group_endpoint = TransportEndpoint("wss://group.example".to_owned());
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            Vec::new(),
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    let group_endpoint = group_endpoint();
+    activate_with_inbox(&adapter, &account_id, Vec::new(), None).await;
     adapter
         .sync_account_groups(sync_request(
             account_id.clone(),
-            vec![group_route(
-                GroupId::new(vec![0x99; 16]),
-                vec![0xAA; 32],
-                vec![group_endpoint.clone()],
-            )],
+            vec![short_route(0x99, 0xAA, vec![group_endpoint.clone()])],
             None,
         ))
         .await
@@ -5491,7 +5338,7 @@ async fn subscribe_tasks_outliving_the_straggler_wait_close_their_reqs() {
     let (client, adapter) = scripted_relay::<ReleasableSubscribe>();
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
-    let inbox = TransportEndpoint("wss://inbox.example".into());
+    let inbox = inbox_endpoint();
     let group = standard_group(0xB2, 0xC3);
     let activation = || {
         activation(
@@ -5668,15 +5515,7 @@ async fn cancelled_group_sync_closes_the_reqs_it_installed() {
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
     let (kept, added) = (sync_fixture_group(0xB2), sync_fixture_group(0xC3));
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![kept.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![kept.clone()], None).await;
     // The sync repacks kept and added into batch 1, after the activation's
     // batch 0.
     let added_id = batch_subscription_id(&adapter, &account_id, &added.endpoints, 1).await;
@@ -5710,15 +5549,7 @@ async fn retired_subscribe_closes_only_its_abandoned_batch() {
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA2; 32]);
     let (kept, added) = (sync_fixture_group(0xB4), sync_fixture_group(0xC5));
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![kept.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![kept.clone()], None).await;
     // The cancelled sync repacks kept and added into batch 1, after the
     // activation's batch 0.
     let added_id = batch_subscription_id(&adapter, &account_id, &added.endpoints, 1).await;
@@ -5878,15 +5709,7 @@ async fn local_publish_joins_native_history_and_fans_out_once_per_account_route(
         .unwrap();
     assert!(!ingress.is_closed());
     for account in [&native, &legacy] {
-        adapter
-            .activate_account(activation(
-                account.clone(),
-                vec![],
-                vec![group.clone()],
-                Some(Timestamp(floor)),
-            ))
-            .await
-            .unwrap();
+        activate_replay(&adapter, account, &group, Some(Timestamp(floor))).await;
     }
     let id = group_subscription_id(&adapter, &native, &group).await;
     let historical = group_event_at("remote history", &group, floor + 2);
@@ -5993,6 +5816,14 @@ async fn replay_loss(
 }
 
 async fn assert_no_delivery(adapter: &NostrTransportAdapter) {
+    expect_no_delivery(
+        adapter,
+        "unavailable historical copies must not reach the consumer",
+    )
+    .await;
+}
+
+async fn expect_no_delivery(adapter: &NostrTransportAdapter, reason: &str) {
     // All callers run under `#[tokio::test(start_paused = true)]`. Advance
     // virtual time across a 25ms window in 1ms steps while polling the pinned
     // receiver so timer-scheduled or delayed deliveries still surface.
@@ -6005,7 +5836,7 @@ async fn assert_no_delivery(adapter: &NostrTransportAdapter) {
                 poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx)))
                     .await
                     .is_pending(),
-                "unavailable historical copies must not reach the consumer"
+                "{reason}"
             );
             tokio::task::yield_now().await;
         }
@@ -6014,7 +5845,7 @@ async fn assert_no_delivery(adapter: &NostrTransportAdapter) {
         poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx)))
             .await
             .is_pending(),
-        "unavailable historical copies must not reach the consumer"
+        "{reason}"
     );
 }
 
@@ -6300,7 +6131,7 @@ async fn full_overflow_drops_pages() {
 async fn waiting_peer_fences_payload() {
     let (relay, adapter) = fake_relay();
     let account = MemberId::new(vec![0xB5; 32]);
-    let inbox_endpoint = TransportEndpoint("wss://inbox.example".into());
+    let inbox_endpoint = inbox_endpoint();
     let (group, slow) = group_with_peer(0xB6, "wss://slow.example");
     let floor = 1_700_000_000;
     adapter
@@ -6384,15 +6215,13 @@ async fn silent_route_expires() {
     retained.transport_group_id = vec![0xAE; 32];
     let floor = 1_700_000_000;
     retained.retained_since = Some(Timestamp(floor));
-    adapter
-        .activate_account(activation(
-            account.clone(),
-            vec![],
-            vec![current.clone(), retained.clone()],
-            Some(Timestamp(floor + 500)),
-        ))
-        .await
-        .unwrap();
+    activate_groups(
+        &adapter,
+        &account,
+        vec![current.clone(), retained.clone()],
+        Some(Timestamp(floor + 500)),
+    )
+    .await;
     let current_id = group_subscription_id(&adapter, &account, &current).await;
     let retained_id = group_subscription_id(&adapter, &account, &retained).await;
     assert_ne!(
@@ -6499,7 +6328,7 @@ async fn a_full_page_replay_is_delivered_without_completing_coverage() {
     let (relay, adapter) = fake_relay();
     let account_id = MemberId::new(vec![0xF8; 32]);
     let group = standard_group(0xB8, 0xC8);
-    let inbox = TransportEndpoint("wss://inbox.example".into());
+    let inbox = inbox_endpoint();
     adapter
         .activate_account(activation(
             account_id.clone(),
@@ -6640,15 +6469,7 @@ async fn retired_straggler_close_cannot_interleave_with_a_retry() {
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA4; 32]);
     let (kept, added) = (sync_fixture_group(0xB7), sync_fixture_group(0xC9));
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            default_inbox(),
-            vec![kept.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
+    activate_with_inbox(&adapter, &account_id, vec![kept.clone()], None).await;
     // The cancelled sync repacks kept and added into batch 1, after the
     // activation's batch 0.
     let added_id = batch_subscription_id(&adapter, &account_id, &added.endpoints, 1).await;

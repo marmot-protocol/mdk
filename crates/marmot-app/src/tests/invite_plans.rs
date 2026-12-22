@@ -625,14 +625,8 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
         plan.terminal_failure_kind.as_deref(),
         Some("not_group_admin")
     );
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
-    assert!(matches!(
-        plan.members[1].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
+    assert_confirmed(&plan, 1);
     assert_eq!(
         plan.members[2].status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::NotGroupAdmin)
@@ -686,22 +680,13 @@ async fn already_joined_invitee_skipped_on_pre_batch_recheck() {
 
     let plan = alice.invite_plans(Some(&group)).unwrap().pop().unwrap();
     assert_eq!(plan.status, AppInvitePlanStatus::Completed);
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
-    assert!(matches!(
-        plan.members[1].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
+    assert_confirmed(&plan, 1);
     assert_eq!(
         plan.members[2].status,
         AppInvitePlanMemberStatus::AlreadyMember
     );
-    assert!(matches!(
-        plan.members[3].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 3);
     deliver_and_join(&app, "erin", &relay, &group).await;
 }
 
@@ -768,22 +753,13 @@ async fn key_package_missing_on_pre_batch_recheck_fails_only_that_invitee() {
 
     let plan = alice.invite_plans(Some(&group)).unwrap().pop().unwrap();
     assert_eq!(plan.status, AppInvitePlanStatus::CompletedWithFailures);
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
-    assert!(matches!(
-        plan.members[1].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
+    assert_confirmed(&plan, 1);
     assert_eq!(
         plan.members[2].status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::MissingKeyPackage)
     );
-    assert!(matches!(
-        plan.members[3].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 3);
 }
 
 /// Legacy `invite_members` refuses mixed-limit invites atomically without
@@ -854,10 +830,7 @@ async fn single_oversized_invitee_refused_typed_without_blocking_valid_invitees(
     let plan = outcome.plan.expect("mixed-limit plan returned directly");
     assert_eq!(plan.status, AppInvitePlanStatus::CompletedWithFailures);
     assert_eq!(plan.held_reason, None);
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
     assert_eq!(
         plan.members[1].status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::EventTooLarge {
@@ -865,10 +838,7 @@ async fn single_oversized_invitee_refused_typed_without_blocking_valid_invitees(
             size_class: EventSizeClass::From64To128Kib,
         })
     );
-    assert!(matches!(
-        plan.members[2].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 2);
 
     let roster: BTreeSet<String> = alice
         .members(&group)
@@ -1114,14 +1084,8 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
 
     let plan = outcome.plan.expect("isolated tight singleton creates plan");
     assert_eq!(plan.status, AppInvitePlanStatus::Completed);
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
-    assert!(matches!(
-        plan.members[1].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
+    assert_confirmed(&plan, 1);
 
     deliver_and_join(&app, "tight", &relay, &group).await;
     deliver_and_join(&app, "carol", &relay, &group).await;
@@ -1259,14 +1223,8 @@ async fn post_batch_one_local_error_returns_ok_pending_and_resumes_batch_two() {
     assert_eq!(plan.status, AppInvitePlanStatus::Active);
     assert!(plan.in_flight.is_none());
     assert!(!plan.pending_batches.is_empty());
-    assert!(matches!(
-        plan.members[0].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
-    assert!(matches!(
-        plan.members[1].status,
-        AppInvitePlanMemberStatus::Confirmed { .. }
-    ));
+    assert_confirmed(&plan, 0);
+    assert_confirmed(&plan, 1);
     assert_eq!(plan.members[2].status, AppInvitePlanMemberStatus::Pending);
     assert_eq!(plan.members[3].status, AppInvitePlanMemberStatus::Pending);
 
@@ -1697,5 +1655,11 @@ async fn interrupted_multi_member_size_refusal_shrunk_to_singleton_requeues_inst
             artifact: OversizedArtifact::Commit,
             ..
         })
+    ));
+}
+fn assert_confirmed(plan: &AppInvitePlan, index: usize) {
+    assert!(matches!(
+        plan.members[index].status,
+        AppInvitePlanMemberStatus::Confirmed { .. }
     ));
 }

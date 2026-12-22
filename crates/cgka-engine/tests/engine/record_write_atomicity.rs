@@ -659,6 +659,7 @@ struct PreparationDelay {
     graph_calls: Arc<AtomicUsize>,
     /// `list_disband_candidates` calls, the first read of every reseed.
     disband_candidate_reads: Arc<AtomicUsize>,
+    monotonic: Arc<support::ManualMonotonicClock>,
 }
 
 impl MessageStorage for FaultStorage {
@@ -678,9 +679,10 @@ impl MessageStorage for FaultStorage {
         self.preparation_delay
             .metadata_calls
             .fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(
-            self.preparation_delay.metadata_ms.load(Ordering::SeqCst) as u64,
-        ));
+        let delay_ms = self.preparation_delay.metadata_ms.load(Ordering::SeqCst) as u64;
+        if delay_ms > 0 {
+            self.preparation_delay.monotonic.advance_ms(delay_ms);
+        }
         let metadata = self.inner.list_deferred_message_metadata(group_id)?;
         self.deferred_release_read_fault.metadata_read();
         Ok(metadata)
@@ -696,9 +698,10 @@ impl MessageStorage for FaultStorage {
             self.preparation_delay
                 .graph_calls
                 .fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(
-                self.preparation_delay.graph_ms.load(Ordering::SeqCst) as u64,
-            ));
+            let delay_ms = self.preparation_delay.graph_ms.load(Ordering::SeqCst) as u64;
+            if delay_ms > 0 {
+                self.preparation_delay.monotonic.advance_ms(delay_ms);
+            }
         }
         self.deferred_usage_read_fault
             .read(&self.inner, group_id, states, at_or_after_epoch)
@@ -2307,6 +2310,7 @@ fn slow_preparation_case(
     let mut bob = signed_builder(faults, b"slow-preparation")
         .legacy_compatibility_profile()
         .peeler(Box::new(OpaquePeeler))
+        .monotonic_clock(delay.monotonic.clone())
         .build()
         .unwrap();
     let group_id = confirmed_solo_group(&mut bob, "slow preparation");

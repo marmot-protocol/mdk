@@ -6,6 +6,28 @@ use cgka_conformance_simulator::{
     run_scenario_report,
 };
 
+use super::{create_group, observe, observe_exact, scenario_v2, send, tick};
+
+fn in_group(group: &str, action: ScenarioStep) -> ScenarioStep {
+    ScenarioStep::InGroup {
+        group: group.into(),
+        action: Box::new(action),
+    }
+}
+
+fn create(name: &str, invitees: &[&str], pending: &str) -> ScenarioStep {
+    create_group(name, invitees, Some(&["alice"]), pending)
+}
+
+fn accept_all() -> ScenarioStep {
+    ScenarioStep::AcknowledgeOutbound {
+        client: "alice".into(),
+        publication: None,
+        selection: Default::default(),
+        outcome: SubjectOutboundOutcome::Accepted,
+    }
+}
+
 #[test]
 fn v2_schema_declares_every_v2_executable_step_kind() {
     let schema: serde_json::Value =
@@ -170,23 +192,17 @@ fn group_profile_update_is_v3_only_and_requires_at_least_one_field() {
 
 #[test]
 fn nested_and_non_group_actions_fail_ir_preflight() {
-    let base = ScenarioSpec {
-        name: "scenario-ir/invalid-group-wrapper".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into()],
-        topology: Default::default(),
-        steps: vec![],
-    };
+    let base = scenario_v2("scenario-ir/invalid-group-wrapper", &["alice"], vec![]);
     let mut nested = base.clone();
-    nested.steps.push(ScenarioStep::InGroup {
-        group: "red".into(),
-        action: Box::new(ScenarioStep::InGroup {
-            group: "blue".into(),
-            action: Box::new(ScenarioStep::ClearEvents {
+    nested.steps.push(in_group(
+        "red",
+        in_group(
+            "blue",
+            ScenarioStep::ClearEvents {
                 clients: vec!["alice".into()],
-            }),
-        }),
-    });
+            },
+        ),
+    ));
     assert!(
         compile_scenario(&nested)
             .expect_err("nested wrapper fails")
@@ -195,10 +211,9 @@ fn nested_and_non_group_actions_fail_ir_preflight() {
     );
 
     let mut nongroup = base;
-    nongroup.steps.push(ScenarioStep::InGroup {
-        group: "red".into(),
-        action: Box::new(ScenarioStep::DeliverAll),
-    });
+    nongroup
+        .steps
+        .push(in_group("red", ScenarioStep::DeliverAll));
     assert!(
         compile_scenario(&nongroup)
             .expect_err("transport action is not group scoped")
@@ -207,40 +222,15 @@ fn nested_and_non_group_actions_fail_ir_preflight() {
     );
 }
 
-fn red_group_scenario(name: &str, group: &str, action: ScenarioStep) -> ScenarioSpec {
-    ScenarioSpec {
-        name: name.into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into()],
-        topology: Default::default(),
-        steps: vec![
-            ScenarioStep::InGroup {
-                group: "red".into(),
-                action: Box::new(ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "red".into(),
-                    invitees: vec![],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "red-create".into(),
-                }),
-            },
-            ScenarioStep::InGroup {
-                group: group.into(),
-                action: Box::new(action),
-            },
-        ],
-    }
-}
-
 #[tokio::test]
 async fn typoed_group_label_fails_closed_at_execution() {
-    let scenario = red_group_scenario(
+    let scenario = scenario_v2(
         "scenario-ir/unknown-group",
-        "reed",
-        ScenarioStep::Observe {
-            clients: vec!["alice".into()],
-        },
+        &["alice"],
+        vec![
+            in_group("red", create("red", &[], "red-create")),
+            in_group("reed", observe(&["alice"])),
+        ],
     );
     let report = run_scenario_report(&scenario, None)
         .await
@@ -257,12 +247,18 @@ async fn refused_admin_leave_fails_the_step_without_unwinding() {
     // A sole admin may not self-remove (MIP-03 admin policy), so the engine
     // refuses this leave. The refusal must surface as a failed scenario step
     // in the report, not unwind the harness.
-    let scenario = red_group_scenario(
+    let scenario = scenario_v2(
         "scenario-ir/refused-admin-leave",
-        "red",
-        ScenarioStep::Leave {
-            client: "alice".into(),
-        },
+        &["alice"],
+        vec![
+            in_group("red", create("red", &[], "red-create")),
+            in_group(
+                "red",
+                ScenarioStep::Leave {
+                    client: "alice".into(),
+                },
+            ),
+        ],
     );
     let report = run_scenario_report(&scenario, None)
         .await
@@ -276,33 +272,15 @@ async fn refused_admin_leave_fails_the_step_without_unwinding() {
 
 #[tokio::test]
 async fn wrapped_action_id_is_used_by_fault_selectors_and_the_runtime_ledger() {
-    let in_group = |action| ScenarioStep::InGroup {
-        group: "red".into(),
-        action: Box::new(action),
-    };
-    let scenario = ScenarioSpec {
-        name: "scenario-ir/wrapped-action-id".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into(), "bob".into()],
-        topology: Default::default(),
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "red".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
+    let scenario = scenario_v2(
+        "scenario-ir/wrapped-action-id",
+        &["alice", "bob"],
+        vec![
+            in_group("red", create("red", &["bob"], "create")),
             ScenarioStep::accept_publication("alice", "create"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "held".into(),
-            }),
+            tick(&["bob"]),
+            in_group("red", send("alice", "held")),
             ScenarioStep::WithholdMessage {
                 selector: ScenarioMessageSelectorV2 {
                     action_id: Some("step-4:send_app_message@red".into()),
@@ -311,31 +289,18 @@ async fn wrapped_action_id_is_used_by_fault_selectors_and_the_runtime_ledger() {
                 },
                 label: "held-red-app".into(),
             },
-            ScenarioStep::AcknowledgeOutbound {
-                client: "alice".into(),
-                publication: None,
-                selection: Default::default(),
-                outcome: SubjectOutboundOutcome::Accepted,
-            },
+            accept_all(),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            in_group(ScenarioStep::Observe {
-                clients: vec!["bob".into()],
-            }),
+            tick(&["bob"]),
+            in_group("red", observe(&["bob"])),
             ScenarioStep::ReleaseWithheld {
                 label: "held-red-app".into(),
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            in_group(ScenarioStep::ObserveExact {
-                clients: vec!["bob".into()],
-            }),
+            tick(&["bob"]),
+            in_group("red", observe_exact(&["bob"])),
         ],
-    };
+    );
 
     let report = run_scenario_report(&scenario, None)
         .await
@@ -350,33 +315,14 @@ async fn wrapped_action_id_is_used_by_fault_selectors_and_the_runtime_ledger() {
 
 #[test]
 fn grouped_scenarios_reject_unwrapped_group_scoped_actions() {
-    let scenario = ScenarioSpec {
-        name: "scenario-ir/ambiguous-unwrapped-group-action".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into()],
-        topology: Default::default(),
-        steps: vec![
-            ScenarioStep::InGroup {
-                group: "red".into(),
-                action: Box::new(ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "red".into(),
-                    invitees: vec![],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                }),
-            },
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "ambiguous".into(),
-                invitees: vec![],
-                required_features: vec![],
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "ambiguous".into(),
-            },
+    let scenario = scenario_v2(
+        "scenario-ir/ambiguous-unwrapped-group-action",
+        &["alice"],
+        vec![
+            in_group("red", create("red", &[], "create")),
+            create("ambiguous", &[], "ambiguous"),
         ],
-    };
+    );
 
     let error = compile_scenario(&scenario).expect_err("ambiguous action must fail preflight");
     assert_eq!(error.step_index, Some(1));
@@ -385,29 +331,14 @@ fn grouped_scenarios_reject_unwrapped_group_scoped_actions() {
 
 #[tokio::test]
 async fn grouped_observe_of_non_member_is_a_structured_failure() {
-    let in_group = |action| ScenarioStep::InGroup {
-        group: "red".into(),
-        action: Box::new(action),
-    };
-    let scenario = ScenarioSpec {
-        name: "scenario-ir/non-member-observe".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into(), "bob".into()],
-        topology: Default::default(),
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "red".into(),
-                invitees: vec![],
-                required_features: vec![],
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
-            in_group(ScenarioStep::ObserveExact {
-                clients: vec!["bob".into()],
-            }),
+    let scenario = scenario_v2(
+        "scenario-ir/non-member-observe",
+        &["alice", "bob"],
+        vec![
+            in_group("red", create("red", &[], "create")),
+            in_group("red", observe_exact(&["bob"])),
         ],
-    };
+    );
 
     let report = run_scenario_report(&scenario, None)
         .await

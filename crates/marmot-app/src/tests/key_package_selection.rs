@@ -997,14 +997,18 @@ async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
         let now = unix_now_seconds();
         let old = candidate(
             account,
-            package.clone(),
+            device_package(&app, account, false),
             "white",
             Some("whitenoise"),
-            now - 20,
+            now - 10,
         );
         let mut replacement = candidate(account, package.clone(), "white", Some("whitenoise"), now);
         replacement.content = "not base64".into();
-        let fallback = candidate(account, package, "amethyst", Some("amethyst"), now - 10);
+        let fallback = candidate(account, package, "amethyst", Some("amethyst"), now - 20);
+        assert_eq!(
+            selected(&app, account, &[&old, &fallback]),
+            ids(&[&old, &fallback])
+        );
         fetcher
             .events_only_in_single_author
             .lock()
@@ -1030,6 +1034,21 @@ async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
         .await
         .unwrap();
     assert_eq!(source_ids(&actual), expected);
+    let requests = fetcher.requests.lock().unwrap();
+    let package_queries = requests
+        .iter()
+        .flat_map(|request| &request.queries)
+        .filter(|query| query.kind == KIND_MARMOT_KEY_PACKAGE);
+    assert!(package_queries.clone().any(|query| {
+        accounts
+            .iter()
+            .all(|account| query.authors.contains(&account.account_id_hex))
+    }));
+    for account in &accounts {
+        assert!(package_queries.clone().any(|query| {
+            query.authors.as_slice() == std::slice::from_ref(&account.account_id_hex)
+        }));
+    }
 }
 
 const UPDATED_DIRECT_OUTBOX: &str = "wss://new-outbox.example";
@@ -2503,7 +2522,7 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
     )
     .await
     .unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2559,7 +2578,7 @@ async fn a_losing_same_second_relay_list_is_still_a_tie() {
         )
         .await;
         if marker == "write" {
-            assert_eq!(source_ids(&result.unwrap().key_packages), vec![compatible]);
+            assert_selected_source(result.unwrap(), compatible);
         } else {
             assert!(
                 matches!(
@@ -2618,7 +2637,7 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
     )
     .await
     .unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2654,7 +2673,7 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         .push(compatible.clone());
     let compatible = compatible.id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2707,7 +2726,7 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
     tie_directory_relay_list(&fetcher, &bob, &tied);
     let compatible = serve_on_tied_relay(&fetcher, &added[0]).id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2733,7 +2752,7 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
     tie_directory_relay_list(&fetcher, &bob, &["wss://tied.example"]);
     let compatible = serve_on_tied_relay(&fetcher, "wss://tied.example").id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2864,7 +2883,21 @@ async fn an_outbox_relisted_with_a_root_slash_was_already_read() {
         )
         .await,
     );
-    assert!(relay_lists_were_read_from(&fetcher, "wss://shared.example"));
+    let requests = fetcher.requests.lock().unwrap();
+    let reads = requests
+        .iter()
+        .filter(|request| {
+            request
+                .queries
+                .iter()
+                .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
+        })
+        .flat_map(|request| &request.endpoints)
+        .map(|endpoint| endpoint.0.as_str())
+        .filter(|url| url.trim_end_matches('/') == "wss://shared.example")
+        .collect::<Vec<_>>();
+    assert_eq!(reads, ["wss://shared.example"]);
+    drop(requests);
     app.close_storage().unwrap();
 }
 
@@ -3089,6 +3122,7 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
         .unwrap()
         .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     prewarm(&app, &bob).await;
+    fetcher.requests.lock().unwrap().clear();
     *fetcher.failing_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     *fetcher.failing_endpoint_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -3100,6 +3134,17 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
     let groups = app.groups("alice").unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id_hex, hex::encode(created.as_slice()));
+    let read = |endpoint: &str, kind| {
+        fetcher.requests.lock().unwrap().iter().any(|request| {
+            request.endpoints.iter().any(|relay| relay.0 == endpoint)
+                && request
+                    .queries
+                    .iter()
+                    .any(|query| query.kind == kind && query.authors.contains(&bob.account_id_hex))
+        })
+    };
+    assert!(read("wss://directory.example", KIND_NIP65_RELAY_LIST));
+    assert!(read("wss://shared.example", KIND_MARMOT_KEY_PACKAGE));
     runtime.shutdown().await;
     app.close_storage().unwrap();
 }
@@ -3616,18 +3661,35 @@ async fn legacy_slots_never_select_or_mask_current_slots() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_expired() {
-    let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
+    let (_root, mut app, accounts, fetcher) = member_resolution_fixture(1, false).await;
+    let now = unix_now_seconds();
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
+    app.inner_mut().directory_test_clock = Some(clock.clone());
     let owner = availability_owner(&app, &accounts[0]);
-    let expired = package_expiring_at(&app, &accounts[0], unix_now_seconds() - 1, false);
-    let mut publication = member_resolution_key_package_event(
+    let expires = now + 600;
+    let publication = member_resolution_key_package_event(
         &accounts[0],
-        fresh_key_package_for_account(&app, &accounts[0], false).await,
+        package_expiring_at(&app, &accounts[0], expires, false),
     );
-    publication.content = BASE64_STANDARD.encode(expired.bytes());
-    publication.id = "ee".repeat(32);
+    let event_id = publication.id.clone();
     clear_packages(&fetcher);
     fetcher.events.lock().unwrap().push(publication);
 
+    assert_eq!(refresh_availability(&app, &owner).await.ready, 1);
+    let page = availability_page(&app, &owner);
+    assert_eq!(page.rows[0].state, FollowAvailabilityState::Ready);
+    assert_eq!(
+        page.rows[0].key_package_event_id.as_deref(),
+        Some(event_id.as_str())
+    );
+    clock.store(expires + 1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        availability_page(&app, &owner).rows[0].state,
+        FollowAvailabilityState::Unknown
+    );
+
+    let owner = app.account_home().create_account("after-expiry").unwrap();
+    remember_follows(&app, &owner, vec![accounts[0].account_id_hex.clone()]);
     let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 0);
     assert_eq!(status.unknown, 1);
@@ -3685,31 +3747,31 @@ async fn availability_obsolete_only() {
 async fn availability_multi_slot() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let owner = availability_owner(&app, &accounts[0]);
-    let last_resort = package_expiring_at(&app, &accounts[0], unix_now_seconds() + 3_000, true);
-    let mut publication = member_resolution_key_package_event(&accounts[0], last_resort);
-    publication.id = "bb".repeat(32);
-    let created_at = publication.created_at;
-    let publication_id = publication.id.clone();
-    fetcher.events.lock().unwrap().push(publication);
-    for event in fetcher.events.lock().unwrap().iter_mut() {
-        if event.kind == KIND_MARMOT_KEY_PACKAGE
-            && event.pubkey == accounts[0].account_id_hex
-            && event.id != publication_id
-        {
-            event.created_at = created_at.saturating_sub(1);
-        }
-    }
-
-    let selected = {
-        let events = fetcher.events.lock().unwrap();
-        let publications = events.iter().collect::<Vec<_>>();
-        select(&app, &accounts[0], &publications).unwrap()
-    };
-    assert_eq!(selected.value.len(), 1);
+    let account = &accounts[0];
+    let now = unix_now_seconds();
+    let preferred = candidate(
+        account,
+        device_package(&app, account, false),
+        "single-use",
+        None,
+        now - 10,
+    );
+    let fallback = device_event(&app, account, "last-resort", now);
+    assert_eq!(
+        selected(&app, account, &[&fallback, &preferred]),
+        ids(&[&preferred, &fallback])
+    );
+    let preferred_id = preferred.id.clone();
+    clear_packages(&fetcher);
+    fetcher.events.lock().unwrap().extend([fallback, preferred]);
 
     let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
     let page = availability_page(&app, &owner);
+    assert_eq!(
+        page.rows[0].key_package_event_id.as_deref(),
+        Some(preferred_id.as_str())
+    );
     assert_eq!(
         page.rows[0].state,
         FollowAvailabilityState::Ready,
@@ -3789,6 +3851,27 @@ async fn availability_recovery_stays_bounded() {
     assert_eq!(status.not_found, 0, "{status:?}");
     let requests = fetcher.requests.lock().unwrap();
     assert!(requests.len() <= 2, "{}", requests.len());
+    let mut routes = requests
+        .iter()
+        .filter(|request| {
+            request.queries.iter().any(|query| {
+                query.kind == KIND_MARMOT_KEY_PACKAGE
+                    && query.authors.contains(&accounts[0].account_id_hex)
+            })
+        })
+        .flat_map(|request| &request.endpoints)
+        .map(|endpoint| endpoint.0.as_str())
+        .collect::<Vec<_>>();
+    routes.sort_unstable();
+    assert_eq!(
+        routes,
+        [
+            "wss://outbox-0.example",
+            "wss://outbox-1.example",
+            "wss://outbox-2.example",
+            "wss://outbox-3.example",
+        ]
+    );
     assert!(
         requests.iter().all(|request| request.endpoints.len()
             <= nostr_directory::MAX_FOLLOW_AVAILABILITY_RELAYS_PER_TARGET),
@@ -4431,4 +4514,10 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
     );
 
     app.close_storage().unwrap();
+}
+fn assert_selected_source(
+    resolved: nostr_directory::ResolvedMemberKeyPackages,
+    compatible: String,
+) {
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
 }
