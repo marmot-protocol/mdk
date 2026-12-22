@@ -594,6 +594,14 @@ class PqAndLinkedDeviceAssertionsTest(unittest.TestCase):
 
 
 class ReportSchemaCompatibilityTest(unittest.TestCase):
+    def test_wrong_legacy_peer_archive_rejected_before_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "wrong.zip"
+            archive.write_bytes(b"wrong release")
+            with self.assertRaisesRegex(rc_run.ScenarioFailure, "legacy peer checksum"):
+                rc_run.compile_driver(archive, rc_run.LEGACY_PEER_SHA, Path(tmp) / "peer",
+                                      expected_digest=rc_run.LEGACY_PEER_DIGEST)
+
     def test_default_verify_report_accepted_by_rc_release_publish_gate(self) -> None:
         stable_sha = "a" * 40
         candidate_sha = "b" * 40
@@ -614,7 +622,12 @@ class ReportSchemaCompatibilityTest(unittest.TestCase):
             },
         )
 
-        async def fake_run_case(case, mode, _s, _c, _relay, _root, result, **_kw):
+        legacy = rc_run.Bundle(Path("/tmp/legacy"), Path("/tmp"), {"version": "0.23.0"})
+
+        async def fake_run_case(case, mode, _s, _c, _relay, _root, result, *, peer_bundle, **_kw):
+            self.assertIs(_s, stable_bundle)
+            self.assertIs(_c, stable_bundle if mode == "same-version" else candidate_bundle)
+            self.assertIs(peer_bundle, legacy if case == "owed-unsealed-welcome" else stable_bundle)
             result["status"] = "rejected" if mode == "resume-disabled" else "passed"
 
         args = rc_run.parse_args([
@@ -625,12 +638,13 @@ class ReportSchemaCompatibilityTest(unittest.TestCase):
         report = {"schema": 1, "status": "failed", "results": []}
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(rc_run, "compile_driver", side_effect=[stable_bundle, candidate_bundle]),
+            mock.patch.object(rc_run, "compile_driver", side_effect=[stable_bundle, candidate_bundle, legacy]),
             mock.patch.object(rc_run, "run_case", side_effect=fake_run_case),
             mock.patch("sys.stdout", new=io.StringIO()),
         ):
             asyncio.run(rc_run.verify(args, report, Path(tmp)))
 
+        self.assertEqual(report["legacy_peer"], legacy.identity)
         self.assertEqual(report["status"], "passed")
         inputs = {
             "stable": {"version": "0.23.0", "sha": stable_sha, "bundle_sha256": stable_digest},
