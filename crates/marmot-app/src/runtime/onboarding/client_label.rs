@@ -67,33 +67,6 @@ fn is_tag(c: char) -> bool {
     matches!(c, '\u{E0000}'..='\u{E007F}')
 }
 
-/// Unicode's `Default_Ignorable_Code_Point` property (DerivedCoreProperties):
-/// characters that render as nothing unless a font or script gives them a
-/// job. Unassigned code points in these ranges are included, as the property
-/// reserves them for future invisible characters.
-fn default_ignorable(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFF8}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
-}
-
 /// The default-ignorable characters a label keeps because they change how a
 /// visible neighbour renders: joiners and non-joiners (emoji sequences and
 /// several scripts), variation selectors (emoji or text presentation, CJK
@@ -113,7 +86,7 @@ fn modifier(c: char) -> bool {
 /// Whether a character draws anything on its own. A word with no such
 /// character would read as a blank app name.
 fn visible(c: char) -> bool {
-    !default_ignorable(c)
+    !crate::unicode::is_default_ignorable(c)
 }
 
 /// Rejects control characters, default-ignorable characters other than
@@ -124,8 +97,9 @@ fn visible(c: char) -> bool {
 /// fillers that would make two labels look identical.
 fn displayable(c: char) -> bool {
     !c.is_control()
-        && !matches!(c, '\u{FFF9}'..='\u{FFFB}' | '\u{13430}'..='\u{1343F}')
-        && (!default_ignorable(c) || modifier(c))
+        && !crate::unicode::is_interlinear_annotation(c)
+        && !matches!(c, '\u{13430}'..='\u{1343F}')
+        && (!crate::unicode::is_default_ignorable(c) || modifier(c))
 }
 
 #[cfg(test)]
