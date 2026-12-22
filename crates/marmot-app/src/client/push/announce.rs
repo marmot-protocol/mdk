@@ -679,7 +679,7 @@ impl AppClient {
     /// state is stored and stable, and the post-join history fetch has ended.
     /// T counts from then.
     pub(crate) async fn advance_push_join_windows(&mut self) {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return;
         }
         let now_ms = self.push_now_ms();
@@ -800,7 +800,7 @@ impl AppClient {
     /// `fetching`) ensures a newly arrived group wakes `Job::Push` at most
     /// once even when its relays are unreachable.
     pub(crate) fn push_fetch_clock_has_unsampled_group(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+        if self.push_gossip_held()
             || self.push_fetch_clock.use_account_clock
             || self.test_push_can_fetch_override().is_some()
         {
@@ -929,7 +929,7 @@ impl AppClient {
     /// sampling (5 s). Returns `None` once work is settled or held (`NotYet`)
     /// so `Job::Push` never busy-loops.
     pub(crate) fn next_push_fetch_clock_wait(&self) -> Option<Duration> {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return None;
         }
         let now_ms = self.push_now_ms();
@@ -1243,7 +1243,7 @@ impl AppClient {
     /// brought.
     fn owed_push_announces(&self) -> Result<BTreeMap<String, OwedPushAnnounce>, AppError> {
         let mut owed = BTreeMap::new();
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return Ok(owed);
         }
         let now_ms = self.push_now_ms();
@@ -1435,7 +1435,7 @@ impl AppClient {
 
     /// Whether an announce this device owes can be sent now.
     pub(crate) fn has_due_push_announce(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         match self.owed_push_announces() {
@@ -1466,7 +1466,7 @@ impl AppClient {
     /// window, not even for a changed record, so an offline device does not
     /// fill its outbox with announces.
     pub(crate) async fn send_due_push_announces(&mut self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         self.advance_push_join_windows().await;

@@ -11220,6 +11220,9 @@ fn schedule_push_work_after_turn(
     commands: &WorkerCommands,
 ) {
     client.retry_pending_member_add_push_shares();
+    if client.push_gossip_held() {
+        return; // The queued wake stays for the first turn after the hold.
+    }
     if client.take_queued_push_registration_share()
         || client.has_due_push_snapshot()
         || client.has_due_push_announce()
@@ -15094,6 +15097,55 @@ mod tests {
                 .is_some()
         );
         assert!(!client.has_due_push_announce());
+    }
+
+    /// A sign-out sends no push gossip, so what is owed arms nothing until a
+    /// sign-out that ends without a wipe lets it send. An armed retry would
+    /// send nothing and be armed again after every turn, ahead of the wipe's
+    /// own commands in the queue (mdk#4857).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owed_push_gossip_schedules_nothing_during_a_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, account) = alice_app(&dir);
+        let mut client = app.client(&account.label).await.unwrap();
+        let group = client
+            .create_group("signing out", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("no members to resolve");
+        client.test_push_device_can_fetch = Some(true);
+        client.push_announce_timing.catch_up_settle = Duration::ZERO;
+        client.advance_push_join_windows().await;
+        // Owes the periodic announce and queues the wake that sends it.
+        client.send(&group, b"first message").await.unwrap();
+        assert!(client.push_timing_owed());
+        assert!(client.has_pending_push_registration_work());
+        let (commands, _received) = test_worker_channel(2);
+        let mut scheduled = ScheduledRetry::new(RetryWork::PushRegistration);
+
+        let signing_out = app.begin_signing_out(&account.account_id_hex);
+        schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
+        assert!(!scheduled.is_armed());
+        assert!(!client.push_timing_owed());
+        assert!(!client.has_due_push_announce());
+        assert!(!client.has_pending_push_registration_work());
+        assert!(
+            client.take_queued_push_registration_share(),
+            "the queued wake is kept for a sign-out that ends without a wipe"
+        );
+        // A host push command reaches this without going through the retry.
+        client.send_due_push_announces().await;
+        let gossip = app
+            .group_push_gossip_state(&account.label, &hex::encode(group.as_slice()))
+            .unwrap()
+            .expect("the owed announce is recorded");
+        assert_eq!(gossip.last_announced_at_ms, None);
+
+        drop(signing_out);
+        schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
+        assert!(scheduled.is_armed());
+        assert!(client.push_timing_owed());
     }
 
     /// The watchdog reads push timing as owed while an announce is owed,
