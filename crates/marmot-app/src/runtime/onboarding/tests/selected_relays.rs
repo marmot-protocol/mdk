@@ -301,7 +301,7 @@ async fn generated_identity_stays_off_indexers_until_the_host_widens_it() {
 }
 
 // One thread, so the copy stays queued until this test awaits.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn restricting_an_account_stops_an_indexer_copy_still_queued() {
     for restricted in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -504,6 +504,31 @@ async fn setup_destinations_include_the_choices_an_unfinished_setup_saved() {
             (!restricted).then_some(true)
         );
     }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_destinations_include_the_relays_of_a_pending_repair() {
+    let (_directory, runtime, _network, _keys, id) = fixture().await;
+    missing_relays(&runtime, &id).await;
+    let repair = "wss://repair.example";
+    runtime
+        .account_setup()
+        .propose_onboarding_relays(
+            &id,
+            OnboardingStep::Relays,
+            Some((vec![repair.into()], vec![repair.into()])),
+        )
+        .await
+        .unwrap();
+    let destination = runtime
+        .accounts()
+        .app
+        .account_setup_destinations(Some(&id), vec![], vec![], true)
+        .unwrap()
+        .into_iter()
+        .find(|destination| destination.endpoint == repair);
+    assert!(destination.is_some_and(|destination| destination.declared));
     runtime.shutdown_and_close().await.unwrap();
 }
 

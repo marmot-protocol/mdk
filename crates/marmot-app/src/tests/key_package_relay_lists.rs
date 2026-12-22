@@ -219,6 +219,41 @@ async fn key_package_publish_publishes_app_relay_lists_once_their_absence_is_rea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_package_publish_leaves_missing_lists_to_the_user_of_a_restricted_account() {
+    let (_relay, relay_url) = mock_relay().await;
+    let secret = nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_secret_hex();
+    let (_directory, app, label) = import_offline(&secret, &relay_url);
+    app.set_account_selected_relays_only(&label, true).unwrap();
+
+    let error = app
+        .client(&label)
+        .await
+        .unwrap()
+        .publish_key_package()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::MissingRelayLists(ref kinds) if kinds.len() == 2),
+        "{error:?}"
+    );
+
+    let reader = tempfile::tempdir().unwrap();
+    let account_id_hex = app.account_home().account(&label).unwrap().account_id_hex;
+    let published = MarmotApp::with_relay(reader.path(), relay_url.clone())
+        .directory()
+        .fetch_current_account_relay_list_status_for_account_id(
+            &account_id_hex,
+            vec![TransportEndpoint(relay_url)],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(published.is_none(), "{published:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_package_publish_publishes_no_relay_list_when_an_app_relay_cannot_answer() {
     let (_relay, relay_url) = mock_relay().await;
     // A loopback port nothing listens on: that relay cannot confirm absence.

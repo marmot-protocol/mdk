@@ -3742,7 +3742,8 @@ impl MarmotApp {
     /// read finds (it caches them). Publish the app's relays only for a list
     /// that a complete read of those relays, and of the outboxes they
     /// advertise, proves absent. An incomplete read or a published list with
-    /// no usable relay publishes nothing and fails (mdk#2550).
+    /// no usable relay publishes nothing and fails (mdk#2550). So does a missing
+    /// list of an account restricted to its selected relays.
     async fn ensure_local_account_relay_lists(
         &self,
         label: &str,
@@ -3782,6 +3783,10 @@ impl MarmotApp {
                 default_relays.clone(),
             )
             .await?;
+        // A restricted account's new list needs the user's approval.
+        if !published.complete && self.account_selected_relays_only(label)? {
+            return Err(AppError::MissingRelayLists(published.missing));
+        }
         self.publish_missing_account_relay_lists_from_status(
             label,
             AccountRelayListBootstrap::new(default_relays.clone(), default_relays),

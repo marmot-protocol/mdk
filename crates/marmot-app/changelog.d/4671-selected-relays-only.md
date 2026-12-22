@@ -4,4 +4,4 @@
 
 ### Added
 
-- `selected_relays_only` keeps an account's setup, later relay-list and profile edits, and relay repair off the deployment's public indexers. It is saved with the account, and only `MarmotApp::set_account_selected_relays_only` lifts it. `MarmotApp::account_setup_destinations` previews the relays setup may contact (#4671).
+- `selected_relays_only` keeps an account's setup, later relay-list and profile edits, and relay repair off the deployment's public indexers. It is saved with the account, and only `MarmotApp::set_account_selected_relays_only` lifts it. Publishing or rotating a restricted account's KeyPackage fails with `MissingRelayLists` instead of publishing a list the account lacks. `MarmotApp::account_setup_destinations` previews the relays setup may contact (#4671).

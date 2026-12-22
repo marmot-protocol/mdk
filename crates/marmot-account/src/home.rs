@@ -1148,10 +1148,13 @@ impl AccountHome {
     ) -> AccountHomeResult<()> {
         let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
-        write_optional_bytes(
-            self.selected_relays_only_path(&account.label),
-            selected_relays_only.then_some(b"{}".as_slice()),
-        )
+        let path = self.selected_relays_only_path(&account.label);
+        // On Windows a rewrite moves the file away first, and a reader in
+        // between would see an unrestricted account.
+        if selected_relays_only && path.try_exists()? {
+            return Ok(());
+        }
+        write_optional_bytes(path, selected_relays_only.then_some(b"{}".as_slice()))
     }
 
     /// Retain the last cancelled checkpoint while removing its active gate.

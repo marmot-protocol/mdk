@@ -1034,12 +1034,13 @@ avoid that before the first request leaves the device:
 1. Call `account_setup_destinations(account_ref, declared_relays,
    selected_relays, selected_relays_only)`. Pass no `account_ref` for a new
    account. For one that exists, pass it: a resumed setup uses the relays its
-   first call saved, so the preview adds them. The call contacts nothing. It
-   returns each relay setup may contact, marked `declared` (the account's relay
-   lists will name it), `selected` (you chose it for lookup or first
-   publication) and `public_indexer`. One relay can have several roles. A relay that is only `public_indexer` disappears when you
-   pass `true`; one the user also declared or selected stays, because it is still
-   contacted.
+   first call saved and those of a repair awaiting approval or publication, so
+   the preview adds them. The call contacts nothing. It returns each relay setup
+   may contact, marked `declared` (the account's relay lists will name it),
+   `selected` (you chose it for lookup or first publication) and
+   `public_indexer`. One relay can have several roles. A relay that is only
+   `public_indexer` disappears when you pass `true`; one the user also declared
+   or selected stays, because it is still contacted.
 2. Pass the user's choice as `selected_relays_only` to `create_identity`,
    `create_identity_with_profile`, `create_identity_with_initial_profile`,
    `login`, `login_recovering_incomplete_setup`, `login_external_signer` or
@@ -1059,7 +1060,9 @@ find. A signing `login` and the signer logins fail when the named relays do not
 serve the lists: with `DirectoryLookupIncomplete` when a relay did not finish
 answering, or a `Runtime` error naming the missing lists when all did. An `npub` login that only tracks an
 identity publishes nothing and succeeds. Interactive onboarding shows its normal repair proposal and waits for
-approval, even with `create_missing_inbox_list`. Offer the user another discovery
+approval, even with `create_missing_inbox_list`. Publishing or rotating a
+KeyPackage also fails with the missing-lists error instead of publishing the
+app's own relays as the account's lists. Offer the user another discovery
 relay, or `set_account_selected_relays_only(account_ref, false)` and a retry,
 before they approve a new list.
 

@@ -1543,6 +1543,11 @@ impl MarmotApp {
             relays.declared.extend(checkpoint.options.default_relays);
             relays.declared.extend(checkpoint.options.inbox_relays);
             relays.selected.extend(checkpoint.options.discovery_relays);
+            // An approved repair publishes to the relays it names.
+            if let Some(proposal) = checkpoint.snapshot.proposal {
+                relays.declared.extend(proposal.read_relays);
+                relays.declared.extend(proposal.write_relays);
+            }
         }
         Ok(relays)
     }
