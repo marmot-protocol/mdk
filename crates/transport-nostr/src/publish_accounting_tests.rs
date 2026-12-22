@@ -401,7 +401,7 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
         .publish(group_request(
             alice_id.clone(),
             message,
-            vec![endpoint_a, endpoint_b],
+            vec![endpoint_a.clone(), endpoint_b],
             1,
         ))
         .await
@@ -410,8 +410,29 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     assert_eq!(counts(&plane).await, (1, 1, 0, 0));
 
+    // Queue a distinct sentinel publish on the same FIFO delivery path: if the
+    // overlapping publish queued a duplicate copy, it arrives ahead of it.
+    let sentinel = MessageId::new(vec![0x55; 32]);
+    let sentinel_message = group_event("sentinel", &transport_group_id)
+        .to_transport_message()
+        .expect("sentinel event maps");
+    client.set_script(PublishScript::Outcome(NostrPublishOutcome {
+        message_id: Some(sentinel.clone()),
+        accepted: vec![receipt(&endpoint_a)],
+        failed: vec![],
+    }));
+    alice
+        .publish(group_request(
+            alice_id.clone(),
+            sentinel_message,
+            vec![endpoint_a],
+            1,
+        ))
+        .await
+        .expect("sentinel publish");
+
     for (adapter, account_id) in [(alice, alice_id), (bob, bob_id)] {
-        let delivery = timeout(Duration::from_secs(1), adapter.receive())
+        let delivery = timeout(Duration::from_secs(5), adapter.receive())
             .await
             .expect("local delivery")
             .expect("receive")
@@ -419,10 +440,13 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
         assert_eq!(delivery.account_id, account_id);
         assert_eq!(delivery.group_id_hint, Some(group_id.clone()));
         assert_eq!(delivery.message.id, canonical);
-        assert!(
-            timeout(Duration::from_millis(50), adapter.receive())
-                .await
-                .is_err(),
+        let next = timeout(Duration::from_secs(5), adapter.receive())
+            .await
+            .expect("sentinel local delivery")
+            .expect("receive")
+            .expect("delivery");
+        assert_eq!(
+            next.message.id, sentinel,
             "overlapping endpoints must not queue a second delivery"
         );
     }
@@ -469,17 +493,13 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
         .expect_err("publish error");
     assert!(matches!(error, TransportAdapterError::Publish(message) if message == "scripted"));
     assert_eq!(counts(&fixture.plane).await, (2, 0, 2, 0));
-    assert!(
-        timeout(Duration::from_millis(50), bob.receive())
-            .await
-            .is_err(),
-        "rejected and failed publishes must not deliver locally"
-    );
 
     // A publish that asked for an acknowledgement and got an empty answer
     // reached no one, so no local subscriber gets it either: a local copy
     // would stand in for a relay's (mdk#2332). A zero-ack publish still
-    // loops back without receipts, so it is the first delivery Bob sees.
+    // loops back without receipts, so it is the first delivery Bob sees,
+    // proving none of the rejected, failed, or unanswered publishes delivered
+    // locally on the same FIFO channel.
     let unanswered = fixture
         .publish(PublishScript::Empty, 1)
         .await
@@ -503,7 +523,7 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
         .expect("delivery");
     assert_eq!(
         delivery.message.id, zero_ack.message.id,
-        "an unanswered publish must not deliver locally"
+        "rejected, failed, and unanswered publishes must not deliver locally"
     );
 }
 
