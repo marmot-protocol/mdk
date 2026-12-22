@@ -9108,7 +9108,7 @@ async fn paused_maintenance_persists_future_capture_fence_on_idle_timer_without_
     task.await.unwrap();
 
     // Part 3: sibling-relay fence coalescing on the same paused turn evicts
-    // the group from `Admission::read`. `future_capture_needs_reconcile` must
+    // the group from `Admission::read`. `future_capture_reconcile_at` must
     // refresh the evicted group instead of treating the missing entry as
     // settled, arm the `t3 + 1` deadline, persist the future capture fence once
     // `t3 + 1` becomes owed, and survive reopening a fresh runner without live
@@ -9222,6 +9222,90 @@ async fn paused_maintenance_persists_future_capture_fence_on_idle_timer_without_
             .iter()
             .any(|fence| fence.routes.contains(&coalesced_group) && fence.release_before == t3 + 1),
         "persisted future-capture fence must survive reopening without live counts"
+    );
+}
+
+/// Coverage can already reach past now when a relay's clock runs ahead. A
+/// paused runner holding a capture that ends later still sleeps until the
+/// first second it will owe, rather than waking every second on the way there
+/// (mdk#4625).
+#[tokio::test]
+async fn paused_future_capture_sleeps_until_the_first_second_it_will_owe() {
+    // Seconds from now: covered through, the capture, and when it first owes.
+    let cases = [
+        ("covered past now", 600, (0, 3600), Some(601)),
+        ("starts later", 0, (100, 3600), Some(100)),
+        ("covered whole", 600, (0, 300), None),
+    ];
+    for (case, covered, (since, until), owes_in) in cases {
+        let (account, clock, t0) = timed_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+        let route = group(1);
+        let (since, until) = (t0 + since, t0 + until);
+        let owes_at = owes_in.map(|seconds| t0 + seconds);
+        account.goal(&route, t0 - HOUR);
+        account.swept(&route, RELAY, &[], t0 - HOUR, t0 + covered);
+        let host = account.single_host(&clock, &route, &relay);
+        host.track_live_fences.store(true, Ordering::SeqCst);
+        host.set_counts(vec![LiveCount {
+            routes: vec![route.clone()],
+            relay: RELAY.to_owned(),
+            since,
+            oldest_seen: Some(until),
+        }]);
+        let (mut runner, handle) = runner(&host, test_policy());
+        handle.set_paused(true);
+        assert_eq!(
+            idle(runner.step().await),
+            owes_at,
+            "{case}: admission sleeps until the capture first owes"
+        );
+        assert_eq!(
+            host.next_fence_expiration(),
+            owes_at,
+            "{case}: the cached fences last until the capture first owes"
+        );
+        assert!(account.fences().is_empty(), "{case}: nothing is owed yet");
+
+        if let Some(owes_at) = owes_at {
+            clock.advance_to(owes_at);
+            assert_eq!(idle(runner.step().await), None, "{case}");
+            let fences = account.fences();
+            assert_eq!(fences.len(), 1, "{case}: fenced the second it owes");
+            assert_eq!(fences[0].2.since_seconds, since, "{case}");
+            assert_eq!(fences[0].2.until_seconds, until, "{case}");
+        }
+        assert_eq!(
+            relay.requests(),
+            0,
+            "{case}: a paused runner fetches nothing"
+        );
+    }
+}
+
+/// An account can start or reconnect paused before it has any route. Its
+/// first survey still says nothing is catching up, instead of leaving the
+/// status at "never surveyed"; later surveys that looked at nothing stay
+/// silent (mdk#4625).
+#[tokio::test]
+async fn paused_start_without_routes_publishes_its_first_survey_once() {
+    let (account, clock, _) = timed_account();
+    let host = TestHost::new(&account, &clock, Vec::new(), &[]);
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().take(),
+        Some(BTreeSet::new()),
+        "the first survey is published although no route was in scope"
+    );
+
+    idle(runner.step().await);
+    assert_eq!(
+        *host.catching_up.lock().unwrap(),
+        None,
+        "a later survey with nothing in scope publishes nothing"
     );
 }
 

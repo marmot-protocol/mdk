@@ -831,54 +831,51 @@ impl<'t> Admission<'t> {
         Ok(())
     }
 
-    /// Whether a future-bounded live capture on `(route, relay)` can still
-    /// become owed as the wall clock advances past `turn.now` and lacks a
-    /// persisted fence covering `[since_seconds, until_seconds]`. Refreshes
+    /// When a future-bounded live capture on `(route, relay)` that lacks a
+    /// persisted fence covering `[since_seconds, until_seconds]` first owes a
+    /// second as the wall clock advances past `turn.now`. Refreshes
     /// `group_key` via keyed reads if `record_fences_for_scope` evicted it
-    /// after coalescing sibling fences past `per_unit`. Returns `false` once
-    /// persisted, when a standing live tail or retention cutoff
-    /// (`goal_until <= turn.now`) prevents clock progression from making any
-    /// second `> turn.now` owed, or when the unit is not an active fenced group
-    /// member.
-    fn future_capture_needs_reconcile(
+    /// after coalescing sibling fences past `per_unit`. `None` once persisted,
+    /// when a standing live tail, a retention cutoff (`goal_until`) or recorded
+    /// coverage keeps the clock from making any later second of it owed, or
+    /// when the unit is not an active fenced group member.
+    fn future_capture_reconcile_at(
         &mut self,
         route: &TransportReconciliationRoute,
         relay: &str,
         since_seconds: u64,
         until_seconds: u64,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<Option<u64>> {
         if *route == TransportReconciliationRoute::Inbox || until_seconds <= self.turn.now {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(group_key) = self.route_groups.get(route).cloned() else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(runner_route) = self
             .groups
             .get(&group_key)
             .and_then(|routes| routes.iter().find(|candidate| candidate.route == *route))
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        // Clock progression from `now` to `now + 1` can only grow owed debt
-        // into `(now, until_seconds]` if neither a standing live tail nor a
-        // retained cutoff already caps `owed_until` at or before `now`.
-        let owed_grows_next_second = self
+        // The clock can only grow owed debt into `(now, until_seconds]` as far
+        // as a standing live tail and a retained cutoff let `owed_until` go.
+        let owed_through = self
             .turn
             .tails
             .history_end(route, relay)
-            .is_none_or(|end| end > self.turn.now)
-            && runner_route
-                .goal_until
-                .is_none_or(|until| until > self.turn.now);
-        if !owed_grows_next_second {
-            return Ok(false);
+            .into_iter()
+            .chain(runner_route.goal_until)
+            .fold(until_seconds, u64::min);
+        if owed_through <= self.turn.now {
+            return Ok(None);
         }
         if !self.read.contains_key(&group_key)
             && let GroupKey::Group(group_id) = &group_key
             && self.is_group_given_up(group_id)?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let group = self.group(&group_key)?;
         let Some(member) = group
@@ -886,11 +883,14 @@ impl<'t> Admission<'t> {
             .iter()
             .find(|member| member.key.route == *route && member.key.relay == relay)
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(!member.stored.iter().any(|stored| {
+        if member.stored.iter().any(|stored| {
             stored.since_seconds <= since_seconds && stored.until_seconds >= until_seconds
-        }))
+        }) {
+            return Ok(None);
+        }
+        next_owed_second(&self.turn, route, relay, since_seconds, owed_through)
     }
 
     /// Give back what routes the runner no longer lists, or has suspended,
@@ -1169,15 +1169,24 @@ impl<'t> Admission<'t> {
                 // Once `first_owed` is already `Some`, advancing the clock can
                 // never change it; only when `first_owed` is `None` can a
                 // future-bounded capture enter the owed window.
-                let next_future_capture_at = if first_owed.is_none() && (!left || pursued) {
-                    captures
-                        .iter()
-                        .filter(|range| range.until_seconds > turn.now)
-                        .map(|range| range.since_seconds.max(turn.now.saturating_add(1)))
-                        .min()
-                } else {
-                    None
-                };
+                if first_owed.is_none() && (!left || pursued) {
+                    for range in &captures {
+                        let until = max_future_until
+                            .map_or(range.until_seconds, |cap| cap.min(range.until_seconds));
+                        if until > turn.now {
+                            member_expires = super::sooner(
+                                member_expires,
+                                next_owed_second(
+                                    &turn,
+                                    &route.route,
+                                    relay,
+                                    range.since_seconds,
+                                    until,
+                                )?,
+                            );
+                        }
+                    }
+                }
                 let has_future_saturated = unit
                     .as_ref()
                     .and_then(|unit| unit.saturated_second)
@@ -1186,13 +1195,11 @@ impl<'t> Admission<'t> {
                 // starts owing. `release_before()` can move from clock growth
                 // only when a currently serving failed/future-saturated member
                 // starts owing (which can strand the group) or when a
-                // future-bounded capture first becomes owed.
+                // future-bounded capture first becomes owed (above).
                 let needs_frontier_growth = position.is_none();
                 let needs_serving_growth =
                     position.is_none() && ((left && serves) || has_future_saturated);
-                if (needs_frontier_growth
-                    || needs_serving_growth
-                    || next_future_capture_at.is_some())
+                if (needs_frontier_growth || needs_serving_growth)
                     && let Some(goal_since) = turn.app.recovery_coverage_goal(&route.route)?
                 {
                     let next_debt_at = goal_since.max(turn.now.saturating_add(1));
@@ -1203,12 +1210,6 @@ impl<'t> Admission<'t> {
                         if needs_frontier_growth {
                             member_frontier_expires =
                                 super::sooner(member_frontier_expires, Some(next_debt_at));
-                        }
-                    }
-                    if let Some(capture_at) = next_future_capture_at {
-                        let capture_debt_at = goal_since.max(capture_at);
-                        if max_future_until.is_none_or(|cap| capture_debt_at <= cap) {
-                            member_expires = super::sooner(member_expires, Some(capture_debt_at));
                         }
                     }
                 }
@@ -1461,6 +1462,28 @@ fn merge(mut ranges: Vec<RecoveryCoverageRange>) -> Vec<RecoveryCoverageRange> {
         }
     }
     merged
+}
+
+/// The first second after `turn.now` in `[since_seconds, until_seconds]` that
+/// `relay` will owe `route` once the clock reaches it, as the ledger stands.
+/// `None` when recorded coverage already holds the rest: coverage reaches past
+/// now when a relay's clock runs ahead. Whatever could bring that second
+/// forward, such as lost coverage or a moved goal, invalidates what callers
+/// cache on its own.
+fn next_owed_second(
+    turn: &DebtTurn<'_>,
+    route: &TransportReconciliationRoute,
+    relay: &str,
+    since_seconds: u64,
+    until_seconds: u64,
+) -> StorageResult<Option<u64>> {
+    let from = since_seconds.max(turn.now.saturating_add(1));
+    Ok(turn
+        .app
+        .recovery_unit_debt(route, relay, until_seconds)?
+        .into_iter()
+        .find(|owed| owed.until_seconds >= from)
+        .map(|owed| owed.since_seconds.max(from)))
 }
 
 /// Those of `captures` (sorted, disjoint) that `debt` (sorted) still owes,
@@ -1803,10 +1826,7 @@ fn plan_with_pending_fences<'t>(
     let mut next_captures = BTreeMap::new();
     for (capture, current_fp) in evaluated_captures {
         let reconcile_at = if scope.contains(&capture.0) {
-            (capture.3 > turn.now
-                && admission
-                    .future_capture_needs_reconcile(&capture.0, &capture.1, capture.2, capture.3)?)
-            .then(|| turn.now.saturating_add(1))
+            admission.future_capture_reconcile_at(&capture.0, &capture.1, capture.2, capture.3)?
         } else {
             scope_in
                 .settled

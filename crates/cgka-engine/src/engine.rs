@@ -2629,9 +2629,9 @@ impl<S: StorageProvider> Engine<S> {
         transport_context: Option<marmot_forensics::AuditTransportContext>,
     ) -> Result<AuditedIngest<'msg>, EngineError> {
         let context = self.ingest_audit_context(transport_context);
-        let mut result = self.audited_ingest(msg, context, IngestEntry::Unrecorded, None, None)?;
-        if let AuditedIngest::InboxSealed(pending) = &mut result {
-            self.record_ingest_entry(pending.msg, &mut pending.context);
+        let result = self.audited_ingest(msg, context, IngestEntry::Unrecorded, None, None)?;
+        if let AuditedIngest::InboxSealed(pending) = &result {
+            self.record_ingest_entry(pending.msg, &pending.context);
         }
         Ok(result)
     }
@@ -2726,7 +2726,7 @@ impl<S: StorageProvider> Engine<S> {
         error: EngineError,
     ) -> Result<IngestOutcome, EngineError> {
         self.last_ingest_left_object_unpersisted = false;
-        let mut context = self.ingest_audit_context(None);
+        let context = self.ingest_audit_context(None);
         if let Ok(Some(crate::message_processor::RecordedIngest::Outcome(recorded))) =
             self.recorded_ingest(msg)
             && crate::message_processor::is_ignored_replay(&recorded)
@@ -2735,7 +2735,7 @@ impl<S: StorageProvider> Engine<S> {
             self.record_ingest_result(msg, context, &result);
             return result;
         }
-        self.record_ingest_entry(msg, &mut context);
+        self.record_ingest_entry(msg, &context);
         let content_id = peeled.and_then(|p| crate::welcome_content::WelcomeContentId::of(p).ok());
         let result = self.welcome_join_outcome(msg, content_id, peeled, Err(error));
         self.record_ingest_result(msg, context, &result);
@@ -2781,7 +2781,7 @@ impl<S: StorageProvider> Engine<S> {
     fn audited_ingest<'msg>(
         &mut self,
         msg: &'msg TransportMessage,
-        mut context: AuditEventContext,
+        context: AuditEventContext,
         entry: IngestEntry,
         unsealed: Option<
             Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
@@ -2802,7 +2802,7 @@ impl<S: StorageProvider> Engine<S> {
             && unsealed.is_none()
             && matches!(&msg.envelope, TransportEnvelope::Welcome { .. });
         if record_entry && !replay && !inbox_preflight {
-            self.record_ingest_entry(msg, &mut context);
+            self.record_ingest_entry(msg, &context);
         }
         let result = self.do_ingest(msg, recorded, unsealed, ratchet_tree);
         if matches!(&result, Ok(IngestOutcome::InboxSealed)) {
@@ -2821,7 +2821,7 @@ impl<S: StorageProvider> Engine<S> {
                         .as_ref()
                         .is_ok_and(crate::message_processor::is_ignored_replay)))
         {
-            self.record_ingest_entry(msg, &mut context);
+            self.record_ingest_entry(msg, &context);
         }
         self.record_ingest_result(msg, context, &result);
         result.map(AuditedIngest::Complete)
@@ -2862,20 +2862,11 @@ impl<S: StorageProvider> Engine<S> {
     /// row, when the transport layer supplied it, comes first, so an analyzer
     /// sees what arrived on the wire ahead of the engine's ingest_entry and
     /// outcome for the same message.
-    ///
-    /// Moving `transport.wire` into the `transport_received` payload clears it
-    /// from `context.transport` so the same ~1 KB wire envelope is not
-    /// duplicated inside `transport_received`'s own `record_context`,
-    /// `ingest_entry`, and the paired `ingest_outcome`/`ingest_error` (all of
-    /// which stay correlated by `operation_id`, `message_ref`, and the
-    /// remaining `record_context.transport` fields). Ignored replays that skip
-    /// `record_ingest_entry` retain `context.transport.wire` on their sole
-    /// `ingest_outcome` row.
-    fn record_ingest_entry(&self, msg: &TransportMessage, context: &mut AuditEventContext) {
+    fn record_ingest_entry(&self, msg: &TransportMessage, context: &AuditEventContext) {
         if let Some(wire) = context
             .transport
-            .as_mut()
-            .and_then(|transport| transport.wire.take())
+            .as_ref()
+            .and_then(|transport| transport.wire.clone())
         {
             self.audit_with_context(
                 None,

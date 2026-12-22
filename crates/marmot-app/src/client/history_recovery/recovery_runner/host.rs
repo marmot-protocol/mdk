@@ -246,7 +246,10 @@ pub(crate) struct AccountRunnerHost {
     /// registered yet has none, so each debt turn looks again until it does.
     relay_client: Mutex<Option<NostrSdkRelayClient>>,
     /// Last fence-input snapshot and live-fence list pushed via `fence_live_frames`.
-    last_fenced: Arc<Mutex<Option<LastFenced>>>,
+    /// Written only on the account worker. [`RunnerHost::next_fence_expiration`]
+    /// locks it on an async worker, so hold the lock only to read or replace
+    /// the state, never across a ledger read.
+    last_fenced: Arc<Mutex<Option<Arc<LastFenced>>>>,
 }
 
 impl AccountRunnerHost {
@@ -397,10 +400,11 @@ impl AccountRunnerHost {
                         inputs_hash,
                         computed_at: now,
                     };
-                    let prev_fenced_guard = last_fenced
+                    let prev_fenced = last_fenced
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let prev_fenced = prev_fenced_guard.as_ref();
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let prev_fenced = prev_fenced.as_deref();
                     let expected_post_turn_non_uncover = pre_turn_non_uncover_rev
                         .saturating_add(admission.own_fence_non_uncover_delta());
                     let unattributed_non_uncover =
@@ -518,7 +522,6 @@ impl AccountRunnerHost {
                     } else {
                         None
                     };
-                    drop(prev_fenced_guard);
                     Ok::<_, cgka_traits::storage::StorageError>((result, fences))
                 }) {
                     Ok(outcome) => outcome,
@@ -530,14 +533,15 @@ impl AccountRunnerHost {
                         .await;
                     *last_fenced
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LastFenced {
-                        full_state,
-                        last_state,
-                        snapshot,
-                        route_fingerprints,
-                        dirty_routes: BTreeSet::new(),
-                        dirty_relays: BTreeSet::new(),
-                    });
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::new(LastFenced {
+                            full_state,
+                            last_state,
+                            snapshot,
+                            route_fingerprints,
+                            dirty_routes: BTreeSet::new(),
+                            dirty_relays: BTreeSet::new(),
+                        }));
                 }
                 Some(result)
             })
@@ -648,6 +652,7 @@ impl RunnerHost for AccountRunnerHost {
                                 && prev.last_state.data_version == before_dv
                                 && prev.last_state.non_uncover_fence_revision == before_non_uncover
                             {
+                                let prev = Arc::make_mut(prev);
                                 prev.last_state.fence_revision = after_rev;
                                 prev.last_state.non_uncover_fence_revision = after_non_uncover;
                                 prev.dirty_routes.extend(routes);

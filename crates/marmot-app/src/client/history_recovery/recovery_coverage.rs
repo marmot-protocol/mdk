@@ -116,6 +116,19 @@ impl LiveTails {
     }
 }
 
+/// Each current route's newest released second (`None` when it has none), and
+/// what the ledger looked like when they were read.
+struct CachedReleasedBounds {
+    connection_serial: u64,
+    /// `PRAGMA data_version` from before the bounds were read. The other
+    /// fields count only this process's writes: another process can delete a
+    /// released second and move none of them.
+    data_version: i64,
+    mark: RecoveryCoverageMark,
+    delete_revision: u64,
+    bounds: BTreeMap<TransportReconciliationRoute, Option<u64>>,
+}
+
 /// What the live-boundary recorder keeps between observations.
 ///
 /// A live REQ's count proves to the ledger only what its relay had stored
@@ -135,13 +148,6 @@ impl LiveTails {
 /// shared adapter may still report generations an earlier session of the
 /// account saw begin, and loss imported before that mark could have reached
 /// them, so none of those is trusted.
-struct CachedReleasedBounds {
-    connection_serial: u64,
-    mark: RecoveryCoverageMark,
-    delete_revision: u64,
-    bounds: BTreeMap<TransportReconciliationRoute, Option<u64>>,
-}
-
 pub(crate) struct LiveCoverage {
     mark: Option<RecoveryCoverageMark>,
     /// The routes of each generation loss may have reached, while the adapter
@@ -1488,11 +1494,16 @@ impl AppClient {
         let Some(updated_cache) =
             coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
                 let connection_serial = app.connection_serial();
+                // Everything the cache is checked against is read before the
+                // bounds, so a write that lands among these reads no longer
+                // matches at the next observation, which reads them all again.
+                let data_version = app.data_version()?;
                 let delete_revision = app.recovery_released_delete_revision();
                 let post_mark = app.recovery_coverage_mark()?;
                 let incremental = match existing_cache {
                     Some(mut cache)
                         if cache.connection_serial == connection_serial
+                            && cache.data_version == data_version
                             && cache.delete_revision == delete_revision =>
                     {
                         let affected = if cache.mark == post_mark {
@@ -1538,6 +1549,7 @@ impl AppClient {
                             .collect();
                         CachedReleasedBounds {
                             connection_serial,
+                            data_version,
                             mark: post_mark,
                             delete_revision,
                             bounds,

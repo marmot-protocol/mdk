@@ -3110,18 +3110,24 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         self.windows_uncover_mark = uncover_mark;
         self.known_catching_up = next_known_catching_up;
         self.status_route_fps = next_tail_fps;
-        self.catching_up_status_mark = Some(next_status_mark);
+        let first_survey = self
+            .catching_up_status_mark
+            .replace(next_status_mark)
+            .is_none();
         self.catching_up_status_data_version = Some(next_status_data_version);
         self.pending_ended_tail_all = false;
         self.pending_ended_tail_routes.clear();
         self.pending_capture_status_routes.clear();
         let admission_due = sooner(admission_due, epoch_gap_due);
         self.paused_catching_up_held = std::mem::take(&mut survey.held_catching_up);
-        if survey
+        let surveyed_any = survey
             .surveyed_routes
             .take()
-            .is_none_or(|scope| !scope.is_empty())
-        {
+            .is_none_or(|scope| !scope.is_empty());
+        // A survey that looked at no route changes no status, but the first
+        // one still replaces "never surveyed": an account can start or
+        // reconnect paused before it has a route.
+        if first_survey || surveyed_any {
             self.host.surveyed(Arc::clone(&self.known_catching_up));
         }
         let now = self.host.now_seconds();

@@ -5262,6 +5262,80 @@ async fn direct_debt_turn_clears_resolved_epoch_gap_before_advancing_preserving_
     );
 }
 
+/// `RecoveryRunner::run` reads `next_fence_expiration` on an async worker, so
+/// a turn that kept `last_fenced` locked while it read the ledger would stall
+/// that worker behind SQLite (mdk#4625).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_debt_turn_reads_the_ledger_without_holding_the_fence_state() {
+    use std::cell::RefCell;
+    use std::sync::TryLockError;
+
+    /// Whether the fence state is locked now, the ledger statements seen, and
+    /// how many of them ran while it was.
+    struct Probe {
+        locked: Box<dyn Fn() -> bool>,
+        statements: usize,
+        while_locked: usize,
+    }
+
+    thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    fn probe(event: rusqlite::trace::TraceEvent<'_>) {
+        if !matches!(event, rusqlite::trace::TraceEvent::Stmt(..)) {
+            return;
+        }
+        PROBE.with(|slot| {
+            if let Some(probe) = slot.borrow_mut().as_mut() {
+                probe.statements += 1;
+                if (probe.locked)() {
+                    probe.while_locked += 1;
+                }
+            }
+        });
+    }
+
+    let mut fixture = fixture().await;
+    let AccountRunner {
+        runner, mut turns, ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+    fixture
+        .storage
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(probe),
+        )
+        .unwrap();
+    // The first turn has no earlier fences to compare with, the second does.
+    for turn in ["first", "second"] {
+        let state = Arc::clone(&host.last_fenced);
+        PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(Probe {
+                locked: Box::new(move || matches!(state.try_lock(), Err(TryLockError::WouldBlock))),
+                statements: 0,
+                while_locked: 0,
+            });
+        });
+        let turn_host = host.clone();
+        let task = tokio::spawn(async move { turn_host.debt_turn(None, |_, _| Ok(())).await });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        task.await.unwrap().unwrap().unwrap();
+        let probe = PROBE.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert!(probe.statements > 0, "the {turn} turn reads the ledger");
+        assert_eq!(
+            probe.while_locked, 0,
+            "the {turn} turn ran ledger statements with the fence state locked"
+        );
+    }
+    fixture
+        .storage
+        .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(host.last_fenced.lock().unwrap().is_some());
+}
+
 /// If the wall clock moves backward across a relay cooldown expiry, a paused
 /// scoped refresh for an unrelated route must NOT reuse a cached live-fence
 /// snapshot computed at a later timestamp (`now < prev.last_state.computed_at`),
@@ -5383,7 +5457,7 @@ async fn paused_scoped_fence_reuse_rejects_backward_clock_across_cooldown_expiry
     let future_now = unix_now_seconds().saturating_add(120);
     {
         let mut guard = host.last_fenced.lock().unwrap();
-        let cached = guard.as_mut().expect("last_fenced seeded");
+        let cached = Arc::make_mut(guard.as_mut().expect("last_fenced seeded"));
         assert!(
             cached
                 .snapshot

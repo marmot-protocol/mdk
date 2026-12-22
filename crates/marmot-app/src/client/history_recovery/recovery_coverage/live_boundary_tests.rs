@@ -10,8 +10,8 @@ use transport_nostr_adapter::{
 };
 
 use super::scenario_tests::{
-    Fixture, RELAY, STORED_AT, await_admission, fixture, fixture_with_stored, owed, reactivate,
-    relay, release_receipt, routes, scripted_app, set_recent_cursor,
+    Fixture, RELAY, STORED_AT, await_admission, fault_connection, fixture, fixture_with_stored,
+    owed, reactivate, relay, release_receipt, routes, scripted_app, set_recent_cursor,
 };
 use super::{
     LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
@@ -759,6 +759,35 @@ async fn a_released_second_stays_owed_under_the_tail() {
     );
 }
 
+/// Another process sharing the database can delete a released second, by its
+/// own retention pruning for one, without moving any counter this process
+/// keeps. The next observation still reads the ledger again, so the tail goes
+/// back over the second instead of owing it for good (mdk#4625).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_second_another_process_deletes_returns_to_the_tail() {
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let sent = unix_now_seconds();
+    release_receipt(&fixture, &app, &group, [0xfa; 32], sent);
+    let later = sent + 6 * HOUR;
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(tails.owed_until(&group, &relay(), later), sent);
+
+    // A bare connection has none of the TEMP triggers behind this process's
+    // counters, exactly like a connection another process opened.
+    let deleted = fault_connection(&fixture.client)
+        .execute("DELETE FROM account_recovery_coverage_released", [])
+        .unwrap();
+    assert_eq!(deleted, 1, "the other process deletes the released second");
+
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "a deleted released second must not keep holding the tail back"
+    );
+}
+
 /// A count that fences a group after the owner already synchronized its
 /// generation still wakes the runner. The owner can authorize a new
 /// generation before its EOSE arrives; the EOSE then arms the group's fence
@@ -1296,10 +1325,12 @@ async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_
         "initial live tail must cover route_a through now before any release"
     );
 
-    // 2. Through the sibling connection, release a receipt on `route_a` at
+    // 2. Through the client's own connection, release a receipt on `route_a` at
     //    `released_at` (generation 1) via `stage_recovery_slice` +
     //    `reclaim_staged_recovery_routes`, then fill the uncover log to its
-    //    4,096-row bound with `route_b` uncovers inside one transaction.
+    //    4,096-row bound with `route_b` uncovers inside one transaction. Any
+    //    commit by the sibling before the observation would drop the whole
+    //    cache, and the incremental scan this test interrupts would not run.
     let released_at = now;
     let transport_group_id = match route_a {
         TransportReconciliationRoute::Group(id) => id.to_vec(),
@@ -1327,39 +1358,36 @@ async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_
             wire: None,
         },
     };
-    let stage_mark = sibling_app.recovery_coverage_mark().unwrap();
-    sibling_app
-        .stage_recovery_slice(
-            &storage_sqlite::RecoveryStagedSlice {
-                route: &route_a,
-                relay: &relay(),
-                events: &[staged_delivery],
-                fetched_bytes: 0,
-                covered: &[],
-                proof: RecoveryCoverageProof::SweepSlice,
-                mark: stage_mark,
-            },
-            now,
-        )
-        .unwrap();
+    let stage_mark = app.recovery_coverage_mark().unwrap();
+    app.stage_recovery_slice(
+        &storage_sqlite::RecoveryStagedSlice {
+            route: &route_a,
+            relay: &relay(),
+            events: &[staged_delivery],
+            fetched_bytes: 0,
+            covered: &[],
+            proof: RecoveryCoverageProof::SweepSlice,
+            mark: stage_mark,
+        },
+        now,
+    )
+    .unwrap();
     assert_eq!(
-        sibling_app
-            .reclaim_staged_recovery_routes(std::slice::from_ref(&route_a))
+        app.reclaim_staged_recovery_routes(std::slice::from_ref(&route_a))
             .unwrap(),
         1
     );
-    sibling_app
-        .with_transaction(|| {
-            for _ in 0..4095 {
-                sibling_app.uncover_recovery_coverage(
-                    std::slice::from_ref(&route_b),
-                    now.saturating_sub(60),
-                    storage_sqlite::CopyFloorReason::Loss,
-                )?;
-            }
-            Ok::<_, cgka_traits::storage::StorageError>(())
-        })
-        .unwrap();
+    app.with_transaction(|| {
+        for _ in 0..4095 {
+            app.uncover_recovery_coverage(
+                std::slice::from_ref(&route_b),
+                now.saturating_sub(60),
+                storage_sqlite::CopyFloorReason::Loss,
+            )?;
+        }
+        Ok::<_, cgka_traits::storage::StorageError>(())
+    })
+    .unwrap();
 
     // 3. Arm the trace hook so the sibling prunes `route_a`'s generation-1
     //    uncover right before `f.client`'s uncover-log scan runs.

@@ -426,12 +426,10 @@ Group-state coverage:
 ### `ingest_entry`
 
 Emitted at `Engine::ingest()` entry before `do_ingest()`, after `transport_received` when the transport supplied wire
-evidence. When `transport_received` is emitted, the full `transport.wire` envelope lives on `transport_received` rather
-than being duplicated on `ingest_entry` and `ingest_outcome`; readers correlate them via `operation_ref`. A relay replay
-that ingest answers from its dedup reads alone (`ignored` with `duplicate` or `own_echo`) writes neither
-`transport_received` nor `ingest_entry`: its `ingest_outcome` is its only row and carries the full transport context
-including `transport.wire`. If such a message ends any other way, both rows are written before its outcome or
-`ingest_error`, so every message that ingest works on keeps its evidence in order (mdk#3300).
+evidence. A relay replay that ingest answers from its dedup reads alone (`ignored` with `duplicate` or `own_echo`)
+writes neither row: its `ingest_outcome` is its only row and carries the same transport context. If such a message
+ends any other way, both rows are written before its outcome or `ingest_error`, so every message that ingest works on
+keeps its evidence in order (mdk#3300).
 
 | Field | Meaning |
 | --- | --- |
