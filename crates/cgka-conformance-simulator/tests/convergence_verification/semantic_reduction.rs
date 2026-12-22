@@ -26,71 +26,41 @@ fn dependency_aware_reducer_pairs_faults_with_their_recovery() {
     );
 }
 
-#[test]
-fn group_scoped_withheld_labels_do_not_cross_pair() {
-    let in_group = |group: &str, action| ScenarioStep::InGroup {
+fn in_group(group: &str, action: ScenarioStep) -> ScenarioStep {
+    ScenarioStep::InGroup {
         group: group.into(),
         action: Box::new(action),
-    };
-    let selector = cgka_conformance_simulator::ScenarioMessageSelectorV2 {
-        action_id: Some("send".into()),
-        ..Default::default()
-    };
-    let steps = vec![
-        in_group(
-            "one",
-            ScenarioStep::WithholdMessage {
-                selector: selector.clone(),
-                label: "held".into(),
-            },
-        ),
-        in_group(
-            "two",
-            ScenarioStep::ReleaseWithheld {
-                label: "held".into(),
-            },
-        ),
-        in_group(
-            "one",
-            ScenarioStep::ReleaseWithheld {
-                label: "held".into(),
-            },
-        ),
-    ];
-    assert_eq!(semantic_reduction_units(&steps), vec![vec![0, 2]]);
+    }
+}
+
+#[test]
+fn group_scoped_withheld_labels_do_not_cross_pair() {
+    assert_scoped_pairing(in_group);
 }
 
 #[test]
 fn nested_group_paths_do_not_cross_pair() {
-    let in_group = |group: &str, action| ScenarioStep::InGroup {
-        group: group.into(),
-        action: Box::new(action),
-    };
-    let nested = |outer: &str, action| in_group(outer, in_group("shared", action));
+    assert_scoped_pairing(|outer, action| in_group(outer, in_group("shared", action)));
+}
+
+fn assert_scoped_pairing(scope: impl Fn(&str, ScenarioStep) -> ScenarioStep) {
     let selector = cgka_conformance_simulator::ScenarioMessageSelectorV2 {
         action_id: Some("send".into()),
         ..Default::default()
     };
-    let steps = vec![
-        nested(
+    let release = || ScenarioStep::ReleaseWithheld {
+        label: "held".into(),
+    };
+    let steps = [
+        scope(
             "one",
             ScenarioStep::WithholdMessage {
                 selector,
                 label: "held".into(),
             },
         ),
-        nested(
-            "two",
-            ScenarioStep::ReleaseWithheld {
-                label: "held".into(),
-            },
-        ),
-        nested(
-            "one",
-            ScenarioStep::ReleaseWithheld {
-                label: "held".into(),
-            },
-        ),
+        scope("two", release()),
+        scope("one", release()),
     ];
     assert_eq!(semantic_reduction_units(&steps), vec![vec![0, 2]]);
 }

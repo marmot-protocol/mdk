@@ -1028,12 +1028,24 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn interruption_waits_for_a_reconnecting_socket_before_cutting_it() {
+    async fn start_proxy() -> (TcpListener, RelayFaultProxy) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let proxy = RelayFaultProxy::start(listener.local_addr().unwrap())
             .await
             .unwrap();
+        (listener, proxy)
+    }
+
+    async fn assert_forwards(proxy: &RelayFaultProxy, listener: &TcpListener) {
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        client.write_all(b"a").await.unwrap();
+        assert_eq!(upstream.read_u8().await.unwrap(), b'a');
+    }
+
+    #[tokio::test]
+    async fn interruption_waits_for_a_reconnecting_socket_before_cutting_it() {
+        let (listener, proxy) = start_proxy().await;
         let interruption = proxy.interrupt(Duration::from_millis(20));
         tokio::pin!(interruption);
         assert!(
@@ -1053,10 +1065,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_connection_refuses_within_deadline_without_starting_an_outage() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let proxy = RelayFaultProxy::start(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let (listener, proxy) = start_proxy().await;
         let cuts = tokio::time::timeout(
             Duration::from_secs(1),
             proxy.interrupt_when_connected(Duration::from_secs(30), Duration::from_millis(50)),
@@ -1065,18 +1074,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(cuts, (0, 0));
-        let mut client = TcpStream::connect(proxy.address).await.unwrap();
-        let (mut upstream, _) = listener.accept().await.unwrap();
-        client.write_all(b"a").await.unwrap();
-        assert_eq!(upstream.read_u8().await.unwrap(), b'a');
+        assert_forwards(&proxy, &listener).await;
     }
 
     #[tokio::test]
     async fn cancellation_while_waiting_for_a_connection_leaves_relay_available() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let proxy = RelayFaultProxy::start(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let (listener, proxy) = start_proxy().await;
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(50),
@@ -1085,10 +1088,7 @@ mod tests {
             .await
             .is_err()
         );
-        let mut client = TcpStream::connect(proxy.address).await.unwrap();
-        let (mut upstream, _) = listener.accept().await.unwrap();
-        client.write_all(b"a").await.unwrap();
-        assert_eq!(upstream.read_u8().await.unwrap(), b'a');
+        assert_forwards(&proxy, &listener).await;
     }
 
     #[tokio::test]
@@ -1276,10 +1276,7 @@ mod tests {
 
         // Connections merge: counts add, and the earliest first delivery
         // stays, even when a newer connection made it.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let proxy = RelayFaultProxy::start(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let (_listener, proxy) = start_proxy().await;
         let second = record(&[("fetch", "ab", 1)]);
         proxy.traffic.lock().unwrap().extend([first, second]);
         let merged = proxy.traffic_since(0, true).events;
@@ -1436,10 +1433,7 @@ mod tests {
 
     #[tokio::test]
     async fn information_fetches_are_answered_and_upgrades_reach_the_relay() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let proxy = RelayFaultProxy::start(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let (listener, proxy) = start_proxy().await;
         let fetch = b"GET / HTTP/1.1\r\nHost: relay\r\nAccept: application/nostr+json\r\n\r\n";
         let mut client = TcpStream::connect(proxy.address).await.unwrap();
         let (_dialled, _) = listener.accept().await.unwrap();

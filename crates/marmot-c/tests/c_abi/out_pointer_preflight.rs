@@ -600,10 +600,20 @@ fn null_out_is_rejected_before_a_subscription_read_dequeues() {
 fn prepared_media_snapshot_output_is_preflighted_before_any_input_is_used() {
     #[track_caller]
     fn assert_preflight<T>(send: impl Fn(*mut *mut T) -> MarmotStatus) {
-        assert_eq!(send(std::ptr::null_mut()), MarmotStatus::NullPointer);
-        let mut out = std::ptr::dangling_mut();
-        assert_eq!(send(&raw mut out), MarmotStatus::NullPointer);
-        assert!(out.is_null());
+        let mut stale = std::ptr::dangling_mut::<T>();
+        for (out, expected) in [
+            (std::ptr::null_mut(), c"out-pointer argument was NULL"),
+            (&raw mut stale, c"client handle was NULL"),
+        ] {
+            assert_eq!(send(out), MarmotStatus::NullPointer);
+            let detail = marmot_c::marmot_last_error_message();
+            assert!(!detail.is_null());
+            unsafe {
+                assert_eq!(std::ffi::CStr::from_ptr(detail), expected);
+                marmot_c::marmot_string_free(detail);
+            }
+        }
+        assert!(stale.is_null());
     }
 
     assert_preflight(|out| unsafe {
@@ -611,11 +621,11 @@ fn prepared_media_snapshot_output_is_preflighted_before_any_input_is_used() {
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            std::ptr::dangling(),
-            usize::MAX,
+            std::ptr::null(),
+            1,
             std::ptr::null(),
             std::ptr::null(),
-            std::ptr::dangling(),
+            std::ptr::null(),
             out,
         )
     });
@@ -625,11 +635,11 @@ fn prepared_media_snapshot_output_is_preflighted_before_any_input_is_used() {
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            std::ptr::dangling(),
-            usize::MAX,
+            std::ptr::null(),
+            1,
             std::ptr::null(),
             std::ptr::null(),
-            std::ptr::dangling(),
+            std::ptr::null(),
             out,
         )
     });

@@ -15,16 +15,41 @@ fn published_ids(adapter: &RecordingAdapter) -> std::collections::HashSet<Messag
         .collect()
 }
 
-async fn queue_message(runtime: &mut FloorRuntime, fixture: &FloorFixture, payload: &[u8]) {
+async fn queue_message(runtime: &mut FloorRuntime, fixture: &FloorFixture, payload: &[u8]) -> String {
     let sender = hex::encode(runtime.session().self_id().as_slice());
+    let payload = app_payload_for(&sender, payload);
+    let id = MarmotAppEvent::decode(&payload).unwrap().id;
     runtime
         .queue_app_message_with_audit_context(
             fixture.group_id.clone(),
-            app_payload_for(&sender, payload),
+            payload,
             None,
             Default::default())
         .await
         .unwrap();
+    id
+}
+
+fn assert_replayed_once(adapter: &RecordingAdapter, first: &TransportPublishRequest) {
+    let publishes = adapter.publishes();
+    assert_eq!(publishes.len(), 2);
+    assert_eq!(&publishes[0], first);
+    assert_eq!(&publishes[1], first);
+}
+
+fn assert_drained_publication(
+    effects: &AccountDeviceEffects,
+    group: &GroupId,
+    app_id: &str,
+    message: &MessageId,
+) {
+    assert!(effects.failed_app_messages.is_empty());
+    let [published] = effects.published_app_messages.as_slice() else {
+        panic!("expected one publication: {:?}", effects.published_app_messages);
+    };
+    assert_eq!(&published.group_id, group);
+    assert_eq!(published.app_event_id, app_id);
+    assert_eq!(&published.message_id, message);
 }
 
 fn queued(runtime: &FloorRuntime, fixture: &FloorFixture) -> bool {
@@ -52,19 +77,35 @@ async fn a_drained_message_retried_to_an_answer_is_prepared_once() {
         }
         adapter.script_failures(relay.clone(), answers);
         let mut runtime = fixture.runtime(alice, &adapter);
-        queue_message(&mut runtime, &fixture, b"queued").await;
+        let app_id = queue_message(&mut runtime, &fixture, b"queued").await;
 
-        runtime.advance_convergence(&fixture.group_id).await.unwrap();
+        let first_pass = runtime.advance_convergence(&fixture.group_id).await.unwrap();
+        assert!(first_pass.published_app_messages.is_empty(), "{name}");
+        assert!(first_pass.failed_app_messages.is_empty(), "{name}");
+        let [first] = <[_; 1]>::try_from(adapter.publishes()).unwrap();
         let stored = runtime.session().outbound_fanouts().unwrap();
         assert_eq!(stored.len(), 1, "{name}");
         assert!(stored[0].queued_intent_id().is_some(), "{name}");
         assert!(queued(&runtime, &fixture), "{name}: nothing answered yet");
 
         fixture.wall.set(fixture.wall.now().0 + HOUR);
-        runtime.advance_convergence(&fixture.group_id).await.unwrap();
+        let answer = runtime.advance_convergence(&fixture.group_id).await.unwrap();
+        assert_replayed_once(&adapter, &first);
+        if refused {
+            assert!(answer.published_app_messages.is_empty());
+            assert_eq!(answer.failed_app_messages, [marmot_session::FailedApplicationMessage {
+                group_id: fixture.group_id.clone(),
+                app_event_id: app_id,
+                message_id: first.message.id,
+                reason: "insufficient publish acknowledgements".into(),
+            }]);
+        } else {
+            assert_drained_publication(&answer, &fixture.group_id, &app_id, &first.message.id);
+            runtime.acknowledge_published_app_messages(&answer.published_app_messages).unwrap();
+        }
         assert!(!queued(&runtime, &fixture), "{name}: the answer retires it");
         runtime.advance_convergence(&fixture.group_id).await.unwrap();
-        assert_eq!(published_ids(&adapter).len(), 1, "{name}: prepared once");
+        assert_eq!(adapter.publishes().len(), 2, "{name}: no third send");
     }
 }
 
@@ -78,22 +119,27 @@ async fn a_drained_message_sent_before_a_crash_is_prepared_once() {
     let adapter = RecordingAdapter::default();
     adapter.gate_endpoint(relay.clone());
     let mut runtime = fixture.runtime(alice, &adapter);
-    queue_message(&mut runtime, &fixture, b"queued").await;
+    let app_id = queue_message(&mut runtime, &fixture, b"queued").await;
     crash_when(runtime.advance_convergence(&fixture.group_id), || {
         !adapter.publishes().is_empty()
     })
     .await;
+    let [first] = <[_; 1]>::try_from(adapter.publishes()).unwrap();
     drop(runtime);
 
     *adapter.inner.endpoint_gate.lock().unwrap() = None;
     let mut restarted = fixture.runtime(fixture.reopen(), &adapter);
-    restarted
+    let answer = restarted
         .advance_convergence(&fixture.group_id)
         .await
         .unwrap();
 
     assert!(!queued(&restarted, &fixture));
-    assert_eq!(published_ids(&adapter).len(), 1, "prepared once");
+    assert_drained_publication(&answer, &fixture.group_id, &app_id, &first.message.id);
+    assert_replayed_once(&adapter, &first);
+    restarted.acknowledge_published_app_messages(&answer.published_app_messages).unwrap();
+    restarted.advance_convergence(&fixture.group_id).await.unwrap();
+    assert_eq!(adapter.publishes().len(), 2);
 }
 
 /// After a restart with the message still unanswered, the intent is in

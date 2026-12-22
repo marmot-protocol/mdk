@@ -452,7 +452,29 @@ mod tests {
         }
     }
 
-    fn complete_in_memory_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
+    fn test_server(
+        provider: Arc<CryptoProvider>,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Arc<ServerConfig> {
+        Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        )
+    }
+
+    fn handshake(
+        client_config: Arc<ClientConfig>,
+        server_config: Arc<ServerConfig>,
+    ) -> ClientConnection {
+        let mut client =
+            ClientConnection::new(client_config, ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        let mut server = ServerConnection::new(server_config).unwrap();
         let mut buf = Vec::new();
         while client.is_handshaking() || server.is_handshaking() {
             let mut progressed = false;
@@ -510,6 +532,7 @@ mod tests {
         client.process_new_packets().unwrap();
         client.reader().read_exact(&mut recv).unwrap();
         assert_eq!(&recv, b"pong");
+        client
     }
 
     fn flush_rustls_client_hello(config: ClientConfig) -> ParsedClientHello {
@@ -560,21 +583,12 @@ mod tests {
         let client_config = Arc::new(client_config_with_roots(Arc::clone(&cert.roots)));
 
         // 1. PQ-capable server negotiates X25519MLKEM768 in 1 RTT.
-        let pq_server_config = Arc::new(
-            ServerConfig::builder_with_provider(crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
-                .unwrap(),
+        let pq_server_config = test_server(
+            crypto_provider(),
+            cert.cert_der.clone(),
+            cert.key_der.clone_key(),
         );
-        let mut client = ClientConnection::new(
-            Arc::clone(&client_config),
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut server = ServerConnection::new(pq_server_config).unwrap();
-        complete_in_memory_handshake(&mut client, &mut server);
+        let client = handshake(Arc::clone(&client_config), pq_server_config);
         assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
         assert_eq!(
             client.negotiated_key_exchange_group().unwrap().name(),
@@ -582,21 +596,12 @@ mod tests {
         );
 
         // 2. Classical-only ring server falls back to X25519 without HRR (1 RTT).
-        let classical_server_config = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
-                .unwrap(),
+        let classical_server_config = test_server(
+            Arc::new(ring::default_provider()),
+            cert.cert_der.clone(),
+            cert.key_der.clone_key(),
         );
-        let mut client = ClientConnection::new(
-            Arc::clone(&client_config),
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut server = ServerConnection::new(classical_server_config).unwrap();
-        complete_in_memory_handshake(&mut client, &mut server);
+        let client = handshake(Arc::clone(&client_config), classical_server_config);
         assert_eq!(
             client.handshake_kind(),
             Some(HandshakeKind::Full),
@@ -616,70 +621,35 @@ mod tests {
                 .with_single_cert(vec![cert.cert_der], cert.key_der)
                 .unwrap(),
         );
-        let mut client =
-            ClientConnection::new(client_config, ServerName::try_from("localhost").unwrap())
-                .unwrap();
-        let mut server = ServerConnection::new(tls12_server_config).unwrap();
-        complete_in_memory_handshake(&mut client, &mut server);
+        let client = handshake(client_config, tls12_server_config);
         assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_2));
     }
 
     #[test]
     fn session_resumption_is_scoped_per_client_and_disabled_when_unresumed() {
         let cert = ephemeral_localhost_cert();
-        let pq_server_config = Arc::new(
-            ServerConfig::builder_with_provider(crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.cert_der], cert.key_der)
-                .unwrap(),
-        );
+        let pq_server_config = test_server(crypto_provider(), cert.cert_der, cert.key_der);
 
         let shared_config = Arc::new(client_config_with_roots(Arc::clone(&cert.roots)));
-        let mut c1 = ClientConnection::new(
-            Arc::clone(&shared_config),
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut s1 = ServerConnection::new(Arc::clone(&pq_server_config)).unwrap();
-        complete_in_memory_handshake(&mut c1, &mut s1);
+        let c1 = handshake(Arc::clone(&shared_config), Arc::clone(&pq_server_config));
         assert_eq!(c1.handshake_kind(), Some(HandshakeKind::Full));
 
-        let mut c2 =
-            ClientConnection::new(shared_config, ServerName::try_from("localhost").unwrap())
-                .unwrap();
-        let mut s2 = ServerConnection::new(Arc::clone(&pq_server_config)).unwrap();
-        complete_in_memory_handshake(&mut c2, &mut s2);
+        let c2 = handshake(shared_config, Arc::clone(&pq_server_config));
         assert_eq!(c2.handshake_kind(), Some(HandshakeKind::Resumed));
 
         // A second ClientConfig must NOT reuse the first ClientConfig's session store.
         let second_config = Arc::new(client_config_with_roots(Arc::clone(&cert.roots)));
-        let mut c3 =
-            ClientConnection::new(second_config, ServerName::try_from("localhost").unwrap())
-                .unwrap();
-        let mut s3 = ServerConnection::new(Arc::clone(&pq_server_config)).unwrap();
-        complete_in_memory_handshake(&mut c3, &mut s3);
+        let c3 = handshake(second_config, Arc::clone(&pq_server_config));
         assert_eq!(c3.handshake_kind(), Some(HandshakeKind::Full));
 
         let mut unresumed_config = client_config_with_roots(cert.roots);
         unresumed_config.resumption = http1_unresumed_client_config().resumption;
         let unresumed_config = Arc::new(unresumed_config);
 
-        let mut u1 = ClientConnection::new(
-            Arc::clone(&unresumed_config),
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut su1 = ServerConnection::new(Arc::clone(&pq_server_config)).unwrap();
-        complete_in_memory_handshake(&mut u1, &mut su1);
+        let u1 = handshake(Arc::clone(&unresumed_config), Arc::clone(&pq_server_config));
         assert_eq!(u1.handshake_kind(), Some(HandshakeKind::Full));
 
-        let mut u2 =
-            ClientConnection::new(unresumed_config, ServerName::try_from("localhost").unwrap())
-                .unwrap();
-        let mut su2 = ServerConnection::new(pq_server_config).unwrap();
-        complete_in_memory_handshake(&mut u2, &mut su2);
+        let u2 = handshake(unresumed_config, pq_server_config);
         assert_eq!(u2.handshake_kind(), Some(HandshakeKind::Full));
     }
 
@@ -733,14 +703,7 @@ mod tests {
         });
 
         // Direction 2: OpenSSL 3.6 client restricted to X25519MLKEM768 <-> our rustls server.
-        let server_config = Arc::new(
-            ServerConfig::builder_with_provider(crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.cert_der], cert.key_der)
-                .unwrap(),
-        );
+        let server_config = test_server(crypto_provider(), cert.cert_der, cert.key_der);
         let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
         connector
             .set_min_proto_version(Some(SslVersion::TLS1_3))

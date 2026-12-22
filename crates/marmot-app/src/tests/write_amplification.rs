@@ -49,6 +49,7 @@ struct CommitTraceSummary {
 #[cfg(feature = "test-policy-overrides")]
 impl CommitTraceSummary {
     fn assert_budget(&self, action: &str, limit: usize, rollback: &str) {
+        assert!(self.real_commits > 0, "{action}: trace captured no writes");
         assert!(
             self.real_commits <= limit,
             "{action} exceeded Phase 1b commit budget (got {}, want <= {limit}):\n{}",
@@ -305,6 +306,10 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
     detach_traces(&bob, &app_b, "bob");
     let combined_commit_apply = sync_commit.real_commits + apply_commit.real_commits;
     assert!(
+        combined_commit_apply > 0,
+        "bob sync + apply_commit: trace captured no writes"
+    );
+    assert!(
         combined_commit_apply <= 10,
         "bob sync + apply_commit exceeded Phase 1b commit budget (got {combined_commit_apply} = {} sync + {} converge, want <= 10):\n-- sync --\n{}\n-- converge --\n{}",
         sync_commit.real_commits,
@@ -326,7 +331,9 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
     alice
         .invite_members(&group_id, &[carol_pub.as_str()])
         .await
-        .unwrap();
+        .unwrap()
+        .operation
+        .expect("Carol's invitation committed");
     let invite = summarize_commits();
     detach_traces(&alice, &app_a, "alice");
     invite.assert_budget(
@@ -699,6 +706,13 @@ async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
             "DELETE FROM group_pq_key_scans WHERE group_id_hex = '{group_hex}';"
         ))
         .unwrap();
+    let storage = app_b.account_storage("bob").unwrap().app_storage();
+    assert!(
+        !storage
+            .pq_key_scanned_groups()
+            .unwrap()
+            .contains(&group_hex)
+    );
     let pq_seed_payload = cgka_traits::app_event::MarmotAppEvent::new(
         alice_pub.clone(),
         unix_now_seconds(),
@@ -732,17 +746,11 @@ async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
     bob.observe_scheduled_convergence_effects(&group_id, &effects)
         .await
         .unwrap();
-    // Prove the scan actually ran by checking that `group_pq_key_scans` was
-    // repopulated for `group_hex` (a `BEFORE INSERT` or query check works;
-    // here a direct `DELETE` returning 1 row or an `INSERT` conflict proves it).
-    let insert_duplicate = app_b
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test(&format!(
-            "INSERT INTO group_pq_key_scans (group_id_hex) VALUES ('{group_hex}');"
-        ));
     assert!(
-        insert_duplicate.is_err(),
+        storage
+            .pq_key_scanned_groups()
+            .unwrap()
+            .contains(&group_hex),
         "note_peer_pq_keys must have inserted the group_pq_key_scans row despite KIND_ACCOUNT_PQ_SEED in the batch"
     );
 }

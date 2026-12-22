@@ -867,6 +867,14 @@ mod tests {
                 F::LocalError,
             ],
         );
+        use RecoveryRunnerCap as Cap;
+        let caps = [Cap::Attempts, Cap::EventBytes, Cap::Both];
+        for cap in caps {
+            match cap {
+                Cap::Attempts | Cap::EventBytes | Cap::Both => {}
+            }
+        }
+        catalog("Operational_recoveryRunnerCap", &caps);
         catalog(
             "Operational_recoveryRunnerRoute",
             &[RecoveryRunnerRoute::Inbox, RecoveryRunnerRoute::Group],

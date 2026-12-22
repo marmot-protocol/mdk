@@ -13,14 +13,37 @@ use crate::AppMessageProjection;
 use crate::publish_endpoints_from_bootstrap;
 use crate::tests::{ScriptedPushRelayClient, remember_test_member_inbox};
 
+pub(super) fn relayless_alice(root: &std::path::Path) -> (MarmotApp, AccountSummary) {
+    let app = MarmotApp::with_relays(root, vec![]);
+    let account = app.account_home().create_account("alice").unwrap();
+    (app, account)
+}
+pub(super) fn scripted_group<'a>(
+    root: &'a std::path::Path,
+    relay: &'a str,
+    name: &'a str,
+) -> impl std::future::Future<Output = (MarmotApp, AccountSummary, crate::AppClient, GroupId)> + 'a
+{
+    crate::client::boxed(|| async move {
+        let account = AccountHome::open(root).create_account("alice").unwrap();
+        let app = MarmotApp::with_relay(root, relay)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = crate::client::boxed(|| app.client("alice")).await.unwrap();
+        let group = crate::client::boxed(|| client.create_group(name, &[]))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, account, client, group)
+    })
+}
 mod live_notifications {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fixture() -> (tempfile::TempDir, MarmotApp, AccountSummary, GroupId) {
         let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(root.path(), vec![]);
-        let account = app.account_home().create_account("alice").unwrap();
+        let (app, account) = relayless_alice(root.path());
         let group = GroupId::new(vec![0xEE; 16]);
         let mut state = app.load_state("alice").unwrap();
         state.groups.push(AppGroupRecord::new(
@@ -1568,8 +1591,7 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
 #[tokio::test(flavor = "current_thread")]
 async fn worker_lookup_skips_reconcile() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (commands, received) = crate::runtime::test_worker_channel(1);
@@ -1699,8 +1721,7 @@ async fn message_journey_early_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_send() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let group = GroupId::new(vec![1; 16]);
     let group_id_hex = hex::encode(group.as_slice());
@@ -2536,8 +2557,9 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
         .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
         .unwrap();
     let account = imported.account().clone();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
     let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app);
 
     let error = runtime
@@ -2560,7 +2582,36 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
         .expect_err("failed discovery must not become a write of request defaults");
 
     // A failed lookup is retryable uncertainty, not confirmed missing lists.
-    assert!(matches!(error, AppError::RelayDirectory(_)));
+    assert!(
+        matches!(error, AppError::RelayDirectory(ref message) if message.starts_with("fetch relay lists:")),
+        "{error:?}"
+    );
+    assert!(relay.attempted_events().is_empty());
+
+    let missing = runtime
+        .accounts
+        .app
+        .account_relay_list_status(&account.label)
+        .unwrap();
+    runtime
+        .accounts
+        .setup_relay_lists_for_account(
+            &account,
+            &AccountSetupRequest {
+                default_relays: vec![TransportEndpoint("wss://relay.example".into())],
+                publish_missing_relay_lists: true,
+                ..AccountSetupRequest::default()
+            },
+            true,
+            false,
+            Some(missing),
+        )
+        .await
+        .expect("confirmed missing lists can be published");
+    let attempts = relay.attempted_events();
+    for kind in [10002, 10050] {
+        assert!(attempts.iter().any(|event| event.kind == kind));
+    }
 }
 
 #[test]
@@ -3388,8 +3439,7 @@ fn timeline_subscription_receive_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let mut state = app.load_state("alice").unwrap();
     for (group, route) in [("aa", 0xaa), ("bb", 0xbb)] {
         state.groups.push(AppGroupRecord::new(
@@ -4247,18 +4297,8 @@ async fn timeline_tied_group_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_search_window() {
     let root = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("search", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, account, _client, group) =
+        scripted_group(root.path(), "wss://test.example", "search").await;
     let group_hex = hex::encode(group.as_slice());
     let storage = app.account_storage("alice").unwrap().app_storage();
     let sender = "ee".repeat(32);
@@ -4443,16 +4483,16 @@ async fn paginate_does_not_block_on_a_parked_receiver() {
 
     // recv() parks (no signal queued); pagination through the cloned handle
     // proceeds without waiting for a live update.
-    let recv = tokio::spawn(async move { subscription.recv().await });
+    let mut recv = std::pin::pin!(subscription.recv());
+    assert!(futures::poll!(&mut recv).is_pending());
     let page = tokio::time::timeout(Duration::from_secs(2), handle.paginate_backwards(2))
         .await
         .expect("pagination must not block on the parked receiver")
         .expect("paginate");
     assert_eq!(timeline_ids(&page), vec!["a", "b", "c", "d"]);
 
-    // Unblock and join the parked receiver.
     drop(tx);
-    let _ = recv.await;
+    assert!(recv.await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4532,11 +4572,8 @@ async fn recv_refresh_detached_issues_inclusive_upper_cursor() {
     // `before_inclusive_cursor_keeps_window_rows_over_newer_same_second_rows`);
     // here we assert the runtime issues that inclusive cursor and installs
     // the returned page verbatim (no post-fetch trimming).
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        true,
-        true,
-    )]);
+    let refreshed = timeline_test_page(&[("replacement", 15), ("b", 20)], true, true);
+    let store = ScriptedTimelineStore::new(vec![refreshed.clone()]);
     let (tx, updates) = mpsc::channel(1);
     let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
@@ -4553,7 +4590,8 @@ async fn recv_refresh_detached_issues_inclusive_upper_cursor() {
 
     match update {
         RuntimeTimelineMessageUpdate::Page { page } => {
-            assert_eq!(timeline_ids(&page), vec!["a", "b"]);
+            assert_eq!(page, refreshed);
+            assert_eq!(subscription.take_snapshot(), refreshed);
         }
         other => panic!("expected refreshed page, got {other:?}"),
     }
@@ -5098,18 +5136,11 @@ async fn lifecycle_waits_for_account_opens_to_drain() {
         .begin_account_open("alice")
         .expect("account open should start before shutdown");
 
-    let waiter = {
-        let lifecycle = lifecycle.clone();
-        tokio::spawn(async move {
-            lifecycle
-                .wait_for_account_opens_to_drain(Duration::from_secs(1))
-                .await
-        })
-    };
-    tokio::task::yield_now().await;
+    let mut waiter =
+        std::pin::pin!(lifecycle.wait_for_account_opens_to_drain(Duration::from_secs(1)));
+    assert!(futures::poll!(&mut waiter).is_pending());
     drop(permit);
-
-    assert!(waiter.await.expect("drain waiter should complete"));
+    assert!(waiter.await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5524,8 +5555,7 @@ async fn audit_recording_follows_the_stored_switch_when_applies_land_out_of_orde
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_startup_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(dir.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (reached, proceed) = install_local_open_gate(&app, "alice");
@@ -5606,6 +5636,15 @@ async fn finished_worker_is_replaced_on_first_requested_lookup() {
     runtime.shutdown().await;
 }
 
+async fn ready_worker_commands(manager: &AccountManager, id: &str) -> WorkerCommands {
+    let workers = manager.workers.lock().await;
+    let worker = &workers[id];
+    assert!(worker.ready);
+    assert!(!worker.handle.is_finished());
+    assert!(!worker.commands.is_closed());
+    worker.commands.clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_worker_is_replaced_on_first_batch_reconcile() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -5642,10 +5681,7 @@ async fn finished_worker_is_replaced_on_first_batch_reconcile() {
         .await
         .expect("batch reconcile completes")
         .expect("finished worker is replaced in the same batch");
-    let replacement = manager
-        .worker_commands("alice")
-        .await
-        .expect("ready worker");
+    let replacement = ready_worker_commands(&manager, &account.account_id_hex).await;
     assert!(!replacement.same_channel(&old_commands));
     runtime.shutdown().await;
 }
@@ -5656,7 +5692,7 @@ async fn reconcile_failure_waits_for_sibling_and_preserves_its_session() {
     marmot_account::AccountHome::open(dir.path())
         .create_account("alice")
         .expect("create alice");
-    marmot_account::AccountHome::open(dir.path())
+    let bob = marmot_account::AccountHome::open(dir.path())
         .create_account("bob")
         .expect("create bob");
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
@@ -5671,6 +5707,9 @@ async fn reconcile_failure_waits_for_sibling_and_preserves_its_session() {
         wait_for_test_signal(alice_reached, "alice open result"),
         wait_for_test_signal(bob_reached, "bob open result"),
     );
+    let bob_commands = runtime.accounts.workers.lock().await[&bob.account_id_hex]
+        .commands
+        .clone();
 
     alice_proceed.send(()).expect("release alice open result");
     timeout(Duration::from_secs(5), async {
@@ -5695,11 +5734,11 @@ async fn reconcile_failure_waits_for_sibling_and_preserves_its_session() {
         .expect_err("reconcile should fail while alice is busy");
     assert!(matches!(err, AppError::AccountSessionBusy));
     assert_eq!(runtime.app_performance_snapshot().account_open.attempts, 2);
-    runtime
-        .accounts()
-        .worker_commands("bob")
-        .await
-        .expect("Bob remains ready");
+    assert!(
+        ready_worker_commands(&runtime.accounts, &bob.account_id_hex)
+            .await
+            .same_channel(&bob_commands)
+    );
     drop(alice_client);
     runtime.shutdown().await;
 }
@@ -6519,7 +6558,8 @@ async fn owed_session_maintenance_retries_15_s_apart_not_back_to_back() {
 /// before session maintenance checks it again, is owed work, retried 15 s
 /// after the last run. Reported as due now, it read as new work on every
 /// re-read, and maintenance ran about once a second (mdk#3265).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Holds the clock, which needs the current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
 async fn an_overdue_component_recheck_runs_maintenance_at_most_once_per_15_s() {
     let root = tempfile::tempdir().expect("tempdir");
     AccountHome::open(root.path())
@@ -6563,6 +6603,40 @@ async fn an_overdue_component_recheck_runs_maintenance_at_most_once_per_15_s() {
         "maintenance runs at most once per 15 s, not {} times within 5 s",
         runs() - before
     );
+    // Anchor the retry to a fresh run on the paused clock. The wall-clock
+    // check above catches a moving deadline but would miss an 11 s retry.
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let wait_for_run = async |previous| {
+        let started = std::time::Instant::now();
+        while runs() == previous {
+            assert!(
+                started.elapsed() < ACCOUNT_OPEN_TEST_DEADLINE,
+                "overdue maintenance did not run"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runs(), previous + 1);
+    };
+    let baseline = runs();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    wait_for_run(baseline).await;
+    let after_run = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(12_999)).await;
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .unwrap();
+    assert!(after_run.elapsed() < Duration::from_secs(15));
+    assert_eq!(runs(), baseline + 1, "no early retry");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    wait_for_run(baseline + 1).await;
+    tokio::time::resume();
     runtime.shutdown().await;
 }
 
@@ -7784,24 +7858,27 @@ async fn explicit_retry_keeps_backoff_reset_and_reconcile_in_one_transaction() {
         .fail(alice.account_id_hex.clone(), tokio::time::Instant::now());
 
     let transaction = manager.worker_transactions.lock().await;
-    let retrying = manager.clone();
-    let account_id = alice.account_id_hex.clone();
-    let retry =
-        tokio::spawn(async move { retrying.retry_and_reconcile_for_account(&account_id).await });
-    tokio::task::yield_now().await;
-    let reconciling = manager.clone();
-    let global = tokio::spawn(async move { reconciling.reconcile().await });
-    tokio::task::yield_now().await;
+    // A reset before locking lets the first waiter retry. A split transaction
+    // lets the last waiter retry between the reset and the targeted open.
+    let mut before = std::pin::pin!(manager.reconcile());
+    let mut retry = std::pin::pin!(manager.retry_and_reconcile_for_account(&alice.account_id_hex));
+    let mut after = std::pin::pin!(manager.reconcile());
+    assert!(futures::poll!(&mut before).is_pending());
+    assert!(futures::poll!(&mut retry).is_pending());
+    assert!(futures::poll!(&mut after).is_pending());
     drop(transaction);
 
-    assert!(matches!(
-        retry.await.expect("explicit retry task"),
-        Err(AppError::AccountSessionBusy)
-    ));
-    assert!(matches!(
-        global.await.expect("global reconcile task"),
-        Err(AppError::BlockingTask(_))
-    ));
+    let (before, retry, after) = tokio::join!(before, retry, after);
+    assert!(matches!(retry, Err(AppError::AccountSessionBusy)));
+    for result in [before, after] {
+        assert!(
+            matches!(
+                result,
+                Err(AppError::BlockingTask(ref message)) if message == "account worker startup retry deferred by backoff"
+            ),
+            "unexpected global reconcile result: {result:?}"
+        );
+    }
     assert_eq!(runtime.app_performance_snapshot().account_open.attempts, 1);
     drop(alice_client);
     runtime.shutdown().await;
@@ -8101,7 +8178,7 @@ async fn concurrent_reconcile_keeps_ready_worker_and_suppresses_failed_account()
     let alice = marmot_account::AccountHome::open(dir.path())
         .create_account("alice")
         .expect("create alice");
-    marmot_account::AccountHome::open(dir.path())
+    let bob = marmot_account::AccountHome::open(dir.path())
         .create_account("bob")
         .expect("create bob");
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
@@ -8118,17 +8195,11 @@ async fn concurrent_reconcile_keeps_ready_worker_and_suppresses_failed_account()
     );
 
     let accounts_b = runtime.accounts();
-    let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
-    let reconcile_b = tokio::spawn(async move {
-        b_started_tx.send(()).expect("signal reconcile B start");
-        accounts_b.reconcile().await
-    });
-    wait_for_test_signal(b_started_rx, "reconcile B start").await;
-    tokio::task::yield_now().await;
-    assert!(
-        !reconcile_b.is_finished(),
-        "reconcile B must wait for A to settle all attempted workers"
-    );
+    let bob_commands = accounts_b.workers.lock().await[&bob.account_id_hex]
+        .commands
+        .clone();
+    let mut reconcile_b = std::pin::pin!(accounts_b.reconcile());
+    assert!(futures::poll!(&mut reconcile_b).is_pending());
 
     alice_proceed.send(()).expect("release alice open result");
     bob_proceed.send(()).expect("release bob open result");
@@ -8138,22 +8209,26 @@ async fn concurrent_reconcile_keeps_ready_worker_and_suppresses_failed_account()
         .expect("reconcile A task")
         .expect_err("reconcile A should preserve Alice's captured busy error");
     assert!(matches!(err_a, AppError::AccountSessionBusy));
-    let err_b = reconcile_b
-        .await
-        .expect("reconcile B task")
-        .expect_err("Alice is cooling down");
-    assert!(matches!(err_b, AppError::BlockingTask(_)));
-    runtime
-        .accounts()
-        .worker_commands("bob")
-        .await
-        .expect("Bob remains ready");
+    let err_b = reconcile_b.await.expect_err("Alice is cooling down");
+    assert!(
+        matches!(err_b, AppError::BlockingTask(message) if message == "account worker startup retry deferred by backoff")
+    );
+    assert!(
+        ready_worker_commands(&accounts_b, &bob.account_id_hex)
+            .await
+            .same_channel(&bob_commands)
+    );
     drop(alice_client);
     runtime
         .accounts()
         .restart_account(&alice.account_id_hex)
         .await
         .expect("explicit retry starts Alice");
+    assert!(
+        ready_worker_commands(&accounts_b, &bob.account_id_hex)
+            .await
+            .same_channel(&bob_commands)
+    );
 
     let managed = runtime
         .accounts()
@@ -9352,6 +9427,13 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
         .snapshot()
         .group_create_post_mutation_catch_up
         .attempts;
+    let manager = &runtime.accounts;
+    let catch_ups = &manager.invite_catch_up_tasks;
+    assert!(catch_ups.lock().unwrap().handles.is_empty());
+    let barrier = Arc::new(tokio::sync::Notify::new());
+    runtime
+        .shared_services()
+        .set_create_group_catch_up_barrier(Some(barrier.clone()));
     let created = runtime
         .create_group_with_prepared_initial_image(
             "alice",
@@ -9363,6 +9445,14 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
         .await
         .unwrap();
     assert!(created.operation.is_some());
+    {
+        let tasks = catch_ups.lock().unwrap();
+        assert_eq!(tasks.handles.len(), 1);
+        if cfg!(feature = "test-policy-overrides") {
+            assert!(!tasks.handles[0].is_finished());
+        }
+    }
+    barrier.notify_one();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while telemetry
@@ -9378,21 +9468,22 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
     .expect("create_group_with_prepared_initial_image must trigger post-create catch-up");
 
     // Once shutdown stops accepting catch-up tasks, `spawn_create_catch_up` must not spawn one.
-    let manager = runtime.accounts.clone();
-    manager
-        .invite_catch_up_tasks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .accepting = false;
+    runtime.shutdown_and_close().await.unwrap();
+    {
+        let tasks = catch_ups.lock().unwrap();
+        assert!(!tasks.accepting);
+        assert!(tasks.handles.is_empty());
+    }
     let (command, mut receiver) = crate::runtime::test_worker_channel(1);
     manager.spawn_create_catch_up(command);
-    tokio::task::yield_now().await;
+    assert!(catch_ups.lock().unwrap().handles.is_empty());
     assert!(
-        receiver.try_recv().is_err(),
+        matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ),
         "spawn_create_catch_up must not spawn after shutdown stops accepting tasks"
     );
-
-    runtime.shutdown_and_close().await.unwrap();
 }
 
 /// `reset_incomplete_account_setup` must acquire the same canonical teardown
@@ -9709,15 +9800,12 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     // Hold the reconnect's blocking `open_account` at `SessionOpen`.
     let (reached, proceed) = install_local_open_gate(&app, "alice");
     let mut events = runtime.subscribe();
-    let commands = runtime
-        .accounts
-        .workers
-        .lock()
-        .await
-        .get(&alice.account_id_hex)
-        .expect("alice worker running")
-        .commands
-        .clone();
+    let manager = &runtime.accounts;
+    let (commands, stopping) = {
+        let workers = manager.workers.lock().await;
+        let worker = &workers[&alice.account_id_hex];
+        (worker.commands.clone(), worker.tasks.token())
+    };
 
     runtime
         .shared_services()
@@ -9747,32 +9835,59 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
     wait_for_test_signal(reached, "reconnect SessionOpen gate").await;
 
-    let deactivate = tokio::spawn({
-        let accounts = runtime.accounts();
-        async move { accounts.deactivate_account("alice").await }
-    });
-    for _ in 0..64 {
-        tokio::task::yield_now().await;
-    }
-    let finished_while_reconnect_held = deactivate.is_finished();
+    let lifecycle = manager.shared.lifecycle();
+    let opens = || lifecycle.active_account_opens_for_account(&alice.account_id_hex);
+    assert_eq!(opens(), 1);
+    // The worker joins its reconnect before it exits. Hold a settings read
+    // outside that worker so the lifecycle drain still has work after reaping.
+    let (_, settings_open) = runtime.open_chat_notification_account("alice").unwrap();
+    let mut deactivate = std::pin::pin!(manager.deactivate_account("alice"));
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        tokio::select! {
+            () = stopping.cancelled() => {},
+            result = &mut deactivate => panic!("teardown returned with the reconnect held: {result:?}"),
+        }
+    }).await.expect("sign-out reaches the worker task drain");
+    assert!(futures::poll!(&mut deactivate).is_pending());
+    assert!(
+        !manager
+            .workers
+            .lock()
+            .await
+            .contains_key(&alice.account_id_hex)
+    );
+    assert!(home.account("alice").unwrap().signed_out);
+    assert_eq!(opens(), 2);
+    assert_eq!(manager.worker_reapers.lock().unwrap().len(), 1);
+    assert!(app.account_storage_cached_for_test("alice"));
     proceed.send(()).unwrap();
+    timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            assert!(
+                deactivate.as_mut().poll(cx).is_pending(),
+                "teardown skipped the account-open drain"
+            );
+            if manager.worker_reapers.lock().unwrap().is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("the worker exits and its reaper finishes");
+    assert!(commands.is_closed());
+    assert_eq!(opens(), 1);
+    assert!(app.account_storage_cached_for_test("alice"));
+    drop(settings_open);
     tokio::time::timeout(Duration::from_secs(5), deactivate)
         .await
-        .expect("deactivate finishes once reconnect open drains")
-        .unwrap()
+        .expect("deactivate finishes once the last open drains")
         .unwrap();
+    assert_eq!(opens(), 0);
     assert!(
-        !finished_while_reconnect_held,
-        "teardown returned while a blocking reconnect open was still in flight"
-    );
-    // Fence behind the blocking pool to verify no late reopen repopulates caches.
-    tokio::task::spawn_blocking(|| ()).await.unwrap();
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
+        !app.account_storage_cached_for_test("alice"),
         "abandoned reconnect open must not repopulate evicted account storage cache"
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -9792,62 +9907,41 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
     let runtime = MarmotAppRuntime::new(app.clone());
 
     app.drop_account_caches("alice");
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice")
-    );
+    assert!(!app.account_storage_cached_for_test("alice"));
 
     runtime
         .accounts
         .set_account_tearing_down(&alice.account_id_hex, true);
 
-    let msg_err = match runtime
-        .subscribe_messages("alice", AppMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            msg_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_messages, got {msg_err:?}"
+    fn assert_refused<T>(app: &MarmotApp, method: &str, result: Result<T, AppError>) {
+        let Err(err) = result else {
+            panic!("{method} must refuse an account tearing down");
+        };
+        assert!(
+            matches!(
+                err,
+                AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+            ),
+            "expected UnknownAccount from {method}, got {err:?}"
+        );
+        assert!(
+            !app.account_storage_cached_for_test("alice"),
+            "rejected {method} must not repopulate account_storages"
+        );
+    }
+    assert_refused(
+        &app,
+        "subscribe_messages",
+        runtime
+            .subscribe_messages("alice", AppMessageQuery::default())
+            .await,
     );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_messages must not repopulate account_storages"
-    );
-
-    let timeline_err = match runtime
-        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_timeline_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            timeline_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_timeline_messages, got {timeline_err:?}"
-    );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_timeline_messages must not repopulate account_storages"
+    assert_refused(
+        &app,
+        "subscribe_timeline_messages",
+        runtime
+            .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+            .await,
     );
 
     runtime

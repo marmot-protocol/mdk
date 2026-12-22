@@ -194,15 +194,28 @@ fn rejected_bodies_leave_no_row_and_no_file() {
     wrong[5] ^= 1;
     let len = content.len() as u64;
     let expected = digest(&content);
-    for (body, declared) in [
-        (&wrong[..], len),
-        (&content[..], len - 1),
-        (&content[..10], len),
+    let short = &content[..10];
+    for (body, declared, hash, reason) in [
+        (&wrong[..], len, expected, "media body digest mismatch"),
+        (
+            &content[..],
+            len - 1,
+            expected,
+            "media body longer than declared",
+        ),
+        (
+            short,
+            len,
+            digest(short),
+            "media body shorter than declared",
+        ),
     ] {
-        assert!(matches!(
-            publish(&harness, &store, 0, body, declared, expected, &|| false),
-            Err(MediaError::InvalidBody(_))
-        ));
+        assert_eq!(
+            publish(&harness, &store, 0, body, declared, hash, &|| false),
+            Err(MediaError::InvalidBody(reason))
+        );
+        assert!(harness.catalog.page(None, 10).unwrap().is_empty());
+        assert_eq!(files(&harness.root()), 0);
     }
     assert_eq!(
         publish(&harness, &store, 0, &content, len, expected, &|| true),
@@ -345,13 +358,31 @@ fn a_corrupted_file_fails_verification_instead_of_returning_bytes() {
     let fresh = published(&harness, &store, 1, &content);
     assert_ne!(fresh, id);
 
-    // A length that does not match the row is corruption too.
     std::fs::write(store.path(&fresh), b"short").unwrap();
-    assert!(matches!(
+    assert_eq!(
         store.open_reader(&fresh).map(|r| r.is_some()),
-        Err(MediaError::Corruption(_))
-    ));
+        Err(MediaError::Corruption("media file failed verification"))
+    );
     assert_eq!(store.file_state(&fresh).unwrap(), Some(FileState::Lost));
+
+    for (slot, delta) in [(2, -1), (3, 1)] {
+        let wrong_len = published(&harness, &store, slot, &content);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.path(&wrong_len))
+            .unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len.checked_add_signed(delta).unwrap())
+            .unwrap();
+        assert_eq!(
+            store.open_reader(&wrong_len).map(|r| r.is_some()),
+            Err(MediaError::Corruption(
+                "media file length differs from its row"
+            )),
+            "file length delta {delta:+}"
+        );
+        assert_eq!(store.file_state(&wrong_len).unwrap(), Some(FileState::Lost));
+    }
 }
 
 #[test]
@@ -544,11 +575,19 @@ fn a_short_write_is_cut_off_and_reports_a_full_disk() {
 fn an_oversized_append_is_refused_before_any_write() {
     let (harness, store) = fixture();
     let target = harness.catalog.checkpoint(0);
-    assert!(matches!(
-        store.checkpoint_append(&target, 0, &vec![0; CHECKPOINT_APPEND_MAX + 1]),
-        Err(MediaError::InvalidBody(_))
-    ));
+    let mut bytes = vec![0x5a; CHECKPOINT_APPEND_MAX + 1];
+    bytes[CHECKPOINT_APPEND_MAX - 1] = 0xff;
+    assert_eq!(
+        store.checkpoint_append(&target, 0, &bytes),
+        Err(MediaError::InvalidBody("checkpoint append too large"))
+    );
     assert_eq!(target.current().unwrap(), None);
+    assert_eq!(files(&harness.root()), 0);
+
+    let limit = &bytes[..CHECKPOINT_APPEND_MAX];
+    assert!(store.checkpoint_append(&target, 0, limit).unwrap());
+    assert_eq!(target.current().unwrap().unwrap().1, limit.len() as u64);
+    assert_eq!(restored(&store, &target).unwrap(), limit);
 }
 
 /// A stale attempt's operation, held between its row lookup and its file

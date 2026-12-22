@@ -945,43 +945,27 @@ fn inspect_client_frame(
                 violation = Some(reason::TOO_MANY_NEG);
             }
             let fault = shared.neg_fault.unwrap_or(NegFault::None);
-            match violation {
+            let refusal = match violation {
                 // Parse errors and the cap answer with a NOTICE, no session id.
                 Some(reason) => {
                     *shared.stats.neg_rejections.entry(reason).or_default() += 1;
                     if reason == reason::TOO_MANY_NEG {
                         shared.stats.neg_cap_notices += 1;
                     }
-                    shared.refresh(connection);
                     let notice = if reason == reason::TOO_MANY_NEG {
                         reason.to_owned()
                     } else {
                         format!("ERROR: bad msg: {reason}")
                     };
-                    Verdict::Refuse {
-                        reply: serde_json::json!(["NOTICE", notice]).to_string(),
-                        upstream: replaced
-                            .then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
-                    }
+                    serde_json::json!(["NOTICE", notice])
                 }
                 // No session opens on the relay, so none is counted.
                 None if fault == NegFault::MalformedReply => {
                     shared.stats.malformed_neg_replies += 1;
-                    shared.refresh(connection);
-                    Verdict::Refuse {
-                        reply: serde_json::json!(["NEG-MSG", id, "zz"]).to_string(),
-                        upstream: replaced
-                            .then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
-                    }
+                    serde_json::json!(["NEG-MSG", id, "zz"])
                 }
                 None if fault == NegFault::UnknownCmdOnOpen => {
-                    shared.refresh(connection);
-                    Verdict::Refuse {
-                        reply: serde_json::json!(["NOTICE", "ERROR: bad msg: unknown cmd"])
-                            .to_string(),
-                        upstream: replaced
-                            .then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
-                    }
+                    serde_json::json!(["NOTICE", "ERROR: bad msg: unknown cmd"])
                 }
                 None if matches!(fault, NegFault::ErrOnOpen | NegFault::ErrOnOpenWith(_)) => {
                     let reason = match fault {
@@ -993,24 +977,24 @@ fn inspect_client_frame(
                         .neg_rejections
                         .entry("injected NEG-ERR")
                         .or_default() += 1;
-                    shared.refresh(connection);
-                    Verdict::Refuse {
-                        reply: serde_json::json!(["NEG-ERR", id, reason]).to_string(),
-                        upstream: replaced
-                            .then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
-                    }
+                    serde_json::json!(["NEG-ERR", id, reason])
                 }
                 None => {
                     shared.states[connection].neg.insert(id.clone());
                     shared.refresh(connection);
-                    match fault {
+                    return match fault {
                         NegFault::SilentOpen => Verdict::Swallow,
                         NegFault::StallAfterReply
                         | NegFault::FingerprintLoop
                         | NegFault::ErrAfterReply => Verdict::Fingerprint(id),
                         _ => Verdict::Forward,
-                    }
+                    };
                 }
+            };
+            shared.refresh(connection);
+            Verdict::Refuse {
+                reply: refusal.to_string(),
+                upstream: replaced.then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
             }
         }
         "NEG-MSG"

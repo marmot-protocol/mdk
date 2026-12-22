@@ -987,6 +987,9 @@ mod tests {
             DeferredPeelMetricOutcome::NormalizationPending,
             Some(250),
         );
+        let pending = metrics.snapshot();
+        assert_eq!(pending.foreground_deferred_normalization_pending, 1);
+        assert_eq!(pending.foreground_deferred_errors, 0);
 
         metrics.note_outbound_deferred_peel(3, 2, 7, DeferredPeelMetricOutcome::Error, Some(250));
         let snap = metrics.snapshot();

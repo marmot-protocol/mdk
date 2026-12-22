@@ -696,7 +696,15 @@ mod tests {
         // Advances when the new floor is later than the existing one.
         assert_eq!(spill(1, 103, 200), Stored);
         assert_eq!(due(&app, 199).next_retry_at, Some(200));
-        assert_eq!(due(&app, 200).deliveries.len(), 1);
+        let ready = due(&app, 200);
+        assert_eq!(ready.deliveries.len(), 1);
+        let next = app
+            .defer_spilled_account_delivery(ready.deliveries[0].seq, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.attempts, 2);
+        assert_eq!(next.not_before, 320);
+        assert_eq!(due(&app, 319).next_retry_at, Some(320));
 
         // Limits are enforced for new rows, while copies of held rows succeed.
         for (id, not_before, outcome) in [

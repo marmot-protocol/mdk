@@ -360,15 +360,19 @@ async fn a_newer_list_decides_which_relays_establish_availability() {
 /// it still has its lists confirmed everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_relays_than_one_read_allows_are_read_back_in_batches() {
-    let (_directory, app, _relay, label) = bootstrap_app();
+    let (_directory, app, relay, label) = bootstrap_app();
     let relays = |name: &str| {
         (0..9)
             .map(|index| endpoint(&format!("wss://{name}{index}.example")))
             .collect::<Vec<_>>()
     };
+    let advertised = relays("advertised");
+    let route = relays("route");
+    let missing = &route[8].0;
+    relay.set_relay_forgetful(missing, true);
     app.publish_generated_account_bootstrap(
         &label,
-        AccountRelayListBootstrap::new(relays("advertised"), relays("route")),
+        AccountRelayListBootstrap::new(advertised.clone(), route.clone()),
         &UserProfileMetadata::default(),
     )
     .await
@@ -378,6 +382,24 @@ async fn more_relays_than_one_read_allows_are_read_back_in_batches() {
         app.replicate_relay_lists(&label).await.unwrap(),
         RelayListAvailability::Served
     );
+    assert_eq!(list_ids(&relay, missing), vec![Vec::<String>::new(); 2]);
+    assert!(
+        app.account_home()
+            .relay_list_replication(&label)
+            .unwrap()
+            .is_some(),
+        "a route-only relay still owes both lists"
+    );
+    let signed = list_ids(&relay, &advertised[0].0);
+    assert!(signed.iter().all(|ids| ids.len() == 1));
+    relay.set_relay_forgetful(missing, false);
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    for target in advertised.iter().chain(&route) {
+        assert_eq!(list_ids(&relay, &target.0), signed, "{}", target.0);
+    }
     assert!(
         app.account_home()
             .relay_list_replication(&label)

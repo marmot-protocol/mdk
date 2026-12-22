@@ -100,6 +100,13 @@ impl ModelRelay {
         }
     }
 
+    fn refuse_next(&self, reason: &str) {
+        self.script
+            .lock()
+            .unwrap()
+            .push_back(SliceReply::Closed(ClosedReason::from_message(reason)));
+    }
+
     /// A sink whose admissions this relay checks every later request against.
     fn sink(&self) -> RecordingSink {
         RecordingSink {
@@ -267,6 +274,23 @@ impl SweepSink for RecordingSink {
     }
 }
 
+async fn fresh_sweep(
+    request: SweepRequest,
+    relay: &impl SweepRelay,
+    sink: &mut RecordingSink,
+) -> SweepReport {
+    sweep_from(request, relay, sink, &MemoryStore::default()).await
+}
+
+async fn sweep_from(
+    request: SweepRequest,
+    relay: &impl SweepRelay,
+    sink: &mut RecordingSink,
+    store: &MemoryStore,
+) -> SweepReport {
+    run_sweep(request, relay, sink, store, &CancellationToken::new()).await
+}
+
 fn request(range: SweepRange) -> SweepRequest {
     SweepRequest {
         route: route(),
@@ -409,14 +433,7 @@ async fn full_replies_halve_and_sparse_replies_grow() {
     let relay = ModelRelay::new(Profile::Strfry, events.clone());
     let store = MemoryStore::default();
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sweep_from(request(range), &relay, &mut sink, &store).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.outcome(), SweepOutcomeKind::Advanced);
     assert!(report.stats.halvings > 0, "the dense stretch must halve Δ");
@@ -430,14 +447,7 @@ async fn full_replies_halve_and_sparse_replies_grow() {
     assert_admitted_once_in_order(&sink, &events, range);
     assert_eq!(report.cursor, None);
     // The stored cursor is past the range: the next call has nothing owed.
-    let again = run_sweep(
-        request(range),
-        &relay,
-        &mut relay.sink(),
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let again = sweep_from(request(range), &relay, &mut relay.sink(), &store).await;
     assert_eq!(again.outcome(), SweepOutcomeKind::NothingOwed);
     assert_eq!(again.stats.requests, 0);
 }
@@ -464,14 +474,7 @@ async fn withheld_events_defeat_the_count_proof() {
     let mut sink = relay.sink();
     let mut sweep = request(range);
     sweep.policy.initial_delta = DAY;
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.stats.requests, 1);
     assert_eq!(
@@ -532,14 +535,7 @@ async fn saturated_second_falls_back_to_negentropy() {
     events.extend((0..1_200).map(|_| factory.event(GROUP, burst)));
     let relay = ModelRelay::new(Profile::Strfry, events.clone());
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(range), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.stats.saturated_seconds, 1);
     assert_eq!(relay.log.lock().unwrap().seconds, vec![burst]);
@@ -570,14 +566,7 @@ async fn saturated_second_without_negentropy_makes_no_progress_there() {
         since: burst,
         until: burst + DAY,
     };
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut relay.sink(),
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sweep_from(request(range), &relay, &mut relay.sink(), &store).await;
     assert_eq!(report.end, SweepEnd::SaturatedSecond { second: burst });
     assert_eq!(report.outcome(), SweepOutcomeKind::AnsweredNoProgress);
     assert_eq!(report.cursor.map(|cursor| cursor.next_since), Some(burst));
@@ -595,14 +584,7 @@ async fn a_reply_at_the_cap_is_split_even_where_the_relay_hints() {
     let events = spread(&mut factory, range, 5_000);
     let relay = ModelRelay::new(Profile::Wok, events.clone());
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(range), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert!(report.stats.halvings > 0);
     assert!(
@@ -629,14 +611,7 @@ async fn a_wrong_more_costs_requests_never_history() {
     };
     for (events, raw_only) in [(events, false), (Vec::new(), true)] {
         let honest = ModelRelay::new(Profile::Wok, events.clone());
-        let baseline = run_sweep(
-            sweep(),
-            &honest,
-            &mut honest.sink(),
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let baseline = fresh_sweep(sweep(), &honest, &mut honest.sink()).await;
         assert_eq!(baseline.stats.requests, 1);
 
         // The relay sends the whole slice but says `more`: the sweep drops the
@@ -660,14 +635,7 @@ async fn a_wrong_more_costs_requests_never_history() {
         };
         wrong.script.lock().unwrap().push_back(reply);
         let mut sink = wrong.sink();
-        let report = run_sweep(
-            sweep(),
-            &wrong,
-            &mut sink,
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = fresh_sweep(sweep(), &wrong, &mut sink).await;
         assert_eq!(report.end, SweepEnd::Finished);
         assert_eq!(report.stats.halvings, 1);
         assert_eq!(report.stats.requests, baseline.stats.requests + 2);
@@ -691,14 +659,7 @@ async fn unpublished_cap_is_learned_not_assumed() {
     relay.caps.max_limit = None;
     relay.enforced_cap = 300;
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(range), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert!(sink.slices.iter().all(|slice| match slice.proof {
         SliceProof::BelowObserved { received, observed } => received < observed,
@@ -724,14 +685,7 @@ async fn unknown_cap_single_event_uses_timestamp_split_instead_of_blind_halving(
     relay.caps.max_limit = None;
     relay.caps.negentropy = true;
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(range), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.outcome(), SweepOutcomeKind::Advanced);
     assert!(
@@ -758,14 +712,7 @@ async fn unknown_cap_single_event_uses_timestamp_split_instead_of_blind_halving(
         saves: Mutex::new(0),
     };
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &seeded_store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sweep_from(request(range), &relay, &mut sink, &seeded_store).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.stats.halvings, 0);
     assert_eq!(report.stats.saturated_seconds, 0);
@@ -791,14 +738,7 @@ async fn silent_caps_never_skip_history() {
         relay.caps.negentropy = negentropy;
         relay.enforced_cap = enforced_cap;
         let mut sink = relay.sink();
-        let report = run_sweep(
-            request(range),
-            &relay,
-            &mut sink,
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = fresh_sweep(request(range), &relay, &mut sink).await;
         assert_eq!(
             report.end,
             SweepEnd::Finished,
@@ -824,14 +764,7 @@ async fn rate_limits_are_waited_out_never_empty_pages() {
     sweep.policy.min_request_interval = Duration::ZERO;
     sweep.policy.initial_delta = DAY;
     let mut sink = relay.sink();
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert!(report.stats.rate_limited_waits > 0);
     assert_contiguous(&report.covered, range);
@@ -842,23 +775,10 @@ async fn rate_limits_are_waited_out_never_empty_pages() {
 async fn persistent_rate_limit_is_a_refusal_without_progress() {
     let relay = ModelRelay::new(Profile::Wok, Vec::new());
     for _ in 0..20 {
-        relay
-            .script
-            .lock()
-            .unwrap()
-            .push_back(SliceReply::Closed(ClosedReason::from_message(
-                "rate-limited: slow down",
-            )));
+        relay.refuse_next("rate-limited: slow down");
     }
     let store = MemoryStore::default();
-    let report = run_sweep(
-        request(month()),
-        &relay,
-        &mut relay.sink(),
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sweep_from(request(month()), &relay, &mut relay.sink(), &store).await;
     assert_eq!(report.end, SweepEnd::RateLimited);
     assert_eq!(report.outcome(), SweepOutcomeKind::Refused);
     assert_eq!(report.stats.rate_limited_waits, 8);
@@ -871,22 +791,9 @@ async fn blocked_is_retried_then_refused() {
     let events = spread(&mut factory, month(), 100);
     // One transient `blocked:` (wok: too many concurrent REQs) is waited out.
     let relay = ModelRelay::new(Profile::Wok, events.clone());
-    relay
-        .script
-        .lock()
-        .unwrap()
-        .push_back(SliceReply::Closed(ClosedReason::from_message(
-            "blocked: too many concurrent REQs",
-        )));
+    relay.refuse_next("blocked: too many concurrent REQs");
     let mut sink = relay.sink();
-    let report = run_sweep(
-        request(month()),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(month()), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(report.stats.blocked_waits, 1);
     assert_admitted_once_in_order(&sink, &events, month());
@@ -894,22 +801,9 @@ async fn blocked_is_retried_then_refused() {
     // A lasting one (query too broad) ends the call as refused.
     let relay = ModelRelay::new(Profile::Wok, Vec::new());
     for _ in 0..3 {
-        relay
-            .script
-            .lock()
-            .unwrap()
-            .push_back(SliceReply::Closed(ClosedReason::from_message(
-                "blocked: query too broad",
-            )));
+        relay.refuse_next("blocked: query too broad");
     }
-    let report = run_sweep(
-        request(month()),
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(month()), &relay, &mut relay.sink()).await;
     assert_eq!(
         report.end,
         SweepEnd::Refused(ClosedReason(Some(
@@ -930,14 +824,7 @@ async fn unreachable_relay_is_relay_health_not_an_empty_page() {
         .unwrap()
         .push_back(SliceReply::Unreachable(UnreachableKind::TimedOut));
     let store = MemoryStore::default();
-    let report = run_sweep(
-        request(month()),
-        &relay,
-        &mut relay.sink(),
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sweep_from(request(month()), &relay, &mut relay.sink(), &store).await;
     assert_eq!(report.outcome(), SweepOutcomeKind::RelayUnreachable);
     assert!(report.covered.is_empty());
     assert_eq!(*store.cursor.lock().unwrap(), None);
@@ -956,14 +843,7 @@ async fn unreachable_relay_is_relay_health_not_an_empty_page() {
         },
         SliceReply::Unreachable(UnreachableKind::Disconnected),
     ]);
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut relay.sink()).await;
     assert_eq!(
         report.end,
         SweepEnd::Unreachable(UnreachableKind::Disconnected)
@@ -979,14 +859,7 @@ async fn deadline_is_a_pause() {
     let relay = ModelRelay::new(Profile::Strfry, events);
     let mut sweep = request(month());
     sweep.deadline = Some(Instant::now() + Duration::from_millis(600));
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut relay.sink()).await;
     assert_eq!(report.end, SweepEnd::DeadlineReached);
     assert_eq!(report.outcome(), SweepOutcomeKind::Advanced);
 
@@ -995,14 +868,7 @@ async fn deadline_is_a_pause() {
     let relay = ModelRelay::new(Profile::Strfry, spread(&mut factory, month(), 50_000));
     let mut sweep = request(month());
     sweep.deadline = Some(Instant::now() + Duration::from_millis(120));
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut relay.sink()).await;
     assert_eq!(report.end, SweepEnd::DeadlineReached);
     assert_eq!(report.outcome(), SweepOutcomeKind::AnsweredNoProgress);
 
@@ -1010,36 +876,16 @@ async fn deadline_is_a_pause() {
     let relay = ModelRelay::new(Profile::Strfry, Vec::new());
     let mut sweep = request(month());
     sweep.deadline = Some(Instant::now() + Duration::from_millis(30));
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut relay.sink()).await;
     assert_eq!(report.end, SweepEnd::DeadlineReached);
     assert_eq!(report.outcome(), SweepOutcomeKind::Unanswered);
 
     // Likewise a deadline spent waiting out a rate limit.
     let relay = ModelRelay::new(Profile::Wok, Vec::new());
-    relay
-        .script
-        .lock()
-        .unwrap()
-        .push_back(SliceReply::Closed(ClosedReason::from_message(
-            "rate-limited: slow down",
-        )));
+    relay.refuse_next("rate-limited: slow down");
     let mut sweep = request(month());
     sweep.deadline = Some(Instant::now() + Duration::from_millis(500));
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut relay.sink(),
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut relay.sink()).await;
     assert_eq!(report.end, SweepEnd::DeadlineReached);
     assert_eq!(report.stats.rate_limited_waits, 1);
     assert_eq!(report.outcome(), SweepOutcomeKind::Unanswered);
@@ -1192,14 +1038,7 @@ async fn a_cut_request_is_interrupted_and_reports_what_it_read() {
     let mut sweep = request(month());
     sweep.deadline = Some(started + Duration::from_secs(2));
     let mut sink = RecordingSink::default();
-    let report = run_sweep(
-        sweep,
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(sweep, &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::DeadlineReached);
     assert_eq!(report.outcome(), SweepOutcomeKind::Unanswered);
     assert!(report.covered.is_empty() && sink.slices.is_empty());
@@ -1243,14 +1082,7 @@ async fn a_cut_request_is_dropped_after_the_grace_or_at_once() {
         let started = Instant::now();
         let mut sweep = request(month());
         sweep.deadline = Some(started + Duration::from_secs(2));
-        let report = run_sweep(
-            sweep,
-            &relay,
-            &mut RecordingSink::default(),
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = fresh_sweep(sweep, &relay, &mut RecordingSink::default()).await;
         assert_eq!(report.end, SweepEnd::DeadlineReached);
         assert_eq!(relay.ended(), 0, "the request was dropped");
         assert_eq!(relay.take_fetched_bytes(), 0);
@@ -1509,14 +1341,7 @@ async fn only_eligible_returned_events_reach_the_sweep_sink() {
             more: false,
         });
     let mut sink = RecordingSink::default();
-    let report = run_sweep(
-        request(range),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = fresh_sweep(request(range), &relay, &mut sink).await;
     assert_eq!(report.end, SweepEnd::Finished);
     assert_eq!(sink.events, expected);
     assert_eq!(

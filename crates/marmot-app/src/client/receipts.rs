@@ -305,12 +305,14 @@ mod tests {
         let (_dir, app) = receipt_app();
         let mut client = app.client("alice").await.unwrap();
         app.account_storage("alice").unwrap().close().unwrap();
-        assert!(client.transport_receipts().is_err());
-        assert!(
-            client
-                .save_state_with_pending_local_group_deletion_frontier_clears()
-                .is_err()
-        );
+        assert!(matches!(
+            client.transport_receipts(),
+            Err(AppError::Storage(cgka_traits::StorageError::Closed(_)))
+        ));
+        assert!(matches!(
+            client.save_state_with_pending_local_group_deletion_frontier_clears(),
+            Err(AppError::Storage(cgka_traits::StorageError::Closed(_)))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -849,7 +849,7 @@ mod tests {
     fn an_id_reused_while_its_relay_may_still_answer_is_unknown() {
         // Every EOSE is asked about at the end, in order, as a lagging
         // dispatcher would.
-        let after = |frames: &[(bool, &str)]| {
+        let run = |frames: &[(bool, &str)]| {
             let hints = EoseHints::default();
             let mut eoses = 0;
             for (sent, frame) in frames {
@@ -867,45 +867,36 @@ mod tests {
         };
         let req = req("live", vec![filter(0)]);
         let close = ClientMessage::close(SubscriptionId::new("live")).as_json();
-        let sent = |frame: &str| (true, frame.to_owned());
-        let got = |frame: &str| (false, frame.to_owned());
-        let run = |frames: Vec<(bool, String)>| {
-            after(
-                &frames
-                    .iter()
-                    .map(|(sent, frame)| (*sent, frame.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-        };
+        fn sent(frame: &str) -> (bool, &str) {
+            (true, frame)
+        }
+        fn got(frame: &str) -> (bool, &str) {
+            (false, frame)
+        }
         // Sent again before its EOSE: the next EOSE may answer either REQ.
         assert_eq!(
-            run(vec![sent(&req), sent(&req), got(LIVE_EOSE)]),
+            run(&[sent(&req), sent(&req), got(LIVE_EOSE)]),
             (vec![false], 0)
         );
         // Closed by the client: its EOSE may still be on the way.
         assert_eq!(
-            run(vec![sent(&req), sent(&close), sent(&req), got(LIVE_EOSE)]),
+            run(&[sent(&req), sent(&close), sent(&req), got(LIVE_EOSE)]),
             (vec![false], 0)
         );
         // Unknown stays unknown when sent again on the same connection.
         assert_eq!(
-            run(vec![
-                sent(&req),
-                got("not json"),
-                sent(&req),
-                got(LIVE_EOSE)
-            ]),
+            run(&[sent(&req), got("not json"), sent(&req), got(LIVE_EOSE)]),
             (vec![false], 0)
         );
         // After its EOSE, or after the relay refused it, nothing more is owed
         // to it, so the next REQ with the id counts afresh; the first EOSE's
         // ask is still its own.
         assert_eq!(
-            run(vec![sent(&req), got(LIVE_EOSE), sent(&req), got(LIVE_EOSE)]),
+            run(&[sent(&req), got(LIVE_EOSE), sent(&req), got(LIVE_EOSE)]),
             (vec![false, true], 0)
         );
         assert_eq!(
-            run(vec![
+            run(&[
                 sent(&req),
                 got(r#"["CLOSED","live","auth-required: sign in"]"#),
                 sent(&req),
@@ -916,7 +907,7 @@ mod tests {
         // A count the client closes before its EOSE is asked about still
         // answers that ask, as a join's restart does.
         assert_eq!(
-            run(vec![sent(&req), got(LIVE_EOSE), sent(&close)]),
+            run(&[sent(&req), got(LIVE_EOSE), sent(&close)]),
             (vec![true], 0)
         );
     }

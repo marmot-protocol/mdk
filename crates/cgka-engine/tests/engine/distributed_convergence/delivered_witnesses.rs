@@ -53,9 +53,7 @@ fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch() {
 
     let commit = self_update(&mut bob, &group_id);
     let target_epoch = bob.epoch(&group_id).unwrap();
-    alice
-        .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-        .unwrap();
+    buffer_at(&mut alice, &group_id, commit.clone(), 1_000);
 
     let pass = alice_storage
         .convergence_pass(&group_id)
@@ -75,9 +73,7 @@ fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch() {
         "the commit that opened the pass is a member"
     );
 
-    let result = alice
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let result = converge_at(&mut alice, &group_id, 1_000_000);
     assert_eq!(result.accepted_commits, vec![content_hex(&commit)]);
     assert!(result.invalidated_app_messages.is_empty());
     assert_eq!(alice.epoch(&group_id).unwrap(), target_epoch);
@@ -136,17 +132,16 @@ fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesses() {
     ];
 
     // Carol adopts L and delivers both applications.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, route(l_commit.clone(), &group_id), 1_000)
-        .unwrap();
+    buffer_at(
+        &mut carol,
+        &group_id,
+        route(l_commit.clone(), &group_id),
+        1_000,
+    );
     for witness in &witnesses {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, witness.clone(), 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, witness.clone(), 1_000);
     }
-    let adopted = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let adopted = converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(adopted.accepted_commits, vec![content_hex(&l_commit)]);
     for witness in &witnesses {
         assert_message_state(&carol_storage, witness, MessageState::Processed);
@@ -155,9 +150,7 @@ fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesses() {
 
     // W's child forks from Carol's tip, so the pass it opens replays from the
     // tip and the applications delivered there cannot witness anything yet.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, w_child.clone(), 2_000_000)
-        .unwrap();
+    buffer_at(&mut carol, &group_id, w_child.clone(), 2_000_000);
     let opened = pass_member_ids(&carol_storage, &group_id);
     for witness in &witnesses {
         assert!(
@@ -183,9 +176,7 @@ fn a_lower_epoch_rival_admitted_mid_pass_takes_back_the_delivered_witnesses() {
         );
     }
 
-    let result = carol
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let result = converge_at(&mut carol, &group_id, u64::MAX);
     assert_eq!(
         result.accepted_commits,
         vec![content_hex(&l_commit)],
@@ -408,20 +399,12 @@ fn check_ratchet_dependency(arrival: PendingArrival) {
     let rival = route(rival, &group_id);
     match arrival {
         PendingArrival::BeforeThePassOpens => {
-            alice
-                .buffer_openmls_convergence_message_at(&group_id, pending.clone(), 2_000_000)
-                .unwrap();
-            alice
-                .buffer_openmls_convergence_message_at(&group_id, rival, 2_000_100)
-                .unwrap();
+            buffer_at(&mut alice, &group_id, pending.clone(), 2_000_000);
+            buffer_at(&mut alice, &group_id, rival, 2_000_100);
         }
         PendingArrival::WhileThePassCollects => {
-            alice
-                .buffer_openmls_convergence_message_at(&group_id, rival, 2_000_000)
-                .unwrap();
-            alice
-                .buffer_openmls_convergence_message_at(&group_id, pending.clone(), 2_000_100)
-                .unwrap();
+            buffer_at(&mut alice, &group_id, rival, 2_000_000);
+            buffer_at(&mut alice, &group_id, pending.clone(), 2_000_100);
         }
     }
     let members = pass_member_ids(&alice_storage, &group_id);
@@ -430,9 +413,7 @@ fn check_ratchet_dependency(arrival: PendingArrival) {
         "{arrival:?}: the pass keeps the delivered application the pending one needs"
     );
 
-    let result = alice
-        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-        .unwrap();
+    let result = converge_at(&mut alice, &group_id, u64::MAX);
     assert!(
         result
             .accepted_app_messages

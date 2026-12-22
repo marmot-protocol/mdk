@@ -128,8 +128,13 @@ mod tests {
         let mut bad_frame = include_bytes!("../../tests/fixtures/images/apng.png").to_vec();
         let control = bad_frame.windows(4).position(|w| w == b"fcTL").unwrap();
         bad_frame[control + 11] = 3;
-        let crc = crc32fast::hash(&bad_frame[control..control + 30]);
-        bad_frame[control + 30..control + 34].copy_from_slice(&crc.to_be_bytes());
+        bad_frame[control + 30..control + 34].copy_from_slice(&0x290e_d222_u32.to_be_bytes());
+        assert_eq!(
+            crate::image_inspect::ImageFormat::Png.avatar_dimensions(&bad_frame),
+            Err(crate::image_inspect::ImageRejection::Malformed(
+                "APNG frame dimensions exceed canvas"
+            ))
+        );
         assert!(validate(bad_frame, None).is_err());
         let jpeg = include_bytes!("../../tests/fixtures/images/2x1.jpg");
         let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();

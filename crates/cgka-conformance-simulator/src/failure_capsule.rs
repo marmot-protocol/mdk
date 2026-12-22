@@ -656,79 +656,57 @@ fn resource_observations(
     report: &ScenarioReport,
     captured_transport: &CapturedTransportWindowV1,
 ) -> ResourceObservationV1 {
-    let mut counters = BTreeMap::new();
-    counters.insert(
-        "planned_scenario_steps".into(),
-        report.scenario.steps.len() as u64,
-    );
-    counters.insert(
-        "executed_scenario_steps".into(),
-        report.step_log.len() as u64,
-    );
-    counters.insert(
-        "observed_clients".into(),
-        report
-            .observed_trace
-            .as_ref()
-            .map_or(0, |trace| trace.observations.len()) as u64,
-    );
-    counters.insert(
-        "expectation_failures".into(),
-        report.expectation_failures.len() as u64,
-    );
-    counters.insert(
-        "invariant_failures".into(),
-        report.invariant_failures.len() as u64,
-    );
-    counters.insert(
-        "quiescence_iterations".into(),
-        report
-            .quiescence_observations
-            .iter()
-            .map(|observation| observation.iterations as u64)
-            .sum(),
-    );
-    counters.insert(
-        "transport_objects_observed".into(),
-        captured_transport.observed_objects,
-    );
-    counters.insert(
-        "transport_objects_retained".into(),
-        captured_transport.artifacts.len() as u64,
-    );
-    counters.insert(
-        "transport_objects_dropped".into(),
-        captured_transport
-            .observed_objects
-            .saturating_sub(captured_transport.artifacts.len() as u64),
-    );
-    counters.insert(
-        "transport_json_bytes_observed".into(),
-        captured_transport.observed_json_bytes,
-    );
-    let retained_json_bytes = transport_json_bytes(&captured_transport.artifacts);
-    counters.insert("transport_json_bytes_retained".into(), retained_json_bytes);
-    counters.insert(
-        "transport_json_bytes_dropped".into(),
-        captured_transport
-            .observed_json_bytes
-            .saturating_sub(retained_json_bytes),
-    );
+    let observed_clients = report
+        .observed_trace
+        .as_ref()
+        .map_or(0, |trace| trace.observations.len());
+    let iterations = report
+        .quiescence_observations
+        .iter()
+        .map(|observation| observation.iterations as u64)
+        .sum();
+    let objects = captured_transport.observed_objects;
+    let retained = captured_transport.artifacts.len() as u64;
+    let bytes = captured_transport.observed_json_bytes;
+    let retained_bytes = transport_json_bytes(&captured_transport.artifacts);
+    let counters = [
+        ("planned_scenario_steps", report.scenario.steps.len() as u64),
+        ("executed_scenario_steps", report.step_log.len() as u64),
+        ("observed_clients", observed_clients as u64),
+        (
+            "expectation_failures",
+            report.expectation_failures.len() as u64,
+        ),
+        ("invariant_failures", report.invariant_failures.len() as u64),
+        ("quiescence_iterations", iterations),
+        ("transport_objects_observed", objects),
+        ("transport_objects_retained", retained),
+        (
+            "transport_objects_dropped",
+            objects.saturating_sub(retained),
+        ),
+        ("transport_json_bytes_observed", bytes),
+        ("transport_json_bytes_retained", retained_bytes),
+        (
+            "transport_json_bytes_dropped",
+            bytes.saturating_sub(retained_bytes),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
     ResourceObservationV1 { counters }
 }
 
 fn transport_json_bytes(artifacts: &[CapturedTransportArtifactV1]) -> u64 {
     artifacts
         .iter()
-        .map(|artifact| serde_json::to_vec(&artifact.message).map_or(0, |bytes| bytes.len() as u64))
+        .map(|artifact| transport_message_json_bytes(&artifact.message))
         .sum()
 }
 
 fn transport_messages_json_bytes(messages: &[TransportMessage]) -> u64 {
-    messages
-        .iter()
-        .map(|message| serde_json::to_vec(message).map_or(0, |bytes| bytes.len() as u64))
-        .sum()
+    messages.iter().map(transport_message_json_bytes).sum()
 }
 
 fn bound_transport_capture(mut capture: CapturedTransportWindowV1) -> CapturedTransportWindowV1 {

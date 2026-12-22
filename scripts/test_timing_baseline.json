@@ -59,12 +59,6 @@
     "crates/cgka-engine/tests/engine/group_creation.rs": {
       "sleep": 1
     },
-    "crates/cgka-engine/tests/engine/publish_lifecycle.rs": {
-      "sleep": 1
-    },
-    "crates/cgka-engine/tests/engine/record_write_atomicity.rs": {
-      "sleep": 2
-    },
     "crates/cli/src/daemon/tests.rs": {
       "sleep": 4,
       "short_timeout": 2
@@ -83,7 +77,7 @@
       "sleep": 2
     },
     "crates/marmot-app/src/audit_log/retention.rs": {
-      "sleep": 4
+      "sleep": 3
     },
     "crates/marmot-app/src/client/audit_v5_probe/tests.rs": {
       "short_timeout": 1
@@ -119,10 +113,10 @@
     },
     "crates/marmot-app/src/client/sync/projection_retry_tests.rs": {
       "sleep": 3,
-      "short_timeout": 3
+      "short_timeout": 2
     },
     "crates/marmot-app/src/client/upload_cleanup_tests.rs": {
-      "sleep": 8
+      "sleep": 6
     },
     "crates/marmot-app/src/directory_tests/search.rs": {
       "sleep": 1
@@ -157,7 +151,6 @@
       "short_timeout": 7
     },
     "crates/marmot-app/src/runtime/account_worker/attachments/tests.rs": {
-      "sleep": 1,
       "short_timeout": 1
     },
     "crates/marmot-app/src/runtime/account_worker/attachments/tests/resume.rs": {
@@ -310,7 +303,7 @@
       "sleep": 4
     },
     "crates/marmot-app/src/tests/replaceable_delivery.rs": {
-      "sleep": 3
+      "sleep": 1
     },
     "crates/marmot-app/src/user_blocks.rs": {
       "short_timeout": 1
@@ -353,7 +346,7 @@
       "sleep": 1
     },
     "crates/marmot-forensics/src/local_delivery.rs": {
-      "sleep": 3
+      "sleep": 2
     },
     "crates/marmot-observability/src/audit_otlp_sender/tests.rs": {
       "short_timeout": 1
@@ -367,27 +360,11 @@
     "crates/marmot-observability/src/relay_telemetry_export.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-session/tests/session/runtime.rs": {
-      "sleep": 2
-    },
-    "crates/marmot-session/tests/session/runtime/account_devices_advertising.rs": {
-      "sleep": 2
-    },
     "crates/marmot-session/tests/session/runtime/frozen_fanout.rs": {
-      "sleep": 4,
-      "short_timeout": 3
-    },
-    "crates/marmot-session/tests/session/runtime/interrupted_attempt.rs": {
-      "sleep": 1
+      "short_timeout": 1
     },
     "crates/marmot-session/tests/session/runtime/key_package_slot.rs": {
       "short_timeout": 1
-    },
-    "crates/marmot-session/tests/session/runtime/key_package_slot_withdrawal.rs": {
-      "short_timeout": 1
-    },
-    "crates/marmot-session/tests/session/session_lifecycle.rs": {
-      "sleep": 3
     },
     "crates/marmot-uniffi/src/commands/mod.rs": {
       "sleep": 1
@@ -408,9 +385,6 @@
       "sleep": 1
     },
     "crates/storage-sqlite/src/app/transport/user_blocks.rs": {
-      "sleep": 1
-    },
-    "crates/storage-sqlite/src/base/connection.rs": {
       "sleep": 1
     },
     "crates/storage-sqlite/src/base/migrations.rs": {

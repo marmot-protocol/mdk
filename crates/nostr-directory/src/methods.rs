@@ -42,7 +42,53 @@ use crate::{hydrate_directory_record, plan_directory_sync};
 use transport_nostr::DirectorySyncPlan;
 use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord as RelayEventRecord};
 
+fn canonical_key(account: &str) -> Result<String, DirectoryError> {
+    PublicKey::parse(account)
+        .map(|key| key.to_hex())
+        .map_err(|_| DirectoryError::InvalidPublicKey)
+}
+
+fn fill_bootstrap_relays(status: &mut AccountRelayListStatus, relays: Vec<TransportEndpoint>) {
+    if status.bootstrap_relays.is_empty() {
+        status.bootstrap_relays = relays.into_iter().map(|endpoint| endpoint.0).collect();
+    }
+}
+
 impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
+    pub(crate) async fn read_cached_relay_lists(
+        &self,
+        account: &str,
+    ) -> Result<AccountRelayListStatus, DirectoryError> {
+        let directory = self.clone();
+        let account = account.to_owned();
+        blocking_directory_task(move || directory.cached_relay_list_status(&account)).await
+    }
+
+    async fn persist_relay_lists(
+        &self,
+        account: &str,
+        status: AccountRelayListStatus,
+    ) -> Result<AccountRelayListStatus, DirectoryError> {
+        let directory = self.clone();
+        let account = account.to_owned();
+        blocking_directory_task(move || {
+            directory.remember_directory_relay_lists(&account, &status)?;
+            Ok(status)
+        })
+        .await
+    }
+
+    async fn fetch_relay_list_records(
+        &self,
+        account: &str,
+        relays: &[TransportEndpoint],
+    ) -> Result<Vec<RelayEventRecord>, DirectoryError> {
+        self.relay_plane
+            .fetch_directory_events(relays.to_vec(), relay_list_queries(account.to_owned()))
+            .await
+            .map_err(|e| DirectoryError::RelayDirectory(format!("fetch relay lists: {e}")))
+    }
+
     /// Resolve batched profile names with first-cache precedence, then local labels.
     /// Shared profiles replace cached profiles only when strictly newer.
     pub fn display_names_for_account_ids(
@@ -106,47 +152,22 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         bootstrap_relays: Vec<TransportEndpoint>,
         cap: Option<usize>,
     ) -> Result<AccountRelayListStatus, DirectoryError> {
-        let public_key =
-            PublicKey::parse(account_id_hex).map_err(|_| DirectoryError::InvalidPublicKey)?;
-        let account_id_hex = public_key.to_hex();
+        let account_id_hex = canonical_key(account_id_hex)?;
         let mut bootstrap_relays = self.directory_source_relays(&bootstrap_relays);
         if let Some(cap) = cap {
             bootstrap_relays.truncate(cap);
         }
         let freshness = self.directory_freshness();
         let records = self
-            .relay_plane
-            .fetch_directory_events(
-                bootstrap_relays.clone(),
-                relay_list_queries(account_id_hex.clone()),
-            )
-            .await
-            .map_err(|e| DirectoryError::RelayDirectory(format!("fetch relay lists: {e}")))?;
+            .fetch_relay_list_records(&account_id_hex, &bootstrap_relays)
+            .await?;
         let selection = fresh_relay_list_status_from_records(&account_id_hex, records, freshness);
-        let cached = {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            blocking_directory_task(move || directory.cached_relay_list_status(&account_id)).await?
-        };
+        let cached = self.read_cached_relay_lists(&account_id_hex).await?;
         // The one-hop diagnostic and target-aware resolver share the same
         // per-kind anti-clobber rule; observing an older record is not freshness.
         let mut status = merge_relay_list_status(cached, selection.value);
-        if status.bootstrap_relays.is_empty() {
-            status.bootstrap_relays = bootstrap_relays
-                .iter()
-                .map(|endpoint| endpoint.0.clone())
-                .collect();
-        }
-        {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            let remembered = status.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_relay_lists(&account_id, &remembered)
-            })
-            .await?;
-        }
-        Ok(status)
+        fill_bootstrap_relays(&mut status, bootstrap_relays);
+        self.persist_relay_lists(&account_id_hex, status).await
     }
 
     /// Resolve an account's relay metadata through its advertised NIP-65
@@ -163,16 +184,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
         discovery_relays: Vec<TransportEndpoint>,
     ) -> Result<AccountRelayListStatus, DirectoryError> {
-        let public_key =
-            PublicKey::parse(account_id_hex).map_err(|_| DirectoryError::InvalidPublicKey)?;
-        let account_id_hex = public_key.to_hex();
+        let account_id_hex = canonical_key(account_id_hex)?;
         let discovery_relays = self.directory_source_relays(&discovery_relays);
         let freshness = self.directory_freshness();
-        let cached = {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            blocking_directory_task(move || directory.cached_relay_list_status(&account_id)).await?
-        };
+        let cached = self.read_cached_relay_lists(&account_id_hex).await?;
         let first = self
             .relay_plane
             .fetch_directory_events_with_completion(
@@ -186,16 +201,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             fresh_relay_list_status_from_records(&account_id_hex, records.clone(), freshness).value;
         let observed_outboxes = first_observed.nip65.created_at > 0;
         let first_hop = merge_relay_list_status(cached.clone(), first_observed);
-        let outbox_relays = self.relay_plane.retain_safe_discovered_endpoints(
-            first_hop
-                .nip65
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
-            "account inbox outbox discovery",
-        );
+        let outbox_relays =
+            self.safe_discovered_relays(&first_hop.nip65.relays, "account inbox outbox discovery");
         let mut complete = first.complete;
         if !outbox_relays.is_empty() {
             match self
@@ -227,20 +234,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         // durably turn the caller's discovery fallback into claimed account
         // metadata merely because a lookup failed.
         if status.nip65.created_at > 0 || status.inbox.created_at > 0 {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            let remembered = status.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_relay_lists(&account_id, &remembered)
-            })
-            .await?;
+            status = self.persist_relay_lists(&account_id_hex, status).await?;
         }
-        if status.bootstrap_relays.is_empty() {
-            status.bootstrap_relays = discovery_relays
-                .iter()
-                .map(|endpoint| endpoint.0.clone())
-                .collect();
-        }
+        fill_bootstrap_relays(&mut status, discovery_relays);
 
         let explicit_empty = (status.nip65.created_at > 0 && status.nip65.relays.is_empty())
             || (status.inbox.created_at > 0 && status.inbox.relays.is_empty());
@@ -295,9 +291,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         bootstrap_relays: Vec<TransportEndpoint>,
         required_list_kind: Option<&str>,
     ) -> Result<(Option<AccountRelayListStatus>, &'static str), DirectoryError> {
-        let public_key =
-            PublicKey::parse(account_id_hex).map_err(|_| DirectoryError::InvalidPublicKey)?;
-        let account_id_hex = public_key.to_hex();
+        let account_id_hex = canonical_key(account_id_hex)?;
         let required_list_kind = match required_list_kind {
             Some("nip65") => Some(KIND_NIP65_RELAY_LIST),
             Some("inbox") => Some(KIND_MARMOT_INBOX_RELAY_LIST),
@@ -311,23 +305,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let bootstrap_relays = self.directory_source_relays(&bootstrap_relays);
         let freshness = self.directory_freshness();
         let records = self
-            .relay_plane
-            .fetch_directory_events(
-                bootstrap_relays.clone(),
-                relay_list_queries(account_id_hex.clone()),
-            )
-            .await
-            .map_err(|e| DirectoryError::RelayDirectory(format!("fetch relay lists: {e}")))?;
-        let observed_nip65 = records.iter().any(|record| {
-            record.event.pubkey == account_id_hex
-                && record.event.kind == KIND_NIP65_RELAY_LIST
-                && freshness.accepts(record)
-        });
-        let observed_inbox = records.iter().any(|record| {
-            record.event.pubkey == account_id_hex
-                && record.event.kind == KIND_MARMOT_INBOX_RELAY_LIST
-                && freshness.accepts(record)
-        });
+            .fetch_relay_list_records(&account_id_hex, &bootstrap_relays)
+            .await?;
+        let observed = |kind| {
+            records.iter().any(|record| {
+                record.event.pubkey == account_id_hex
+                    && record.event.kind == kind
+                    && freshness.accepts(record)
+            })
+        };
+        let observed_nip65 = observed(KIND_NIP65_RELAY_LIST);
+        let observed_inbox = observed(KIND_MARMOT_INBOX_RELAY_LIST);
         let has_required_list = match required_list_kind {
             Some(KIND_NIP65_RELAY_LIST) => observed_nip65,
             Some(KIND_MARMOT_INBOX_RELAY_LIST) => observed_inbox,
@@ -339,11 +327,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         }
         let selection = fresh_relay_list_status_from_records(&account_id_hex, records, freshness);
         let mut status = selection.value;
-        let cached = {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            blocking_directory_task(move || directory.cached_relay_list_status(&account_id)).await?
-        };
+        let cached = self.read_cached_relay_lists(&account_id_hex).await?;
         let source = if (!observed_nip65 && cached.nip65.created_at > 0)
             || (!observed_inbox && cached.inbox.created_at > 0)
             || cached
@@ -362,22 +346,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             status.inbox = cached.inbox;
         }
         push_unique_strings(&mut status.bootstrap_relays, cached.bootstrap_relays);
-        if status.bootstrap_relays.is_empty() {
-            status.bootstrap_relays = bootstrap_relays
-                .iter()
-                .map(|endpoint| endpoint.0.clone())
-                .collect();
-        }
+        fill_bootstrap_relays(&mut status, bootstrap_relays);
         status.refresh();
-        {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            let remembered = status.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_relay_lists(&account_id, &remembered)
-            })
-            .await?;
-        }
+        let status = self.persist_relay_lists(&account_id_hex, status).await?;
         Ok((Some(status), source))
     }
 
@@ -437,9 +408,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
         bootstrap_relays: Vec<TransportEndpoint>,
     ) -> Result<Option<UserProfileMetadata>, DirectoryError> {
-        let public_key =
-            PublicKey::parse(account_id_hex).map_err(|_| DirectoryError::InvalidPublicKey)?;
-        let account_id_hex = public_key.to_hex();
+        let account_id_hex = canonical_key(account_id_hex)?;
         let source_relays = self.directory_source_relays(&bootstrap_relays);
         let records = self
             .fetch_events_for_account_ids(
@@ -448,21 +417,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 &source_relays,
             )
             .await?;
-        let profiles =
+        let mut profiles =
             latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
-        let Some(profile) = profiles.get(&account_id_hex).cloned() else {
+        let Some(profile) = profiles.remove(&account_id_hex) else {
             return Ok(None);
         };
-        {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            let remembered = profile.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_profile_if_newer(&account_id, &remembered)
-            })
-            .await?;
-        }
-        Ok(Some(profile))
+        let directory = self.clone();
+        blocking_directory_task(move || {
+            directory.remember_directory_profile_if_newer(&account_id_hex, &profile)?;
+            Ok(Some(profile))
+        })
+        .await
     }
 
     pub async fn fetch_latest_key_package_for_account_id(
@@ -500,6 +465,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         bootstrap_relays: Vec<TransportEndpoint>,
     ) -> Result<(FetchedKeyPackage, &'static str), DirectoryError> {
         // The incomplete outcome names the canonical account, even for an npub.
+        // Normalize the identifier to canonical hex up front. The relay *queries*
+        // below re-parse internally, but the KeyPackage record filter compares
+        // `event.pubkey` (always hex) against this string verbatim — so an npub
+        // arg would resolve the relay list yet silently drop every KeyPackage
+        // record (hex != npub), surfacing a bogus `MissingKeyPackage` for an
+        // account that has one. Canonicalizing here makes the arg accept npub or
+        // hex consistently across query and filter.
         let account_id_hex = parse_account_id_hex(account_id_hex)?;
         tokio::time::timeout(
             std::time::Duration::from_secs(50),
@@ -514,54 +486,27 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
         bootstrap_relays: Vec<TransportEndpoint>,
     ) -> Result<(FetchedKeyPackage, &'static str), DirectoryError> {
-        // Normalize the identifier to canonical hex up front. The relay *queries*
-        // below re-parse internally, but the KeyPackage record filter compares
-        // `event.pubkey` (always hex) against this string verbatim — so an npub
-        // arg would resolve the relay list yet silently drop every KeyPackage
-        // record (hex != npub), surfacing a bogus `MissingKeyPackage` for an
-        // account that has one. Canonicalizing here makes the arg accept npub or
-        // hex consistently across query and filter.
-        let canonical = PublicKey::parse(account_id_hex)
-            .map_err(|_| DirectoryError::InvalidPublicKey)?
-            .to_hex();
-        let account_id_hex = canonical.as_str();
         let discovery_relays = self.directory_source_relays(&bootstrap_relays);
         let has_explicit_bootstrap_relays = !bootstrap_relays.is_empty();
         let mut relay_lists = if has_explicit_bootstrap_relays {
             self.fetch_relay_list_status(account_id_hex, bootstrap_relays)
                 .await?
         } else {
-            let directory = self.clone();
-            let account_id = account_id_hex.to_owned();
-            blocking_directory_task(move || directory.cached_relay_list_status(&account_id)).await?
+            self.read_cached_relay_lists(account_id_hex).await?
         };
-        if !has_explicit_bootstrap_relays && relay_lists.nip65.relays.is_empty() {
-            let source_relays = self.directory_source_relays(&[]);
-            if !source_relays.is_empty() {
-                relay_lists = self
-                    .fetch_relay_list_status(account_id_hex, source_relays)
-                    .await?;
-            }
-        }
+        if !has_explicit_bootstrap_relays
+            && relay_lists.nip65.relays.is_empty()
+            && !discovery_relays.is_empty()
         {
-            let directory = self.clone();
-            let account_id = account_id_hex.to_owned();
-            let remembered = relay_lists.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_relay_lists(&account_id, &remembered)
-            })
-            .await?;
+            relay_lists = self
+                .fetch_relay_list_status(account_id_hex, discovery_relays.clone())
+                .await?;
         }
-        let mut source_relays = self.relay_plane.retain_safe_discovered_endpoints(
-            relay_lists
-                .nip65
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
-            "key package directory fetch",
-        );
+        let relay_lists = self
+            .persist_relay_lists(account_id_hex, relay_lists)
+            .await?;
+        let mut source_relays =
+            self.safe_discovered_relays(&relay_lists.nip65.relays, "key package directory fetch");
         if source_relays.is_empty() {
             source_relays = self.directory_source_relays(&[]);
         }
@@ -634,13 +579,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         // Without a fresh selection, only a successful cache fallback reaches this point.
         let source = if from_cache { "cache" } else { "network" };
         fetched.relay_lists = relay_lists;
-        {
-            let directory = self.clone();
-            let remembered = fetched.clone();
-            blocking_directory_task(move || directory.remember_directory_key_package(&remembered))
-                .await?;
-        }
-        Ok((fetched, source))
+        let directory = self.clone();
+        blocking_directory_task(move || {
+            directory.remember_directory_key_package(&fetched)?;
+            Ok((fetched, source))
+        })
+        .await
     }
 
     pub fn directory_entry_for_account_id(
@@ -763,9 +707,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         source_relays: &[TransportEndpoint],
         limit: usize,
     ) -> Result<Vec<RelayEventRecord>, DirectoryError> {
-        let public_key =
-            PublicKey::parse(account_id_hex).map_err(|_| DirectoryError::InvalidPublicKey)?;
-        let account = public_key.to_hex();
+        let account = canonical_key(account_id_hex)?;
         let source_relays = self.directory_source_relays(source_relays);
         let records = self
             .relay_plane
@@ -842,9 +784,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         own_slot: Option<&str>,
         own_secondary_slots: &[String],
     ) -> Result<(AccountKeyPackageSlots, Vec<RelayEventRecord>), DirectoryError> {
-        let account = PublicKey::parse(account_id_hex)
-            .map_err(|_| DirectoryError::InvalidPublicKey)?
-            .to_hex();
+        let account = canonical_key(account_id_hex)?;
         let mut queries = key_package_queries(vec![account.clone()]);
         let mut asked = std::collections::BTreeSet::new();
         for slot in own_slot
@@ -969,16 +909,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         else {
             return Ok(None);
         };
-        {
-            let directory = self.clone();
-            let account_id = account_id_hex.clone();
-            let remembered = current.follow_list.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_follow_list(&account_id, &remembered)
-            })
-            .await?;
-        }
-        Ok(Some(current))
+        let directory = self.clone();
+        blocking_directory_task(move || {
+            directory.remember_directory_follow_list(&account_id_hex, &current.follow_list)?;
+            Ok(Some(current))
+        })
+        .await
     }
 
     async fn refresh_directory_profiles(

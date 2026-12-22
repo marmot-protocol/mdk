@@ -1643,6 +1643,7 @@ struct ConfirmationFault {
     after_anchor: Arc<AtomicUsize>,
     replay: FailNext,
     replay_delay: FailNext,
+    monotonic: Arc<support::ManualMonotonicClock>,
 }
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on the
@@ -1770,7 +1771,7 @@ impl MessageStorage for FaultStorage {
         {
             // Exceed the public background quantum during preparation, before
             // replay gets the first complete row. The retry must still progress.
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            self.confirmation_fault.monotonic.advance_ms(600);
         }
         Ok(records)
     }
@@ -2502,6 +2503,7 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
             .feature_registry(registry_with_reactions())
             .peeler(Box::new(MockPeeler::DEFAULT))
             .convergence_clock(Arc::new(clock.clone()))
+            .monotonic_clock(fault.monotonic.clone())
             .build()
             .unwrap();
         let mut bob = build(b"replay-bob");
@@ -3817,7 +3819,8 @@ fn a_publication_is_never_staged_while_a_convergence_input_is_unresolved() {
 /// empty no-op, and the publication still resolves through its own transition.
 #[test]
 fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
-    let mut alice = build(b"alice");
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut alice = build_engine_with_storage(b"alice", storage.clone());
     let mut bob = build(b"bob");
     let group_id = group_with_bob(&mut alice, &mut bob);
 
@@ -3830,7 +3833,19 @@ fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
             .is_resolving_local_publish()
     );
 
-    buffer_bob_self_update(&mut alice, &mut bob, &group_id);
+    let (commit, bob_pending) = stage_self_update(&mut bob, &group_id, "Bob's competing commit");
+    bob.confirm_published(bob_pending).unwrap();
+    assert!(
+        matches!(alice.ingest(commit.clone()).unwrap(), IngestOutcome::Buffered { group_id: ref id, .. } if id == &group_id)
+    );
+    let retained = storage.get_message(&commit.id).unwrap();
+    assert_eq!(retained.state, MessageState::Retryable);
+    assert_eq!(
+        StoredMessagePayload::decode(&retained.payload)
+            .unwrap()
+            .as_raw_transport(),
+        Some(&commit)
+    );
 
     // The ungated public entry point, run at the worst possible moment.
     let result = alice
@@ -3847,6 +3862,7 @@ fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
         "the pass must leave the held publication's epoch untouched"
     );
 
+    assert_eq!(storage.get_message(&commit.id).unwrap(), retained);
     let confirmed = alice
         .confirm_published(pending)
         .expect("the publication still resolves through its own transition");
@@ -3854,4 +3870,22 @@ fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
         confirmed,
         cgka_traits::engine::GroupEvent::EpochChanged { to, .. } if to == staged_epoch
     ));
+    assert_eq!(
+        storage.get_message(&commit.id).unwrap().state,
+        MessageState::Processed
+    );
+    let content_id = crate::support::sha256_id(&commit.payload);
+    assert_ne!(content_id, commit.id);
+    let content = TransportMessage {
+        id: content_id,
+        ..commit
+    };
+    let replayed = storage.get_message(&content.id).unwrap();
+    assert_eq!(replayed.state, MessageState::Created);
+    assert_eq!(
+        StoredMessagePayload::decode(&replayed.payload)
+            .unwrap()
+            .as_openmls_wire(),
+        Some(&content)
+    );
 }

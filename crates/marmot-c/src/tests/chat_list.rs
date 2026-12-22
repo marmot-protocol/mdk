@@ -122,6 +122,14 @@ fn pin_state_deep_roundtrip() {
     }
     .into();
     assert_eq!(mirror.ordered_group_ids_len, 2);
+    assert!(!mirror.ordered_group_ids.is_null());
+    unsafe {
+        for (index, expected) in [c"aabb", c"ccdd"].into_iter().enumerate() {
+            let id = *mirror.ordered_group_ids.add(index);
+            assert!(!id.is_null());
+            assert_eq!(std::ffi::CStr::from_ptr(id), expected);
+        }
+    }
 
     unsafe { marmot_chat_pin_state_free(boxed(mirror)) };
     #[cfg(feature = "alloc-audit")]

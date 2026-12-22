@@ -284,3 +284,99 @@ impl<R: DirectoryResources> Directory<R> {
         recovered.select(account_id_hex, None)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use cgka_engine::account_identity_proof::{
+        AccountIdentityProofRequest, AccountIdentityProofSigner,
+    };
+    use cgka_traits::engine::KeyPackage;
+    use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use transport_nostr_adapter::{KIND_MARMOT_KEY_PACKAGE, NostrKeyPackagePublication};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    pub(crate) fn config() -> crate::DirectoryConfig {
+        crate::DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            discovery_indexers: vec![],
+            max_future_skew: std::time::Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        }
+    }
+
+    struct TestProofSigner(Keys);
+
+    impl AccountIdentityProofSigner for TestProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            let event = request
+                .proof_event()
+                .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+            request.signature_from_signed_event(event)
+        }
+    }
+
+    pub(crate) fn engine_builder(
+        keys: &Keys,
+    ) -> cgka_engine::EngineBuilder<storage_sqlite::SqliteAccountStorage> {
+        cgka_engine::EngineBuilder::new(storage_sqlite::SqliteAccountStorage::in_memory().unwrap())
+            .identity(keys.public_key().to_bytes().to_vec())
+            .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+    }
+
+    pub(crate) fn relay_record(event: &Event) -> DirectoryRelayEventRecord {
+        DirectoryRelayEventRecord {
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+            event: NostrTransportEvent::from_nostr_event(event).unwrap(),
+        }
+    }
+
+    pub(crate) fn publication(
+        keys: &Keys,
+        key_package: KeyPackage,
+        slot: &str,
+    ) -> NostrKeyPackagePublication {
+        let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
+        let tag = |id: &u16| format!("0x{id:04x}");
+        NostrKeyPackagePublication {
+            client_name: None,
+            account_id: cgka_traits::MemberId::new(keys.public_key().to_bytes().to_vec()),
+            key_package,
+            key_package_slot_id: slot.to_owned(),
+            key_package_ref: metadata.key_package_ref_hex,
+            mls_ciphersuite: tag(&metadata.ciphersuite),
+            mls_extensions: metadata.mls_extensions.iter().map(tag).collect(),
+            mls_proposals: metadata.mls_proposals.iter().map(tag).collect(),
+            app_components: metadata
+                .app_components
+                .iter()
+                .filter(|id| {
+                    **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                })
+                .map(tag)
+                .collect(),
+            publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        }
+    }
+
+    pub(crate) fn sign_package(
+        keys: &Keys,
+        publication: NostrKeyPackagePublication,
+        created_at: u64,
+    ) -> Event {
+        let event = publication.to_event_at(created_at).unwrap();
+        EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), event.content)
+            .tags(event.tags.into_iter().map(|tag| Tag::parse(tag).unwrap()))
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .finalize(keys)
+            .unwrap()
+    }
+}

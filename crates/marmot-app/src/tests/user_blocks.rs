@@ -156,16 +156,35 @@ async fn user_blocks_remote_adoption_survives_failed_edit_and_supersedes_uncerta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_blocks_concurrent_local_edits_are_serialized() {
-    let (_dir, app, _relay, _fetcher, first) = fixture();
+    let (_dir, app, relay, _fetcher, first) = fixture();
     let second = Keys::generate().public_key().to_hex();
     let runtime = app.runtime();
-    let (a, b) = tokio::join!(
-        runtime.block_user("alice", &first),
-        runtime.block_user("alice", &second)
+    relay.block_next_publish();
+    let mut a = std::pin::pin!(runtime.block_user("alice", &first));
+    tokio::select! {
+        result = &mut a => panic!("first edit finished before ACK: {result:?}"),
+        () = relay.wait_for_blocked_publish() => {}
+    }
+    let mut b = std::pin::pin!(runtime.block_user("alice", &second));
+    assert!(futures::poll!(&mut b).is_pending());
+    assert_eq!(pending_publication(&app).unwrap().target, first);
+    assert_eq!(relay.attempted_events().len(), 1);
+    relay.release_publish();
+    a.await.unwrap();
+    assert!(
+        app.block_update_lock("alice").await.try_lock().is_err(),
+        "second edit must already be queued"
     );
-    a.unwrap();
-    b.unwrap();
-    assert_eq!(runtime.get_blocked_users("alice").unwrap().len(), 2);
+    b.await.unwrap();
+    let users = runtime.get_blocked_users("alice").unwrap();
+    assert_eq!(users.len(), 2);
+    for target in [&first, &second] {
+        assert!(
+            users
+                .iter()
+                .any(|user| user.is_private && &user.public_key == target)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

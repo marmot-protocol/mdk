@@ -1,6 +1,7 @@
 use crate::base::connection::{CachedSql, retry_on_busy};
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize};
 use cgka_traits::storage::StorageResult;
+use cgka_traits::types::MessageId;
 use rusqlite::{Connection, OptionalExtension, Params};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -36,6 +37,15 @@ pub(crate) mod snapshots;
 mod transport_routes;
 mod welcome_delivery_ledger;
 mod welcomes;
+
+// Bind the entire batch as one parameter so every batch size reuses the same statement.
+fn message_id_array(ids: &[MessageId]) -> rusqlite::vtab::array::Array {
+    std::rc::Rc::new(
+        ids.iter()
+            .map(|id| rusqlite::types::Value::Blob(id.as_slice().to_vec()))
+            .collect(),
+    )
+}
 
 fn read_record<T>(
     conn: &Connection,

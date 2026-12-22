@@ -170,7 +170,8 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 
 - **File:** `proptest_invariants.rs`
   - **Owns:** Property tests for selector order, canonicalization, capability matrices, lifecycle/restart behavior,
-    generated send/leave histories, and delivery-profile convergence.
+    generated send/leave histories, and delivery-profile convergence. Checks the property coverage matrix against
+    the compiled property tests.
     `support/proptest_support.rs` holds this suite's private intent, delivery, and publish outcome strategies.
 
 - **File:** `process_orchestrator.rs`
@@ -184,7 +185,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     refusal to overwrite prior campaign evidence.
 
 - **File:** `simulator/report_runner.rs`
-  - **Owns:** Report artifact runner, oracle evidence, coverage matrix coverage, and `--storage` over
+  - **Owns:** Report artifact runner, oracle evidence, scenario coverage, and `--storage` over
     `MDK_CONFORMANCE_SQLITE_STORAGE` precedence, checked in child processes of the test binary.
 
 - **File:** `convergence_verification/route_assurance.rs`

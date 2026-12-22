@@ -5,17 +5,15 @@
 //! terminal phase. Volume, commit pressure, relay ordering/duplication, and
 //! recovery shape are explicit replay metadata.
 
-use crate::family::{add_strict_reliability_oracle, push_labelled_confirmation_expectations};
-use crate::{
-    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1,
-    POST_QUANTUM_CIPHERSUITE, ScenarioAssertionV2, ScenarioOutboundSelection, ScenarioPredicateV2,
-    ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep,
-    ScenarioTopologyV2, SubjectOutboundOutcome, TraceExpectation,
+use crate::family::{
+    accept_all_outbound, add_strict_reliability_oracle, deliver_and_tick, labels,
+    payload_count_assert, pq_group_expectation, pressure_setup,
+    push_labelled_confirmation_expectations, send_app,
 };
-use cgka_engine::DEFAULT_CIPHERSUITE;
-use cgka_traits::app_components::{
-    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+use crate::{
+    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1, ScenarioAssertionV2,
+    ScenarioPredicateV2, ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioRelayV2,
+    ScenarioSpec, ScenarioStep, ScenarioTopologyV2, TraceExpectation,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -185,46 +183,14 @@ fn generate_offline_catchup_pressure_case_inner(
     let clients = labels(["alice", OFFLINE_CLIENT, "carol", "david"]);
     let online_clients = labels(["alice", "carol", "david"]);
 
-    let mut steps = Vec::new();
-    if pq {
-        let supported = vec![
-            u16::from(DEFAULT_CIPHERSUITE),
-            u16::from(POST_QUANTUM_CIPHERSUITE),
-        ];
-        for client in &clients {
-            steps.push(ScenarioStep::ConfigureClientCapabilities {
-                client: client.clone(),
-                ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
-                supported_ciphersuites: Some(supported.clone()),
-                reinit_supported: Some(true),
-                welcome_wrap_key_supported: Some(true),
-                account_identity_proof_v3_supported: Some(true),
-            });
-        }
-    }
-    steps.push(ScenarioStep::CreateGroup {
-        creator: "alice".into(),
-        name: format!("offline-catchup-{case_index}"),
-        invitees: labels([OFFLINE_CLIENT, "carol", "david"]),
-        required_features: vec![],
-        initial_admins: Some(clients.clone()),
-        pending: "create".into(),
-    });
-    if pq {
-        steps.push(ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: None,
-            selection: ScenarioOutboundSelection::Welcome,
-            outcome: SubjectOutboundOutcome::Accepted,
-        });
-    } else {
-        steps.push(accepted_publication("alice", "create"));
-    }
+    let mut steps = pressure_setup(
+        format!("offline-catchup-{case_index}"),
+        &clients,
+        &clients,
+        &clients,
+        pq,
+    );
     steps.extend([
-        ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: labels([OFFLINE_CLIENT, "carol", "david"]),
-        },
         ScenarioStep::ClearEvents {
             clients: clients.clone(),
         },
@@ -247,10 +213,7 @@ fn generate_offline_catchup_pressure_case_inner(
             let sender = active_senders[rng.gen_range(0..active_senders.len())];
             let payload = format!("offline-catchup:{case_index}:{message_index}:{sender}");
             bob_payloads.push(payload.clone());
-            steps.push(ScenarioStep::SendAppMessage {
-                sender: sender.into(),
-                payload,
-            });
+            steps.push(send_app(sender, payload));
             steps.push(accept_all_outbound(sender));
             message_index += 1;
         }
@@ -271,27 +234,16 @@ fn generate_offline_catchup_pressure_case_inner(
                 name: format!("offline-catchup-{case_index}-round-{round}-branch-{branch}"),
                 pending: pending.clone(),
             });
-            steps.push(accepted_publication(committer, &pending));
+            steps.push(ScenarioStep::accept_publication(*committer, pending));
             workload_commit_count += 1;
         }
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(ScenarioStep::Tick {
-            clients: online_clients.clone(),
-        });
+        deliver_and_tick(&mut steps, &online_clients);
     }
     debug_assert_eq!(message_index, volume.application_messages);
     debug_assert_eq!(remaining_messages, 0);
 
     let first_payload = bob_payloads.first().expect("non-empty workload").clone();
-    steps.push(ScenarioStep::Assert {
-        assertion: ScenarioAssertionV2::Exactly {
-            predicate: ScenarioPredicateV2::PayloadCount {
-                client: OFFLINE_CLIENT.into(),
-                payload: first_payload,
-                count: 0,
-            },
-        },
-    });
+    steps.push(payload_count_assert(OFFLINE_CLIENT, first_payload, 0));
 
     if arm.relay_order() != ScenarioRelayOrderV2::Natural || arm.duplicate_copies() != 1 {
         steps.push(ScenarioStep::ConfigureRelay {
@@ -385,19 +337,7 @@ fn generate_offline_catchup_pressure_case_inner(
         },
     ];
     if pq {
-        for client in &clients {
-            expected_outcomes.push(TraceExpectation::GroupCiphersuite {
-                client: client.clone(),
-                ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),
-                is_post_quantum: Some(true),
-                required_app_components: vec![ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
-                leaf_advertised_app_components: vec![
-                    GROUP_REINIT_COMPONENT_ID,
-                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-                    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-                ],
-            });
-        }
+        expected_outcomes.extend(clients.iter().map(|client| pq_group_expectation(client)));
     }
     push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
     add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
@@ -452,26 +392,6 @@ fn sync_and_tick(steps: &mut Vec<ScenarioStep>, sync: ScenarioRelaySyncModeV2) {
     });
 }
 
-/// Builds an accepted acknowledgement for one named publication.
-fn accepted_publication(client: &str, publication: &str) -> ScenarioStep {
-    ScenarioStep::AcknowledgeOutbound {
-        client: client.into(),
-        publication: Some(publication.into()),
-        selection: ScenarioOutboundSelection::All,
-        outcome: SubjectOutboundOutcome::Accepted,
-    }
-}
-
-/// Builds an accepted acknowledgement for every pending outbound artifact.
-fn accept_all_outbound(client: &str) -> ScenarioStep {
-    ScenarioStep::AcknowledgeOutbound {
-        client: client.into(),
-        publication: None,
-        selection: ScenarioOutboundSelection::All,
-        outcome: SubjectOutboundOutcome::Accepted,
-    }
-}
-
 /// Builds the explicit four-client, retain-all relay topology used by the family.
 fn retained_relay_topology(clients: &[String]) -> ScenarioTopologyV2 {
     ScenarioTopologyV2::for_clients(
@@ -484,11 +404,6 @@ fn retained_relay_topology(clients: &[String]) -> ScenarioTopologyV2 {
             policy_version: "retain-all/v1".into(),
         }],
     )
-}
-
-/// Converts a fixed array of labels into owned scenario strings.
-fn labels<const N: usize>(items: [&str; N]) -> Vec<String> {
-    items.into_iter().map(String::from).collect()
 }
 
 #[cfg(test)]

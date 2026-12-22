@@ -3280,14 +3280,10 @@ mod pq {
 
     #[test]
     fn reinit_kind_462_o1_reuse_and_604800s_lifetime_floor() {
-        use cgka_traits::app_components::{
-            REINIT_MAX_OFFER_LIFETIME_SECS, REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS,
-        };
-
         let now_secs = SystemWallClock.now().0;
         let clock = FixedClock::at(now_secs);
         let (mut alice, _) = open_reinit_client(None, b"reinit-reuse-alice", &clock);
-        let (mut bob, _) = open_reinit_client(None, b"reinit-reuse-bob", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(None, b"reinit-reuse-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
         let gid = found_and_join(
             &mut alice,
@@ -3304,10 +3300,15 @@ mod pq {
             .expect("first request mints new offer");
         assert!(!plan1.reused_retained_key_package);
 
-        // Distinct `request_id` while `not_after >= now + 604_800` reuses the exact retained bundle.
+        let offers = stored_private_packages(&bob_storage);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].key_package_ref, plan1.key_package_ref);
+        let not_after = offers[0].not_after;
+        assert!(not_after > now_secs + 604_800);
+        clock.set(not_after - 604_800);
         let ev2 = MarmotAppEvent::new(
             hex::encode(alice.self_id().as_slice()),
-            now_secs + 5,
+            clock.now().0,
             cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
             vec![],
             cgka_engine::reinit::ReInitKeyPackageRequestV1::new(
@@ -3324,6 +3325,7 @@ mod pq {
             .expect("second request reuses retained offer");
         assert!(plan2.reused_retained_key_package);
         assert_eq!(plan2.key_package_ref, plan1.key_package_ref);
+        assert_eq!(plan2.offer_content_base64, plan1.offer_content_base64);
 
         // Repeating the same `request_id` is idempotently deduplicated (`Ok(None)`).
         assert!(
@@ -3333,11 +3335,7 @@ mod pq {
         );
 
         // Advancing time below the 604_800s remaining-lifetime floor forces minting a fresh offer.
-        clock.set(
-            now_secs + (REINIT_MAX_OFFER_LIFETIME_SECS - 3_600)
-                - REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS
-                + 10,
-        );
+        clock.set(not_after - 604_799);
         let ev3 = MarmotAppEvent::new(
             hex::encode(alice.self_id().as_slice()),
             clock.now().0,
@@ -7221,7 +7219,7 @@ mod pq {
         use cgka_traits::peeler::{
             PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
         };
-        use cgka_traits::storage::KeyPackageBundleStorage as _;
+        use cgka_traits::storage::{GroupStorage as _, KeyPackageBundleStorage as _, StorageError};
 
         for inline_ratchet_tree in [true, false] {
             let now_secs = SystemWallClock.now().0;
@@ -7243,17 +7241,31 @@ mod pq {
             let (mut carol, carol_storage) =
                 open_reinit_client(Some(&carol_db), b"mixed-carol", &clock);
 
+            let (mut dave, dave_storage) = open_reinit_client_with_components(
+                None,
+                b"mixed-dave",
+                &clock,
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            );
+            let (mut erin, erin_storage) = open_reinit_client_with_components(
+                None,
+                b"mixed-erin",
+                &clock,
+                &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
+            );
+            let dave_kp = dave.fresh_key_package().unwrap();
+            let erin_kp = erin.fresh_key_package().unwrap();
             let bob_kp = bob.fresh_key_package().unwrap();
             let carol_kp = carol.fresh_key_package().unwrap();
             let old_gid = found_and_join(
                 &mut alice,
                 routed_group(
                     "Mixed 0x8014 ReInit",
-                    vec![bob_kp, carol_kp],
+                    vec![bob_kp, carol_kp, dave_kp, erin_kp],
                     [0x71; 32],
                     "wss://relay.mixed.example",
                 ),
-                [&mut bob, &mut carol],
+                [&mut bob, &mut carol, &mut dave, &mut erin],
             );
 
             // Round 1: Bob emits pre-upgrade non-0x8014 offer.
@@ -7278,14 +7290,16 @@ mod pq {
                 &mut alice,
                 &old_gid,
                 Some("b".repeat(64)),
-                &mut [&mut bob, &mut carol],
+                &mut [&mut bob, &mut carol, &mut dave, &mut erin],
             );
-            assert_eq!(stored_private_packages(&bob_storage).len(), 2);
-            assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
-            assert_eq!(
-                bob_storage.list_welcome_wrap_keys().unwrap()[0].delivery_kind,
-                PQ_WELCOME_DELIVERY_KIND_REINIT
-            );
+            let offers = stored_private_packages(&bob_storage);
+            let wraps = bob_storage.list_welcome_wrap_keys().unwrap();
+            assert_eq!(offers.len(), 2);
+            assert_eq!(wraps.len(), 1);
+            assert_eq!(wraps[0].delivery_kind, PQ_WELCOME_DELIVERY_KIND_REINIT);
+            let issued = Timestamp(now_secs + 5);
+            assert_eq!(wraps[0].created_at, issued);
+            clock.set(now_secs + 10);
 
             // Phase 1 & Phase 2 on Alice.
             let p1_msg = settle_phase1(&mut alice, &old_gid, None);
@@ -7335,6 +7349,128 @@ mod pq {
             let (carol_wire, carol_peeled) =
                 seal_reinit_welcome_bundle(&mut alice, w_carol, Timestamp(now_secs + 10));
             let ext_tree = phase2.external_ratchet_tree.as_deref();
+            let retain_cutoff = |storage: &SqliteAccountStorage, cutoff| {
+                assert!(storage.forget_group_local(&new_gid, cutoff).unwrap());
+                storage.complete_group_local_reset(&new_gid).unwrap();
+                assert!(!storage.is_group_forgotten(&new_gid).unwrap());
+                assert_eq!(
+                    storage.group_local_reset_cutoff(&new_gid).unwrap(),
+                    Some(cutoff)
+                );
+            };
+            for (peer, storage, fail_cleanup) in [
+                (&mut dave, &dave_storage, true),
+                (&mut erin, &erin_storage, false),
+            ] {
+                let welcome = phase2
+                    .welcomes
+                    .iter()
+                    .find(|w| w.recipient == peer.self_id())
+                    .unwrap();
+                let (wire, peeled) = seal_reinit_welcome_bundle(&mut alice, welcome, clock.now());
+                let pq = welcome.metadata.as_ref().unwrap().pq_wrap.as_ref().unwrap();
+                let wrap = storage
+                    .welcome_wrap_key(&pq.key_package_ref)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(wrap.created_at, issued);
+                assert_eq!(wrap.delivery_kind, PQ_WELCOME_DELIVERY_KIND_REINIT);
+                deliver_and_settle_commit(peer, &old_gid, p1_msg.clone());
+                let retained = stored_private_packages(storage);
+                assert_eq!(retained.len(), 1);
+                assert_eq!(retained[0].key_package_ref, pq.key_package_ref);
+                let reference =
+                    key_package_ref_of(&KeyPackage::new(retained[0].key_package.clone()));
+                assert_eq!(reference.as_slice(), pq.key_package_ref.as_slice());
+                let load_bundle = || {
+                    OpenMlsStorageProvider::key_package::<KeyPackageRef, KeyPackageBundle>(
+                        storage.mls_storage(),
+                        &reference,
+                    )
+                    .unwrap()
+                };
+                if fail_cleanup {
+                    storage.execute_batch_for_test(
+                        "CREATE TRIGGER fail_offer_cleanup BEFORE DELETE ON cgka_private_key_packages
+                         BEGIN SELECT RAISE(ABORT, 'offer cleanup failed'); END;",
+                    ).unwrap();
+                    let err = peer
+                        .join_welcome_with_ratchet_tree(wire.clone(), peeled.clone(), ext_tree)
+                        .unwrap_err();
+                    assert!(
+                        matches!(&err, EngineError::Storage(StorageError::Backend(reason)) if reason.contains("offer cleanup failed")),
+                        "{err:?}"
+                    );
+                } else {
+                    retain_cutoff(storage, issued);
+                    assert!(matches!(
+                        peer.join_welcome_with_ratchet_tree(wire.clone(), peeled.clone(), ext_tree),
+                        Err(EngineError::InvalidWelcome)
+                    ));
+                }
+                assert!(
+                    matches!(peer.epoch(&new_gid), Err(EngineError::UnknownGroup(id)) if id == new_gid)
+                );
+                assert!(matches!(
+                    storage.get_group(&new_gid),
+                    Err(StorageError::NotFound)
+                ));
+                assert!(
+                    MlsGroup::load(
+                        storage.mls_storage(),
+                        &openmls::group::GroupId::from_slice(new_gid.as_slice())
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                assert!(
+                    !peer
+                        .reinit_tombstone(&old_gid)
+                        .unwrap()
+                        .unwrap()
+                        .resumption_psk_erased
+                );
+                assert_eq!(stored_private_packages(storage), retained);
+                assert!(
+                    storage
+                        .welcome_wrap_key(&pq.key_package_ref)
+                        .unwrap()
+                        .as_ref()
+                        == Some(&wrap)
+                );
+                let bundle = load_bundle().expect("refused join must retain the OpenMLS bundle");
+                assert_eq!(
+                    bundle.key_package().hash_ref(&new_crypto()).unwrap(),
+                    reference
+                );
+                if fail_cleanup {
+                    storage
+                        .execute_batch_for_test("DROP TRIGGER fail_offer_cleanup;")
+                        .unwrap();
+                    assert_eq!(
+                        peer.join_welcome_with_ratchet_tree(wire, peeled, ext_tree)
+                            .unwrap(),
+                        new_gid
+                    );
+                    assert_eq!(peer.epoch(&new_gid).unwrap(), EpochId(1));
+                    assert_eq!(load_mls_group(storage, &new_gid).epoch().as_u64(), 1);
+                    assert!(stored_private_packages(storage).is_empty());
+                    assert!(
+                        storage
+                            .welcome_wrap_key(&pq.key_package_ref)
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(load_bundle().is_none());
+                    assert!(
+                        peer.reinit_tombstone(&old_gid)
+                            .unwrap()
+                            .unwrap()
+                            .resumption_psk_erased
+                    );
+                }
+            }
+            retain_cutoff(&bob_storage, Timestamp(issued.0 - 1));
 
             // Verify cross-delivery_kind guard rejects delivery_kind=1 targeting a ReInitOffer ref
             // while preserving Bob's wrap_sk and retained offers for the real delivery_kind=2 Welcome.
@@ -7362,12 +7498,27 @@ mod pq {
                 matches!(bob_deferred, IngestOutcome::Buffered { ref group_id, .. } if group_id == &old_gid),
                 "early kind 442 ReInit Welcome must defer: {bob_deferred:?}"
             );
-            assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
-            assert_eq!(stored_private_packages(&bob_storage).len(), 2);
+            assert!(bob_storage.list_welcome_wrap_keys().unwrap() == wraps);
+            assert_eq!(stored_private_packages(&bob_storage), offers);
 
-            // Settle Phase-1 on Bob -> deferred kind 442 auto-joins G_new AND atomically deletes
-            // BOTH retained ReInit offers + wrap_sk!
             deliver_and_settle_commit(&mut bob, &old_gid, p1_msg.clone());
+            assert_eq!(
+                bob_storage.group_local_reset_cutoff(&new_gid).unwrap(),
+                Some(Timestamp(issued.0 - 1))
+            );
+            assert!(
+                bob.reinit_tombstone(&old_gid)
+                    .unwrap()
+                    .unwrap()
+                    .resumption_psk_erased
+            );
+            assert!(bob_storage.list_welcomes().unwrap().is_empty());
+            assert_eq!(
+                bob.group_record(&new_gid)
+                    .unwrap()
+                    .local_copy_welcome_created_at,
+                Some(issued)
+            );
             assert_eq!(bob.group_context(&new_gid).unwrap().epoch().0, 1);
             assert!(
                 bob_storage.list_welcome_wrap_keys().unwrap().is_empty(),

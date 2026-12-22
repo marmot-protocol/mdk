@@ -869,11 +869,7 @@ impl ProcessOrchestrator {
         &mut self,
         clients: &[String],
     ) -> Result<(), ProcessOrchestratorError> {
-        let running = clients
-            .iter()
-            .filter(|client| self.nodes.contains_key(*client))
-            .cloned()
-            .collect::<Vec<_>>();
+        let running = self.running_clients(clients);
         self.catch_up(&running, "catch_up_participants", false)
             .await
             .map_err(process_action_error)
@@ -1291,14 +1287,9 @@ impl ProcessOrchestrator {
             } => {
                 let members = self.account_ids(invitees).map_err(orchestrator_failure)?;
                 let invited_member_count = members.len();
-                let default_admins;
-                let admin_labels = match initial_admins {
-                    Some(admins) => admins,
-                    None => {
-                        default_admins = vec![creator.clone()];
-                        &default_admins
-                    }
-                };
+                let admin_labels = initial_admins
+                    .as_deref()
+                    .unwrap_or_else(|| std::slice::from_ref(creator));
                 let admins = self
                     .account_ids(admin_labels)
                     .map_err(orchestrator_failure)?;
@@ -1353,17 +1344,9 @@ impl ProcessOrchestrator {
                     (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
                     (Ok(group_id), Ok(())) => group_id,
                 };
-                self.groups.insert(group.clone(), group_id.clone());
-                let labels = self.running_labels();
-                for client in &labels {
-                    self.expect_ack(
-                        client,
-                        NodeCommandV1::SelectGroup {
-                            group: group.clone(),
-                            group_id_hex: group_id.clone(),
-                        },
-                    )
-                    .await?;
+                self.groups.insert(group.clone(), group_id);
+                for client in self.running_labels() {
+                    self.select_group(&client, &group).await?;
                 }
                 self.record_accepted_publication(creator, pending);
                 Ok((vec![creator.clone()], ProcessActionStatusV1::Completed))
@@ -1375,30 +1358,16 @@ impl ProcessOrchestrator {
             } => {
                 self.select_group(inviter, &group).await?;
                 let member_accounts = self.account_ids(invitees).map_err(orchestrator_failure)?;
-                let relay_cursors = self
-                    .relay_publication_cursors(inviter)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        inviter,
-                        NodeCommandV1::InviteMembers {
-                            action_id: action_id.into(),
-                            member_accounts,
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    inviter,
                     action_id,
-                    relay_cursors,
-                    true,
-                    message_ids.len(),
-                    &message_ids,
+                    Some(pending),
+                    NodeCommandV1::InviteMembers {
+                        action_id: action_id.into(),
+                        member_accounts,
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                self.record_accepted_publication(inviter, pending);
-                Ok((vec![inviter.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::RemoveMembers {
                 remover,
@@ -1407,30 +1376,16 @@ impl ProcessOrchestrator {
             } => {
                 self.select_group(remover, &group).await?;
                 let member_accounts = self.account_ids(members).map_err(orchestrator_failure)?;
-                let relay_cursors = self
-                    .relay_publication_cursors(remover)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        remover,
-                        NodeCommandV1::RemoveMembers {
-                            action_id: action_id.into(),
-                            member_accounts,
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    remover,
                     action_id,
-                    relay_cursors,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
+                    Some(pending),
+                    NodeCommandV1::RemoveMembers {
+                        action_id: action_id.into(),
+                        member_accounts,
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                self.record_accepted_publication(remover, pending);
-                Ok((vec![remover.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::SelfUpdate { client, pending } => {
                 self.select_group(client, &group).await?;
@@ -1450,30 +1405,16 @@ impl ProcessOrchestrator {
                 pending,
             } => {
                 self.select_group(client, &group).await?;
-                let relay_cursors = self
-                    .relay_publication_cursors(client)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        client,
-                        NodeCommandV1::UpdateGroupData {
-                            action_id: action_id.into(),
-                            name: name.clone(),
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    client,
                     action_id,
-                    relay_cursors,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
+                    Some(pending),
+                    NodeCommandV1::UpdateGroupData {
+                        action_id: action_id.into(),
+                        name: name.clone(),
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                self.record_accepted_publication(client, pending);
-                Ok((vec![client.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::UpdateGroupProfile {
                 client,
@@ -1482,31 +1423,17 @@ impl ProcessOrchestrator {
                 pending,
             } => {
                 self.select_group(client, &group).await?;
-                let relay_cursors = self
-                    .relay_publication_cursors(client)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        client,
-                        NodeCommandV1::UpdateGroupProfile {
-                            action_id: action_id.into(),
-                            name: name.clone(),
-                            description: description.clone(),
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    client,
                     action_id,
-                    relay_cursors,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
+                    Some(pending),
+                    NodeCommandV1::UpdateGroupProfile {
+                        action_id: action_id.into(),
+                        name: name.clone(),
+                        description: description.clone(),
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                self.record_accepted_publication(client, pending);
-                Ok((vec![client.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::UpdateAdminPolicy {
                 client,
@@ -1515,30 +1442,16 @@ impl ProcessOrchestrator {
             } => {
                 self.select_group(client, &group).await?;
                 let admin_accounts = self.account_ids(admins).map_err(orchestrator_failure)?;
-                let relay_cursors = self
-                    .relay_publication_cursors(client)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        client,
-                        NodeCommandV1::UpdateAdminPolicy {
-                            action_id: action_id.into(),
-                            admin_accounts,
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    client,
                     action_id,
-                    relay_cursors,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
+                    Some(pending),
+                    NodeCommandV1::UpdateAdminPolicy {
+                        action_id: action_id.into(),
+                        admin_accounts,
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                self.record_accepted_publication(client, pending);
-                Ok((vec![client.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::SendAppMessage { sender, payload } => {
                 self.select_group(sender, &group).await?;
@@ -1568,37 +1481,20 @@ impl ProcessOrchestrator {
                     .map_err(orchestrator_failure)
                 }
                 .await;
-                let resume = self.set_all_maintenance_paused(action_id, false).await;
-                match (result, resume) {
-                    (Err(error), _) | (Ok(()), Err(error)) => return Err(error),
-                    (Ok(()), Ok(())) => {}
-                }
+                result.and(self.set_all_maintenance_paused(action_id, false).await)?;
                 Ok((vec![sender.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::Leave { client } => {
                 self.select_group(client, &group).await?;
-                let relay_cursors = self
-                    .relay_publication_cursors(client)
-                    .await
-                    .map_err(orchestrator_failure)?;
-                let message_ids = self
-                    .expect_publish_ack(
-                        client,
-                        NodeCommandV1::Leave {
-                            action_id: action_id.into(),
-                        },
-                    )
-                    .await?;
-                self.record_relay_action_events(
+                self.publish_group_action(
+                    client,
                     action_id,
-                    relay_cursors,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
+                    None,
+                    NodeCommandV1::Leave {
+                        action_id: action_id.into(),
+                    },
                 )
                 .await
-                .map_err(orchestrator_failure)?;
-                Ok((vec![client.clone()], ProcessActionStatusV1::Completed))
             }
             ScenarioStep::DeliverAll => {
                 let labels = self.running_labels();
@@ -1610,11 +1506,7 @@ impl ProcessOrchestrator {
                 Ok((labels, ProcessActionStatusV1::Completed))
             }
             ScenarioStep::Tick { clients } => {
-                let labels = clients
-                    .iter()
-                    .filter(|client| self.nodes.contains_key(*client))
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let labels = self.running_clients(clients);
                 self.catch_up(&labels, action_id, false).await?;
                 Ok((labels, ProcessActionStatusV1::Completed))
             }
@@ -1696,11 +1588,7 @@ impl ProcessOrchestrator {
                 }
             }
             ScenarioStep::SyncRelayHistory { clients, sync } => {
-                let clients = clients
-                    .iter()
-                    .filter(|client| self.nodes.contains_key(*client))
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let clients = self.running_clients(clients);
                 let full_history = matches!(
                     sync,
                     ScenarioRelaySyncModeV2::FullHistory
@@ -1714,12 +1602,9 @@ impl ProcessOrchestrator {
                 }
                 Ok((clients, ProcessActionStatusV1::Completed))
             }
-            ScenarioStep::Observe { clients } | ScenarioStep::ObserveExact { clients } => {
-                let observations = self.observe(clients, action_id).await?;
-                report.observations.extend(observations);
-                Ok((clients.clone(), ProcessActionStatusV1::Completed))
-            }
-            ScenarioStep::ObserveAdminPolicy { clients } => {
+            ScenarioStep::Observe { clients }
+            | ScenarioStep::ObserveExact { clients }
+            | ScenarioStep::ObserveAdminPolicy { clients } => {
                 let observations = self.observe(clients, action_id).await?;
                 report.observations.extend(observations);
                 Ok((clients.clone(), ProcessActionStatusV1::Completed))
@@ -2019,11 +1904,11 @@ impl ProcessOrchestrator {
         let mut seen = BTreeSet::new();
         let mut accounts = Vec::with_capacity(labels.len());
         for label in labels {
-            let account = self.account_ids.get(label).cloned().ok_or_else(|| {
+            let account = self.account_ids.get(label).ok_or_else(|| {
                 ProcessOrchestratorError::new("unknown_participant", "account alias is missing")
             })?;
-            if seen.insert(account.clone()) {
-                accounts.push(account);
+            if seen.insert(account) {
+                accounts.push(account.clone());
             }
         }
         Ok(accounts)
@@ -2137,19 +2022,39 @@ impl ProcessOrchestrator {
         first_resume_error.map_or(Ok(()), Err)
     }
 
-    async fn expect_publish_ack(
+    async fn publish_group_action(
         &mut self,
         client: &str,
+        action_id: &str,
+        pending: Option<&str>,
         command: NodeCommandV1,
-    ) -> Result<Vec<String>, (Option<String>, NodeErrorV1)> {
-        match self.send(client, command).await? {
+    ) -> Result<(Vec<String>, ProcessActionStatusV1), (Option<String>, NodeErrorV1)> {
+        let include_welcomes = matches!(command, NodeCommandV1::InviteMembers { .. });
+        let cursors = self
+            .relay_publication_cursors(client)
+            .await
+            .map_err(orchestrator_failure)?;
+        let message_ids = match self.send(client, command).await? {
             NodeResponseBodyV1::Ack {
                 published,
                 message_ids,
                 ..
-            } if published == message_ids.len() => Ok(message_ids),
-            body => Err((Some(client.into()), unexpected_response(body))),
+            } if published == message_ids.len() => message_ids,
+            body => return Err((Some(client.into()), unexpected_response(body))),
+        };
+        self.record_relay_action_events(
+            action_id,
+            cursors,
+            include_welcomes,
+            message_ids.len(),
+            &message_ids,
+        )
+        .await
+        .map_err(orchestrator_failure)?;
+        if let Some(pending) = pending {
+            self.record_accepted_publication(client, pending);
         }
+        Ok((vec![client.to_owned()], ProcessActionStatusV1::Completed))
     }
 
     async fn expect_counted_publish_ack(
@@ -2316,6 +2221,14 @@ impl ProcessOrchestrator {
         Ok(())
     }
 
+    fn running_clients(&self, clients: &[String]) -> Vec<String> {
+        clients
+            .iter()
+            .filter(|client| self.nodes.contains_key(*client))
+            .cloned()
+            .collect()
+    }
+
     fn running_labels(&self) -> Vec<String> {
         self.nodes.keys().cloned().collect()
     }
@@ -2389,28 +2302,8 @@ impl ProcessOrchestrator {
                 "participant process and offline checkpoint disagree",
             )));
         }
-        self.launch_participant(client, action_id)
+        self.restore_participant(client, action_id, "reconnected")
             .await
-            .map_err(orchestrator_failure)?;
-        self.configure_peers().await.map_err(orchestrator_failure)?;
-        let groups = self.groups.clone();
-        for (group, group_id_hex) in groups {
-            self.expect_ack(
-                client,
-                NodeCommandV1::SelectGroup {
-                    group,
-                    group_id_hex,
-                },
-            )
-            .await?;
-        }
-        self.offline_observations.remove(client);
-        self.lifecycle.push(ProcessLifecycleEventV1 {
-            action_id: action_id.into(),
-            participant: client.into(),
-            event: "reconnected".into(),
-        });
-        Ok(())
     }
 
     async fn crash_participant(
@@ -2447,6 +2340,16 @@ impl ProcessOrchestrator {
         if self.nodes.contains_key(client) {
             self.crash_participant(client, action_id).await?;
         }
+        self.restore_participant(client, action_id, "restarted")
+            .await
+    }
+
+    async fn restore_participant(
+        &mut self,
+        client: &str,
+        action_id: &str,
+        event: &str,
+    ) -> Result<(), (Option<String>, NodeErrorV1)> {
         self.launch_participant(client, action_id)
             .await
             .map_err(orchestrator_failure)?;
@@ -2466,7 +2369,7 @@ impl ProcessOrchestrator {
         self.lifecycle.push(ProcessLifecycleEventV1 {
             action_id: action_id.into(),
             participant: client.into(),
-            event: "restarted".into(),
+            event: event.into(),
         });
         Ok(())
     }

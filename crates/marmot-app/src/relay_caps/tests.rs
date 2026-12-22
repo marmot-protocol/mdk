@@ -6,6 +6,9 @@ use tokio::net::TcpListener;
 /// strfry's NIP-11 document, trimmed to the fields the caps read.
 const STRFRY_NIP11: &str = r#"{"name":"strfry","supported_nips":[1,2,4,9,11,22,28,40,70,77],"limitation":{"max_limit":500}}"#;
 
+const LIMITS_NIP11: &str =
+    r#"{"supported_nips":[11],"limitation":{"max_limit":500,"max_message_length":131072}}"#;
+
 enum Reply {
     Document {
         status: u16,
@@ -30,6 +33,14 @@ struct DocumentServer {
 }
 
 impl DocumentServer {
+    async fn document(status: u16, body: impl Into<String>) -> Self {
+        Self::start(Reply::Document {
+            status,
+            body: body.into(),
+        })
+        .await
+    }
+
     async fn start(reply: Reply) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -80,15 +91,12 @@ impl DocumentServer {
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).into_owned());
                     let (status, body) = match reply.as_ref() {
-                        Reply::Document { status, body } => (*status, body.clone()),
+                        Reply::Document { status, body } => (*status, body),
                         Reply::Slow { delay, body } => {
                             tokio::time::sleep(*delay).await;
-                            (200, body.clone())
+                            (200, body)
                         }
-                        Reply::Hang => {
-                            std::future::pending::<()>().await;
-                            unreachable!()
-                        }
+                        Reply::Hang => std::future::pending().await,
                     };
                     let response = format!(
                         "HTTP/1.1 {status} X\r\ncontent-type: application/nostr+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -172,11 +180,7 @@ fn allow_loopback_policy() -> transport_nostr::RelaySafetyPolicy {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_the_caps_from_the_relays_own_url() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: STRFRY_NIP11.to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, STRFRY_NIP11).await;
 
     let caps = fetch(&no_dns(), &server.relay("/nostr"), true)
         .await
@@ -219,7 +223,7 @@ async fn a_malformed_or_missing_document_reads_as_unknown_caps() {
         (404, STRFRY_NIP11.to_owned(), Err(Nip11Failure::Missing)),
         (301, String::new(), Err(Nip11Failure::Missing)),
     ] {
-        let server = DocumentServer::start(Reply::Document { status, body }).await;
+        let server = DocumentServer::document(status, body).await;
         let relay = server.relay("/");
         assert_eq!(fetch(&no_dns(), &relay, true).await, expected, "{status}");
         assert_eq!(
@@ -256,11 +260,7 @@ async fn a_relay_that_never_answers_times_out_to_unknown_caps() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_relays_and_addresses_are_never_dialed() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: STRFRY_NIP11.to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, STRFRY_NIP11).await;
     let retired = format!("wss://{}", transport_nostr::retired_relay_hosts()[0]);
 
     // Refused before DNS: loopback without the dev flag, non-public literals,
@@ -324,11 +324,7 @@ async fn refused_relays_and_addresses_are_never_dialed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caps_are_fetched_once_per_freshness_window() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: STRFRY_NIP11.to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, STRFRY_NIP11).await;
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
 
@@ -358,11 +354,7 @@ async fn caps_are_fetched_once_per_freshness_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_caps_are_retried_sooner_than_a_document_is_refreshed() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 404,
-        body: String::new(),
-    })
-    .await;
+    let server = DocumentServer::document(404, "").await;
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
     let policy = allow_loopback_policy();
@@ -489,11 +481,7 @@ fn in_flight_locks_clean_up_when_callers_finish_and_cache_stays_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_fetches_loopback_relays_only_under_the_dev_flag() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: STRFRY_NIP11.to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, STRFRY_NIP11).await;
     let relay = server.relay("/");
     let (production_root, dev_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let production = crate::MarmotApp::with_relays_and_config(
@@ -517,13 +505,7 @@ async fn the_app_fetches_loopback_relays_only_under_the_dev_flag() {
 /// asking for both costs one fetch (mdk#2334).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_message_limit_shares_the_caps_document() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body:
-            r#"{"supported_nips":[11],"limitation":{"max_limit":500,"max_message_length":131072}}"#
-                .to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, LIMITS_NIP11).await;
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
 
@@ -546,11 +528,7 @@ async fn the_message_limit_shares_the_caps_document() {
         r#"{"limitation":{"max_message_length":"131072"}}"#,
         r#"{"limitation":{"max_message_length":0}}"#,
     ] {
-        let server = DocumentServer::start(Reply::Document {
-            status: 200,
-            body: body.to_owned(),
-        })
-        .await;
+        let server = DocumentServer::document(200, body).await;
         assert_eq!(
             cache_with(no_dns())
                 .max_message_length_with_policy(&server.relay("/"), &policy)
@@ -568,11 +546,8 @@ async fn the_cached_event_limit_holds_what_a_lookup_fetched() {
     use cgka_traits::TransportEndpoint;
     use transport_nostr::RelayEventLimits as _;
 
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: r#"{"limitation":{"max_message_length":131072}}"#.to_owned(),
-    })
-    .await;
+    let server =
+        DocumentServer::document(200, r#"{"limitation":{"max_message_length":131072}}"#).await;
     let advertising = TransportEndpoint(server.relay("/"));
     let configured = TransportEndpoint(server.relay("/configured"));
     let limits = crate::relay_event_limits::AppRelayEventLimits::new(
@@ -581,7 +556,7 @@ async fn the_cached_event_limit_holds_what_a_lookup_fetched() {
             max_event_bytes: 1_000_000,
         }],
         cache_with(no_dns()),
-        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true),
+        allow_loopback_policy(),
     );
 
     assert_eq!(limits.cached_max_event_bytes(&advertising), None);
@@ -611,18 +586,14 @@ async fn an_unread_document_leaves_a_large_commit_to_the_relays_connection() {
     use transport_nostr::RelayEventLimits as _;
 
     let hanging = DocumentServer::start(Reply::Hang).await;
-    let missing = DocumentServer::start(Reply::Document {
-        status: 404,
-        body: String::new(),
-    })
-    .await;
+    let missing = DocumentServer::document(404, "").await;
     let limits = Arc::new(crate::relay_event_limits::AppRelayEventLimits::new(
         &[],
         cache_with(Nip11Fetch {
             request_timeout: Duration::from_millis(300),
             ..no_dns()
         }),
-        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true),
+        allow_loopback_policy(),
     ));
     let transport_group_id = [0xD4; 32];
     let commit = crate::tests::epoch_gap_probe(
@@ -703,17 +674,10 @@ async fn an_unread_document_leaves_a_large_commit_to_the_relays_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_only_policy_refuses_public_nip11_without_dns() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body:
-            r#"{"supported_nips":[11],"limitation":{"max_limit":500,"max_message_length":131072}}"#
-                .to_owned(),
-    })
-    .await;
+    let server = DocumentServer::document(200, LIMITS_NIP11).await;
     let loopback_relay = server.relay("/");
     let cache = cache_with(no_dns());
-    let loopback_only =
-        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true).with_loopback_only(true);
+    let loopback_only = allow_loopback_policy().with_loopback_only(true);
     let offline_only = transport_nostr::RelaySafetyPolicy::default().with_loopback_only(true);
 
     assert_eq!(
@@ -749,45 +713,36 @@ async fn loopback_only_policy_refuses_public_nip11_without_dns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nip11_min_pow_difficulty_is_cached_and_learned_pow_takes_maximum() {
-    let server = DocumentServer::start(Reply::Document {
-        status: 200,
-        body: r#"{"supported_nips":[11,13],"limitation":{"min_pow_difficulty":16,"max_message_length":524288}}"#
-            .to_owned(),
-    })
+    let server = DocumentServer::document(
+        200,
+        concat!(
+            r#"{"supported_nips":[11,13],"limitation":{"#,
+            r#""min_pow_difficulty":16,"max_message_length":524288}}"#,
+        ),
+    )
     .await;
     let relay = server.relay("/");
     let cache = cache_with(no_dns());
-    let policy = transport_nostr::RelaySafetyPolicy::with_allow_loopback(true);
+    let policy = allow_loopback_policy();
 
+    let cached_pow = || cache.cached_min_pow_difficulty_with_policy(&relay, &policy);
     // Before fetching NIP-11, cached PoW is unknown.
-    assert_eq!(
-        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
-        None
-    );
+    assert_eq!(cached_pow(), None);
 
     // Warming via max_message_length populates min_pow_difficulty from the same document.
     assert_eq!(
         cache.max_message_length_with_policy(&relay, &policy).await,
         Some(524_288)
     );
-    assert_eq!(
-        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
-        Some(16)
-    );
+    assert_eq!(cached_pow(), Some(16));
 
     // Learning a higher difficulty from a wire `pow:` refusal raises the cached requirement.
     cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
-    assert_eq!(
-        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
-        Some(20)
-    );
+    assert_eq!(cached_pow(), Some(20));
 
     // Learning a lower difficulty does not downgrade a higher fresh requirement.
     cache.note_min_pow_difficulty_with_policy(&relay, &policy, 12);
-    assert_eq!(
-        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
-        Some(20)
-    );
+    assert_eq!(cached_pow(), Some(20));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2364,10 +2319,22 @@ async fn offline_test_cache_does_zero_io() {
     );
 
     // Offline cache ignores note_* and keeps zero I/O even if a storage opener exists.
-    let cache = RelayCapsCache::disabled_for_test();
+    let opener_calls = Arc::new(AtomicUsize::new(0));
+    let calls = opener_calls.clone();
+    let mut cache = RelayCapsCache::disabled_for_test();
+    cache.storage = Some(Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+    let changes = cache.subscribe_learned_limit_changes();
     let policy = allow_loopback_policy();
-    cache.note_max_event_bytes_with_policy(&relay, &policy, 50_000);
-    cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
+    let note_limits = |cache: &RelayCapsCache| {
+        cache.note_max_event_bytes_with_policy(&relay, &policy, 50_000);
+        cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
+    };
+    note_limits(&cache);
+    assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+    assert!(!changes.has_changed().unwrap());
     assert_eq!(
         cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
         None
@@ -2375,6 +2342,28 @@ async fn offline_test_cache_does_zero_io() {
     assert_eq!(
         cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
         None
+    );
+    assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+    cache.offline_disabled = false;
+    assert_eq!(
+        cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
+        None
+    );
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        None
+    );
+    let before_notes = opener_calls.load(Ordering::SeqCst);
+    note_limits(&cache);
+    assert!(opener_calls.load(Ordering::SeqCst) > before_notes);
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(
+        cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
+        Some(50_000)
+    );
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        Some(20)
     );
 }
 

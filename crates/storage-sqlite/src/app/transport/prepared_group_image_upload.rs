@@ -649,19 +649,22 @@ mod tests {
         for index in 0..MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS {
             stage(&app, format!("upload-{index}"), now);
         }
+        let full = app.list_prepared_group_image_upload_statuses().unwrap();
+        assert_eq!(full.len(), MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS);
         assert!(
-            app.stage_prepared_group_image_upload(&staged_record_with("over-cap".into(), now,))
-                .is_err()
+            matches!(app.stage_prepared_group_image_upload(&staged_record_with("over-cap".into(), now)),
+            Err(StorageError::Backend(detail)) if detail == format!("prepared group image upload capacity reached ({MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS})"))
+        );
+        assert_eq!(
+            app.list_prepared_group_image_upload_statuses().unwrap(),
+            full
         );
 
         let after_ttl = now + ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS + 1;
         stage(&app, "after-expiry".into(), after_ttl);
-        assert_eq!(
-            app.list_prepared_group_image_upload_statuses()
-                .unwrap()
-                .len(),
-            1
-        );
+        let remaining = app.list_prepared_group_image_upload_statuses().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].upload_id, "after-expiry");
     }
 
     #[test]
@@ -891,22 +894,30 @@ mod tests {
         // Uploaded, consumed, and missing rows must not be modified.
         app.mark_prepared_group_image_upload_uploaded("staged-id", 35)
             .unwrap();
+        let uploaded = read_upload(&app, "staged-id");
+        assert_eq!(uploaded.component_data, b"failed-component");
         assert!(!replace("staged-id", b"late-component", b"late-blob", 7, 40).unwrap());
-        assert_eq!(
-            read_upload(&app, "staged-id").component_data,
-            b"failed-component"
-        );
+        assert_eq!(read_upload(&app, "staged-id"), uploaded);
         assert!(!replace("missing-id", b"x", b"y", 7, 40).unwrap());
-        assert!(replace("staged-id", b"", b"y", 7, 40).is_err());
-        assert!(
+        for invalid in [
+            replace("staged-id", b"", b"y", 7, 40),
             app.replace_pending_prepared_group_image_payload(
                 "staged-id",
                 b"x",
                 b"y",
                 &[7_u8; 16],
-                40
-            )
-            .is_err()
-        );
+                40,
+            ),
+        ] {
+            assert!(
+                matches!(invalid, Err(StorageError::Serialization(detail)) if detail == "prepared group image upload replacement payload is invalid")
+            );
+        }
+        app.consume_prepared_group_image_upload("staged-id", "abcd", 45)
+            .unwrap();
+        let consumed = read_upload(&app, "staged-id");
+        assert_eq!(consumed.state, PreparedGroupImageUploadState::Consumed);
+        assert!(!replace("staged-id", b"late-component", b"late-blob", 7, 50).unwrap());
+        assert_eq!(read_upload(&app, "staged-id"), consumed);
     }
 }

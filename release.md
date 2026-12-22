@@ -141,7 +141,8 @@ promote a verified RC directly via `.github/workflows/promote-release.yml` (`jus
   Linux library to open its encrypted accounts. It checks queued delivery, sealed and unsealed Welcomes, and a commit
   the relay stored without acknowledging it to the writer. The publish job requires the upgrade result for the exact
   draft C archive before publishing both pre-releases and advancing `rc-meta`.
-  The unsealed Welcome case uses a loopback NIP-46 signer. If the candidate asks for new permissions, the fixture
+  The unsealed Welcome case pairs the Stable writer with a v0.23.0 recipient whose KeyPackage lacks the
+  post-quantum wrapping key. This forces the writer to use the loopback NIP-46 signer. If the candidate asks for new permissions, the fixture
   approves them through the public signer API without replacing the stored pairing or retrying the invitation.
 - **Failed publication.** If a gate or build fails before publication starts, `cleanup-drafts` drops unpublished
   drafts. Start a new workflow run after cleanup. If publication fails partway through, rerun the publish job;
@@ -166,6 +167,9 @@ gh workflow run rc-releases.yml --ref master -f build_only=true  # build both tr
 
 To rerun an upgrade case, download `upgrade-inputs.json` from the run's `rc-upgrade` artifact and get the matching Stable
 and candidate Linux C bundles with their `.sha256` files. Use the workflow run's revision.
+For the unsealed case or the full suite, download `marmot-c-linux-x86_64-0.23.0.zip` from
+[`marmotc-v0.23.0`](https://github.com/marmot-protocol/mdk/releases/tag/marmotc-v0.23.0) beside the Stable bundle.
+The runner checks its pinned SHA-256 and source commit before compiling the recipient driver.
 Select `queued-send`, `owed-welcome`, `owed-unsealed-welcome`, or `unsettled-commit`:
 
 ```sh

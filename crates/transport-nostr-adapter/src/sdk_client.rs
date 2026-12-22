@@ -1332,9 +1332,7 @@ pub struct NostrSdkRelayClient {
     /// get in place of [`SDK_RELAY_RETRY_INTERVAL`], so unreachable-relay tests
     /// run faster without second-granularity SDK jitter.
     #[cfg(test)]
-    relay_retry_interval: Duration,
-    #[cfg(test)]
-    adjust_retry_interval: bool,
+    retry_override: Option<(Duration, bool)>,
     /// Per-account, per-relay subscription-registration outcomes accumulated
     /// since that account's last
     /// [`take_subscription_registrations`](Self::take_subscription_registrations)
@@ -1854,9 +1852,7 @@ impl NostrSdkRelayClient {
             #[cfg(test)]
             publish_relay_pin_failure_stage: Arc::new(AtomicU8::new(0)),
             #[cfg(test)]
-            relay_retry_interval: SDK_RELAY_RETRY_INTERVAL,
-            #[cfg(test)]
-            adjust_retry_interval: true,
+            retry_override: None,
             registration_log: Arc::new(Mutex::new(HashMap::new())),
             neg_credits: Arc::default(),
             eose_hints: None,
@@ -2636,6 +2632,7 @@ impl NostrSdkRelayClient {
         subscription_id: String,
     ) -> Result<NostrSdkSubscriptionPlan, TransportAdapterError> {
         let account_id = subscription.account_id();
+        let h_tag = || SingleLetterTag::from_char('h').expect("h is a tag");
         let (mut filter, since, context) = match subscription {
             NostrSubscription::AccountInbox { since, .. } => {
                 let context = "account inbox subscription";
@@ -2651,20 +2648,18 @@ impl NostrSdkRelayClient {
                 since,
                 ..
             } => {
-                let filter = Filter::new().kind(Kind::MlsGroupMessage).custom_tags(
-                    SingleLetterTag::from_char('h').expect("h is a tag"),
-                    [hex::encode(transport_group_id)],
-                );
+                let filter = Filter::new()
+                    .kind(Kind::MlsGroupMessage)
+                    .custom_tags(h_tag(), [hex::encode(transport_group_id)]);
                 (filter, since, "group subscription")
             }
             NostrSubscription::GroupBatch { routes, since, .. } => {
                 let h_tags = routes
                     .iter()
-                    .map(|route| hex::encode(&route.transport_group_id))
-                    .collect::<std::collections::BTreeSet<_>>();
+                    .map(|route| hex::encode(&route.transport_group_id));
                 let filter = Filter::new()
                     .kind(Kind::MlsGroupMessage)
-                    .custom_tags(SingleLetterTag::from_char('h').expect("h is a tag"), h_tags);
+                    .custom_tags(h_tag(), h_tags);
                 (filter, since, "group batch subscription")
             }
         };
@@ -3419,11 +3414,10 @@ impl NostrSdkRelayClient {
         }
         let relay = self.pool_relay(endpoint).await.ok_or(())?;
         let capabilities = relay.capabilities().load();
-        #[cfg(not(test))]
-        let (retry_interval, adjust_retry_interval) = (SDK_RELAY_RETRY_INTERVAL, true);
+        let retry = (SDK_RELAY_RETRY_INTERVAL, true);
         #[cfg(test)]
-        let (retry_interval, adjust_retry_interval) =
-            (self.relay_retry_interval, self.adjust_retry_interval);
+        let retry = self.retry_override.unwrap_or(retry);
+        let (retry_interval, adjust_retry_interval) = retry;
         let options = relay
             .opts()
             .clone()
@@ -4749,6 +4743,63 @@ mod tests {
     use tokio::time::{Duration, advance, timeout};
     use transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
 
+    async fn registered_account() -> (NostrSdkRelayClient, MemberId, NostrSdkRelayClient) {
+        let root = NostrSdkRelayClient::multi_account();
+        let keys = Keys::generate();
+        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
+        let account = root
+            .register_account(account_id.clone(), Arc::new(keys))
+            .await
+            .unwrap();
+        (root, account_id, account)
+    }
+
+    async fn mock_endpoint() -> (MockRelay, TransportEndpoint) {
+        let relay = MockRelay::run().await.unwrap();
+        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        (relay, endpoint)
+    }
+
+    async fn activate_inbox(
+        adapter: &NostrTransportAdapter,
+        account_id: MemberId,
+        endpoint: TransportEndpoint,
+    ) {
+        adapter
+            .activate_account(crate::TransportAccountActivation {
+                account_id,
+                inbox_endpoints: vec![endpoint],
+                group_subscriptions: Vec::new(),
+                since: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn inbox_subscription(
+        account_id: MemberId,
+        endpoint: TransportEndpoint,
+        since: Option<Timestamp>,
+        attempt: SubscriptionAttempt,
+    ) -> NostrSubscription {
+        NostrSubscription::AccountInbox {
+            account_id,
+            endpoints: vec![endpoint],
+            since,
+            attempt,
+        }
+    }
+
+    async fn listen() -> (TcpListener, TransportEndpoint) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        (listener, endpoint)
+    }
+
+    fn json_frame(message: tokio_tungstenite::tungstenite::Message) -> Option<serde_json::Value> {
+        serde_json::from_str(&message.into_text().ok()?).ok()
+    }
+
     #[tokio::test]
     async fn account_notification_watermarks_remain_independent_across_replacement() {
         let root = NostrSdkRelayClient::multi_account();
@@ -4839,14 +4890,9 @@ mod tests {
         ));
         assert_eq!(*loss.borrow(), before);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let requests = (0..2)
-            .map(|_| NostrEventPublishRequest {
-                endpoints: vec![endpoint.clone()],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            })
+            .map(|_| group_publish_request(endpoint.clone()))
             .collect::<Vec<_>>();
         for client in [&root, &wrong] {
             let batch = client.publish_events_with_timings(&requests).await;
@@ -4877,12 +4923,12 @@ mod tests {
             (&account, "account context does not match requested account"),
         ] {
             let result = client
-                .subscribe(NostrSubscription::AccountInbox {
-                    account_id: other_id.clone(),
-                    endpoints: vec![endpoint.clone()],
-                    since: Some(Timestamp(1)),
-                    attempt: SubscriptionAttempt::INITIAL,
-                })
+                .subscribe(inbox_subscription(
+                    other_id.clone(),
+                    endpoint.clone(),
+                    Some(Timestamp(1)),
+                    SubscriptionAttempt::INITIAL,
+                ))
                 .await;
             assert!(
                 matches!(result, Err(TransportAdapterError::Subscription(ref reason)) if reason == expected)
@@ -5094,15 +5140,9 @@ mod tests {
     #[tokio::test]
     async fn account_context_records_req_floors_from_subscribe_to_teardown() {
         use NostrNotificationLossFloor::{Since, Unbounded};
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let relay = MockRelay::run().await.unwrap();
         let endpoints = vec![TransportEndpoint(relay.url().await.to_string())];
-        let root = NostrSdkRelayClient::multi_account();
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let account = root
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
+        let (root, account_id, account) = registered_account().await;
         let attempt = SubscriptionAttempt::INITIAL.next();
         let group_id = cgka_traits::GroupId::new(vec![0xC3; 16]);
         let group = |since| NostrSubscription::Group {
@@ -5231,8 +5271,7 @@ mod tests {
 
         async fn with_first_handshake(first: FirstHandshake) -> Self {
             let mut fail_first = matches!(first, FirstHandshake::Reject);
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let (listener, endpoint) = listen().await;
             let (sender, mut commands) = mpsc::channel(64);
             let (received_tx, received) = mpsc::channel(64);
             let server = tokio::spawn(async move {
@@ -5847,6 +5886,41 @@ mod tests {
         replay.sdk.shutdown().await;
     }
 
+    async fn wait_connected(
+        sdk: &NostrSdkRelayClient,
+        changes: &mut watch::Receiver<u64>,
+        reason: &str,
+    ) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                changes.borrow_and_update();
+                if sdk.relay_liveness().await[0].status == RelayLivenessStatus::Connected {
+                    break;
+                }
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect(reason);
+    }
+
+    async fn physical_relay(sdk: &NostrSdkRelayClient, endpoint: &TransportEndpoint) -> Relay {
+        sdk.client()
+            .relay(endpoint.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn yield_until_idle(sdk: &NostrSdkRelayClient) {
+        for _ in 0..100 {
+            if sdk.relay_health().await.total_relays == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// A connected relay, its monitor attached, and the feed's entry for it.
     async fn connected_feed(
         wire: &ReplayWire,
@@ -5878,7 +5952,7 @@ mod tests {
     #[tokio::test]
     async fn liveness_publish_isolation() {
         for owned_relay in [false, true] {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             let url = relay.url().await;
             let endpoint = TransportEndpoint(url.to_string());
             let sdk = if owned_relay {
@@ -5886,14 +5960,7 @@ mod tests {
             } else {
                 NostrSdkRelayClient::new(Client::default())
             };
-            let outcome = sdk
-                .publish_event(
-                    std::slice::from_ref(&endpoint),
-                    &signed_group_event_dto(),
-                    1,
-                )
-                .await
-                .unwrap();
+            let outcome = publish_group_event(&sdk, &endpoint).await.unwrap();
             assert_eq!(outcome.accepted.len(), 1);
             let writer = sdk.client().relay(&url).await.unwrap().unwrap();
             assert!(!writer.capabilities().can_read());
@@ -5924,17 +5991,7 @@ mod tests {
             let capabilities = writer.capabilities().load();
             let attempts = writer.stats().attempts();
             sdk.reconnect_relay(&endpoint).await.unwrap();
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    changes.borrow_and_update();
-                    if sdk.relay_liveness().await[0].status == RelayLivenessStatus::Connected {
-                        break;
-                    }
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .expect("the WRITE socket reconnects");
+            wait_connected(&sdk, &mut changes, "the WRITE socket reconnects").await;
             assert!(writer.stats().attempts() > attempts);
             assert_eq!(writer.capabilities().load(), capabilities);
             assert!(writer.subscriptions().await.is_empty());
@@ -5942,12 +5999,7 @@ mod tests {
             assert!(futures::poll!(notifications.next()).is_pending());
             tokio::time::pause();
             advance(SDK_PUBLISH_RELAY_IDLE_WAIT + Duration::from_secs(1)).await;
-            for _ in 0..100 {
-                if sdk.relay_health().await.total_relays == 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            yield_until_idle(&sdk).await;
             assert_eq!(
                 sdk.relay_health().await.total_relays,
                 0,
@@ -5972,12 +6024,12 @@ mod tests {
             };
             let sdk = NostrSdkRelayClient::from_builder(Client::builder());
             let keys = Keys::generate();
-            let subscription = NostrSubscription::AccountInbox {
-                account_id: MemberId::new(keys.public_key().to_bytes().to_vec()),
-                endpoints: vec![original.clone()],
-                since: None,
-                attempt: SubscriptionAttempt::INITIAL,
-            };
+            let subscription = inbox_subscription(
+                MemberId::new(keys.public_key().to_bytes().to_vec()),
+                original.clone(),
+                None,
+                SubscriptionAttempt::INITIAL,
+            );
             sdk.sync_liveness_config(std::slice::from_ref(&original))
                 .await
                 .unwrap();
@@ -5985,12 +6037,7 @@ mod tests {
             sdk.subscribe(subscription.clone()).await.unwrap();
             let live = wire.recv_kind("REQ").await;
             assert_eq!(live[1], id);
-            let physical = sdk
-                .client()
-                .relay(original.as_str())
-                .await
-                .unwrap()
-                .unwrap();
+            let physical = physical_relay(&sdk, &original).await;
             assert_eq!(physical.status(), RelayStatus::Connected);
             let attempts = physical.stats().attempts();
 
@@ -6064,12 +6111,8 @@ mod tests {
         let diagnostic = format!("{failed:?}");
         assert!(!diagnostic.contains(&failed.url));
         assert!(!diagnostic.contains("transport error"));
-        let attempts = sdk
-            .client()
-            .relay(wire.endpoint.as_str())
+        let attempts = physical_relay(&sdk, &wire.endpoint)
             .await
-            .unwrap()
-            .unwrap()
             .stats()
             .attempts();
         let retried = sdk.reconnect_relay(&wire.endpoint).await.unwrap();
@@ -6090,12 +6133,7 @@ mod tests {
         })
         .await
         .expect("manual reconnect establishes the next websocket");
-        let relay = sdk
-            .client()
-            .relay(wire.endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let relay = physical_relay(&sdk, &wire.endpoint).await;
         assert!(relay.stats().attempts() > attempts);
         drop(changes);
         let mut replacement = sdk.liveness_changes();
@@ -6127,17 +6165,12 @@ mod tests {
             .await
             .unwrap();
         alice.reconnect_relay(&wire.endpoint).await.unwrap();
-        timeout(Duration::from_secs(2), async {
-            loop {
-                changes.borrow_and_update();
-                if alice.relay_liveness().await[0].status == RelayLivenessStatus::Connected {
-                    break;
-                }
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("the root watch observes its child's relay connection");
+        wait_connected(
+            &alice,
+            &mut changes,
+            "the root watch observes its child's relay connection",
+        )
+        .await;
         assert!(bob.relay_liveness().await.is_empty());
         changes.borrow_and_update();
         root.remove_account(&alice_id).await;
@@ -6153,17 +6186,12 @@ mod tests {
             .await
             .unwrap();
         replacement.reconnect_relay(&wire.endpoint).await.unwrap();
-        timeout(Duration::from_secs(2), async {
-            loop {
-                changes.borrow_and_update();
-                if replacement.relay_liveness().await[0].status == RelayLivenessStatus::Connected {
-                    break;
-                }
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("the original root watch follows the replacement account pool");
+        wait_connected(
+            &replacement,
+            &mut changes,
+            "the original root watch follows the replacement account pool",
+        )
+        .await;
         assert!(bob.relay_liveness().await.is_empty());
         root.shutdown_accounts().await;
         root.shutdown().await;
@@ -6178,12 +6206,7 @@ mod tests {
             .unwrap();
         let attempted = sdk.reconnect_relay(&wire.endpoint).await.unwrap();
         assert!(attempted.last_attempt_unix.is_some());
-        let relay = sdk
-            .client()
-            .relay(wire.endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let relay = physical_relay(&sdk, &wire.endpoint).await;
         assert_eq!(relay.capabilities().load(), RelayCapabilities::NONE);
         assert!(relay.subscriptions().await.is_empty());
         assert!(sdk.relay_connections().borrow().is_empty());
@@ -6215,18 +6238,13 @@ mod tests {
             .await
             .unwrap();
         sdk.reconnect_relay(&wire.endpoint).await.unwrap();
-        let relay = sdk
-            .client()
-            .relay(wire.endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
-        let subscription = NostrSubscription::AccountInbox {
-            account_id: MemberId::new(Keys::generate().public_key().to_bytes().to_vec()),
-            endpoints: vec![wire.endpoint.clone()],
-            since: None,
-            attempt: SubscriptionAttempt::INITIAL,
-        };
+        let relay = physical_relay(&sdk, &wire.endpoint).await;
+        let subscription = inbox_subscription(
+            MemberId::new(Keys::generate().public_key().to_bytes().to_vec()),
+            wire.endpoint.clone(),
+            None,
+            SubscriptionAttempt::INITIAL,
+        );
         sdk.subscribe(subscription.clone()).await.unwrap();
         assert_eq!(
             wire.recv_kind("REQ").await[1],
@@ -6279,21 +6297,18 @@ mod tests {
             .await
             .unwrap();
         sdk.reconnect_relay(&wire.endpoint).await.unwrap();
-        let publish_client = sdk.clone();
-        let endpoint = wire.endpoint.clone();
-        let publishing = tokio::spawn(async move {
-            publish_client
-                .publish_event(&[endpoint], &signed_group_event_dto(), 1)
-                .await
-                .unwrap()
-        });
+        let publish_to_wire = |endpoint| {
+            let publish_client = sdk.clone();
+            tokio::spawn(async move {
+                publish_client
+                    .publish_event(&[endpoint], &signed_group_event_dto(), 1)
+                    .await
+                    .unwrap()
+            })
+        };
+        let publishing = publish_to_wire(wire.endpoint.clone());
         let event = wire.recv_kind("EVENT").await;
-        let relay = sdk
-            .client()
-            .relay(wire.endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let relay = physical_relay(&sdk, &wire.endpoint).await;
         assert!(relay.capabilities().can_write());
         assert!(!relay.capabilities().can_read());
         wire.send(serde_json::json!(["OK", event[1]["id"], true, ""]))
@@ -6311,14 +6326,7 @@ mod tests {
                 .is_some()
         );
 
-        let publish_client = sdk.clone();
-        let endpoint = wire.endpoint.clone();
-        let publishing = tokio::spawn(async move {
-            publish_client
-                .publish_event(&[endpoint], &signed_group_event_dto(), 1)
-                .await
-                .unwrap()
-        });
+        let publishing = publish_to_wire(wire.endpoint.clone());
         let event = wire.recv_kind("EVENT").await;
         sdk.sync_liveness_config(&[]).await.unwrap();
         assert_eq!(
@@ -6349,28 +6357,20 @@ mod tests {
         assert_eq!(initial[0].last_attempt_unix, None);
         assert_eq!(initial[0].last_error, None);
         assert_eq!(
-            sdk.client()
-                .relay(wire.endpoint.as_str())
+            physical_relay(&sdk, &wire.endpoint)
                 .await
-                .unwrap()
-                .unwrap()
                 .stats()
                 .attempts(),
             0
         );
         sdk.reconnect_relay(&wire.endpoint).await.unwrap();
         let mut changes = sdk.liveness_changes();
-        timeout(Duration::from_secs(2), async {
-            loop {
-                changes.borrow_and_update();
-                if sdk.relay_liveness().await[0].status == RelayLivenessStatus::Connected {
-                    break;
-                }
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("the fixture websocket completes before the client is dropped");
+        wait_connected(
+            &sdk,
+            &mut changes,
+            "the fixture websocket completes before the client is dropped",
+        )
+        .await;
         let frontier = Arc::downgrade(&sdk.frontier);
         changes.borrow_and_update();
         drop(sdk);
@@ -6472,7 +6472,7 @@ mod tests {
 
     #[tokio::test]
     async fn reader_respects_relay_removal() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await;
         let sdk = NostrSdkRelayClient::new(Client::default());
         sdk.add_subscription_relay(url.clone(), &SubscriptionId::new("startup"))
@@ -6499,7 +6499,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_ends_open_connections_first() {
         for through_client in [true, false] {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             let url = relay.url().await;
             let sdk = NostrSdkRelayClient::new(Client::default());
             sdk.add_subscription_relay(url.clone(), &SubscriptionId::new("live"))
@@ -6563,21 +6563,12 @@ mod tests {
     /// REQ streams.
     #[tokio::test]
     async fn a_shut_down_client_streams_nothing() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (relay, endpoint) = mock_endpoint().await;
         let account = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
         let sdk = NostrSdkRelayClient::new(Client::default());
         let adapter = NostrTransportAdapter::new(Arc::new(sdk.clone()));
         let forwarder = spawn_test_forwarder(&sdk, adapter.clone());
-        adapter
-            .activate_account(crate::TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![endpoint],
-                group_subscriptions: Vec::new(),
-                since: None,
-            })
-            .await
-            .unwrap();
+        activate_inbox(&adapter, account.clone(), endpoint).await;
         timeout(Duration::from_secs(5), async {
             while streaming_counts(&adapter, &account).await == 0 {
                 tokio::task::yield_now().await;
@@ -6599,26 +6590,11 @@ mod tests {
     /// notifications the removal cut short.
     #[tokio::test]
     async fn a_removed_account_context_streams_nothing() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
-        let root = NostrSdkRelayClient::multi_account();
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let account = root
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
+        let (relay, endpoint) = mock_endpoint().await;
+        let (root, account_id, account) = registered_account().await;
         let adapter = NostrTransportAdapter::new(Arc::new(root.clone()));
         let forwarder = spawn_test_forwarder(&account, adapter.clone());
-        adapter
-            .activate_account(crate::TransportAccountActivation {
-                account_id: account_id.clone(),
-                inbox_endpoints: vec![endpoint.clone()],
-                group_subscriptions: Vec::new(),
-                since: None,
-            })
-            .await
-            .unwrap();
+        activate_inbox(&adapter, account_id.clone(), endpoint.clone()).await;
         timeout(Duration::from_secs(5), async {
             while streaming_counts(&adapter, &account_id).await == 0 {
                 tokio::task::yield_now().await;
@@ -6705,13 +6681,7 @@ mod tests {
         answer: impl Fn(&[u8], bool, &str) -> Vec<serde_json::Value>,
     ) -> Vec<(bool, crate::ReplayLiveCount)> {
         let mut wire = ReplayWire::new().await;
-        let root = NostrSdkRelayClient::multi_account();
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let account = root
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
+        let (root, account_id, account) = registered_account().await;
         let adapter = NostrTransportAdapter::new(Arc::new(root.clone()));
         let forwarder = spawn_test_forwarder(&account, adapter.clone());
         let route = vec![0xC4; 32];
@@ -6902,7 +6872,7 @@ mod tests {
 
     #[tokio::test]
     async fn removed_relay_has_no_frontier() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await;
         let sdk = NostrSdkRelayClient::new(Client::default());
         let id = SubscriptionId::new("frontier-owner");
@@ -6936,8 +6906,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_close_keeps_peer() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (relay, endpoint) = mock_endpoint().await;
         let keys = [Keys::generate(), Keys::generate()];
         let accounts = keys
             .each_ref()
@@ -6946,15 +6915,7 @@ mod tests {
         let adapter = NostrTransportAdapter::new(Arc::new(sdk.clone()));
         let forwarder = spawn_test_forwarder(&sdk, adapter.clone());
         for account in &accounts {
-            adapter
-                .activate_account(crate::TransportAccountActivation {
-                    account_id: account.clone(),
-                    inbox_endpoints: vec![endpoint.clone()],
-                    group_subscriptions: Vec::new(),
-                    since: None,
-                })
-                .await
-                .unwrap();
+            activate_inbox(&adapter, account.clone(), endpoint.clone()).await;
         }
         timeout(Duration::from_secs(5), async {
             loop {
@@ -7007,8 +6968,8 @@ mod tests {
 
     #[tokio::test]
     async fn group_relay_rotation_shrinks_pool() {
-        let first = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let second = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let first = MockRelay::run().await.unwrap();
+        let second = MockRelay::run().await.unwrap();
         let first_url = first.url().await;
         let second_url = second.url().await;
         let sdk = NostrSdkRelayClient::new(Client::default());
@@ -7046,16 +7007,10 @@ mod tests {
 
     #[tokio::test]
     async fn reactivation_keeps_connections() {
-        let inbox = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let group = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let inbox = MockRelay::run().await.unwrap();
+        let group = MockRelay::run().await.unwrap();
         let urls = [inbox.url().await, group.url().await];
-        let root = NostrSdkRelayClient::multi_account();
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let account = root
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
+        let (root, account_id, account) = registered_account().await;
         let adapter = NostrTransportAdapter::new(Arc::new(root.clone()));
         let forwarder = spawn_test_forwarder(&account, adapter.clone());
         let activation = crate::TransportAccountActivation {
@@ -7069,18 +7024,21 @@ mod tests {
             }],
             since: Some(Timestamp(100)),
         };
+        let await_eose = async |reason: &str| {
+            timeout(Duration::from_secs(5), async {
+                while !adapter
+                    .account_subscription_eose(&account_id)
+                    .await
+                    .complete()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect(reason);
+        };
         adapter.activate_account(activation.clone()).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while !adapter
-                .account_subscription_eose(&account_id)
-                .await
-                .complete()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("initial inbox and group REQs must reach their real sockets");
+        await_eose("initial inbox and group REQs must reach their real sockets").await;
         let mut connections = Vec::new();
         for url in &urls {
             let relay = account.client().relay(url.clone()).await.unwrap().unwrap();
@@ -7102,17 +7060,7 @@ mod tests {
             .account_subscription_ids(&account_id);
 
         adapter.activate_account(activation).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while !adapter
-                .account_subscription_eose(&account_id)
-                .await
-                .complete()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("replacement REQs must finish on the retained sockets");
+        await_eose("replacement REQs must finish on the retained sockets").await;
         assert_ne!(
             adapter
                 .state
@@ -7149,16 +7097,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_replacement_cleans() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (relay, endpoint) = mock_endpoint().await;
         let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
         let sdk = NostrSdkRelayClient::new(Client::default());
-        let old = NostrSubscription::AccountInbox {
-            account_id: account_id.clone(),
-            endpoints: vec![endpoint.clone()],
-            since: Some(Timestamp(100)),
-            attempt: SubscriptionAttempt::INITIAL,
-        };
+        let old = inbox_subscription(
+            account_id.clone(),
+            endpoint.clone(),
+            Some(Timestamp(100)),
+            SubscriptionAttempt::INITIAL,
+        );
         let mut replacement = old.clone();
         if let NostrSubscription::AccountInbox { attempt, .. } = &mut replacement {
             *attempt = attempt.next();
@@ -7206,36 +7153,35 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_replacement_keeps_old() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (relay, endpoint) = mock_endpoint().await;
         let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
         let sdk = NostrSdkRelayClient::new(Client::default());
-        let old = NostrSubscription::AccountInbox {
-            account_id: account_id.clone(),
-            endpoints: vec![endpoint.clone()],
-            since: None,
-            attempt: SubscriptionAttempt::INITIAL,
-        };
+        let old = inbox_subscription(
+            account_id.clone(),
+            endpoint.clone(),
+            None,
+            SubscriptionAttempt::INITIAL,
+        );
         sdk.subscribe(old.clone()).await.unwrap();
-        let valid = NostrSubscription::AccountInbox {
-            account_id: account_id.clone(),
-            endpoints: vec![endpoint.clone()],
-            since: None,
-            attempt: SubscriptionAttempt::INITIAL.next(),
-        };
+        let valid = inbox_subscription(
+            account_id.clone(),
+            endpoint.clone(),
+            None,
+            SubscriptionAttempt::INITIAL.next(),
+        );
         for invalid in [
-            NostrSubscription::AccountInbox {
-                account_id: account_id.clone(),
-                endpoints: vec![TransportEndpoint("not a relay URL".to_owned())],
-                since: None,
-                attempt: SubscriptionAttempt::INITIAL.next(),
-            },
-            NostrSubscription::AccountInbox {
-                account_id: MemberId::new(vec![0xAA; 32]),
-                endpoints: vec![endpoint.clone()],
-                since: None,
-                attempt: SubscriptionAttempt::INITIAL.next(),
-            },
+            inbox_subscription(
+                account_id.clone(),
+                TransportEndpoint("not a relay URL".to_owned()),
+                None,
+                SubscriptionAttempt::INITIAL.next(),
+            ),
+            inbox_subscription(
+                MemberId::new(vec![0xAA; 32]),
+                endpoint.clone(),
+                None,
+                SubscriptionAttempt::INITIAL.next(),
+            ),
         ] {
             assert!(
                 sdk.unsubscribe_account(&account_id, &[valid.clone(), invalid])
@@ -7270,16 +7216,16 @@ mod tests {
     #[tokio::test]
     async fn pending_replacement_releases() {
         for owner in ["subscription", "publish"] {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             let url = relay.url().await;
             let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
             let sdk = NostrSdkRelayClient::new(Client::default());
-            let old = NostrSubscription::AccountInbox {
-                account_id: account_id.clone(),
-                endpoints: vec![TransportEndpoint(url.to_string())],
-                since: None,
-                attempt: SubscriptionAttempt::INITIAL,
-            };
+            let old = inbox_subscription(
+                account_id.clone(),
+                TransportEndpoint(url.to_string()),
+                None,
+                SubscriptionAttempt::INITIAL,
+            );
             if owner == "subscription" {
                 sdk.subscribe(old.clone()).await.unwrap();
             } else {
@@ -7328,7 +7274,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_relay_keeps_expiry() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let relay = MockRelay::run().await.unwrap();
         let sdk = NostrSdkRelayClient::new(Client::default());
         let url = relay.url().await;
         let id = SubscriptionId::new("removed-before-close");
@@ -7336,15 +7282,8 @@ mod tests {
         sdk.client().remove_relay(url).await.unwrap();
         sdk.release_subscription_relays(&id).await;
 
-        let writer = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(writer.url().await.to_string());
-        sdk.publish_event(
-            std::slice::from_ref(&endpoint),
-            &signed_group_event_dto(),
-            1,
-        )
-        .await
-        .unwrap();
+        let (_writer, endpoint) = mock_endpoint().await;
+        publish_group_event(&sdk, &endpoint).await.unwrap();
         tokio::time::pause();
         advance(SDK_PUBLISH_RELAY_IDLE_WAIT + Duration::from_secs(1)).await;
         assert_relay_removed(&sdk, &endpoint).await;
@@ -7357,7 +7296,7 @@ mod tests {
         let id = SubscriptionId::new("shared-publish");
         let mut relays = Vec::new();
         for _ in 0..SDK_PUBLISH_RELAY_IDLE_LIMIT {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             let url = relay.url().await;
             sdk.add_subscription_relay(url.clone(), &id).await.unwrap();
             let mut lease = ScopedPublishRelayLease::new(sdk.clone());
@@ -7365,7 +7304,7 @@ mod tests {
             lease.release().await;
             relays.push(relay);
         }
-        let writer = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let writer = MockRelay::run().await.unwrap();
         let url = writer.url().await;
         let mut lease = ScopedPublishRelayLease::new(sdk.clone());
         lease.retain(&url).await.unwrap();
@@ -7398,7 +7337,7 @@ mod tests {
     #[tokio::test]
     async fn subscription_release_preserves_shared_socket_owners() {
         for owner in ["external", "acquisition", "publish"] {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             let url = relay.url().await;
             let sdk = NostrSdkRelayClient::new(Client::default());
             if owner == "external" {
@@ -7430,15 +7369,8 @@ mod tests {
     /// state is not adapter admission, and the live REQ is not resent.
     #[tokio::test]
     async fn sdk_seen_eose_is_not_admission() {
-        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
-        let root = NostrSdkRelayClient::multi_account();
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let account = root
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
+        let (relay, endpoint) = mock_endpoint().await;
+        let (root, account_id, account) = registered_account().await;
         let adapter = NostrTransportAdapter::new(Arc::new(root.clone()));
         let group = cgka_traits::TransportGroupSubscription {
             group_id: cgka_traits::GroupId::new(vec![0xC3; 16]),
@@ -7694,6 +7626,43 @@ mod tests {
         }
     }
 
+    fn group_publish_request(endpoint: TransportEndpoint) -> NostrEventPublishRequest {
+        NostrEventPublishRequest {
+            endpoints: vec![endpoint],
+            event: signed_group_event_dto(),
+            required_acks: 1,
+        }
+    }
+
+    async fn publish_group_event(
+        sdk: &NostrSdkRelayClient,
+        endpoint: &TransportEndpoint,
+    ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+        sdk.publish_event(std::slice::from_ref(endpoint), &signed_group_event_dto(), 1)
+            .await
+    }
+
+    async fn idle_writer() -> (NostrSdkRelayClient, TransportEndpoint) {
+        let (endpoint, _, _) = counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
+        publish_group_event(&sdk, &endpoint).await.unwrap();
+        (sdk, endpoint)
+    }
+
+    fn key_package_deletion(keys: &Keys) -> NostrTransportEvent {
+        use crate::KIND_MARMOT_KEY_PACKAGE;
+        NostrTransportEvent::new_unsigned(
+            keys.public_key().to_hex(),
+            5,
+            vec![
+                vec!["e".into(), "11".repeat(32)],
+                vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
+            ],
+            String::new(),
+            &cgka_traits::SystemWallClock,
+        )
+    }
+
     /// Build a kind-445 group event DTO pre-signed by a fresh ephemeral key,
     /// matching the production peeler wrap path (spec/transports/nostr.md:64-66).
     /// The publish path rejects unsigned 445s, so publish tests must pre-sign.
@@ -7716,7 +7685,7 @@ mod tests {
             .finalize(&Keys::generate())
             .unwrap();
         for _ in 0..3 {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+            let relay = MockRelay::run().await.unwrap();
             relay.add_event(event.clone()).await.unwrap();
             endpoints.push(TransportEndpoint(relay.url().await.to_string()));
             relays.push(relay);
@@ -7918,8 +7887,7 @@ mod tests {
     #[tokio::test]
     async fn sdk_seen_replay_survives_reset() {
         for account_scoped in [false, true] {
-            let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-            let endpoint = TransportEndpoint(relay.url().await.to_string());
+            let (relay, endpoint) = mock_endpoint().await;
             let event = EventBuilder::new(Kind::MlsGroupMessage, "staged old ciphertext")
                 .tag(Tag::custom("h", ["c3".repeat(32)]))
                 .finalize(&Keys::generate())
@@ -8439,22 +8407,31 @@ mod tests {
         RelayUrl::parse(url).expect("relay url")
     }
 
-    #[test]
-    fn registration_log_pairs_each_endpoint_with_its_acceptance() {
-        let one = relay("wss://one.example");
-        let two = relay("wss://two.example");
-        let mut log = HashMap::new();
-        // The requested endpoints are the authoritative key set: `two` failed
-        // to register (absent from the success set), `one` succeeded.
-        let success: HashSet<RelayUrl> = [one.clone()].into_iter().collect();
-        merge_registration_log(
-            &mut log,
-            [&one, &two]
-                .into_iter()
-                .map(|endpoint| (endpoint.clone(), success.contains(endpoint))),
-        );
-        assert_eq!(log.get(&one), Some(&true));
-        assert_eq!(log.get(&two), Some(&false));
+    #[tokio::test]
+    async fn registration_log_pairs_each_endpoint_with_its_acceptance() {
+        let up = MockRelay::run().await.unwrap();
+        let healthy = up.url().await;
+        let (_, down) = unreachable_endpoint().await;
+        let sdk = fast_retry_sdk();
+        wait_until_refusing(&sdk, &down).await;
+        let subscription = group_subscription(0xa1, 0xc3, &[down.clone(), healthy.clone()]);
+        let report = sdk.subscribe_reporting(subscription).await.unwrap();
+        assert_eq!(report.owed_relays, 1);
+        assert_eq!(report.refused_relays, 0);
+        let outcomes = sdk
+            .take_subscription_registrations(&MemberId::new(vec![0xa1; 32]))
+            .await;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.contains(&RelayRegistrationOutcome {
+            relay_url: healthy.to_string(),
+            accepted: true
+        }));
+        assert!(outcomes.contains(&RelayRegistrationOutcome {
+            relay_url: down.to_string(),
+            accepted: false
+        }));
+        sdk.shutdown().await;
+        up.shutdown();
     }
 
     #[test]
@@ -8605,12 +8582,12 @@ mod tests {
         let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let endpoint = TransportEndpoint("wss://inbox.example".into());
 
-        let subscription = NostrSubscription::AccountInbox {
-            account_id: account_id.clone(),
-            endpoints: vec![endpoint.clone()],
-            since: None,
-            attempt: SubscriptionAttempt::INITIAL,
-        };
+        let subscription = inbox_subscription(
+            account_id.clone(),
+            endpoint.clone(),
+            None,
+            SubscriptionAttempt::INITIAL,
+        );
         let expected_subscription_id = SubscriptionId::new(subscription.subscription_id());
         let plan = NostrSdkRelayClient::plan_subscription(&subscription).expect("plan");
 
@@ -8868,23 +8845,26 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_does_not_wait_for_silent_relays_once_required_acks_are_met() {
-        let relay = MockRelay::run().await.unwrap();
-        let reachable = TransportEndpoint(relay.url().await.to_string());
-        let silent = TransportEndpoint(silent_relay_url().await);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
-        // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
-        // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
+        let (silent, silent_listener) = publish_listener().await;
+        let (reachable, healthy_listener) = publish_listener().await;
+        let sdk = signed_sdk(Keys::generate());
         let dto = signed_group_event_dto();
-
-        let outcome = timeout(
-            Duration::from_secs(2),
-            sdk.publish_event(&[silent, reachable.clone()], &dto, 1),
-        )
-        .await
-        .expect("publish should return as soon as the required ack arrives")
-        .expect("one good relay should satisfy the publish");
-
+        let endpoints = [silent.clone(), reachable.clone()];
+        let publish = sdk.publish_event(&endpoints, &dto, 1);
+        tokio::pin!(publish);
+        let (_silent_socket, mut healthy_socket) = tokio::select! {
+            result = &mut publish => panic!("completed before either relay acknowledged: {result:?}"),
+            sockets = timeout(Duration::from_secs(2), async {
+                tokio::join!(receive_publish(silent_listener, &dto.id), receive_publish(healthy_listener, &dto.id))
+            }) => sockets.expect("both relays must receive the event before quorum"),
+        };
+        let ok = serde_json::json!(["OK", dto.id, true, ""]);
+        healthy_socket.send(ok.to_string().into()).await.unwrap();
+        let outcome = timeout(Duration::from_secs(2), publish)
+            .await
+            .expect("publish should return as soon as the required ack arrives")
+            .expect("one good relay should satisfy the publish");
+        assert_relay_removed(&sdk, &silent).await;
         assert_eq!(outcome.accepted.len(), 1);
         assert_eq!(outcome.accepted[0].endpoint, reachable);
         assert!(
@@ -8896,11 +8876,9 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_does_not_wait_for_hung_connect_once_required_ack_is_met() {
-        let relay = MockRelay::run().await.unwrap();
-        let reachable = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, reachable) = mock_endpoint().await;
         let hung_connect = TransportEndpoint(hanging_connect_relay_url().await);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
+        let sdk = signed_sdk(Keys::generate());
         let dto = signed_group_event_dto();
 
         let outcome = timeout(
@@ -8925,8 +8903,7 @@ mod tests {
         let stored = Arc::new(Mutex::new(Vec::new()));
         let (stalled_url, stored_notify) = storing_no_ack_relay_url(stored.clone()).await;
         let stalled = TransportEndpoint(stalled_url);
-        let relay = MockRelay::run().await.unwrap();
-        let healthy = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, healthy) = mock_endpoint().await;
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let stalled_sdk = sdk.clone();
         let publication = tokio::spawn(async move {
@@ -8965,8 +8942,7 @@ mod tests {
     async fn cold_dials_independent() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
-        let relay = MockRelay::run().await.unwrap();
-        let healthy = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, healthy) = mock_endpoint().await;
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let stalled_sdk = sdk.clone();
         let publication = tokio::spawn(async move {
@@ -9174,41 +9150,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn publish_event_retains_relay_promoted_to_durable_during_publish() {
-        let endpoint = TransportEndpoint(silent_relay_url().await);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
-        // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
-        // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
+        let (endpoint, listener) = publish_listener().await;
+        let sdk = signed_sdk(Keys::generate());
         let dto = signed_group_event_dto();
-        let publish_sdk = sdk.clone();
-        let publish_endpoint = endpoint.clone();
-        let publish_dto = dto.clone();
-        let publish = tokio::spawn(async move {
-            publish_sdk
-                .publish_event(std::slice::from_ref(&publish_endpoint), &publish_dto, 1)
-                .await
-        });
-
-        let mut write_relay_added = false;
-        for _ in 0..100 {
-            if sdk.relay_health().await.total_relays == 1 {
-                write_relay_added = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(write_relay_added, "publish should add the WRITE-only relay");
-
+        let started_at = tokio::time::Instant::now();
+        let publish = sdk.publish_event(std::slice::from_ref(&endpoint), &dto, 1);
+        tokio::pin!(publish);
+        let _socket = tokio::select! {
+            result = &mut publish => panic!("publish finished before promotion: {result:?}"),
+            socket = receive_publish(listener, &dto.id) => socket,
+            () = hold_clock_until_wire_deadline() => panic!("relay must receive EVENT before promotion"),
+        };
         sdk.client().add_relay(endpoint.as_str()).await.unwrap();
-
-        advance(SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1)).await;
         let err = publish
             .await
-            .expect("publish task should not panic")
-            .expect_err("silent relay should miss the required ack deadline");
-
-        assert_eq!(err.publish_endpoint_failures().len(), 1);
+            .expect_err("relay withheld its acknowledgement");
+        assert_ack_timeout(&err, &endpoint, &dto.id, started_at.elapsed());
         assert_eq!(sdk.relay_health().await.total_relays, 1);
+        assert!(
+            sdk.client()
+                .relay(endpoint.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .capabilities()
+                .can_read()
+        );
     }
 
     #[tokio::test]
@@ -9283,8 +9250,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_accepts_republishing_same_signed_replaceable_event() {
-        let relay = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, endpoint) = mock_endpoint().await;
         let keys = Keys::generate();
         let sdk = signed_sdk(keys.clone());
         let dto = NostrKeyPackagePublication {
@@ -9334,20 +9300,11 @@ mod tests {
 
     #[tokio::test]
     async fn adapter_report_preserves_real_sdk_duplicate_ack_kind() {
-        let relay = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, endpoint) = mock_endpoint().await;
         let keys = Keys::generate();
         let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let adapter = NostrTransportAdapter::new(Arc::new(signed_sdk(keys)));
-        adapter
-            .activate_account(crate::TransportAccountActivation {
-                account_id: account_id.clone(),
-                inbox_endpoints: vec![endpoint.clone()],
-                group_subscriptions: Vec::new(),
-                since: None,
-            })
-            .await
-            .unwrap();
+        activate_inbox(&adapter, account_id.clone(), endpoint.clone()).await;
 
         let message = signed_group_event_dto().to_transport_message().unwrap();
         let cgka_traits::TransportEnvelope::GroupMessage { transport_group_id } = &message.envelope
@@ -9411,23 +9368,13 @@ mod tests {
             .await
             .unwrap();
         for _ in 0..2 {
-            let outcome = sdk
-                .publish_event(
-                    std::slice::from_ref(&endpoint),
-                    &signed_group_event_dto(),
-                    1,
-                )
+            let outcome = publish_group_event(&sdk, &endpoint)
                 .await
                 .expect("reachable relay should accept publish");
             assert_eq!(outcome.accepted[0].endpoint, endpoint);
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1);
-        let relay = sdk
-            .client()
-            .relay(endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
         assert!(relay.capabilities().can_write());
         assert!(!relay.capabilities().can_read());
         assert!(relay.subscriptions().await.is_empty());
@@ -9438,13 +9385,7 @@ mod tests {
         let (endpoint, connections, _) =
             counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
         let sdk = NostrSdkRelayClient::new(Client::builder().build());
-        sdk.publish_event(
-            std::slice::from_ref(&endpoint),
-            &signed_group_event_dto(),
-            1,
-        )
-        .await
-        .unwrap();
+        publish_group_event(&sdk, &endpoint).await.unwrap();
         tokio::time::pause();
         advance(Duration::from_secs(30)).await;
         let mut lease = ScopedPublishRelayLease::new(sdk.clone());
@@ -9466,12 +9407,7 @@ mod tests {
             "release starts a new idle window"
         );
         advance(Duration::from_secs(2)).await;
-        for _ in 0..100 {
-            if sdk.relay_health().await.total_relays == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        yield_until_idle(&sdk).await;
         assert_eq!(sdk.relay_health().await.total_relays, 0);
         assert_eq!(connections.load(Ordering::Relaxed), 1);
     }
@@ -9483,15 +9419,8 @@ mod tests {
         let mut endpoints = Vec::new();
         let mut active = ScopedPublishRelayLease::new(sdk.clone());
         for index in 0..=SDK_PUBLISH_RELAY_IDLE_LIMIT {
-            let relay = MockRelay::run().await.unwrap();
-            let endpoint = TransportEndpoint(relay.url().await.to_string());
-            sdk.publish_event(
-                std::slice::from_ref(&endpoint),
-                &signed_group_event_dto(),
-                1,
-            )
-            .await
-            .unwrap();
+            let (relay, endpoint) = mock_endpoint().await;
+            publish_group_event(&sdk, &endpoint).await.unwrap();
             if index == 0 {
                 active
                     .retain(&RelayUrl::parse(endpoint.as_str()).unwrap())
@@ -9556,12 +9485,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        let outcome = sdk
-            .publish_event(
-                std::slice::from_ref(&endpoint),
-                &signed_group_event_dto(),
-                1,
-            )
+        let outcome = publish_group_event(&sdk, &endpoint)
             .await
             .expect("cancelling one owner must not interrupt another owner's send");
         assert_eq!(outcome.accepted[0].endpoint, endpoint);
@@ -9624,15 +9548,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_read_promotion_survives() {
-        let (endpoint, _, _) = counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
-        let sdk = NostrSdkRelayClient::new(Client::builder().build());
-        sdk.publish_event(
-            std::slice::from_ref(&endpoint),
-            &signed_group_event_dto(),
-            1,
-        )
-        .await
-        .unwrap();
+        let (sdk, endpoint) = idle_writer().await;
         sdk.add_subscription_relay(
             RelayUrl::parse(endpoint.as_str()).unwrap(),
             &SubscriptionId::new("promotion"),
@@ -9644,53 +9560,27 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        let relay = sdk
-            .client()
-            .relay(endpoint.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
         assert!(relay.capabilities().can_read());
         assert_eq!(relay.status(), RelayStatus::Connected);
     }
 
     #[tokio::test]
     async fn disconnected_idle_is_removed() {
-        let (endpoint, _, _) = counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
-        let sdk = NostrSdkRelayClient::new(Client::builder().build());
-        sdk.publish_event(
-            std::slice::from_ref(&endpoint),
-            &signed_group_event_dto(),
-            1,
-        )
-        .await
-        .unwrap();
+        let (sdk, endpoint) = idle_writer().await;
         tokio::time::pause();
         sdk.client()
             .disconnect_relay(endpoint.as_str())
             .await
             .unwrap();
         advance(Duration::from_secs(2)).await;
-        for _ in 0..100 {
-            if sdk.relay_health().await.total_relays == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        yield_until_idle(&sdk).await;
         assert_eq!(sdk.relay_health().await.total_relays, 0);
     }
 
     #[tokio::test]
     async fn idle_timer_is_weak() {
-        let (endpoint, _, _) = counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
-        let sdk = NostrSdkRelayClient::new(Client::builder().build());
-        sdk.publish_event(
-            std::slice::from_ref(&endpoint),
-            &signed_group_event_dto(),
-            1,
-        )
-        .await
-        .unwrap();
+        let (sdk, _) = idle_writer().await;
         let cache = Arc::downgrade(&sdk.publish_relay_cache);
         drop(sdk);
         for _ in 0..100 {
@@ -9762,12 +9652,7 @@ mod tests {
             let (endpoint, _, attempts) =
                 counting_publish_relay_rejecting(Arc::new(AtomicBool::new(true)), reason).await;
             let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-            let error = sdk
-                .publish_event(
-                    std::slice::from_ref(&endpoint),
-                    &signed_group_event_dto(),
-                    1,
-                )
+            let error = publish_group_event(&sdk, &endpoint)
                 .await
                 .expect_err("the relay rejected the event");
             let failures = error.publish_endpoint_failures();
@@ -9814,13 +9699,7 @@ mod tests {
             )
             .await;
             let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-            let result = sdk
-                .publish_event(
-                    std::slice::from_ref(&endpoint),
-                    &signed_group_event_dto(),
-                    1,
-                )
-                .await;
+            let result = publish_group_event(&sdk, &endpoint).await;
             assert_eq!(attempts.lock().await.len(), expected_attempts);
             if let Some(category) = category {
                 let error = result.expect_err("the relay never acknowledged the publication");
@@ -9854,12 +9733,7 @@ mod tests {
         )
         .await;
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-        let error = sdk
-            .publish_event(
-                std::slice::from_ref(&endpoint),
-                &signed_group_event_dto(),
-                1,
-            )
+        let error = publish_group_event(&sdk, &endpoint)
             .await
             .expect_err("both attempts were refused");
         assert_eq!(attempts.lock().await.len(), 2);
@@ -9963,8 +9837,7 @@ mod tests {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<bool>,
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel::<bool>();
         tokio::spawn(async move {
@@ -9990,12 +9863,7 @@ mod tests {
         )
         .await;
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-        let error = sdk
-            .publish_event(
-                std::slice::from_ref(&endpoint),
-                &signed_group_event_dto(),
-                1,
-            )
+        let error = publish_group_event(&sdk, &endpoint)
             .await
             .expect_err("both attempts were refused");
         let TransportAdapterError::PublishEndpoints(failure) = error else {
@@ -10151,8 +10019,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_retains_existing_relay_after_publish() {
-        let relay = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, endpoint) = mock_endpoint().await;
         let keys = Keys::generate();
         let client = Client::builder()
             .authenticator(nostr_sdk::authenticator::SignerAuthenticator::new(
@@ -10180,8 +10047,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_counts_duplicate_endpoint_once_for_required_acks() {
-        let relay = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, endpoint) = mock_endpoint().await;
         let keys = Keys::generate();
         let sdk = signed_sdk(keys.clone());
         // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
@@ -10198,21 +10064,12 @@ mod tests {
 
     #[tokio::test]
     async fn batch_keeps_warm_socket() {
-        let relay = MockRelay::run().await.unwrap();
-        let endpoint = TransportEndpoint(relay.url().await.to_string());
+        let (_relay, endpoint) = mock_endpoint().await;
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
         let sdk = signed_sdk(Keys::generate());
         let requests = [
-            NostrEventPublishRequest {
-                endpoints: vec![endpoint.clone()],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            },
-            NostrEventPublishRequest {
-                endpoints: vec![endpoint],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            },
+            group_publish_request(endpoint.clone()),
+            group_publish_request(endpoint),
         ];
 
         let outcomes = sdk.publish_events(&requests).await;
@@ -10232,8 +10089,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_batch_starts_healthy_request_while_another_request_is_stalled() {
-        let healthy_relay = MockRelay::run().await.unwrap();
-        let healthy_endpoint = TransportEndpoint(healthy_relay.url().await.to_string());
+        let (_healthy_relay, healthy_endpoint) = mock_endpoint().await;
         let silent_endpoint = TransportEndpoint(silent_relay_url().await);
 
         let observer = Client::builder().build();
@@ -10298,8 +10154,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_batch_preserves_request_order_after_partial_failure() {
-        let healthy_relay = MockRelay::run().await.unwrap();
-        let healthy_endpoint = TransportEndpoint(healthy_relay.url().await.to_string());
+        let (_healthy_relay, healthy_endpoint) = mock_endpoint().await;
         let unavailable_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unavailable_endpoint = TransportEndpoint(format!(
             "ws://{}",
@@ -10310,16 +10165,8 @@ mod tests {
 
         let outcomes = sdk
             .publish_events(&[
-                NostrEventPublishRequest {
-                    endpoints: vec![unavailable_endpoint],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
-                NostrEventPublishRequest {
-                    endpoints: vec![healthy_endpoint],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
+                group_publish_request(unavailable_endpoint),
+                group_publish_request(healthy_endpoint),
             ])
             .await;
 
@@ -10345,32 +10192,38 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn publish_batch_all_stalled_requests_share_one_deadline_window() {
-        let first_silent = TransportEndpoint(silent_relay_url().await);
-        let second_silent = TransportEndpoint(silent_relay_url().await);
+        let (first, first_listener) = publish_listener().await;
+        let (second, second_listener) = publish_listener().await;
         let sdk = NostrSdkRelayClient::new(Client::builder().build());
+        let requests = [first, second].map(|endpoint| NostrEventPublishRequest {
+            endpoints: vec![endpoint],
+            event: signed_group_event_dto(),
+            required_acks: 1,
+        });
         let started_at = tokio::time::Instant::now();
-
-        let outcomes = sdk
-            .publish_events(&[
-                NostrEventPublishRequest {
-                    endpoints: vec![first_silent],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
-                NostrEventPublishRequest {
-                    endpoints: vec![second_silent],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                },
-            ])
-            .await;
-
-        assert!(outcomes.iter().all(Result::is_err));
-        assert!(
-            started_at.elapsed() <= SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1),
-            "all-unavailable latency {:?} must stay within one concurrent request window",
-            started_at.elapsed(),
-        );
+        let publish = sdk.publish_events(&requests);
+        tokio::pin!(publish);
+        let _sockets = tokio::select! {
+            result = &mut publish => panic!("batch completed before both EVENTs arrived: {result:?}"),
+            sockets = async {
+                tokio::join!(
+                    receive_publish(first_listener, &requests[0].event.id),
+                    receive_publish(second_listener, &requests[1].event.id),
+                )
+            } => sockets,
+            () = hold_clock_until_wire_deadline() => panic!("both sends must be pending in the first attempt window"),
+        };
+        let outcomes = publish.await;
+        assert_eq!(outcomes.len(), requests.len());
+        for (request, outcome) in requests.iter().zip(outcomes) {
+            let err = outcome.expect_err("relay withheld its acknowledgement");
+            assert_ack_timeout(
+                &err,
+                &request.endpoints[0],
+                &request.event.id,
+                started_at.elapsed(),
+            );
+        }
         assert_eq!(sdk.relay_health().await.total_relays, 0);
     }
 
@@ -10415,11 +10268,7 @@ mod tests {
         let mut wire = ReplayWire::new().await;
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let requests = (0..8)
-            .map(|_| NostrEventPublishRequest {
-                endpoints: vec![wire.endpoint.clone()],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            })
+            .map(|_| group_publish_request(wire.endpoint.clone()))
             .collect::<Vec<_>>();
         let ids = requests
             .iter()
@@ -10555,16 +10404,29 @@ mod tests {
                 event: signed_group_event_dto(),
                 required_acks: 2,
             },
-            NostrEventPublishRequest {
-                endpoints: vec![endpoint_b],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            },
+            group_publish_request(endpoint_b),
         ];
 
         let outcomes = sdk.publish_events(&requests).await;
 
-        assert!(outcomes.into_iter().all(|outcome| outcome.is_ok()));
+        assert_eq!(outcomes.len(), requests.len());
+        for (request, outcome) in requests.iter().zip(outcomes) {
+            let outcome = outcome.expect("all distinct targets acknowledged");
+            assert_eq!(
+                outcome.message_id.unwrap().as_slice(),
+                hex::decode(&request.event.id).unwrap()
+            );
+            assert!(outcome.failed.is_empty());
+            assert_eq!(outcome.accepted.len(), request.required_acks);
+            for endpoint in &request.endpoints {
+                assert!(
+                    outcome
+                        .accepted
+                        .iter()
+                        .any(|receipt| receipt.endpoint == *endpoint)
+                );
+            }
+        }
         let attempts = sdk.publish_connect_attempts.lock().await;
         assert_eq!(attempts.get(&relay_url_a), Some(&1));
         assert_eq!(attempts.get(&relay_url_b), Some(&1));
@@ -10574,18 +10436,13 @@ mod tests {
 
     #[tokio::test]
     async fn publish_batch_cleans_write_only_relay_after_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         drop(listener);
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
         let sdk = signed_sdk(Keys::generate());
 
         let err = sdk
-            .publish_events(&[NostrEventPublishRequest {
-                endpoints: vec![endpoint],
-                event: signed_group_event_dto(),
-                required_acks: 1,
-            }])
+            .publish_events(&[group_publish_request(endpoint)])
             .await
             .remove(0)
             .expect_err("unreachable relay must fail");
@@ -10618,8 +10475,7 @@ mod tests {
     }
 
     async fn assert_cancelled_publication_cleans_in_drop_context(outside_runtime: bool) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let event = signed_group_event_dto();
@@ -10634,10 +10490,7 @@ mod tests {
                 if message.is_close() {
                     break;
                 }
-                let Ok(text) = message.into_text() else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                let Some(value) = json_frame(message) else {
                     continue;
                 };
                 if value[0] == "EVENT" {
@@ -10751,8 +10604,7 @@ mod tests {
     /// after NIP-42 succeeds and the exact signed EVENT is waiting for its ACK.
     #[tokio::test]
     async fn cancelled_owned_authenticated_publish_cleans_write_only_relay() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
         let keys = Keys::generate();
         let expected_auth_pubkey = keys.public_key();
@@ -10777,10 +10629,7 @@ mod tests {
                 if message.is_close() {
                     break;
                 }
-                let Ok(text) = message.into_text() else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                let Some(value) = json_frame(message) else {
                     continue;
                 };
                 match value[0].as_str() {
@@ -10883,11 +10732,7 @@ mod tests {
         let publish_sdk = sdk.clone();
         let publish = tokio::spawn(async move {
             publish_sdk
-                .publish_events(&[NostrEventPublishRequest {
-                    endpoints: vec![endpoint],
-                    event: signed_group_event_dto(),
-                    required_acks: 1,
-                }])
+                .publish_events(&[group_publish_request(endpoint)])
                 .await
         });
 
@@ -11180,7 +11025,6 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_nip42_write_relay_authenticates_kind5_key_package_deletion() {
-        use crate::KIND_MARMOT_KEY_PACKAGE;
         use nostr_sdk::local_relay::LocalRelay;
         use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
@@ -11191,16 +11035,7 @@ mod tests {
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
         let sdk = signed_sdk(keys.clone());
-        let deletion = NostrTransportEvent::new_unsigned(
-            keys.public_key().to_hex(),
-            5,
-            vec![
-                vec!["e".into(), "11".repeat(32)],
-                vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-            ],
-            String::new(),
-            &cgka_traits::SystemWallClock,
-        );
+        let deletion = key_package_deletion(&keys);
 
         let outcome = sdk
             .publish_event(&[endpoint], &deletion, 1)
@@ -11328,18 +11163,14 @@ mod tests {
         Arc<Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let observed = attempts.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             while let Some(Ok(message)) = socket.next().await {
-                let Ok(text) = message.into_text() else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                let Some(value) = json_frame(message) else {
                     continue;
                 };
                 if value[0] != "EVENT" {
@@ -11359,7 +11190,6 @@ mod tests {
 
     #[tokio::test]
     async fn publish_event_reports_per_relay_rejection_categories_with_collapsed_display() {
-        use crate::KIND_MARMOT_KEY_PACKAGE;
         use nostr_sdk::local_relay::LocalRelay;
 
         let relay_a = LocalRelay::builder().write_policy(RejectAllWrites).build();
@@ -11370,16 +11200,7 @@ mod tests {
         let endpoint_b = TransportEndpoint(relay_b.url().await.to_string());
         let keys = Keys::generate();
         let sdk = signed_sdk(keys.clone());
-        let deletion = NostrTransportEvent::new_unsigned(
-            keys.public_key().to_hex(),
-            5,
-            vec![
-                vec!["e".into(), "11".repeat(32)],
-                vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-            ],
-            String::new(),
-            &cgka_traits::SystemWallClock,
-        );
+        let deletion = key_package_deletion(&keys);
 
         let err = sdk
             .publish_event(&[endpoint_a, endpoint_b], &deletion, 1)
@@ -11433,8 +11254,7 @@ mod tests {
     ) {
         assert!(!reasons.is_empty());
         let reasons = Arc::new(reasons);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = listen().await;
         let connections = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let server_connections = connections.clone();
@@ -11451,10 +11271,7 @@ mod tests {
                     };
                     connections.fetch_add(1, Ordering::Relaxed);
                     while let Some(Ok(message)) = socket.next().await {
-                        let Ok(text) = message.into_text() else {
-                            continue;
-                        };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        let Some(value) = json_frame(message) else {
                             continue;
                         };
                         if value[0] != "EVENT" {
@@ -11535,14 +11352,67 @@ mod tests {
         );
     }
 
+    async fn hold_clock_until_wire_deadline() {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn publish_listener() -> (TransportEndpoint, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (
+            TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap())),
+            listener,
+        )
+    }
+
+    async fn receive_publish(
+        listener: TcpListener,
+        expected_id: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(
+            next_publish_id(&mut socket).await.as_deref(),
+            Some(expected_id)
+        );
+        socket
+    }
+
+    fn assert_ack_timeout(
+        err: &TransportAdapterError,
+        endpoint: &TransportEndpoint,
+        id: &str,
+        elapsed: Duration,
+    ) {
+        let attempts = SDK_RELAY_PUBLISH_ATTEMPTS as u32;
+        let minimum =
+            SDK_RELAY_SDK_OK_WAIT * attempts + SDK_RELAY_PUBLISH_RETRY_BACKOFF * (attempts - 1);
+        assert!(
+            (minimum..SDK_RELAY_PUBLISH_OVERALL_WAIT).contains(&elapsed),
+            "expected all ACK waits in one publish window, got {elapsed:?}"
+        );
+        assert_eq!(
+            err.publish_message_id().unwrap().as_slice(),
+            hex::decode(id).unwrap()
+        );
+        let failures = err.publish_endpoint_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(&failures[0].endpoint, endpoint);
+        assert_eq!(failures[0].reason, "publish acknowledgement unknown");
+        assert_eq!(
+            failures[0].kind,
+            TransportEndpointFailureKind::PossiblyExposed
+        );
+        assert!(!failures[0].pre_send);
+    }
+
     async fn next_publish_id(
         websocket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     ) -> Option<String> {
         while let Some(Ok(message)) = websocket.next().await {
-            let Ok(text) = message.into_text() else {
-                continue;
-            };
-            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            let Some(mut value) = json_frame(message) else {
                 continue;
             };
             if value[0] == "EVENT"
@@ -11651,8 +11521,7 @@ mod tests {
     /// seconds, so nostr-sdk refuses an unreachable relay's REQs sooner.
     fn fast_retry_sdk() -> NostrSdkRelayClient {
         let mut sdk = NostrSdkRelayClient::new(Client::default());
-        sdk.relay_retry_interval = Duration::from_millis(200);
-        sdk.adjust_retry_interval = false;
+        sdk.retry_override = Some((Duration::from_millis(200), false));
         sdk
     }
 
@@ -11822,8 +11691,8 @@ mod tests {
     #[tokio::test]
     async fn one_unreachable_relay_of_three_gets_its_req_on_reconnect() {
         let up = [
-            nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
-            nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
+            MockRelay::run().await.unwrap(),
+            MockRelay::run().await.unwrap(),
         ];
         let (addr, down) = unreachable_endpoint().await;
         let sdk = fast_retry_sdk();
@@ -11880,10 +11749,7 @@ mod tests {
                         return;
                     };
                     while let Some(Ok(message)) = socket.next().await {
-                        let Ok(text) = message.into_text() else {
-                            continue;
-                        };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        let Some(value) = json_frame(message) else {
                             continue;
                         };
                         if value[0] == "CLOSE" && value[1].as_str() == Some(flush_marker.as_str()) {
@@ -11999,8 +11865,8 @@ mod tests {
     async fn unreachable_route_degrades_activation_until_its_relay_recovers() {
         for inbox_down in [false, true] {
             let up = [
-                nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
-                nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
+                MockRelay::run().await.unwrap(),
+                MockRelay::run().await.unwrap(),
             ];
             let up_urls = [up[0].url().await, up[1].url().await];
             let (addr, down) = unreachable_endpoint().await;
@@ -12319,7 +12185,7 @@ mod tests {
 
         let client = Client::builder().build();
         let mut sdk = NostrSdkRelayClient::new(client.clone());
-        sdk.relay_retry_interval = Duration::from_secs(60);
+        sdk.retry_override = Some((Duration::from_secs(60), true));
         sdk.add_subscription_relay(healthy_url.clone(), &SubscriptionId::new("healthy"))
             .await
             .unwrap();

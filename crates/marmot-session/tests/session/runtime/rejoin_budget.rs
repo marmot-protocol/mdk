@@ -45,12 +45,18 @@ async fn recovery_batch_keeps_effects() {
         )
         .unwrap();
     let mut effects = AccountDeviceEffects::default();
+    let error = peers
+        .coordinator
+        .advance_group_recovery(&[], &mut effects)
+        .await
+        .unwrap_err();
     assert!(
-        peers
-            .coordinator
-            .advance_group_recovery(&[], &mut effects)
-            .await
-            .is_err()
+        matches!(
+            error.as_engine_error(),
+            Some(cgka_traits::EngineError::Storage(cgka_traits::StorageError::Backend(reason)))
+                if reason.contains("injected recovery completion failure")
+        ),
+        "{error:?}"
     );
     let after = peers.coordinator.session().epoch(&peers.group).unwrap();
     assert_eq!(after, EpochId(before.0 + 1));
@@ -390,11 +396,23 @@ async fn recovery_announced_key() {
     );
     peers.bob_adapter.error_for_endpoints(Vec::new());
     peers.wall.set(retry_at);
-    recovery_turn(&mut peers.recipient).await;
+    assert_grant_resent(&mut peers, &artifact).await;
     assert_eq!(
-        peers.bob_adapter.publishes().last().unwrap().message,
-        artifact
+        peers.recipient_record().1.phase,
+        storage_sqlite::GroupRecoveryPhase::AwaitWelcome
     );
+}
+
+async fn assert_grant_resent(peers: &mut RecoveryPeers, original: &TransportMessage) {
+    let before = peers.bob_adapter.publishes().len();
+    assert_eq!(
+        peers.recipient.prepare_group_recovery().unwrap(),
+        vec![peers.coordinator.self_id()]
+    );
+    advance_recovery(&mut peers.recipient).await;
+    let publishes = peers.bob_adapter.publishes();
+    assert_eq!(publishes.len(), before + 1);
+    assert_eq!(&publishes[before].message, original);
 }
 
 #[tokio::test]
@@ -419,12 +437,14 @@ async fn rejoin_lower_winning_epoch() {
 async fn rejoin_live_grant_budget() {
     let mut peers = recovery_peers(0).await;
     exchange_recovery(&mut peers).await;
-    let original = recovery_control(
-        b"cancel-alice",
-        &peers.bob_adapter.publishes().last().unwrap().message,
-    )
-    .await
-    .message;
+    let original = last_recovery_message(&peers.bob_adapter);
+    assert!(matches!(
+        recovery_control(b"cancel-alice", &original)
+            .await
+            .message
+            .body,
+        cgka_traits::GroupRecoveryBody::Grant { .. }
+    ));
     let path = peers._dir.path().join("bob.sqlite");
     let key = raw_test_key("live recovery cancellation key");
     drop(peers.recipient);
@@ -447,16 +467,14 @@ async fn rejoin_live_grant_budget() {
         marmot_session::GroupRejoinStatus::Pending { attempts: 32 }
     );
     peers.recipient.retry_group_rejoin(&peers.group).unwrap();
-    recovery_turn(&mut peers.recipient).await;
-    let retried = recovery_control(
-        b"cancel-alice",
-        &peers.bob_adapter.publishes().last().unwrap().message,
-    )
-    .await
-    .message;
     assert_eq!(
-        retried, original,
-        "retry must retain the live signed grant and selected coordinator"
+        peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+        marmot_session::GroupRejoinStatus::Pending { attempts: 0 }
+    );
+    assert_grant_resent(&mut peers, &original).await;
+    assert_eq!(
+        peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+        marmot_session::GroupRejoinStatus::Pending { attempts: 1 }
     );
     advance_recovery(&mut peers.coordinator).await;
     peers.deliver_recovery_welcome().await;
@@ -976,29 +994,57 @@ async fn rejoin_removed_budget() {
 
 #[tokio::test]
 async fn rejoin_phase_budget() {
-    let mut peers = recovery_peers(0).await;
-    let now = peers.wall.now().0;
-    let alice_id = peers.coordinator.self_id();
-    let bob_id = peers.recipient.self_id();
-    recovery_turn(&mut peers.recipient).await;
-    let request = last_recovery_message(&peers.bob_adapter);
-    deliver_recovery(&mut peers.coordinator, alice_id, request).await;
-    recovery_turn(&mut peers.coordinator).await;
-    let challenge = last_recovery_message(&peers.adapter);
-    deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
-    // This fixture's first authenticated Challenge is genuinely one epoch
-    // newer; it may rearm once, unlike its expired duplicate deliveries.
-    for turn in 1..=32 {
-        peers.wall.set(now + turn * 601);
-        deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
-        // Reserve without continuation: source replay must not replenish reservations.
-        peers.recipient.prepare_group_recovery().unwrap();
+    use marmot_session::GroupRejoinStatus::{Parked, Pending};
+
+    // Only a newer coordinator epoch can refund the first Request.
+    for (local_updates, spent) in [(0, 0), (1, 1)] {
+        let mut peers = recovery_peers(local_updates).await;
+        let bob_id = peers.recipient.self_id();
+        let challenge = issue_recovery_challenge(&mut peers).await;
+        assert_eq!(
+            peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+            Pending { attempts: 1 }
+        );
+        let accepted =
+            deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
+        assert_recovery_accepted(accepted);
+        assert_eq!(
+            peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+            Pending { attempts: spent }
+        );
+        assert_eq!(
+            peers.recipient.prepare_group_recovery().unwrap(),
+            vec![peers.coordinator.self_id()]
+        );
+        let replay =
+            deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
+        assert_recovery_accepted(replay);
+        assert_eq!(
+            peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+            Pending {
+                attempts: spent + 1
+            }
+        );
+
+        // Drop each reservation without sending. Neither expiry nor replay refunds it.
+        for attempts in spent + 2..=32 {
+            peers.wall.set(peers.wall.now().0 + 601);
+            let expired =
+                deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
+            assert!(expired.left_object_unpersisted);
+            assert_eq!(peers.recipient.prepare_group_recovery().unwrap().len(), 1);
+            assert_eq!(
+                peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+                Pending { attempts }
+            );
+        }
+        peers.wall.set(peers.wall.now().0 + 601);
+        assert!(peers.recipient.prepare_group_recovery().unwrap().is_empty());
+        assert_eq!(
+            peers.recipient.group_rejoin_status(&peers.group).unwrap(),
+            Parked { attempts: 32 }
+        );
     }
-    peers.wall.set(now + 33 * 601);
-    assert!(
-        peers.recipient.prepare_group_recovery().unwrap().is_empty(),
-        "Challenge phase and replay must share the original recipient budget"
-    );
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 //! how a process or relay is launched; later adapters map these stable labels
 //! to in-process objects, OS processes, containers, or VMs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,41 +91,31 @@ impl ScenarioTopologyV2 {
     }
 
     pub fn validate(&self, clients: &[String]) -> Result<(), ScenarioRunError> {
-        let client_set = clients.iter().collect::<BTreeSet<_>>();
+        let client_set = clients.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let accounts = unique_by_id("account", self.accounts.iter().map(|item| &item.id))?;
         let processes = unique_by_id("process", self.processes.iter().map(|item| &item.id))?;
         let relays = unique_by_id("relay", self.relays.iter().map(|item| &item.id))?;
         unique_by_id("device", self.devices.iter().map(|item| &item.id))?;
         unique_by_id("group", self.groups.iter().map(|item| &item.id))?;
 
-        let mut devices_by_client = BTreeMap::new();
+        let mut mapped_clients = BTreeSet::new();
         for device in &self.devices {
-            require_label("device id", &device.id)?;
             require_label("device account", &device.account)?;
             require_label("device process", &device.process)?;
             require_label("device client", &device.client)?;
-            if !client_set.contains(&device.client) {
-                return Err(topology_error(format!(
-                    "device {} references unknown client {}",
-                    device.id, device.client
-                )));
+            for (kind, id, known) in [
+                ("client", &device.client, &client_set),
+                ("account", &device.account, &accounts),
+                ("process", &device.process, &processes),
+            ] {
+                if !known.contains(id.as_str()) {
+                    return Err(topology_error(format!(
+                        "device {} references unknown {kind} {id}",
+                        device.id
+                    )));
+                }
             }
-            if !accounts.contains(device.account.as_str()) {
-                return Err(topology_error(format!(
-                    "device {} references unknown account {}",
-                    device.id, device.account
-                )));
-            }
-            if !processes.contains(device.process.as_str()) {
-                return Err(topology_error(format!(
-                    "device {} references unknown process {}",
-                    device.id, device.process
-                )));
-            }
-            if devices_by_client
-                .insert(device.client.as_str(), device.id.as_str())
-                .is_some()
-            {
+            if !mapped_clients.insert(&device.client) {
                 return Err(topology_error(format!(
                     "client {} is mapped by more than one device",
                     device.client
@@ -133,7 +123,7 @@ impl ScenarioTopologyV2 {
             }
         }
         for client in clients {
-            if !devices_by_client.contains_key(client.as_str()) {
+            if !mapped_clients.contains(client) {
                 return Err(topology_error(format!(
                     "client {client} has no device mapping"
                 )));
@@ -141,13 +131,11 @@ impl ScenarioTopologyV2 {
         }
 
         for account in &self.accounts {
-            require_label("account id", &account.id)?;
             for role in &account.roles {
                 require_label("account role", role)?;
             }
         }
         for process in &self.processes {
-            require_label("process id", &process.id)?;
             require_label("binary version", &process.binary_version)?;
             require_label("policy version", &process.policy_version)?;
             let mut process_relays = BTreeSet::new();
@@ -185,7 +173,6 @@ impl ScenarioTopologyV2 {
             ));
         }
         for relay in &self.relays {
-            require_label("relay id", &relay.id)?;
             require_label(
                 "relay implementation version",
                 &relay.implementation_version,
@@ -193,7 +180,6 @@ impl ScenarioTopologyV2 {
             require_label("relay policy version", &relay.policy_version)?;
         }
         for group in &self.groups {
-            require_label("group id", &group.id)?;
             let members = group.members.iter().collect::<BTreeSet<_>>();
             if members.len() != group.members.len() {
                 return Err(topology_error(format!(
@@ -202,7 +188,7 @@ impl ScenarioTopologyV2 {
                 )));
             }
             for member in &group.members {
-                if !client_set.contains(member) {
+                if !client_set.contains(member.as_str()) {
                     return Err(topology_error(format!(
                         "group {} references unknown member {member}",
                         group.id
@@ -269,7 +255,7 @@ fn unique_by_id<'a>(
 ) -> Result<BTreeSet<&'a str>, ScenarioRunError> {
     let mut unique = BTreeSet::new();
     for id in ids {
-        require_label(&format!("{kind} id"), id)?;
+        require_label(format_args!("{kind} id"), id)?;
         if !unique.insert(id.as_str()) {
             return Err(topology_error(format!("duplicate {kind} id {id}")));
         }
@@ -277,7 +263,7 @@ fn unique_by_id<'a>(
     Ok(unique)
 }
 
-fn require_label(field: &str, value: &str) -> Result<(), ScenarioRunError> {
+fn require_label(field: impl std::fmt::Display, value: &str) -> Result<(), ScenarioRunError> {
     if value.trim().is_empty() {
         Err(topology_error(format!("{field} must not be empty")))
     } else {

@@ -233,24 +233,17 @@ impl MaintenanceStorage for SqliteAccountStorage {
             return Ok(records);
         }
         let conn = self.lock()?;
-        for chunk in ids.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            // Varying IN-list lengths must not evict cached hot queries.
-            let mut statement = conn
-                .prepare(&format!(
-                    "SELECT id, record FROM cgka_transport_fanout WHERE id IN ({placeholders})"
-                ))
-                .storage()?;
-            let rows = statement
-                .query_map(
-                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
-                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-                )
-                .storage()?;
-            for row in rows {
-                let (id, record) = row.storage()?;
-                records.insert(MessageId::new(id), decode_transport_fanout(&record)?);
-            }
+        let mut statement = conn
+            .prepare_cached("SELECT id, record FROM cgka_transport_fanout WHERE id IN rarray(?1)")
+            .storage()?;
+        let rows = statement
+            .query_map([super::message_id_array(ids)], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .storage()?;
+        for row in rows {
+            let (id, record) = row.storage()?;
+            records.insert(MessageId::new(id), decode_transport_fanout(&record)?);
         }
         Ok(records)
     }

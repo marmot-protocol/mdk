@@ -2276,6 +2276,8 @@ Read an account native-push registration.
 
 Register/update native push configuration with account ownership proof.
 
+A group whose invitation the user has not accepted gets nothing: MDK shares the registration there once the user accepts, with no host call. Such a group does not count in `pending_groups`, so the outcome can be `Complete` while an invitation is open.
+
 ### `Marmot::clear_push_registration`
 
 **Current.**

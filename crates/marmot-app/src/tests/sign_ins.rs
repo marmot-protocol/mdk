@@ -2860,7 +2860,7 @@ mod pq_sign_ins {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hostile_0x0001_key_package_in_derived_slot_with_forged_tag_stays_listed() {
+    async fn derived_slots_keep_classical_sign_ins_while_a_malformed_publication_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         let alice_id = home.create_account("alice").unwrap().account_id_hex;
@@ -2905,12 +2905,10 @@ mod pq_sign_ins {
         phone.check_sign_ins().await.unwrap();
         reject(&mut phone, &rejected_base_hex).await;
 
-        // Publish a signed event on an unrelated slot carrying a forged `mls_ciphersuite=0x0020`
-        // tag, plus valid `0x0001` KeyPackages inside `derive_suite_slot(rejected_base, 0x0020)`
-        // and `derive_suite_slot(listed_base_a, 0x0020)`.
+        let malformed_slot = "dd".repeat(32);
         let forged_tag_event = EventBuilder::new(Kind::from(30443), "AQID")
             .tags([
-                Tag::custom("d", ["dd".repeat(32)]),
+                Tag::custom("d", [malformed_slot.clone()]),
                 Tag::custom("mls_protocol_version", ["1.0"]),
                 Tag::custom("mls_ciphersuite", ["0x0020"]),
             ])
@@ -2945,6 +2943,10 @@ mod pq_sign_ins {
 
         let assert_listed = |client: &mut AppClient, stage: &str| {
             let slots = listed_slots(client);
+            assert!(
+                !slots.contains(&malformed_slot),
+                "{stage}: malformed publication listed"
+            );
             for expected in [
                 &hostile_rejected_slot,
                 &listed_base_a_hex,
@@ -2960,6 +2962,10 @@ mod pq_sign_ins {
         };
         for pass in [1, 2] {
             let report = phone.check_sign_ins().await.unwrap();
+            assert!(
+                !report.slots.contains_key(&malformed_slot),
+                "pass {pass}: malformed publication classified"
+            );
             assert_eq!(
                 report.slots.get(&hostile_rejected_slot),
                 Some(&SlotOutcome::Unrecognized),

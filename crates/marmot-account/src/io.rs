@@ -61,27 +61,13 @@ fn read_private_file_bounded(
     max_bytes: u64,
     after_open: impl FnOnce(),
 ) -> io::Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
+    let file = fs_private::open_existing_regular_nofollow(path, OpenOptions::new().read(true))?;
     after_open();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "private record must be a regular file",
-            ));
-        }
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -102,6 +88,13 @@ pub(crate) fn read_secret_json<T: for<'de> Deserialize<'de>>(
 ) -> AccountHomeResult<T> {
     let bytes = read_linked_secret(path.as_ref(), || {})?;
     Ok(serde_json::from_slice(bytes.as_slice())?)
+}
+
+pub(crate) fn read_secret_text(path: &Path) -> io::Result<Zeroizing<String>> {
+    let bytes = read_linked_secret(path, || {})?;
+    let text = std::str::from_utf8(bytes.as_slice())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 /// Read key material that a concurrent [`FileMode::Secret`] replacement or
@@ -741,11 +734,14 @@ mod tests {
         let secret_path = root.path().join("account").join("secret.json");
         write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
         let mut old_inode = File::open(&secret_path).unwrap();
+        let old_len = old_inode.metadata().unwrap().len();
+        assert!(old_len > 0);
 
         write_secret_json(&secret_path, &serde_json::json!({ "secret": "new-key" })).unwrap();
 
         let mut replaced_bytes = Vec::new();
         old_inode.read_to_end(&mut replaced_bytes).unwrap();
+        assert_eq!(replaced_bytes.len() as u64, old_len);
         assert!(replaced_bytes.iter().all(|byte| *byte == 0));
         assert!(
             fs::read_to_string(&secret_path)
@@ -825,6 +821,40 @@ mod tests {
             matches!(error, AccountHomeError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
         );
         assert_eq!(mode(&path), 0o755);
+    }
+
+    #[test]
+    fn private_record_read_rejects_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let regular = root.path().join("regular.json");
+        write_private_json(&regular, &serde_json::json!({ "ok": true })).unwrap();
+        let read_back: serde_json::Value = read_private_json(&regular).unwrap();
+        assert_eq!(read_back["ok"], true);
+
+        let fifo = root.path().join("account.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_for_thread = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let result = read_private_json::<serde_json::Value>(&fifo_for_thread);
+            let _ = tx.send(result);
+        });
+
+        let error = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reading a FIFO private record must not block")
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(
+            matches!(error, AccountHomeError::Io(ref err) if err.kind() == io::ErrorKind::InvalidInput),
+            "expected InvalidInput on FIFO private record, got {error:?}"
+        );
     }
 
     #[test]
@@ -912,29 +942,35 @@ mod tests {
     }
 
     #[test]
-    fn read_linked_secret_preallocates_bounded_buffer_without_reallocating() {
+    fn read_linked_secret_bounds_capacity_and_rejects_growth_past_the_limit() {
         let root = tempfile::tempdir().unwrap();
-        let expected_capacity = usize::try_from(MAX_SECRET_FILE_BYTES).unwrap() + 1;
+        let limit = 64 * 1024;
+        let expected_capacity = limit + 1;
 
         let small = root.path().join("small.json");
         write_secret_json(&small, &serde_json::json!({ "secret": "short" })).unwrap();
         let small_bytes = read_linked_secret(&small, || {}).unwrap();
-        assert_eq!(
-            small_bytes.capacity(),
-            expected_capacity,
-            "small secret reads must preallocate full bounded capacity without growing"
-        );
+        assert_eq!(small_bytes.as_slice(), fs::read(&small).unwrap());
+        assert_eq!(small_bytes.capacity(), expected_capacity);
 
         let exact_limit = root.path().join("exact-limit.json");
-        let payload = vec![b'x'; usize::try_from(MAX_SECRET_FILE_BYTES).unwrap()];
+        let payload = vec![b'x'; limit];
         fs_private::write_private(&exact_limit, &payload).unwrap();
         let limit_bytes = read_linked_secret(&exact_limit, || {}).unwrap();
         assert_eq!(limit_bytes.as_slice(), payload.as_slice());
-        assert_eq!(
-            limit_bytes.capacity(),
-            expected_capacity,
-            "exact-limit secret reads must not reallocate past the bounded buffer"
-        );
+        assert_eq!(limit_bytes.capacity(), expected_capacity);
+
+        let err = read_linked_secret(&exact_limit, || {
+            OpenOptions::new()
+                .append(true)
+                .open(&exact_limit)
+                .unwrap()
+                .write_all(b"!")
+                .unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "secret file exceeds size limit");
     }
 }
 

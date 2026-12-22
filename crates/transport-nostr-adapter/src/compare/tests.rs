@@ -46,8 +46,6 @@ struct ModelRelay {
     fetch_replies: Mutex<VecDeque<IdsReply>>,
     compare_replies: Mutex<VecDeque<CompareReply>>,
     comparisons: Mutex<Vec<(SweepRange, usize)>>,
-    /// The largest relay set a comparison reported.
-    largest_set: AtomicUsize,
     /// Every fetch by id reads `read_until_cut` bytes and waits to be
     /// interrupted before it answers.
     hold_fetches: bool,
@@ -65,6 +63,10 @@ impl ModelRelay {
             events,
             ..Self::default()
         }
+    }
+
+    fn queue_fetch(&self, reply: IdsReply) {
+        self.fetch_replies.lock().unwrap().push_back(reply);
     }
 
     fn arrive(&self) -> Option<ClosedReason> {
@@ -119,12 +121,8 @@ impl CompareRelay for ModelRelay {
             return reply;
         }
         let held = local.iter().map(|item| item.id).collect::<HashSet<_>>();
-        let set = self
-            .in_window(window)
-            .into_iter()
-            .take(limit)
-            .collect::<Vec<_>>();
-        self.largest_set.fetch_max(set.len(), Ordering::SeqCst);
+        let mut set = self.in_window(window);
+        set.truncate(limit);
         CompareReply::Compared {
             missing: set
                 .iter()
@@ -182,6 +180,20 @@ struct Batch {
 struct RecordingSink {
     batches: Vec<Batch>,
     bytes: u64,
+    reject: bool,
+}
+
+impl RecordingSink {
+    fn rejecting() -> Self {
+        Self {
+            reject: true,
+            ..Self::default()
+        }
+    }
+
+    fn event_count(&self) -> usize {
+        self.batches.iter().map(|batch| batch.events.len()).sum()
+    }
 }
 
 #[async_trait]
@@ -199,7 +211,11 @@ impl CompareSink for RecordingSink {
             certified,
             events,
         });
-        Ok(())
+        if self.reject {
+            Err(SweepSinkError)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -239,6 +255,36 @@ fn signed_spread(range: SweepRange, count: u64) -> Vec<Event> {
         .collect()
 }
 
+fn request(range: SweepRange, policy: ComparePolicy) -> CompareRequest<'static> {
+    CompareRequest {
+        route: route(),
+        range,
+        local: &[],
+        deadline: None,
+        policy,
+    }
+}
+
+fn wire_bytes(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .map(|event| event.as_json().len() as u64)
+        .sum()
+}
+
+fn assert_difference(
+    relay: &ModelRelay,
+    staged: &HashSet<EventId>,
+    missing: &[Event],
+    label: &str,
+) {
+    let fetched = relay.fetched();
+    let unique = fetched.iter().collect::<HashSet<_>>();
+    assert_eq!(fetched.len(), unique.len(), "{label}: duplicate id fetch");
+    let wanted = missing.iter().map(|event| event.id).collect::<HashSet<_>>();
+    assert_eq!(staged, &wanted, "{label}: missing or extra events");
+}
+
 async fn compare(
     relay: &ModelRelay,
     range: SweepRange,
@@ -248,11 +294,8 @@ async fn compare(
     let mut sink = RecordingSink::default();
     let report = run_comparison(
         CompareRequest {
-            route: route(),
-            range,
             local: held,
-            deadline: None,
-            policy,
+            ..request(range, policy)
         },
         relay,
         &mut sink,
@@ -280,7 +323,7 @@ async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
     let mut local_set = local(&held);
     let mut since = day().since;
     let mut calls = 0;
-    let mut staged = Vec::new();
+    let mut staged = HashSet::new();
     loop {
         calls += 1;
         assert!(calls < 20, "the difference never finished");
@@ -290,11 +333,7 @@ async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
         };
         let (report, sink) = compare(&relay, range, &local_set, policy(2_048)).await;
         assert_contiguous(&report.certified, since);
-        let fetched = sink
-            .batches
-            .iter()
-            .map(|batch| batch.events.len())
-            .sum::<usize>();
+        let fetched = sink.event_count();
         assert!(fetched <= 2_048, "one call fetched past its budget");
         for batch in &sink.batches {
             assert!(
@@ -303,7 +342,7 @@ async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
                 ),
                 "a batch is not oldest first"
             );
-            staged.extend(batch.events.iter().cloned());
+            staged.extend(batch.events.iter().map(|event| event.id));
             local_set.extend(local(&batch.events));
         }
         local_set.sort();
@@ -320,19 +359,19 @@ async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
         );
     }
     assert!(calls >= 3, "the difference fit in {calls} calls");
-    let fetched = relay.fetched();
-    let unique = fetched.iter().collect::<HashSet<_>>();
-    assert_eq!(fetched.len(), unique.len(), "an id was fetched twice");
-    let wanted = missing.iter().map(|event| event.id).collect::<HashSet<_>>();
-    let got = staged.iter().map(|event| event.id).collect::<HashSet<_>>();
-    assert_eq!(got, wanted, "the difference, all of it and nothing held");
+    assert_difference(
+        &relay,
+        &staged,
+        &missing,
+        "the difference, all of it and nothing held",
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_window_whose_relay_set_fills_the_limit_halves() {
     let mut factory = EventFactory::new();
     let events = factory.spread(GROUP, day(), 300);
-    let relay = ModelRelay::holding(events.clone());
+    let relay = ModelRelay::holding(events);
     let mut policy = policy(2_048);
     policy.set_limit = 100;
 
@@ -343,13 +382,7 @@ async fn a_window_whose_relay_set_fills_the_limit_halves() {
     assert_contiguous(&report.certified, day().since);
     assert_eq!(report.certified.last().unwrap().until, day().until);
     assert!(sink.batches.iter().all(|batch| batch.certified));
-    assert_eq!(
-        sink.batches
-            .iter()
-            .map(|batch| batch.events.len())
-            .sum::<usize>(),
-        300
-    );
+    assert_eq!(sink.event_count(), 300);
 }
 
 #[tokio::test(start_paused = true)]
@@ -535,9 +568,6 @@ async fn the_deadline_pauses_the_call() {
         }
         let report = run_comparison(
             CompareRequest {
-                route: route(),
-                range: day(),
-                local: &[],
                 deadline: Some(
                     Instant::now()
                         + if cancelled {
@@ -546,7 +576,7 @@ async fn the_deadline_pauses_the_call() {
                             Duration::ZERO
                         },
                 ),
-                policy: policy(2_048),
+                ..request(day(), policy(2_048))
             },
             &relay,
             &mut sink,
@@ -587,11 +617,8 @@ async fn refusal_waits_stop_on_cancellation_and_deadline_without_retrying() {
             let report = {
                 let call = run_comparison(
                     CompareRequest {
-                        route: route(),
-                        range: day(),
-                        local: &[],
                         deadline: (!cancelled).then_some(started + Duration::from_secs(5)),
-                        policy,
+                        ..request(day(), policy)
                     },
                     &relay,
                     &mut sink,
@@ -694,11 +721,8 @@ async fn a_cut_fetch_reports_what_it_read() {
         let started = Instant::now();
         let report = run_comparison(
             CompareRequest {
-                route: route(),
-                range: day(),
-                local: &[],
                 deadline: Some(started + Duration::from_secs(2)),
-                policy: policy(2_048),
+                ..request(day(), policy(2_048))
             },
             &relay,
             &mut sink,
@@ -730,18 +754,14 @@ async fn a_stopped_fetch_preserves_its_uncertified_prefix() {
         let mut by_id = events.clone();
         by_id.sort_by_key(|event| event.id);
         let first = by_id[..2].to_vec();
-        let first_bytes: u64 = first.iter().map(|event| event.as_json().len() as u64).sum();
+        let first_bytes = wire_bytes(&first);
         let relay = ModelRelay {
             hold_fetches: stop == "cancelled",
             interruptible: true,
             read_until_cut: 4_096,
             ..ModelRelay::holding(events)
         };
-        relay
-            .fetch_replies
-            .lock()
-            .unwrap()
-            .push_back(IdsReply::Answered(first.clone()));
+        relay.queue_fetch(IdsReply::Answered(first.clone()));
         let mut limits = policy(10);
         limits.ids_per_request = 2;
         let expected = match stop {
@@ -751,31 +771,19 @@ async fn a_stopped_fetch_preserves_its_uncertified_prefix() {
             }
             "restricted" => {
                 let reason = ClosedReason(Some(TransportEndpointRejectionCategory::Restricted));
-                relay
-                    .fetch_replies
-                    .lock()
-                    .unwrap()
-                    .push_back(IdsReply::Closed(reason));
+                relay.queue_fetch(IdsReply::Closed(reason));
                 CompareEnd::Refused(reason)
             }
             "disconnected" => {
-                relay
-                    .fetch_replies
-                    .lock()
-                    .unwrap()
-                    .push_back(IdsReply::Unreachable(UnreachableKind::Disconnected));
+                relay.queue_fetch(IdsReply::Unreachable(UnreachableKind::Disconnected));
                 CompareEnd::Unreachable(UnreachableKind::Disconnected)
             }
             "rate_limited" => {
                 limits.pacing.max_rate_limit_waits = 1;
                 for _ in 0..2 {
-                    relay
-                        .fetch_replies
-                        .lock()
-                        .unwrap()
-                        .push_back(IdsReply::Closed(ClosedReason(Some(
-                            TransportEndpointRejectionCategory::RateLimited,
-                        ))));
+                    relay.queue_fetch(IdsReply::Closed(ClosedReason(Some(
+                        TransportEndpointRejectionCategory::RateLimited,
+                    ))));
                 }
                 CompareEnd::RateLimited
             }
@@ -790,11 +798,8 @@ async fn a_stopped_fetch_preserves_its_uncertified_prefix() {
             let report = {
                 let comparison = run_comparison(
                     CompareRequest {
-                        route: route(),
-                        range: day(),
-                        local: &[],
                         deadline: Some(started + Duration::from_secs(2)),
-                        policy: limits,
+                        ..request(day(), limits)
                     },
                     &relay,
                     &mut sink,
@@ -847,26 +852,6 @@ async fn a_stopped_fetch_preserves_its_uncertified_prefix() {
 
 #[tokio::test(start_paused = true)]
 async fn sink_failure_never_certifies_a_complete_or_partial_window() {
-    struct RejectingSink(Vec<Batch>, u64);
-    #[async_trait]
-    impl CompareSink for RejectingSink {
-        async fn admit(
-            &mut self,
-            window: SweepRange,
-            certified: bool,
-            events: Vec<Event>,
-            bytes: u64,
-        ) -> Result<(), SweepSinkError> {
-            self.0.push(Batch {
-                window,
-                certified,
-                events,
-            });
-            self.1 += bytes;
-            Err(SweepSinkError)
-        }
-    }
-
     for partial in [false, true] {
         let events = signed_spread(day(), 4);
         let mut by_id = events.clone();
@@ -880,15 +865,9 @@ async fn sink_failure_never_certifies_a_complete_or_partial_window() {
                 IdsReply::Unreachable(UnreachableKind::Disconnected),
             ]);
         }
-        let mut sink = RejectingSink(Vec::new(), 0);
+        let mut sink = RecordingSink::rejecting();
         let report = run_comparison(
-            CompareRequest {
-                route: route(),
-                range: day(),
-                local: &[],
-                deadline: None,
-                policy: limits,
-            },
+            request(day(), limits),
             &relay,
             &mut sink,
             &CancellationToken::new(),
@@ -898,17 +877,14 @@ async fn sink_failure_never_certifies_a_complete_or_partial_window() {
         assert_eq!(report.end, CompareEnd::SinkFailed, "partial: {partial}");
         assert!(report.certified.is_empty());
         assert_eq!(report.stats.events, 0);
-        assert_eq!(sink.0.len(), 1);
-        assert_eq!(sink.0[0].window, day());
-        assert_eq!(sink.0[0].certified, !partial);
+        assert_eq!(sink.batches.len(), 1);
+        assert_eq!(sink.batches[0].window, day());
+        assert_eq!(sink.batches[0].certified, !partial);
         let mut expected = if partial { by_id[..2].to_vec() } else { by_id };
         expected.sort_by_key(|event| (event.created_at, event.id));
-        let expected_bytes: u64 = expected
-            .iter()
-            .map(|event| event.as_json().len() as u64)
-            .sum();
-        assert_eq!(sink.0[0].events, expected);
-        assert_eq!(sink.1 + report.unadmitted_bytes, expected_bytes);
+        let expected_bytes = wire_bytes(&expected);
+        assert_eq!(sink.batches[0].events, expected);
+        assert_eq!(sink.bytes + report.unadmitted_bytes, expected_bytes);
     }
 }
 
@@ -1028,15 +1004,8 @@ async fn only_requested_route_events_can_satisfy_a_difference() {
         .chain([unsolicited])
         .chain(good.iter().rev().cloned())
         .collect::<Vec<_>>();
-    let incoming_bytes: u64 = incoming
-        .iter()
-        .map(|event| event.as_json().len() as u64)
-        .sum();
-    relay
-        .fetch_replies
-        .lock()
-        .unwrap()
-        .push_back(IdsReply::Answered(incoming));
+    let incoming_bytes = wire_bytes(&incoming);
+    relay.queue_fetch(IdsReply::Answered(incoming));
     let (report, sink) = compare(&relay, day(), &[], policy(20)).await;
     assert_eq!(report.end, CompareEnd::Withheld);
     assert!(report.certified.is_empty());
@@ -1100,7 +1069,7 @@ async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies
         let missing = factory.spread(GROUP, burst, count);
         let relay = ModelRelay::holding(missing.clone());
         let mut held: Vec<LocalItem> = Vec::new();
-        let mut staged = Vec::new();
+        let mut staged = HashSet::new();
         let mut since = month.since;
         let mut calls = 0u32;
         let mut total_requests = 0u32;
@@ -1124,7 +1093,7 @@ async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies
             );
             assert_contiguous(&report.certified, since);
 
-            let fetched_this_call: usize = sink.batches.iter().map(|b| b.events.len()).sum();
+            let fetched_this_call = sink.event_count();
             assert!(
                 fetched_this_call <= max_events,
                 "{label} call {calls}: fetched {fetched_this_call} > {max_events}"
@@ -1153,7 +1122,7 @@ async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies
                         );
                     }
                 }
-                staged.extend(batch.events.iter().cloned());
+                staged.extend(batch.events.iter().map(|event| event.id));
                 held.extend(local(&batch.events));
             }
             held.sort();
@@ -1178,12 +1147,7 @@ async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies
             total_requests <= max_total_requests,
             "{label}: too many requests ({total_requests} > {max_total_requests})"
         );
-        let fetched = relay.fetched();
-        let unique: HashSet<_> = fetched.iter().copied().collect();
-        assert_eq!(fetched.len(), unique.len(), "{label}: duplicate id fetch");
-        let wanted: HashSet<_> = missing.iter().map(|e| e.id).collect();
-        let got: HashSet<_> = staged.iter().map(|e| e.id).collect();
-        assert_eq!(got, wanted, "{label}: missing or extra events");
+        assert_difference(&relay, &staged, &missing, label);
     }
 }
 
@@ -1225,11 +1189,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
             assert!(asked.contains(&event.id));
             assert!(!relay.withheld.contains(&event.id));
         }
-        let expected_bytes: u64 = sink.batches[0]
-            .events
-            .iter()
-            .map(|e| e.as_json().len() as u64)
-            .sum();
+        let expected_bytes = wire_bytes(&sink.batches[0].events);
         assert_eq!(sink.bytes + report.unadmitted_bytes, expected_bytes);
     }
 
@@ -1261,11 +1221,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
         assert!(!sink.batches[0].certified);
         assert_eq!(sink.batches[0].events.len(), 50);
         assert_eq!(report.stats.events, 50);
-        let expected_bytes: u64 = sink.batches[0]
-            .events
-            .iter()
-            .map(|e| e.as_json().len() as u64)
-            .sum();
+        let expected_bytes = wire_bytes(&sink.batches[0].events);
         assert_eq!(sink.bytes + report.unadmitted_bytes, expected_bytes);
     }
 
@@ -1285,10 +1241,13 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
         );
         let relay = ModelRelay::holding(missing.clone());
         let mut held: Vec<LocalItem> = Vec::new();
-        let mut staged = Vec::new();
+        let mut staged = HashSet::new();
         let mut since = month.since;
         let mut saw_uncertified_fallback = false;
-        for call in 1..=10 {
+        let mut call = 0;
+        loop {
+            call += 1;
+            assert!(call <= 10, "fallback never finished");
             let range = SweepRange {
                 since,
                 until: month.until,
@@ -1307,7 +1266,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
                 assert_eq!(sink.batches[0].events.len(), 3);
             }
             for batch in &sink.batches {
-                staged.extend(batch.events.iter().cloned());
+                staged.extend(batch.events.iter().map(|event| event.id));
                 held.extend(local(&batch.events));
             }
             held.sort();
@@ -1316,6 +1275,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
                 since = last.until + 1;
             }
             if report.end == CompareEnd::Finished {
+                assert_eq!(since, month.until + 1);
                 break;
             }
             assert_eq!(report.end, CompareEnd::BudgetSpent);
@@ -1324,44 +1284,18 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
             saw_uncertified_fallback,
             "expected narrowing-cap uncertified fallback"
         );
-        let fetched = relay.fetched();
-        let unique: HashSet<_> = fetched.iter().copied().collect();
-        assert_eq!(fetched.len(), unique.len(), "duplicate id fetch");
-        assert_eq!(
-            staged.iter().map(|e| e.id).collect::<HashSet<_>>(),
-            missing.iter().map(|e| e.id).collect::<HashSet<_>>()
-        );
+        assert_difference(&relay, &staged, &missing, "direct fallback");
     }
 
     // 4. SinkFailed on the certified batch after a probe: returns SinkFailed,
     // certifies nothing, and never calls `sink.admit` a second time to flush
     // remaining prefetched events.
     {
-        struct RejectOnceSink(usize);
-        #[async_trait]
-        impl CompareSink for RejectOnceSink {
-            async fn admit(
-                &mut self,
-                _window: SweepRange,
-                _certified: bool,
-                _events: Vec<Event>,
-                _bytes: u64,
-            ) -> Result<(), SweepSinkError> {
-                self.0 += 1;
-                Err(SweepSinkError)
-            }
-        }
         let events = signed_spread(burst, 600);
         let relay = ModelRelay::holding(events);
-        let mut sink = RejectOnceSink(0);
+        let mut sink = RecordingSink::rejecting();
         let report = run_comparison(
-            CompareRequest {
-                route: route(),
-                range: month,
-                local: &[],
-                deadline: None,
-                policy: policy(200),
-            },
+            request(month, policy(200)),
             &relay,
             &mut sink,
             &CancellationToken::new(),
@@ -1369,6 +1303,15 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
         .await;
         assert_eq!(report.end, CompareEnd::SinkFailed);
         assert!(report.certified.is_empty());
-        assert_eq!(sink.0, 1, "must not call sink.admit again after SinkFailed");
+        assert_eq!(sink.batches.len(), 1, "second admission after rejection");
+        assert!(sink.batches[0].certified);
+        let rejected = sink.batches[0].window;
+        let fetched = relay.fetched();
+        assert!(
+            relay.events.iter().any(|event| {
+                event.created_at.as_secs() > rejected.until && fetched.contains(&event.id)
+            }),
+            "the probe must have fetched events beyond the rejected window"
+        );
     }
 }

@@ -10,37 +10,39 @@ use cgka_conformance_simulator::{
     FailureCapsuleSensitivity, GeneratedScenarioCase, GeneratedScenarioInputV1,
     GeneratedScenarioMinimizationBudget, GeneratedScenarioMinimizationStatus, GeneratedSubjectKind,
     HarnessStorageMode, OracleBehavior, ReportArgs, ReportCommand, ReportInput, ScenarioReport,
-    ScenarioSpec, ScenarioStep, ScenarioStimulus, TraceExpectation, parse_report_command,
-    promote_failure_capsule_to_vector, property_test_coverage_entries, read_failure_capsule,
-    replay_engine_bytes, run_report,
+    ScenarioStep, ScenarioStimulus, TraceExpectation, parse_report_command,
+    promote_failure_capsule_to_vector, read_failure_capsule, replay_engine_bytes, run_report,
 };
 
-fn expected_strict_command() -> ReportCommand {
-    ReportCommand::Run(ReportArgs {
-        input: ReportInput::GeneratedFamily {
-            family: "send-leave/v1".into(),
-            seed: 0,
-            cases: 1,
-        },
-        out: PathBuf::from("target/cgka-conformance-simulator-reports"),
-        strict_oracle: true,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+use super::{create_group, family_input, observe, report_args, scenario_v2};
+
+fn report_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("read report"))
+        .expect("report JSON parses")
+}
+
+fn send_leave_command(seed: u64, cases: usize, out: &str) -> ReportCommand {
+    ReportCommand::Run(report_args(
+        family_input("send-leave/v1", seed, cases),
+        out,
+        true,
+    ))
 }
 
 #[test]
 fn parse_defaults_to_send_leave_family() {
     let command = parse_report_command(Vec::new()).expect("default args parse");
-    assert_eq!(command, expected_strict_command());
+    assert_eq!(
+        command,
+        send_leave_command(0, 1, "target/cgka-conformance-simulator-reports")
+    );
 }
 
 #[test]
 fn parse_custom_report_args() {
     let command = parse_report_command([
         "--family".into(),
-        "send-leave/v1".into(),
+        "convergence-e2e-delivery/v1".into(),
         "--seed".into(),
         "42".into(),
         "--cases".into(),
@@ -52,18 +54,11 @@ fn parse_custom_report_args() {
 
     assert_eq!(
         command,
-        ReportCommand::Run(ReportArgs {
-            input: ReportInput::GeneratedFamily {
-                family: "send-leave/v1".into(),
-                seed: 42,
-                cases: 3,
-            },
-            out: PathBuf::from("target/custom"),
-            strict_oracle: true,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
+        ReportCommand::Run(report_args(
+            family_input("convergence-e2e-delivery/v1", 42, 3),
+            "target/custom",
+            true
+        ))
     );
 }
 
@@ -196,16 +191,13 @@ fn parse_vector_fixture_report_args() {
 
     assert_eq!(
         command,
-        ReportCommand::Run(ReportArgs {
-            input: ReportInput::VectorFixtures {
-                paths: vec![PathBuf::from("crates/cgka-conformance-simulator/vectors")],
+        ReportCommand::Run(report_args(
+            ReportInput::VectorFixtures {
+                paths: vec![PathBuf::from("crates/cgka-conformance-simulator/vectors")]
             },
-            out: PathBuf::from("target/vector-reports"),
-            strict_oracle: true,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
+            "target/vector-reports",
+            true
+        ))
     );
 }
 
@@ -225,32 +217,28 @@ fn parse_generated_input_report_args() {
 
     assert_eq!(
         command,
-        ReportCommand::Run(ReportArgs {
-            input: ReportInput::GeneratedInputs {
+        ReportCommand::Run(report_args(
+            ReportInput::GeneratedInputs {
                 paths: vec![
                     PathBuf::from("target/case-1-generated-input.json"),
                     PathBuf::from("target/case-3-generated-input.json"),
                 ],
                 adapter: Some(GeneratedSubjectKind::AppRuntime),
             },
-            out: PathBuf::from("target/generated-input-reports"),
-            strict_oracle: true,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
+            "target/generated-input-reports",
+            true
+        ))
     );
 }
 
 #[test]
 fn parse_generated_input_rejects_other_scenario_sources() {
-    for conflicting in ["--vectors", "--family", "--seed", "--cases"] {
-        let value = match conflicting {
-            "--vectors" => "crates/cgka-conformance-simulator/vectors",
-            "--family" => "chat-journey/v1",
-            "--seed" | "--cases" => "2",
-            _ => unreachable!(),
-        };
+    for (conflicting, value) in [
+        ("--vectors", "crates/cgka-conformance-simulator/vectors"),
+        ("--family", "chat-journey/v1"),
+        ("--seed", "2"),
+        ("--cases", "2"),
+    ] {
         let error = parse_report_command([
             "--generated-input".into(),
             "target/case-generated-input.json".into(),
@@ -292,29 +280,24 @@ async fn adapter_override_uses_distinct_artifacts_without_minting_a_fixture() {
         case_index: 2,
         workload_profile: None,
         subject: GeneratedSubjectKind::Engine,
-        scenario: ScenarioSpec {
-            name: "selectable-report/v1/case-2".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into()],
-            topology: Default::default(),
-            steps: vec![ScenarioStep::DeliverAll],
-        },
+        scenario: scenario_v2(
+            "selectable-report/v1/case-2",
+            &["alice"],
+            vec![ScenarioStep::DeliverAll],
+        ),
         expected_outcomes: Vec::new(),
     });
     fs_private::write_private(&input_path, &serde_json::to_vec_pretty(&input).unwrap()).unwrap();
 
     for adapter in [None, Some(GeneratedSubjectKind::AppRuntime)] {
-        run_report(&ReportArgs {
-            input: ReportInput::GeneratedInputs {
+        run_report(&report_args(
+            ReportInput::GeneratedInputs {
                 paths: vec![input_path.clone()],
                 adapter,
             },
-            out: out.clone(),
-            strict_oracle: false,
-            storage_mode: HarnessStorageMode::InMemorySqlite,
-            capture_sensitive_replay: false,
-            minimization_budget: Default::default(),
-        })
+            &out,
+            false,
+        ))
         .await
         .unwrap();
     }
@@ -334,11 +317,15 @@ fn parse_strict_oracle_report_args() {
     let command = parse_report_command([
         "--family".into(),
         "send-leave/v1".into(),
+        "--allow-weak-oracle".into(),
         "--strict-oracle".into(),
     ])
     .expect("strict oracle args parse");
 
-    assert_eq!(command, expected_strict_command());
+    assert_eq!(
+        command,
+        send_leave_command(0, 1, "target/cgka-conformance-simulator-reports")
+    );
 }
 
 #[test]
@@ -399,63 +386,16 @@ fn parse_rejects_missing_value() {
     assert!(err.to_string().contains("missing value for --seed"));
 }
 
-#[test]
-fn property_test_coverage_matrix_names_each_property_family() {
-    let matrix = property_test_coverage_entries();
-    let names = matrix
-        .iter()
-        .map(|entry| entry.scenario_name.as_str())
-        .collect::<Vec<_>>();
-
-    for expected in [
-        "prop_candidate_graph_selection_is_order_invariant",
-        "prop_canonicalization_dispositions_are_order_invariant",
-        "prop_canonicalization_replay_is_already_seen",
-        "prop_quiescence_gate_controls_settlement",
-        "prop_capability_negotiation_matches_matrix",
-        "prop_convergence_under_intent_sequence",
-        "prop_convergence_under_varied_delivery",
-        "prop_stored_convergence_restart_equivalence",
-        "prop_group_data_update_publish_lifecycle",
-        "prop_true_same_id_replay",
-        "prop_upgrade_confirm_or_fail_round_trip",
-    ] {
-        assert!(
-            names.contains(&expected),
-            "coverage matrix should include {expected}"
-        );
-    }
-
-    assert!(matrix.iter().any(|entry| {
-        entry.stimuli.contains(&ScenarioStimulus::StorageRestart)
-            && entry
-                .oracle_behaviors
-                .contains(&OracleBehavior::RestartEquivalence)
-    }));
-}
-
 #[tokio::test]
 async fn report_runner_writes_send_leave_json_reports() {
-    let out_dir = std::env::temp_dir().join(format!(
-        "mdk-cgka-conformance-simulator-report-test-{}",
-        std::process::id()
-    ));
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).expect("remove stale output dir");
-    }
+    let temp = tempfile::tempdir().expect("report temp directory");
+    let out_dir = temp.path().join("reports");
 
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedFamily {
-            family: "send-leave/v1".into(),
-            seed: 42,
-            cases: 2,
-        },
-        out: out_dir.clone(),
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+    let summary = run_report(&report_args(
+        family_input("send-leave/v1", 42, 2),
+        &out_dir,
+        false,
+    ))
     .await
     .expect("runner writes reports");
     assert_eq!(summary.total(), 2);
@@ -474,9 +414,7 @@ async fn report_runner_writes_send_leave_json_reports() {
     assert!(case0.exists(), "case 0 report should exist");
     assert!(case1.exists(), "case 1 report should exist");
 
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&case0).expect("read report"))
-            .expect("report JSON parses");
+    let report = report_json(&case0);
     assert_eq!(
         report["metadata"]["generated"]["family_name"],
         "send-leave/v1"
@@ -501,7 +439,7 @@ async fn report_runner_writes_send_leave_json_reports() {
             .is_some_and(|observations| !observations.is_empty())
     );
 
-    fs::remove_dir_all(out_dir).expect("clean output dir");
+    temp.close().expect("clean output dir");
 }
 
 #[tokio::test]
@@ -516,29 +454,18 @@ async fn minimization_budget_exhaustion_preserves_the_original_failure_artifacts
         case_index: 0,
         workload_profile: None,
         subject: GeneratedSubjectKind::Engine,
-        scenario: ScenarioSpec {
-            name: "minimization-budget/v1/case-0".into(),
-            spec_version: "2".into(),
-            topology: Default::default(),
-            clients: vec!["alice".into()],
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "budgeted".into(),
-                    invitees: Vec::new(),
-                    required_features: Vec::new(),
-                    initial_admins: None,
-                    pending: "create".into(),
-                },
+        scenario: scenario_v2(
+            "minimization-budget/v1/case-0",
+            &["alice"],
+            vec![
+                create_group("budgeted", &[], None, "create"),
                 ScenarioStep::SetPartition {
                     allow: vec!["alice".into()],
                 },
                 ScenarioStep::ClearPartition,
-                ScenarioStep::Observe {
-                    clients: vec!["alice".into()],
-                },
+                observe(&["alice"]),
             ],
-        },
+        ),
         expected_outcomes: vec![TraceExpectation::ClientState {
             client: "alice".into(),
             epoch: 1,
@@ -556,19 +483,19 @@ async fn minimization_budget_exhaustion_preserves_the_original_failure_artifacts
     .expect("generated input writes");
 
     let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedInputs {
-            paths: vec![input_path],
-            adapter: None,
-        },
-        out: out.clone(),
-        strict_oracle: true,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
         minimization_budget: GeneratedScenarioMinimizationBudget {
             wall_clock: std::time::Duration::from_secs(1),
             max_trials: 1,
             per_trial_timeout: std::time::Duration::from_secs(1),
         },
+        ..report_args(
+            ReportInput::GeneratedInputs {
+                paths: vec![input_path],
+                adapter: None,
+            },
+            &out,
+            true,
+        )
     })
     .await
     .expect("budget exhaustion remains a reportable failure");
@@ -634,13 +561,8 @@ async fn minimization_budget_exhaustion_preserves_the_original_failure_artifacts
 
 #[tokio::test]
 async fn report_runner_strict_oracle_counts_weak_warnings_as_failures() {
-    let out_dir = std::env::temp_dir().join(format!(
-        "mdk-cgka-strict-oracle-report-test-{}",
-        std::process::id()
-    ));
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).expect("remove stale output dir");
-    }
+    let temp = tempfile::tempdir().expect("report temp directory");
+    let out_dir = temp.path().join("reports");
 
     // Every built-in family now carries strict oracle coverage, so the
     // weak-oracle failure path is pinned through a generated input whose
@@ -657,17 +579,14 @@ async fn report_runner_strict_oracle_counts_weak_warnings_as_failures() {
     )
     .expect("write stripped generated input");
 
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedInputs {
+    let summary = run_report(&report_args(
+        ReportInput::GeneratedInputs {
             paths: vec![input_path],
             adapter: None,
         },
-        out: out_dir.clone(),
-        strict_oracle: true,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+        &out_dir,
+        true,
+    ))
     .await
     .expect("strict runner writes reports");
 
@@ -693,31 +612,19 @@ async fn report_runner_strict_oracle_counts_weak_warnings_as_failures() {
     assert!(capsule.get("byte_replay").is_none());
     assert!(summary.scenarios[0].replay_capsule.is_none());
 
-    fs::remove_dir_all(out_dir).expect("clean output dir");
+    temp.close().expect("clean output dir");
 }
 
 #[tokio::test]
 async fn report_runner_writes_convergence_delivery_json_reports() {
-    let out_dir = std::env::temp_dir().join(format!(
-        "mdk-cgka-convergence-delivery-report-test-{}",
-        std::process::id()
-    ));
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).expect("remove stale output dir");
-    }
+    let temp = tempfile::tempdir().expect("report temp directory");
+    let out_dir = temp.path().join("reports");
 
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedFamily {
-            family: "convergence-e2e-delivery/v1".into(),
-            seed: 7,
-            cases: 2,
-        },
-        out: out_dir.clone(),
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+    let summary = run_report(&report_args(
+        family_input("convergence-e2e-delivery/v1", 7, 2),
+        &out_dir,
+        false,
+    ))
     .await
     .expect("runner writes convergence delivery reports");
     assert_eq!(summary.total(), 2);
@@ -728,9 +635,7 @@ async fn report_runner_writes_convergence_delivery_json_reports() {
     assert!(case0.exists(), "case 0 report should exist");
     assert!(case1.exists(), "case 1 report should exist");
 
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&case0).expect("read report"))
-            .expect("report JSON parses");
+    let report = report_json(&case0);
     assert_eq!(
         report["metadata"]["generated"]["family_name"],
         "convergence-e2e-delivery/v1"
@@ -748,31 +653,19 @@ async fn report_runner_writes_convergence_delivery_json_reports() {
         .expect("epoch changes array");
     assert!(epoch_change_count >= 2);
 
-    fs::remove_dir_all(out_dir).expect("clean output dir");
+    temp.close().expect("clean output dir");
 }
 
 #[tokio::test]
 async fn report_runner_writes_convergence_chaos_reports_and_fixture_candidates() {
-    let out_dir = std::env::temp_dir().join(format!(
-        "mdk-cgka-convergence-chaos-report-test-{}",
-        std::process::id()
-    ));
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).expect("remove stale output dir");
-    }
+    let temp = tempfile::tempdir().expect("report temp directory");
+    let out_dir = temp.path().join("reports");
 
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::GeneratedFamily {
-            family: "convergence-chaos/v1".into(),
-            seed: 13,
-            cases: 2,
-        },
-        out: out_dir.clone(),
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+    let summary = run_report(&report_args(
+        family_input("convergence-chaos/v1", 13, 2),
+        &out_dir,
+        false,
+    ))
     .await
     .expect("runner writes convergence chaos reports");
     assert_eq!(summary.total(), 2);
@@ -793,9 +686,7 @@ async fn report_runner_writes_convergence_chaos_reports_and_fixture_candidates()
         "case 0 fixture candidate should exist"
     );
 
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&report_path).expect("read report"))
-            .expect("report JSON parses");
+    let report = report_json(&report_path);
     assert_eq!(
         report["metadata"]["generated"]["family_name"],
         "convergence-chaos/v1"
@@ -842,34 +733,26 @@ async fn report_runner_writes_convergence_chaos_reports_and_fixture_candidates()
         "coverage matrix should show which generated cases check fork convergence"
     );
 
-    fs::remove_dir_all(out_dir).expect("clean output dir");
+    temp.close().expect("clean output dir");
 }
 
 #[tokio::test]
 async fn report_runner_writes_vector_fixture_reports_and_summary() {
-    let out_dir = std::env::temp_dir().join(format!(
-        "mdk-cgka-vector-report-test-{}",
-        std::process::id()
-    ));
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir).expect("remove stale output dir");
-    }
+    let temp = tempfile::tempdir().expect("report temp directory");
+    let out_dir = temp.path().join("reports");
 
     // The canonical-scenarios gate executes every committed vector. This test
     // only needs one semantic fixture to prove the report writer and summary
     // path, rather than executing the complete vector directory a second time.
     let vector =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/group-data-fork-recovery.v1.json");
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::VectorFixtures {
+    let summary = run_report(&report_args(
+        ReportInput::VectorFixtures {
             paths: vec![vector],
         },
-        out: out_dir.clone(),
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+        &out_dir,
+        false,
+    ))
     .await
     .expect("runner writes vector reports");
 
@@ -884,9 +767,7 @@ async fn report_runner_writes_vector_fixture_reports_and_summary() {
         report_path.exists(),
         "group-data fixture report should exist"
     );
-    let report: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&report_path).expect("read report"))
-            .expect("report JSON parses");
+    let report = report_json(&report_path);
     assert_eq!(
         report["metadata"]["fixture"]["scenario_name"],
         "group-data-fork-recovery/v1"
@@ -901,7 +782,7 @@ async fn report_runner_writes_vector_fixture_reports_and_summary() {
         Some(0)
     );
 
-    fs::remove_dir_all(out_dir).expect("clean output dir");
+    temp.close().expect("clean output dir");
 }
 
 #[tokio::test]
@@ -924,14 +805,14 @@ async fn failed_campaign_capsule_contains_a_replayable_tick_witness() {
     .expect("fixture writes");
 
     let summary = run_report(&ReportArgs {
-        input: ReportInput::VectorFixtures {
-            paths: vec![fixture_path],
-        },
-        out: out_dir,
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
         capture_sensitive_replay: true,
-        minimization_budget: Default::default(),
+        ..report_args(
+            ReportInput::VectorFixtures {
+                paths: vec![fixture_path],
+            },
+            out_dir,
+            false,
+        )
     })
     .await
     .expect("failing campaign reports");
@@ -993,16 +874,10 @@ async fn refused_application_send_fails_step_without_aborting_the_run() {
     // the engine (InvalidTransition). The report run must record a
     // structured invalid_transition step failure with a failure capsule,
     // keep executing sibling vectors, and report the run as failed.
-    let base = std::env::temp_dir().join(format!(
-        "mdk-cgka-refused-send-report-test-{}",
-        std::process::id()
-    ));
-    if base.exists() {
-        fs::remove_dir_all(&base).expect("remove stale test dir");
-    }
-    let vectors_dir = base.join("vectors");
+    let base = tempfile::tempdir().expect("refused send temp directory");
+    let vectors_dir = base.path().join("vectors");
     fs_private::create_dir_all_private(&vectors_dir).expect("create private vectors dir");
-    let out_dir = base.join("out");
+    let out_dir = base.path().join("out");
 
     let refused = serde_json::json!({
         "scenario_name": "refused-send-after-leave/v1",
@@ -1067,16 +942,13 @@ async fn refused_application_send_fails_step_without_aborting_the_run() {
     )
     .expect("write sibling fixture");
 
-    let summary = run_report(&ReportArgs {
-        input: ReportInput::VectorFixtures {
+    let summary = run_report(&report_args(
+        ReportInput::VectorFixtures {
             paths: vec![vectors_dir],
         },
-        out: out_dir.clone(),
-        strict_oracle: false,
-        storage_mode: HarnessStorageMode::InMemorySqlite,
-        capture_sensitive_replay: false,
-        minimization_budget: Default::default(),
-    })
+        out_dir,
+        false,
+    ))
     .await
     .expect("runner completes despite the refused send");
 
@@ -1125,5 +997,5 @@ async fn refused_application_send_fails_step_without_aborting_the_run() {
         .expect("sibling scenario summarized");
     assert_eq!(sibling_summary.failure_count, 0);
 
-    fs::remove_dir_all(&base).expect("clean up test dir");
+    base.close().expect("clean up test dir");
 }

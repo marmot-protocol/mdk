@@ -11,9 +11,9 @@ use cgka_conformance_simulator::{
     run_scenario_report_with_subject,
 };
 
-fn in_group(group: &str, action: ScenarioStep) -> ScenarioStep {
+fn in_main(action: ScenarioStep) -> ScenarioStep {
     ScenarioStep::InGroup {
-        group: group.into(),
+        group: "main".into(),
         action: Box::new(action),
     }
 }
@@ -26,38 +26,29 @@ fn two_client_scenario() -> ScenarioSpec {
         clients: clients.clone(),
         topology: Default::default(),
         steps: vec![
-            in_group(
-                "main",
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "reliable group".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: Vec::new(),
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
-            ),
+            in_main(ScenarioStep::CreateGroup {
+                creator: "alice".into(),
+                name: "reliable group".into(),
+                invitees: vec!["bob".into()],
+                required_features: Vec::new(),
+                initial_admins: Some(vec!["alice".into()]),
+                pending: "create".into(),
+            }),
             ScenarioStep::DeliverAll,
             ScenarioStep::Tick {
                 clients: clients.clone(),
             },
-            in_group(
-                "main",
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "hello from the app adapter".into(),
-                },
-            ),
+            in_main(ScenarioStep::SendAppMessage {
+                sender: "alice".into(),
+                payload: "hello from the app adapter".into(),
+            }),
             ScenarioStep::DeliverAll,
             ScenarioStep::Tick {
                 clients: clients.clone(),
             },
-            in_group(
-                "main",
-                ScenarioStep::Observe {
-                    clients: clients.clone(),
-                },
-            ),
+            in_main(ScenarioStep::Observe {
+                clients: clients.clone(),
+            }),
         ],
     }
 }
@@ -73,17 +64,14 @@ fn publication_acknowledgement_scenario(
         clients: vec!["alice".into()],
         topology: Default::default(),
         steps: vec![
-            in_group(
-                "main",
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "publication contract".into(),
-                    invitees: Vec::new(),
-                    required_features: Vec::new(),
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
-            ),
+            in_main(ScenarioStep::CreateGroup {
+                creator: "alice".into(),
+                name: "publication contract".into(),
+                invitees: Vec::new(),
+                required_features: Vec::new(),
+                initial_admins: Some(vec!["alice".into()]),
+                pending: "create".into(),
+            }),
             ScenarioStep::AcknowledgeOutbound {
                 client: "alice".into(),
                 publication: publication.map(str::to_owned),
@@ -245,23 +233,66 @@ async fn app_runtime_publication_acknowledgements_fail_closed_without_mid_run_ca
     }
 }
 
+async fn create_pair(subject: &mut AppRuntimeHarness, name: &str) {
+    subject.select_scenario_group("main", true).unwrap();
+    create(subject, "create", name, &["bob".into()])
+        .await
+        .unwrap();
+}
+
+async fn create(
+    subject: &mut AppRuntimeHarness,
+    action_id: &str,
+    name: &str,
+    invitees: &[String],
+) -> Result<(), cgka_conformance_simulator::SubjectError> {
+    subject
+        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
+            action_id,
+            creator: "alice",
+            name,
+            invitees,
+            required_features: &[],
+            initial_admins: &["alice".into()],
+            pending: action_id,
+        })
+        .await
+}
+
+async fn rename(
+    subject: &mut AppRuntimeHarness,
+    action_id: &str,
+    name: &str,
+    description: Option<&str>,
+) {
+    subject
+        .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
+            action_id,
+            client: "alice",
+            name: Some(name),
+            description,
+            pending: action_id,
+        })
+        .await
+        .unwrap();
+}
+
+async fn send(subject: &mut AppRuntimeHarness, action_id: &str, payload: &str) {
+    subject
+        .send_application(cgka_conformance_simulator::SubjectSendApplication {
+            action_id,
+            sender: "alice",
+            payload,
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn observations_keep_pending_invites_until_an_explicit_tick() {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
-    subject.select_scenario_group("main", true).unwrap();
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create",
-            creator: "alice",
-            name: "pending invite",
-            invitees: &["bob".into()],
-            required_features: &[],
-            initial_admins: &["alice".into()],
-            pending: "create",
-        })
-        .await
-        .unwrap();
+    create_pair(&mut subject, "pending invite").await;
 
     subject.catch_up(&clients).await.unwrap();
     let pending = subject.observations(&clients).await.unwrap();
@@ -300,19 +331,7 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
     // Keep bob offline while alice creates the group so hiding "create"
     // demonstrably withholds the Welcome until it is restored.
     subject.set_online("bob", false).await.unwrap();
-    subject.select_scenario_group("main", true).unwrap();
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create",
-            creator: "alice",
-            name: "relay action ids",
-            invitees: &["bob".into()],
-            required_features: &[],
-            initial_admins: &["alice".into()],
-            pending: "create",
-        })
-        .await
-        .unwrap();
+    create_pair(&mut subject, "relay action ids").await;
     subject.set_online("alice", false).await.unwrap();
 
     subject
@@ -341,24 +360,8 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
     // restore them one by one to prove each action_id addresses its own event.
     subject.set_online("bob", false).await.unwrap();
     subject.set_online("alice", true).await.unwrap();
-    subject
-        .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
-            action_id: "rename",
-            client: "alice",
-            name: Some("renamed"),
-            description: None,
-            pending: "rename",
-        })
-        .await
-        .unwrap();
-    subject
-        .send_application(cgka_conformance_simulator::SubjectSendApplication {
-            action_id: "send",
-            sender: "alice",
-            payload: "action-addressed application",
-        })
-        .await
-        .unwrap();
+    rename(&mut subject, "rename", "renamed", None).await;
+    send(&mut subject, "send", "action-addressed application").await;
     subject.set_online("alice", false).await.unwrap();
 
     for action_id in ["rename", "send"] {
@@ -378,9 +381,24 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         .unwrap();
     subject.set_online("bob", true).await.unwrap();
     subject.repair_full_history(&bob).await.unwrap();
-    let rename_restored = subject.observations(&bob).await.unwrap();
-    assert_eq!(rename_restored[0].protocol.group_name, "renamed");
-    assert!(rename_restored[0].application.visible_plaintexts.is_empty());
+    // History repair admits the commit before the worker applies it. Observe
+    // that one repair without fetching again or exposing the hidden send.
+    tokio::time::timeout(super::SETTLEMENT, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            let observed = subject.observations(&bob).await.unwrap();
+            assert!(observed[0].application.visible_plaintexts.is_empty());
+            match observed[0].protocol.group_name.as_str() {
+                "renamed" => break,
+                "relay action ids" => continue,
+                unexpected => panic!("unexpected group name: {unexpected}"),
+            }
+        }
+    })
+    .await
+    .expect("Bob did not apply the restored rename");
 
     subject.set_online("bob", false).await.unwrap();
     subject
@@ -408,30 +426,11 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
 async fn retained_relay_control_restores_hidden_history_for_offline_repair() {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
-    subject.select_scenario_group("main", true).unwrap();
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create",
-            creator: "alice",
-            name: "reversible relay history",
-            invitees: &["bob".into()],
-            required_features: &[],
-            initial_admins: &["alice".into()],
-            pending: "create",
-        })
-        .await
-        .unwrap();
+    create_pair(&mut subject, "reversible relay history").await;
     subject.tick(&clients).await.unwrap();
 
     subject.set_online("bob", false).await.unwrap();
-    subject
-        .send_application(cgka_conformance_simulator::SubjectSendApplication {
-            action_id: "offline-send",
-            sender: "alice",
-            payload: "restored relay history",
-        })
-        .await
-        .unwrap();
+    send(&mut subject, "offline-send", "restored relay history").await;
     subject.set_online("alice", false).await.unwrap();
 
     let selector = ScenarioMessageSelectorV2 {
@@ -464,28 +463,9 @@ async fn retained_relay_control_restores_hidden_history_for_offline_repair() {
 async fn relay_wide_removal_refuses_an_omitted_online_participant() {
     let clients = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
-    subject.select_scenario_group("main", true).unwrap();
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create",
-            creator: "alice",
-            name: "relay-wide removal",
-            invitees: &["bob".into()],
-            required_features: &[],
-            initial_admins: &["alice".into()],
-            pending: "create",
-        })
-        .await
-        .unwrap();
+    create_pair(&mut subject, "relay-wide removal").await;
     subject.tick(&["alice".into(), "bob".into()]).await.unwrap();
-    subject
-        .send_application(cgka_conformance_simulator::SubjectSendApplication {
-            action_id: "send",
-            sender: "alice",
-            payload: "relay-wide event",
-        })
-        .await
-        .unwrap();
+    send(&mut subject, "send", "relay-wide event").await;
     subject.set_online("alice", false).await.unwrap();
     subject.set_online("bob", false).await.unwrap();
 
@@ -518,53 +498,27 @@ async fn cold_reopen_recovers_quiet_offline_history_without_a_live_trigger() {
     let mut subject = AppRuntimeHarness::new_with_pinned_settlement(&clients)
         .await
         .unwrap();
-    subject.select_scenario_group("main", true).unwrap();
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create",
-            creator: "alice",
-            name: "before offline",
-            invitees: &["bob".into()],
-            required_features: &[],
-            initial_admins: &["alice".into()],
-            pending: "create",
-        })
-        .await
-        .unwrap();
+    create_pair(&mut subject, "before offline").await;
     subject.tick(&clients).await.unwrap();
 
     let original_pid = subject.process_layout()["participants"]["bob"].clone();
     let original_root = subject.participant_roots()["bob"].clone();
     let original_identity = subject.account_identity("bob").unwrap().to_owned();
     subject.set_online("bob", false).await.unwrap();
-    subject
-        .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
-            action_id: "rename-1",
-            client: "alice",
-            name: Some("offline epoch one"),
-            description: None,
-            pending: "rename-1",
-        })
-        .await
-        .unwrap();
-    subject
-        .send_application(cgka_conformance_simulator::SubjectSendApplication {
-            action_id: "offline-message",
-            sender: "alice",
-            payload: "retained while bob was offline",
-        })
-        .await
-        .unwrap();
-    subject
-        .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
-            action_id: "rename-2",
-            client: "alice",
-            name: Some("after quiet history"),
-            description: Some("after quiet description"),
-            pending: "rename-2",
-        })
-        .await
-        .unwrap();
+    rename(&mut subject, "rename-1", "offline epoch one", None).await;
+    send(
+        &mut subject,
+        "offline-message",
+        "retained while bob was offline",
+    )
+    .await;
+    rename(
+        &mut subject,
+        "rename-2",
+        "after quiet history",
+        Some("after quiet description"),
+    )
+    .await;
 
     // No new event is published after Bob reconnects. Incremental catch-up has
     // no live trigger capable of proving or repairing the retained-history gap.
@@ -767,17 +721,13 @@ async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_fro
         .blossom_server()
         .expect("blossom server")
         .set_fail_uploads(true);
-    let failed_create = subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create-upload-fault",
-            creator: "alice",
-            name: "offline blossom pq",
-            invitees: &["bob".to_owned(), "carol".to_owned()],
-            required_features: &[],
-            initial_admins: &["alice".to_owned()],
-            pending: "create-upload-fault",
-        })
-        .await;
+    let failed_create = create(
+        &mut subject,
+        "create-upload-fault",
+        "offline blossom pq",
+        &clients[1..3],
+    )
+    .await;
     assert!(
         failed_create.is_err(),
         "upload fault must fail external ratchet-tree PQ group creation"
@@ -792,18 +742,14 @@ async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_fro
     // Clear upload fault: creating the 3-member PQ group uploads the encrypted
     // ratchet tree to loopback Blossom and Bob + Carol fetch and join offline.
     subject.blossom_server().unwrap().set_fail_uploads(false);
-    subject
-        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
-            action_id: "create-ok",
-            creator: "alice",
-            name: "offline blossom pq",
-            invitees: &["bob".to_owned(), "carol".to_owned()],
-            required_features: &[],
-            initial_admins: &["alice".to_owned()],
-            pending: "create-ok",
-        })
-        .await
-        .expect("external ratchet-tree PQ group creation succeeds offline");
+    create(
+        &mut subject,
+        "create-ok",
+        "offline blossom pq",
+        &clients[1..3],
+    )
+    .await
+    .expect("external ratchet-tree PQ group creation succeeds offline");
     let after_create = subject.blossom_server().unwrap().metrics();
     assert!(
         after_create.blob_count >= 1,

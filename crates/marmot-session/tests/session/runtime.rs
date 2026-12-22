@@ -313,6 +313,29 @@ fn session(
     session_with_registry(path, key, identity, FeatureRegistry::new())
 }
 
+fn manual_convergence_clock() -> Arc<cgka_engine::convergence_clock::ManualConvergenceClock> {
+    Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+        0,
+        unix_now() * 1_000,
+    ))
+}
+
+fn session_with_convergence_clock(
+    path: impl Into<std::path::PathBuf>,
+    key: &SqlCipherKey,
+    identity: &[u8],
+    clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+) -> AccountDeviceSession {
+    AccountDeviceSession::open(
+        mock_session_config(path, key, identity, Arc::new(MockSealer))
+            .legacy_compatibility_profile()
+            .feature_registry(FeatureRegistry::new())
+            .supported_app_components(default_group_components())
+            .convergence_clock_for_test(clock),
+    )
+    .unwrap()
+}
+
 fn deferred_session(
     path: impl Into<std::path::PathBuf>,
     key: &SqlCipherKey,
@@ -2686,27 +2709,43 @@ async fn republish_key_package_persists_policy_removal_when_no_targets_remain() 
     drop(runtime);
 
     let mut no_targets = routed_slot_runtime(
-        session(database, &key, b"alice"),
+        session(database.clone(), &key, b"alice"),
         publisher.clone(),
         wall,
         23,
         key_package_routing(&[]),
     );
 
-    no_targets
+    let error = no_targets
         .republish_key_package()
         .await
         .expect_err("republish without authoritative targets must fail");
+    assert!(matches!(error, AccountError::KeyPackage(failure)
+        if !failure.externally_exposed && !failure.artifact_unusable
+            && failure.message == "no KeyPackage publication endpoints are configured"));
     assert_eq!(
         publisher.publications().len(),
         1,
         "empty policy must not trigger a publication"
     );
-    let lifecycle = slot_lifecycle(&no_targets);
-    assert!(lifecycle.publication_targets.iter().all(|target| {
-        target.state == cgka_traits::TransportFanoutAttemptState::PolicyProhibited
-            && target.failure_code.as_deref() == Some("endpoint_removed_from_policy")
-    }));
+    drop(no_targets);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    let [target] = lifecycle.publication_targets.as_slice() else {
+        panic!("expected exactly the removed endpoint");
+    };
+    assert_eq!(target.endpoint.0, KEY_ENDPOINT);
+    assert_eq!(
+        target.state,
+        cgka_traits::TransportFanoutAttemptState::PolicyProhibited
+    );
+    assert_eq!(
+        target.failure_code.as_deref(),
+        Some("endpoint_removed_from_policy")
+    );
 }
 
 #[tokio::test]
@@ -2714,8 +2753,16 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("marmot kp paused expiry key");
     let wall = Arc::new(TestWallClock::new(80_000));
+    let database = dir.path().join("alice.sqlite");
+    let bundle_count = || {
+        SqliteAccountStorage::open_encrypted(&database, &key)
+            .unwrap()
+            .stored_key_package_bundles()
+            .unwrap()
+            .len()
+    };
     let mut runtime = slot_runtime(
-        session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        session(database.clone(), &key, b"alice"),
         RecordingKeyPackages::default(),
         &wall,
         29,
@@ -2725,6 +2772,7 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     runtime.publish_fresh_key_package().await.unwrap();
     let not_after = slot_lifecycle(&runtime).current_not_after.unwrap();
 
+    assert_eq!(bundle_count(), 1);
     runtime.pause_maintenance();
     wall.set(not_after.0);
     assert_eq!(
@@ -2740,6 +2788,8 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     assert!(expired.authored_signed_event.is_none());
     assert!(expired.publication_targets.is_empty());
     assert!(runtime.key_package_network_maintenance_due().unwrap());
+    drop(runtime);
+    assert_eq!(bundle_count(), 0);
 }
 
 #[tokio::test]
@@ -3790,7 +3840,17 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("marmot removed obligation key");
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-removed-obl");
-    let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-removed-obl");
+    let bob_clock = manual_convergence_clock();
+    let mut bob = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("bob.sqlite"),
+            &key,
+            b"bob-removed-obl",
+            Arc::new(MockSealer),
+        )
+        .convergence_clock_for_test(bob_clock.clone()),
+    )
+    .unwrap();
     let group_id = join_founding_group(&mut alice, &mut bob, "removed obligation").await;
 
     let mut bob_runtime =
@@ -3827,10 +3887,7 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     // Settle through the session, not the runtime: the runtime's own drain is
     // what runs the event-driven disenrollment, and the hazard is precisely a
     // removal that reached the durable record without it.
-    tokio::time::sleep(std::time::Duration::from_millis(
-        cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
-    ))
-    .await;
+    bob_clock.advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200);
     bob_runtime
         .session_mut()
         .advance_convergence(&group_id)
@@ -4307,6 +4364,22 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
             .iter()
             .all(|publish| publish.message == commit),
         "no new commit is authored while the last one is owed"
+    );
+
+    wall.set(100_000 + 60 * 60 - 1);
+    runtime.run_due_maintenance().await.unwrap();
+    runtime.run_due_maintenance().await.unwrap();
+    let still_held = stored_obligation(&runtime, &second);
+    assert_eq!(still_held.phase, cgka_traits::MaintenancePhase::Retry);
+    assert_eq!(
+        still_held.last_failure_code.as_deref(),
+        Some("commit_delivery_hold")
+    );
+    assert!(
+        adapter
+            .publishes()
+            .iter()
+            .all(|publish| publish.message == commit)
     );
 
     // A relay that never answers must not suppress rotation: after an hour
@@ -5896,12 +5969,20 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
 
     // Build alice (admin) and bob with the MIP-03 self-remove feature so a
     // `Leave` from bob becomes a remove *proposal* that alice auto-commits.
-    let mut alice = session_with_registry(
-        dir.path().join("alice.sqlite"),
-        &key,
-        b"alice",
-        selfremove_registry(),
-    );
+    let alice_clock = manual_convergence_clock();
+    let mut alice = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("alice.sqlite"),
+            &key,
+            b"alice",
+            Arc::new(MockSealer),
+        )
+        .legacy_compatibility_profile()
+        .feature_registry(selfremove_registry())
+        .supported_app_components(default_group_components())
+        .convergence_clock_for_test(alice_clock.clone()),
+    )
+    .unwrap();
     let mut bob = session_with_registry(
         dir.path().join("bob.sqlite"),
         &key,
@@ -5983,7 +6064,12 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
         "ingest should schedule the delayed auto-commit, not publish it immediately"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(2_050)).await;
+    let delay = runtime
+        .session_mut()
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("accepted SelfRemove must arm its auto-commit schedule");
+    alice_clock.advance_ms(delay);
     let advanced = runtime.advance_convergence(&group_id).await.unwrap();
 
     // The auto-published commit was accepted by a relay but missed required_acks
@@ -7511,7 +7597,22 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
             .unwrap(),
         runtime.own_signature_key()
     );
-    assert!(runtime.own_signature_key_for_ciphersuite(0x0020).is_err());
+    let assert_unsupported = |error: &cgka_traits::EngineError| {
+        assert!(
+            matches!(
+                error,
+                cgka_traits::EngineError::UnsupportedCiphersuite {
+                    got: 0x0020,
+                    required: DEFAULT_CIPHERSUITE_ID,
+                }
+            ),
+            "{error:?}"
+        );
+    };
+    let error = runtime
+        .own_signature_key_for_ciphersuite(0x0020)
+        .unwrap_err();
+    assert_unsupported(error.as_engine_error());
 
     let gid = GroupId::new(vec![0xd1; 16]);
     let created = runtime
@@ -7530,19 +7631,18 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
         runtime.group_ciphersuite_id(&gid).unwrap(),
         DEFAULT_CIPHERSUITE_ID
     );
-    assert!(
-        runtime
-            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                group_request(String::new(), Vec::new()),
-                GroupId::new(vec![0xd2; 16]),
-                0x0020,
-                None,
-                Timestamp(u64::MAX),
-                Default::default(),
-            )
-            .await
-            .is_err()
-    );
+    let error = runtime
+        .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            group_request(String::new(), Vec::new()),
+            GroupId::new(vec![0xd2; 16]),
+            0x0020,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_unsupported(error.as_engine_error().unwrap());
 }
 
 /// mdk#2102: a retrying maintenance obligation with no in-flight evolution must

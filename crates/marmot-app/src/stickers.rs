@@ -2052,17 +2052,25 @@ mod tests {
                 TransportEndpoint("wss://nos.lol".to_owned()),
             ]
         );
-        assert!(
-            parse_sticker_pack_input(&format!("https://evil.test/stickers?a={coordinate}"))
-                .is_err()
-        );
-        assert!(
-            parse_sticker_pack_input(&format!(
-                "https://attacker@sonarprivacy.xyz/stickers?a={coordinate}"
-            ))
-            .is_err()
-        );
-        assert!(parse_sticker_pack_input("http://sonarprivacy.xyz/stickers").is_err());
+        for origin in [
+            "https://evil.test",
+            "https://attacker@sonarprivacy.xyz",
+            "http://sonarprivacy.xyz",
+            "http://sonarprivacy.xyz:443",
+            "https://sonarprivacy.xyz:80",
+        ] {
+            assert!(
+                matches!(
+                    parse_sticker_pack_input(&format!("{origin}/stickers?a={coordinate}")),
+                    Err(AppError::InvalidSticker(reason)) if reason == "untrusted sticker pack link"
+                ),
+                "{origin}"
+            );
+        }
+        assert!(matches!(
+            parse_sticker_pack_input("https://sonarprivacy.xyz/stickers"),
+            Err(AppError::InvalidSticker(reason)) if reason == "sticker pack link is missing its address"
+        ));
     }
 
     #[test]
@@ -2126,15 +2134,21 @@ mod tests {
     #[test]
     fn future_pack_event_is_rejected_before_it_can_freeze_replacement_state() {
         let keys = nostr::prelude::Keys::generate();
-        let event = EventBuilder::new(Kind::Custom(STICKER_PACK_KIND), "")
-            .tags(cats_tags())
-            .custom_created_at(NostrTimestamp::from_secs(
-                unix_now_seconds() + MAX_FUTURE_EVENT_SKEW_SECONDS + 1,
-            ))
-            .finalize(&keys)
-            .unwrap();
-
-        assert!(stored_pack_from_event(&event).is_err());
+        let signed = |created_at| {
+            EventBuilder::new(Kind::Custom(STICKER_PACK_KIND), "")
+                .tags(cats_tags())
+                .custom_created_at(NostrTimestamp::from_secs(created_at))
+                .finalize(&keys)
+                .unwrap()
+        };
+        let allowed = unix_now_seconds() + 5 * 60;
+        let pack = stored_pack_from_event(&signed(allowed)).unwrap();
+        assert_eq!(pack.version.created_at, allowed);
+        assert_eq!(pack.identifier, "cats");
+        assert!(matches!(
+            stored_pack_from_event(&signed(allowed + 60)),
+            Err(AppError::InvalidSticker(reason)) if reason == "sticker pack timestamp is too far in the future"
+        ));
     }
 
     #[test]

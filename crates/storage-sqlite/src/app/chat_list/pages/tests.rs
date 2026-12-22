@@ -709,7 +709,15 @@ fn batched_pin_rewrite_preserves_missing_rows_and_rolls_back_inside_outer_transa
         BEGIN SELECT RAISE(ABORT, 'injected pin rebuild failure'); END;",
     );
     StorageProvider::with_transaction(&store, |store| -> Result<(), StorageError> {
-        assert!(store.app_storage().set_chat_pinned("04", true).is_err());
+        let err = store.app_storage().set_chat_pinned("04", true).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::ChatPinError::Storage(StorageError::Backend(message))
+                    if message.contains("injected pin rebuild failure")
+            ),
+            "unexpected pin error: {err:?}"
+        );
         // Catching the command error must not commit a disabled trigger or half-rebuilt pins.
         assert_eq!(
             store

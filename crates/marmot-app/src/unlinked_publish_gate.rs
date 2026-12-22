@@ -595,17 +595,60 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_is_refused_whole_while_the_stop_lifts() {
         let unlinked = Arc::new(AtomicBool::new(true));
-        let gate = UnlinkedPublishGate::new(
-            Arc::new(ScriptedPushRelayClient::default()),
-            unlinked.clone(),
-        );
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let gate = UnlinkedPublishGate::new(relay.clone(), unlinked.clone());
+        let endpoint = TransportEndpoint("wss://relay.example".into());
         let requests: Vec<_> = (0..64)
-            .map(|_| NostrEventPublishRequest {
-                endpoints: Vec::new(),
-                event: sample_event(),
+            .map(|i| NostrEventPublishRequest {
+                endpoints: vec![endpoint.clone()],
+                event: sample_event(i.to_string()),
                 required_acks: 1,
             })
             .collect();
+        let accepted = NostrPublishOutcome::accepted([endpoint]);
+        let check = |outcomes: &[Result<NostrPublishOutcome, TransportAdapterError>]| {
+            assert_eq!(outcomes.len(), requests.len());
+            let stopped = outcomes[0].is_err();
+            for outcome in outcomes {
+                if stopped {
+                    assert!(
+                        matches!(outcome, Err(TransportAdapterError::Publish(reason)) if reason == "this device is unlinked")
+                    );
+                } else {
+                    assert_eq!(outcome.as_ref().unwrap(), &accepted);
+                }
+            }
+            stopped
+        };
+        let ids = requests
+            .iter()
+            .map(|request| request.event.id.clone())
+            .collect::<Vec<_>>();
+        // Stop again after the first delivery. The rest of an admitted batch must still go out.
+        *relay.on_published.lock().unwrap() = Some(Box::new({
+            let unlinked = unlinked.clone();
+            move |_| unlinked.store(true, Ordering::Release)
+        }));
+        for timed in [false, true] {
+            for stopped in [true, false] {
+                unlinked.store(stopped, Ordering::Release);
+                let outcomes = if timed {
+                    let batch = gate.publish_events_with_timings(&requests).await;
+                    assert_eq!(batch.request_durations.len(), requests.len());
+                    batch.outcomes
+                } else {
+                    gate.publish_events(&requests).await
+                };
+                assert_eq!(check(&outcomes), stopped);
+                let attempts = relay.attempted_event_ids();
+                let prior = if timed { requests.len() } else { 0 };
+                assert_eq!(
+                    &attempts[prior..],
+                    if stopped { &[][..] } else { ids.as_slice() }
+                );
+            }
+        }
+        *relay.on_published.lock().unwrap() = None;
         let done = Arc::new(AtomicBool::new(false));
         let toggler = std::thread::spawn({
             let (unlinked, done) = (unlinked.clone(), done.clone());
@@ -615,35 +658,20 @@ mod tests {
                 }
             }
         });
-        let mut refused = 0;
         for _ in 0..2_000 {
-            let outcomes = gate.publish_events(&requests).await;
-            let refusals = outcomes
-                .iter()
-                .filter(|outcome| {
-                    outcome
-                        .as_ref()
-                        .is_err_and(|error| error.to_string().contains("unlinked"))
-                })
-                .count();
-            assert!(refusals == 0 || refusals == requests.len());
-            if refusals > 0 {
-                refused += 1;
-            }
-            let batch = gate.publish_events_with_timings(&requests).await;
-            assert_eq!(batch.outcomes.len(), requests.len());
+            check(&gate.publish_events(&requests).await);
+            check(&gate.publish_events_with_timings(&requests).await.outcomes);
         }
         done.store(true, Ordering::Relaxed);
         toggler.join().unwrap();
-        assert!(refused > 0, "some batches were decided while stopped");
     }
 
-    fn sample_event() -> NostrTransportEvent {
+    fn sample_event(content: String) -> NostrTransportEvent {
         NostrTransportEvent::new_unsigned(
             "00".repeat(32),
             1,
             Vec::new(),
-            String::new(),
+            content,
             &cgka_traits::SystemWallClock,
         )
     }
@@ -669,7 +697,7 @@ mod tests {
         .with_test_relay_client(relay.clone());
         let alice = app.account_home().create_account("alice").unwrap();
         let bob = app.account_home().create_account("bob").unwrap();
-        let sample_event = sample_event();
+        let sample_event = sample_event(String::new());
         let endpoints = vec![TransportEndpoint("wss://relay.example".to_owned())];
         (app, alice, bob, sample_event, endpoints)
     }

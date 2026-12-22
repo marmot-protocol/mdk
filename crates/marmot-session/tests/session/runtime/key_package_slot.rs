@@ -357,68 +357,60 @@ async fn a_welcome_that_consumes_the_current_key_package_republishes_the_slot() 
 
 #[tokio::test]
 async fn a_welcome_built_before_a_refresh_opens_for_a_day_after_the_replacement_is_confirmed() {
-    let dir = relaxed_storage_dir().unwrap();
-    let key = raw_test_key("kp slot superseded welcome");
-    let wall = Arc::new(TestWallClock::new(unix_now()));
-    let mut alice = slot_runtime(
-        nostr_device_session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingKeyPackages::default(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
-    let superseded = alice.publish_fresh_key_package().await.unwrap();
-    let published = slot_lifecycle(&alice);
-    // The KeyPackage as inviters fetch it, carrying its publication's id for
-    // the rumor to name.
-    let fetched = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource {
-            event_id: published.authored_event_id.clone().unwrap(),
-        }),
-        ..superseded.clone()
-    };
+    for join_before_expiry in [false, true] {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("kp slot superseded welcome");
+        let wall = Arc::new(TestWallClock::new(unix_now()));
+        let mut alice = slot_runtime(
+            nostr_device_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+            RecordingKeyPackages::default(),
+            &wall,
+            0,
+            &[KEY_ENDPOINT],
+        );
+        let superseded = alice.publish_fresh_key_package().await.unwrap();
+        let published = slot_lifecycle(&alice);
+        // The KeyPackage as inviters fetch it, carrying its publication's id for
+        // the rumor to name.
+        let fetched = cgka_traits::engine::KeyPackage {
+            source: Some(cgka_traits::engine::KeyPackageSource {
+                event_id: published.authored_event_id.clone().unwrap(),
+            }),
+            ..superseded.clone()
+        };
 
-    // Two inviters fetch it just before the weekly refresh.
-    let mut bob = nostr_device_session(dir.path().join("bob.sqlite"), &key, b"bob");
-    let (early_group, early) = create_group(&mut bob, &[&fetched], "early").await;
-    let (_, late) = create_group(&mut bob, &[&fetched], "late").await;
+        let mut bob = nostr_device_session(dir.path().join("bob.sqlite"), &key, b"bob");
+        let (_, late) = create_group(&mut bob, &[&fetched], "late").await;
+        let early = if join_before_expiry {
+            Some(create_group(&mut bob, &[&fetched], "early").await)
+        } else {
+            None
+        };
 
-    let confirmed_at = published.refresh_at.unwrap().0;
-    wall.set(confirmed_at);
-    alice.run_due_maintenance().await.unwrap();
-    assert_ne!(
-        slot_lifecycle(&alice).current_key_package,
-        Some(superseded.clone())
-    );
+        let confirmed_at = published.refresh_at.unwrap().0;
+        wall.set(confirmed_at);
+        alice.run_due_maintenance().await.unwrap();
+        assert_ne!(
+            slot_lifecycle(&alice).current_key_package,
+            Some(superseded.clone())
+        );
 
-    // Inside the grace period the superseded KeyPackage still opens a Welcome
-    // whose rumor names its publication.
-    wall.set(confirmed_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS - 1);
-    alice.run_due_maintenance().await.unwrap();
-    let opened = alice.session_mut().ingest(early[0].clone()).await.unwrap();
-    assert_eq!(opened.outcome, cgka_traits::IngestOutcome::Processed);
-    assert_eq!(
-        joins(std::slice::from_ref(&opened)),
-        vec![(early_group, early[0].id.clone())]
-    );
+        wall.set(confirmed_at + DAY - 1);
+        alice.run_due_maintenance().await.unwrap();
+        assert!(alice.durably_owned_key_packages().unwrap().contains(&superseded));
+        if let Some((group, welcomes)) = early {
+            let result = alice.session_mut().ingest(welcomes[0].clone()).await.unwrap();
+            assert_eq!(result.outcome, cgka_traits::IngestOutcome::Processed);
+            assert_eq!(joins(std::slice::from_ref(&result)), [(group, welcomes[0].id.clone())]);
+        }
 
-    // Once it ends the private key is deleted, and a Welcome for it no longer
-    // opens.
-    wall.set(confirmed_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
-    alice.run_due_maintenance().await.unwrap();
-    assert!(
-        !alice
-            .durably_owned_key_packages()
-            .unwrap()
-            .contains(&superseded)
-    );
-    let refused = alice.session_mut().ingest(late[0].clone()).await.unwrap();
-    assert!(
-        matches!(refused.outcome, cgka_traits::IngestOutcome::Ignored { .. }),
-        "{:?}",
-        refused.outcome
-    );
-    assert!(joins(std::slice::from_ref(&refused)).is_empty());
+        wall.set(confirmed_at + DAY);
+        alice.run_due_maintenance().await.unwrap();
+        assert!(!alice.durably_owned_key_packages().unwrap().contains(&superseded));
+        let refused = alice.session_mut().ingest(late[0].clone()).await.unwrap();
+        assert_eq!(refused.outcome, not_addressed());
+        assert!(joins(std::slice::from_ref(&refused)).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -716,19 +708,16 @@ async fn a_restart_while_sending_the_resigned_replacement_does_not_resign_again(
     let account = SlotAccount::new("kp slot resign restart");
     let publisher = RefusingKeyPackages::default();
     let mut runtime = account.open(publisher.clone());
-    prepare_refused_replacement(&mut runtime, &publisher).await;
+    let (_, stale) = prepare_refused_replacement(&mut runtime, &publisher).await;
 
     // The process stops while sending the re-signed replacement, before any
     // refusal of it is recorded.
     publisher.hang.store(true, Ordering::Relaxed);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            runtime.publish_fresh_key_package()
-        )
-        .await
-        .is_err()
-    );
+    crash_when(runtime.publish_fresh_key_package(), || publisher.attempts().len() == 2).await;
+    let pending = slot_lifecycle(&runtime).pending_replacement.unwrap();
+    let signed = pending.signed_event.unwrap();
+    assert_ne!(signed.id, stale.id);
+    assert_eq!(publisher.attempts(), [(stale.id, false), (signed.id.clone(), true)]);
     drop(runtime);
 
     // After the restart this build's publisher refuses everything, and the
@@ -737,8 +726,19 @@ async fn a_restart_while_sending_the_resigned_replacement_does_not_resign_again(
     publisher.refuse_all.store(true, Ordering::Relaxed);
     let mut runtime = account.open(publisher.clone());
     assert_eq!(runtime.durably_owned_key_packages().unwrap().len(), 2);
-    for _ in 0..3 {
-        runtime.publish_fresh_key_package().await.unwrap_err();
+    let reopened = slot_lifecycle(&runtime).pending_replacement.unwrap();
+    assert_eq!(reopened.key_package, pending.key_package);
+    assert_eq!(reopened.signed_event.as_ref(), Some(&signed));
+    for count in 3..=5 {
+        let error = runtime.publish_fresh_key_package().await.unwrap_err();
+        assert!(matches!(error, AccountError::KeyPackage(ref failure)
+            if failure.artifact_unusable && failure.message == "injected unusable artifact"), "{error:?}");
+        let attempts = publisher.attempts();
+        assert_eq!(attempts.len(), count);
+        assert_eq!(attempts.last(), Some(&(signed.id.clone(), false)));
+        let retained = slot_lifecycle(&runtime).pending_replacement.unwrap();
+        assert_eq!(retained.key_package, pending.key_package);
+        assert_eq!(retained.signed_event.as_ref(), Some(&signed));
     }
     assert_eq!(runtime.durably_owned_key_packages().unwrap().len(), 2);
 }

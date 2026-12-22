@@ -1469,8 +1469,9 @@ pub struct AppClient {
     pub(super) pending_push_leaf_reconciliations: std::collections::HashSet<GroupId>,
     /// Hydrated groups whose `marmot-push-v2` canonical push cleanup needs a bounded retry.
     pub(super) pending_push_v2_leaf_reconciliations: std::collections::HashSet<GroupId>,
-    /// Set when an observed member add queued a push-token share, so the
-    /// account worker arms its push retry timer.
+    /// Set when an observed member add queued a push-token share, or an
+    /// accepted invitation released one, so the account worker arms its push
+    /// retry timer.
     pub(super) push_registration_share_queued: bool,
     /// Groups grown by an own command whose push-token share failed to queue;
     /// the account worker retries them.
@@ -9076,6 +9077,10 @@ impl AppClient {
             }
             return Err(err);
         }
+        // The push share the unanswered invitation held is owed now. The
+        // worker keeps retrying it if the first attempt cannot publish.
+        self.push_registration_share_queued |=
+            previous_pending_confirmation && !pending_confirmation;
         Ok(updated)
     }
 
@@ -10199,13 +10204,50 @@ mod post_canonical_create_tests {
         );
     }
 
-    #[test]
-    fn founding_required_components_are_preflighted_against_every_member() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn founding_required_components_are_preflighted_against_every_member() {
+        use crate::tests::{
+            client_on_app_relay_plane, founding_suite, fresh_key_package_for_account_in_suite,
+            fresh_key_package_with_components_in_suite, member_resolution_fixture,
+            package_publication_with_metadata,
+        };
+        let (_dir, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+        app.account_home().create_account("alice").unwrap();
+        let packages = [
+            fresh_key_package_for_account_in_suite(&app, &accounts[0], founding_suite()),
+            fresh_key_package_with_components_in_suite(
+                &app,
+                &accounts[1],
+                app.supported_app_component_ids()
+                    .into_iter()
+                    .filter(|id| *id != GROUP_MESSAGE_RETENTION_COMPONENT_ID)
+                    .collect(),
+                founding_suite(),
+            ),
+        ];
+        {
+            let mut events = fetcher.events.lock().unwrap();
+            events.retain(|event| event.kind != crate::KIND_MARMOT_KEY_PACKAGE);
+            for (account, package) in accounts.iter().zip(&packages) {
+                events.push(
+                    package_publication_with_metadata(
+                        hex::decode(&account.account_id_hex).unwrap(),
+                        package.clone(),
+                        format!("{}-slot", account.label),
+                        "wss://shared.example",
+                        cgka_engine::key_package::key_package_metadata(package).unwrap(),
+                    )
+                    .to_event()
+                    .unwrap(),
+                );
+            }
+        }
+        let mut alice = client_on_app_relay_plane(&app, "alice").await;
         let retention = AppComponentData {
             component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
             data: 300u64.to_be_bytes().to_vec(),
         };
-        let mut capabilities = GroupCapabilities::default();
+        let capabilities = alice.runtime.constructable_capabilities(&packages).unwrap();
         let error = require_initial_group_component_support(
             &capabilities,
             std::slice::from_ref(&retention),
@@ -10220,10 +10262,38 @@ mod post_canonical_create_tests {
                 .contains(GROUP_MESSAGE_RETENTION_COMPONENT_ID)
         ));
 
-        capabilities
-            .app_components
-            .insert(GROUP_MESSAGE_RETENTION_COMPONENT_ID);
-        require_initial_group_component_support(&capabilities, &[retention]).unwrap();
+        let supported = alice
+            .runtime
+            .constructable_capabilities(&packages[..1])
+            .unwrap();
+        require_initial_group_component_support(&supported, &[retention]).unwrap();
+
+        let members = [
+            accounts[0].account_id_hex.as_str(),
+            accounts[1].account_id_hex.as_str(),
+        ];
+        let options = crate::AppCreateGroupOptions {
+            member_resolution: nostr_directory::MemberResolutionPolicy::Atomic,
+            disappearing_message_secs: 300,
+            ..Default::default()
+        };
+        let refusal = alice
+            .create_group_with_options("retention", &members, options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refusal, AppError::IncompatibleKeyPackage(error) if matches!(error.as_ref(), cgka_traits::EngineError::MissingRequiredCapabilities { required, had }
+            if required.app_components.contains(GROUP_MESSAGE_RETENTION_COMPONENT_ID) && !had.app_components.contains(GROUP_MESSAGE_RETENTION_COMPONENT_ID))),
+            "{refusal:?}"
+        );
+        assert!(alice.runtime.live_group_ids().unwrap().is_empty());
+        let group = alice
+            .create_group("no retention", &members)
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        assert_eq!(alice.members(&group).unwrap().len(), 3);
     }
 
     #[test]

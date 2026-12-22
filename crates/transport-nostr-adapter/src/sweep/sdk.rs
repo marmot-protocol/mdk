@@ -32,7 +32,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportEndpointRejectionCategory;
 use nostr_sdk::prelude::{
-    Client, Event, EventId, Filter, Relay, RelayUrl, SyncDirection, SyncOptions, Timestamp,
+    Client, EventId, Filter, Relay, RelayUrl, SyncDirection, SyncOptions, Timestamp,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -167,8 +167,19 @@ impl SdkSweepRelay {
     /// One finite REQ to this relay, closed at EOSE. An interruption cancels
     /// it, and its partial reply still reports the bytes it read; `None` once
     /// interrupted before it began, or when the relay is not in the pool.
-    async fn acquire(&self, filter: Filter, max_items: usize) -> Option<FiniteReply> {
-        self.acquire_outcome(filter, max_items)
+    async fn acquire_ids(
+        &self,
+        route: SweepRoute,
+        since: u64,
+        until: u64,
+        ids: &[EventId],
+    ) -> Option<FiniteReply> {
+        // An explicit limit, so a relay's default page cannot short the chunk.
+        let filter = route
+            .second_filter(since, until)
+            .ids(ids.iter().copied())
+            .limit(ids.len());
+        self.acquire_outcome(filter, ids.len().saturating_add(1))
             .await
             .map(|outcome| outcome.reply)
     }
@@ -347,18 +358,9 @@ impl SweepRelay for SdkSweepRelay {
             .map_or(DEFAULT_IDS_PER_REQUEST, |cap| cap as usize)
             .max(1);
         let mut events = Vec::with_capacity(wanted.len());
-        let mut pending = wanted
-            .chunks(per_request)
-            .rev()
-            .map(<[EventId]>::to_vec)
-            .collect::<Vec<_>>();
+        let mut pending = wanted.chunks(per_request).rev().collect::<Vec<_>>();
         while let Some(chunk) = pending.pop() {
-            // An explicit limit, so a relay's default page cannot short the chunk.
-            let filter = route
-                .second_filter(second, second)
-                .ids(chunk.iter().copied())
-                .limit(chunk.len());
-            let Some(reply) = self.acquire(filter, chunk.len().saturating_add(1)).await else {
+            let Some(reply) = self.acquire_ids(route, second, second, chunk).await else {
                 return SecondReply::Unreachable(UnreachableKind::Disconnected);
             };
             match failed_end(reply.end) {
@@ -370,8 +372,8 @@ impl SweepRelay for SdkSweepRelay {
                 // and ask again.
                 Err(FailedEnd::Cut) if chunk.len() > 1 => {
                     let (older, newer) = chunk.split_at(chunk.len() / 2);
-                    pending.push(newer.to_vec());
-                    pending.push(older.to_vec());
+                    pending.push(newer);
+                    pending.push(older);
                     continue;
                 }
                 // The budget counts every frame before duplicates are
@@ -381,18 +383,19 @@ impl SweepRelay for SdkSweepRelay {
                 Err(FailedEnd::Cut) => return SecondReply::Inconclusive,
             }
             let asked = chunk.iter().copied().collect::<HashSet<_>>();
-            let got = reply
-                .events
-                .into_iter()
-                .filter(|event| asked.contains(&event.id))
-                .collect::<Vec<Event>>();
+            let before = events.len();
+            events.extend(
+                reply
+                    .events
+                    .into_iter()
+                    .filter(|event| asked.contains(&event.id)),
+            );
             // A relay that claimed an id and then withheld it proves nothing
             // now; it may have dropped the event since listing it, so a
             // later attempt may prove the second.
-            if got.len() != asked.len() {
+            if events.len() - before != asked.len() {
                 return SecondReply::Inconclusive;
             }
-            events.extend(got);
         }
         SecondReply::Complete(events)
     }
@@ -454,17 +457,15 @@ impl CompareRelay for SdkSweepRelay {
 
     async fn fetch_ids(&self, route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
         let mut events = Vec::with_capacity(ids.len());
-        let mut pending = vec![ids.to_vec()];
+        let mut pending = vec![ids];
         while let Some(chunk) = pending.pop() {
             if chunk.is_empty() {
                 continue;
             }
-            // An explicit limit, so a relay's default page cannot short the chunk.
-            let filter = route
-                .second_filter(window.since, window.until)
-                .ids(chunk.iter().copied())
-                .limit(chunk.len());
-            let Some(reply) = self.acquire(filter, chunk.len().saturating_add(1)).await else {
+            let Some(reply) = self
+                .acquire_ids(route, window.since, window.until, chunk)
+                .await
+            else {
                 return IdsReply::Unreachable(UnreachableKind::Disconnected);
             };
             match failed_end(reply.end) {
@@ -477,8 +478,8 @@ impl CompareRelay for SdkSweepRelay {
                 // and the caller reads it as withheld.
                 Err(FailedEnd::Cut) if chunk.len() > 1 => {
                     let (older, newer) = chunk.split_at(chunk.len() / 2);
-                    pending.push(newer.to_vec());
-                    pending.push(older.to_vec());
+                    pending.push(newer);
+                    pending.push(older);
                 }
                 Err(FailedEnd::Cut) => {}
             }
@@ -516,6 +517,33 @@ mod tests {
     use cgka_traits::TransportEndpointRejectionCategory as Category;
 
     use super::*;
+
+    fn test_relay(sdk: &NostrSdkRelayClient, endpoint: RelayUrl) -> SdkSweepRelay {
+        SdkSweepRelay::new(
+            sdk,
+            endpoint,
+            RelayCaps {
+                max_limit: Some(500),
+                negentropy: true,
+            },
+            Duration::from_secs(1),
+        )
+    }
+
+    async fn assert_disconnected(relay: &SdkSweepRelay) {
+        let route = SweepRoute::Group {
+            nostr_group_id: [7; 32],
+        };
+        let range = SweepRange { since: 1, until: 2 };
+        assert!(matches!(
+            CompareRelay::compare(relay, route, range, &[], 5).await,
+            CompareReply::Unreachable(UnreachableKind::Disconnected)
+        ));
+        assert!(matches!(
+            relay.fetch_second(route, 1, Some(500)).await,
+            SecondReply::Unreachable(UnreachableKind::Disconnected)
+        ));
+    }
 
     #[test]
     fn request_ends_never_manufacture_completeness() {
@@ -591,28 +619,9 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_missing_from_the_pool_stays_unreachable() {
         let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
-        let relay = SdkSweepRelay::new(
-            &sdk,
-            RelayUrl::parse("wss://missing.example.com").unwrap(),
-            RelayCaps {
-                max_limit: Some(500),
-                negentropy: true,
-            },
-            Duration::from_secs(1),
-        );
+        let relay = test_relay(&sdk, RelayUrl::parse("wss://missing.example.com").unwrap());
         assert!(sdk.client().relays().all().await.is_empty());
-        let route = SweepRoute::Group {
-            nostr_group_id: [7; 32],
-        };
-        let range = SweepRange { since: 1, until: 2 };
-        assert!(matches!(
-            CompareRelay::compare(&relay, route, range, &[], 5).await,
-            CompareReply::Unreachable(UnreachableKind::Disconnected)
-        ));
-        assert!(matches!(
-            relay.fetch_second(route, 1, Some(500)).await,
-            SecondReply::Unreachable(UnreachableKind::Disconnected)
-        ));
+        assert_disconnected(&relay).await;
         assert!(sdk.client().relays().all().await.is_empty());
         sdk.shutdown().await;
     }
@@ -625,15 +634,7 @@ mod tests {
         let endpoint = RelayUrl::parse("wss://opaque.invalid").unwrap();
         // In the pool but never connected: nothing is dialed.
         sdk.client().add_relay(endpoint.clone()).await.unwrap();
-        let relay = SdkSweepRelay::new(
-            &sdk,
-            endpoint,
-            RelayCaps {
-                max_limit: Some(500),
-                negentropy: true,
-            },
-            Duration::from_secs(1),
-        );
+        let relay = test_relay(&sdk, endpoint);
         let query = SliceQuery {
             route: SweepRoute::Group {
                 nostr_group_id: [7; 32],
@@ -658,29 +659,10 @@ mod tests {
         let endpoint = RelayUrl::parse("wss://local-fault.invalid").unwrap();
         // In the pool but never connected: nothing is dialed.
         sdk.client().add_relay(endpoint.clone()).await.unwrap();
-        let relay = SdkSweepRelay::new(
-            &sdk,
-            endpoint,
-            RelayCaps {
-                max_limit: Some(500),
-                negentropy: true,
-            },
-            Duration::from_secs(1),
-        );
+        let relay = test_relay(&sdk, endpoint);
         // A closed NEG credit fails before anything is sent.
         relay.neg_credit.close();
-        let route = SweepRoute::Group {
-            nostr_group_id: [7; 32],
-        };
-        let range = SweepRange { since: 1, until: 2 };
-        assert!(matches!(
-            CompareRelay::compare(&relay, route, range, &[], 5).await,
-            CompareReply::Unreachable(UnreachableKind::Disconnected)
-        ));
-        assert!(matches!(
-            relay.fetch_second(route, 1, Some(500)).await,
-            SecondReply::Unreachable(UnreachableKind::Disconnected)
-        ));
+        assert_disconnected(&relay).await;
         sdk.shutdown().await;
     }
 }

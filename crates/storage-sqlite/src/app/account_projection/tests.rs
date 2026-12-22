@@ -2945,6 +2945,35 @@ fn push_registration_completion_is_version_guarded_and_membership_scoped() {
     assert_eq!(store.pending_push_registration_removals().unwrap().len(), 2);
 }
 
+/// An unanswered invitation's share and join window stay stored but are owed
+/// only once the user accepts (mdk#4672). Until then neither keeps the push
+/// worker running, nor the registration from counting as shared.
+#[test]
+fn an_unanswered_invitation_owes_no_push_gossip_until_accepted() {
+    let invitation = |pending_confirmation| StoredAccountGroup {
+        pending_confirmation,
+        via_welcome_message_id_hex: Some("cc".repeat(32)),
+        ..group("bb", "invited")
+    };
+    let (store, _) =
+        initial_push_registration(vec![group("aa", "accepted"), invitation(true)], "first");
+    assert_eq!(pending_shares(&store, "first", 10), vec!["aa".to_owned()]);
+    assert!(store.has_pending_push_registration_work().unwrap());
+    assert!(complete_share(&store, "aa", "first", 10));
+    assert!(
+        store
+            .mark_push_registration_shared("alice", "first", 10, 11)
+            .unwrap()
+    );
+    assert!(!store.has_pending_push_registration_work().unwrap());
+    assert!(!store.push_gossip_timing_pending(i64::MAX).unwrap());
+
+    save_groups(&store, 16, vec![group("aa", "accepted"), invitation(false)]);
+    assert_eq!(pending_shares(&store, "first", 10), vec!["bb".to_owned()]);
+    assert!(store.has_pending_push_registration_work().unwrap());
+    assert!(store.push_gossip_timing_pending(0).unwrap());
+}
+
 /// Re-queueing republishes a completed share of the label's current revision,
 /// only while native push is on and only for joined groups; another label's
 /// registration in the same database neither joins nor breaks the insert.
@@ -6064,6 +6093,65 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
             .unwrap();
     }
 
+    let assert_push_groups = |expected: &[&str]| {
+        for table in [
+            "pending_push_registration_shares",
+            "pending_push_registration_removals",
+            "group_push_gossip_state",
+            "group_push_tokens",
+            "group_push_token_tombstones",
+            "group_push_tokens_v2",
+            "group_push_token_tombstones_v2",
+        ] {
+            let rows: Vec<String> = store
+                .lock()
+                .unwrap()
+                .prepare(&format!(
+                    "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(rows, expected, "table {table}");
+        }
+    };
+    let assert_not_retired = || {
+        assert!(
+            !app.account_groups(Some(&g_old))
+                .unwrap()
+                .pop()
+                .unwrap()
+                .reinitialized
+        );
+        assert_push_groups(&[&g_active, &g_old]);
+    };
+    assert_not_retired();
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_retirement BEFORE DELETE ON group_push_token_tombstones_v2
+         WHEN OLD.group_id_hex = '{g_old}'
+           AND EXISTS (SELECT 1 FROM account_groups
+                       WHERE group_id_hex = OLD.group_id_hex AND reinitialized = 1)
+           AND NOT EXISTS (SELECT 1 FROM pending_push_registration_shares
+                           WHERE group_id_hex = OLD.group_id_hex)
+         BEGIN SELECT RAISE(ABORT, 'injected retirement failure'); END;"
+        ))
+        .unwrap();
+    assert!(matches!(
+        app.mark_group_reinitialized_and_retire_push(&g_old),
+        Err(StorageError::Backend(message)) if message.contains("injected retirement failure")
+    ));
+    assert_not_retired();
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.fail_retirement")
+        .unwrap();
+
     assert!(
         app.mark_group_reinitialized_and_retire_push(&g_old)
             .unwrap()
@@ -6072,29 +6160,7 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
         !app.mark_group_reinitialized_and_retire_push(&g_old)
             .unwrap()
     );
-
-    for table in [
-        "pending_push_registration_shares",
-        "pending_push_registration_removals",
-        "group_push_gossip_state",
-        "group_push_tokens",
-        "group_push_token_tombstones",
-        "group_push_tokens_v2",
-        "group_push_token_tombstones_v2",
-    ] {
-        let rows: Vec<String> = store
-            .lock()
-            .unwrap()
-            .prepare(&format!(
-                "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
-            ))
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(rows, vec![g_active.clone()], "table {table}");
-    }
+    assert_push_groups(&[&g_active]);
 
     // Saving a stale `reinitialized: false` snapshot preserves `reinitialized = true`.
     let mut g_reinit_already = group(&g_new_reinit, "AlreadyReinit");
@@ -6281,7 +6347,7 @@ fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
         platform: 1,
         server_pubkey_hex: server.clone(),
         token_fingerprint: "sha256:00112233445566778899aabb".to_owned(),
-        relay_hint: Some("wss://relay.example".to_owned()),
+        relay_hint: Some(format!("wss://relay-{d}.example")),
         encrypted_token: vec![d; 2_170],
         owner_ts,
         owner_sig: vec![0x99_u8; 64],
@@ -6314,22 +6380,39 @@ fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
     assert!(apply(&inst_1, &sig_hash_1, 100, 0x01));
     assert!(apply(&inst_2, &sig_hash_1, 100, 0x02));
     assert!(apply(&inst_1, &sig_hash_2, 100, 0x03));
-    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 3);
+    let assert_live = |first| {
+        assert_eq!(
+            app.active_group_push_tokens_v2(&g).unwrap(),
+            [
+                make_tok(&inst_1, &sig_hash_1, 100, first),
+                make_tok(&inst_1, &sig_hash_2, 100, 0x03),
+                make_tok(&inst_2, &sig_hash_1, 100, 0x02),
+            ]
+        );
+    };
+    assert_live(0x01);
 
     // Equal or lower stamp is rejected; strictly higher stamp (including tie-breaker) wins.
     assert!(!apply(&inst_1, &sig_hash_1, 100, 0x01));
     assert!(!apply(&inst_1, &sig_hash_1, 99, 0xff));
     assert!(apply(&inst_1, &sig_hash_1, 100, 0x05));
+    assert_live(0x05);
 
     // Tombstone at 200 deletes live entry and blocks stale 150 record even if inst_2 is untouched.
     assert!(
         app.apply_group_push_token_v2_tombstone(&make_tomb(&inst_1, &sig_hash_1, 200, 0x10))
             .unwrap()
     );
-    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 2);
     assert_eq!(
-        app.active_group_push_token_tombstones_v2(&g).unwrap().len(),
-        1
+        app.active_group_push_tokens_v2(&g).unwrap(),
+        [
+            make_tok(&inst_1, &sig_hash_2, 100, 0x03),
+            make_tok(&inst_2, &sig_hash_1, 100, 0x02),
+        ]
+    );
+    assert_eq!(
+        app.active_group_push_token_tombstones_v2(&g).unwrap(),
+        [make_tomb(&inst_1, &sig_hash_1, 200, 0x10)]
     );
     assert!(!apply(&inst_1, &sig_hash_1, 150, 0xff));
 
@@ -6353,7 +6436,10 @@ fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
         leaf_sig_key_hash_hex: sig_hash_1.clone(),
     }];
     reconcile(&active_inst2, 10, 2, 0, 0);
-    assert_eq!(app.active_group_push_tokens_v2(&g).unwrap().len(), 1);
+    assert_eq!(
+        app.active_group_push_tokens_v2(&g).unwrap(),
+        [make_tok(&inst_2, &sig_hash_1, 100, 0x02)]
+    );
     assert!(
         app.active_group_push_token_tombstones_v2(&g)
             .unwrap()
@@ -6374,8 +6460,8 @@ fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
     ];
     reconcile(&both, 15, 0, 1, 0);
     assert_eq!(
-        app.active_group_push_token_tombstones_v2(&g).unwrap().len(),
-        1
+        app.active_group_push_token_tombstones_v2(&g).unwrap(),
+        [make_tomb(&inst_1, &sig_hash_1, 200, 0x10)]
     );
     assert!(
         !apply(&inst_1, &sig_hash_1, 180, 0xff),

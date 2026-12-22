@@ -15,6 +15,27 @@ fn observed_app(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) ->
     app
 }
 
+fn observed_group(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> impl Future<Output = (Arc<ScriptedPushRelayClient>, MarmotApp, AppClient, GroupId)> {
+    crate::client::boxed(move || async move {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = observed_app(dir, relay.clone());
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (relay, app, client, group)
+    })
+}
+
 /// Each recorded row of `event`, as `(operation, unit, outcome, count bucket)`, sorted.
 fn recorded(app: &MarmotApp, event: &str) -> Vec<(String, String, String, String)> {
     let mut rows: Vec<_> = app
@@ -58,17 +79,7 @@ fn rows(expected: &[(&str, &str, &str)]) -> Vec<(String, String, String, String)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_operation_records_success_or_failure() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = observed_app(&dir, Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("observed", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, app, mut client, group) = observed_group(&dir, "observed").await;
     let unknown = GroupId::new(vec![0x5a; 16]);
 
     client.set_group_archived(&group, true).unwrap();
@@ -77,6 +88,14 @@ async fn an_operation_records_success_or_failure() {
         .update_group_profile(&group, Some("renamed"), None)
         .await
         .unwrap();
+    assert_eq!(
+        recorded(&app, "mdk_group_summary"),
+        rows(&[
+            ("archive", "action", "success"),
+            ("unarchive", "action", "failure"),
+            ("profile_update", "action", "success"),
+        ])
+    );
     client
         .update_group_profile(&unknown, Some("renamed"), None)
         .await
@@ -124,18 +143,7 @@ async fn a_send_records_its_delivery_outcome() {
     use cgka_traits::SendAcceptDisposition::{AcceptedPending, CompletionUnknown, Published};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = observed_app(&dir, relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("sends", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (relay, app, mut client, group) = observed_group(&dir, "sends").await;
     let held = client
         .create_group("held", &[])
         .await
@@ -143,9 +151,22 @@ async fn a_send_records_its_delivery_outcome() {
         .operation
         .expect("eligible fixture members");
 
+    let mut expected = Vec::new();
+    let mut check_send = |outcome| {
+        expected.push(("text", "action", outcome));
+        let sends: Vec<_> = recorded(&app, "mdk_message_action_summary")
+            .into_iter()
+            .filter(|(operation, ..)| operation == "text")
+            .collect();
+        assert_eq!(sends, rows(&expected));
+    };
     let published = client.send(&group, b"published").await.unwrap();
+    assert_eq!(published.accept_disposition, Published);
+    check_send("confirmed");
     relay.fail_publishes_as_unavailable();
     let unknown = client.send(&group, b"no relay took it").await.unwrap();
+    assert_eq!(unknown.accept_disposition, CompletionUnknown);
+    check_send("unknown");
     // A commit no relay took leaves its group resolving that publication, so the engine
     // queues a message sent to the group behind it.
     client
@@ -156,28 +177,13 @@ async fn a_send_records_its_delivery_outcome() {
         .send(&held, b"queued behind the commit")
         .await
         .unwrap();
+    assert_eq!(pending.accept_disposition, AcceptedPending);
+    check_send("pending");
     client
         .send(&GroupId::new(vec![0x5a; 16]), b"no such group")
         .await
         .unwrap_err();
-
-    assert_eq!(
-        [published, unknown, pending].map(|summary| summary.accept_disposition),
-        [Published, CompletionUnknown, AcceptedPending]
-    );
-    let sends: Vec<_> = recorded(&app, "mdk_message_action_summary")
-        .into_iter()
-        .filter(|(operation, ..)| operation == "text")
-        .collect();
-    assert_eq!(
-        sends,
-        rows(&[
-            ("text", "action", "confirmed"),
-            ("text", "action", "unknown"),
-            ("text", "action", "pending"),
-            ("text", "action", "rejected"),
-        ])
-    );
+    check_send("rejected");
 }
 
 /// Welcome redelivery records `confirmed` once the Welcome lands, and `failure` otherwise.
@@ -295,18 +301,7 @@ async fn welcome_redelivery_records_confirmed_or_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_collection_records_whether_it_reported_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = observed_app(&dir, relay.clone());
-    let mut setup = app.client("alice").await.unwrap();
-    let group = setup
-        .create_group("wake", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (relay, app, setup, group) = observed_group(&dir, "wake").await;
     drop(setup);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
@@ -317,6 +312,13 @@ async fn wake_collection_records_whether_it_reported_an_error() {
         .collect_notifications_after_wake(3_000, NotificationWakeSource::ManualCatchUp)
         .await;
     assert_eq!(quiet.error, None);
+    let schedules = || {
+        recorded(&app, "mdk_notification_summary")
+            .into_iter()
+            .filter(|(operation, ..)| operation == "schedule")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(schedules(), rows(&[("schedule", "attempt", "success")]));
     // A send held in its publish keeps the account's worker busy, so catch-up cannot finish
     // within the wake's budget.
     relay.block_next_publish();
@@ -337,12 +339,8 @@ async fn wake_collection_records_whether_it_reported_an_error() {
     relay.release_publish();
     held.await.unwrap().unwrap();
 
-    let wakes: Vec<_> = recorded(&app, "mdk_notification_summary")
-        .into_iter()
-        .filter(|(operation, ..)| operation == "schedule")
-        .collect();
     assert_eq!(
-        wakes,
+        schedules(),
         rows(&[
             ("schedule", "attempt", "success"),
             ("schedule", "attempt", "failure"),
@@ -355,18 +353,7 @@ async fn wake_collection_records_whether_it_reported_an_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_call_records_cancelled() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = observed_app(&dir, relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("dropped", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (relay, app, mut client, group) = observed_group(&dir, "dropped").await;
 
     relay.block_next_publish();
     tokio::select! {

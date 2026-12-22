@@ -593,64 +593,58 @@ impl ConvergenceSubject for RetainedRelaySubject {
     }
 
     async fn create_group(&mut self, action: SubjectCreateGroup<'_>) -> Result<(), SubjectError> {
-        let client = action.creator.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.creator, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.create_group(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn invite_members(
         &mut self,
         action: SubjectInviteMembers<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.inviter.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.inviter, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.invite_members(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn update_group_data(
         &mut self,
         action: SubjectUpdateGroupData<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.client.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.client, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.update_group_data(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn remove_members(
         &mut self,
         action: SubjectRemoveMembers<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.remover.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.remover, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.remove_members(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn self_update(&mut self, action: SubjectSelfUpdate<'_>) -> Result<(), SubjectError> {
-        let client = action.client.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.client, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.self_update(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn update_admin_policy(
         &mut self,
         action: SubjectUpdateAdminPolicy<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.client.to_owned();
-        let action_id = action.action_id.map(str::to_owned);
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.client, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.update_admin_policy(action).await?;
         if let Some(action_id) = action_id {
-            self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)?;
+            self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)?;
         }
         Ok(())
     }
@@ -667,12 +661,11 @@ impl ConvergenceSubject for RetainedRelaySubject {
         &mut self,
         action: SubjectRequireAccountDevices<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.client.to_owned();
-        let action_id = action.action_id.map(str::to_owned);
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.client, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.require_account_devices(action).await?;
         if let Some(action_id) = action_id {
-            self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)?;
+            self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)?;
         }
         Ok(())
     }
@@ -681,11 +674,10 @@ impl ConvergenceSubject for RetainedRelaySubject {
         &mut self,
         action: SubjectRemoveOwnAccountDevices<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.client.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.client, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.remove_own_account_devices(action).await?;
-        self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     fn configure_client_capabilities(
@@ -700,14 +692,13 @@ impl ConvergenceSubject for RetainedRelaySubject {
         action: SubjectExchangeReinitOffers<'_>,
     ) -> Result<(), SubjectError> {
         let requester = action.requester.to_owned();
-        let action_id = action.action_id.to_owned();
         let before = self.unresolved_ids(&requester)?;
         self.engine
             .send_reinit_request_for_client(&requester, action.target_ciphersuite)?;
         self.publish_new_outbound(
             &requester,
             &before,
-            &action_id,
+            action.action_id,
             ScenarioTransportClass::Application,
         )
         .await?;
@@ -722,7 +713,7 @@ impl ConvergenceSubject for RetainedRelaySubject {
             self.publish_new_outbound(
                 peer,
                 &peer_before,
-                &action_id,
+                action.action_id,
                 ScenarioTransportClass::Application,
             )
             .await?;
@@ -738,33 +729,26 @@ impl ConvergenceSubject for RetainedRelaySubject {
         &mut self,
         action: SubjectPrepareReinitCommit<'_>,
     ) -> Result<(), SubjectError> {
-        let initiator = action.initiator.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&initiator)?;
+        let (client, action_id) = (action.initiator, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.prepare_reinit_commit(action).await?;
-        self.tag_new_outbound(
-            &initiator,
-            &before,
-            &action_id,
-            ScenarioTransportClass::Commit,
-        )
+        self.tag_new_outbound(client, &before, action_id, ScenarioTransportClass::Commit)
     }
 
     async fn complete_reinit(
         &mut self,
         action: SubjectCompleteReinit<'_>,
     ) -> Result<(), SubjectError> {
-        let initiator = action.initiator.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&initiator)?;
+        let initiator = action.initiator;
+        let before = self.unresolved_ids(initiator)?;
         let phase2 = self
             .engine
-            .complete_reinit_phase2_and_publish(&initiator, action.inline_ratchet_tree)
+            .complete_reinit_phase2_and_publish(initiator, action.inline_ratchet_tree)
             .await?;
         self.publish_new_outbound(
-            &initiator,
+            initiator,
             &before,
-            &action_id,
+            action.action_id,
             ScenarioTransportClass::Welcome,
         )
         .await?;
@@ -785,14 +769,13 @@ impl ConvergenceSubject for RetainedRelaySubject {
         &mut self,
         action: SubjectSendApplication<'_>,
     ) -> Result<(), SubjectError> {
-        let client = action.sender.to_owned();
-        let action_id = action.action_id.to_owned();
-        let before = self.unresolved_ids(&client)?;
+        let (client, action_id) = (action.sender, action.action_id);
+        let before = self.unresolved_ids(client)?;
         self.engine.send_application(action).await?;
         self.tag_new_outbound(
-            &client,
+            client,
             &before,
-            &action_id,
+            action_id,
             ScenarioTransportClass::Application,
         )
     }
@@ -1159,76 +1142,125 @@ mod tests {
         assert_eq!(error.code, "retained_history_redelivery_no_progress");
     }
 
-    fn split_relay_topology() -> ScenarioTopologyV2 {
+    fn relay_topology(relays: &[&str]) -> ScenarioTopologyV2 {
+        let clients = ["alice", "bob"];
         ScenarioTopologyV2 {
-            accounts: vec![
-                ScenarioAccountV2 {
-                    id: "account:alice".into(),
-                    roles: vec!["admin".into()],
-                },
-                ScenarioAccountV2 {
-                    id: "account:bob".into(),
-                    roles: vec!["member".into()],
-                },
-            ],
-            devices: vec![
-                ScenarioDeviceV2 {
-                    id: "device:alice".into(),
-                    account: "account:alice".into(),
-                    process: "process:alice".into(),
-                    client: "alice".into(),
-                },
-                ScenarioDeviceV2 {
-                    id: "device:bob".into(),
-                    account: "account:bob".into(),
-                    process: "process:bob".into(),
-                    client: "bob".into(),
-                },
-            ],
-            processes: vec![
-                ScenarioProcessV2 {
-                    id: "process:alice".into(),
+            accounts: clients
+                .into_iter()
+                .zip(["admin", "member"])
+                .map(|(client, role)| ScenarioAccountV2 {
+                    id: format!("account:{client}"),
+                    roles: vec![role.into()],
+                })
+                .collect(),
+            devices: clients
+                .map(|client| ScenarioDeviceV2 {
+                    id: format!("device:{client}"),
+                    account: format!("account:{client}"),
+                    process: format!("process:{client}"),
+                    client: client.into(),
+                })
+                .into(),
+            processes: clients
+                .into_iter()
+                .zip(relays.iter().cycle())
+                .map(|(client, &relay)| ScenarioProcessV2 {
+                    id: format!("process:{client}"),
                     binary_version: "test".into(),
                     policy_version: "v1".into(),
-                    relays: vec!["relay:a".into()],
-                },
-                ScenarioProcessV2 {
-                    id: "process:bob".into(),
-                    binary_version: "test".into(),
-                    policy_version: "v1".into(),
-                    relays: vec!["relay:b".into()],
-                },
-            ],
+                    relays: vec![relay.into()],
+                })
+                .collect(),
             groups: Vec::new(),
-            relays: vec![
-                ScenarioRelayV2 {
-                    id: "relay:a".into(),
+            relays: relays
+                .iter()
+                .map(|&id| ScenarioRelayV2 {
+                    id: id.into(),
                     implementation_version: "memory/v1".into(),
                     policy_version: "retain-all/v1".into(),
-                },
-                ScenarioRelayV2 {
-                    id: "relay:b".into(),
-                    implementation_version: "memory/v1".into(),
-                    policy_version: "retain-all/v1".into(),
-                },
-            ],
+                })
+                .collect(),
         }
     }
 
-    fn single_relay_topology() -> ScenarioTopologyV2 {
-        let mut topology = split_relay_topology();
-        topology.relays = vec![ScenarioRelayV2 {
-            id: DEFAULT_RELAY_ID.into(),
-            implementation_version: "memory/v1".into(),
-            policy_version: "retain-all/v1".into(),
-        }];
-        for process in &mut topology.processes {
-            process.relays = vec![DEFAULT_RELAY_ID.into()];
+    fn scenario(name: &str, steps: Vec<ScenarioStep>) -> ScenarioSpec {
+        ScenarioSpec {
+            name: name.into(),
+            spec_version: "2".into(),
+            clients: vec!["alice".into(), "bob".into()],
+            topology: relay_topology(&[DEFAULT_RELAY_ID]),
+            steps,
         }
-        topology
     }
 
-    async fn run_legacy_relay(scenario: &ScenarioSpec, context: &str) -> crate::ScenarioReport {
+    fn create_group(name: &str) -> ScenarioStep {
+        ScenarioStep::CreateGroup {
+            creator: "alice".into(),
+            name: name.into(),
+            invitees: vec!["bob".into()],
+            required_features: vec![],
+            initial_admins: Some(vec!["alice".into()]),
+            pending: "create".into(),
+        }
+    }
+
+    fn tick_bob() -> ScenarioStep {
+        ScenarioStep::Tick {
+            clients: vec!["bob".into()],
+        }
+    }
+
+    fn observe_bob() -> ScenarioStep {
+        ScenarioStep::Observe {
+            clients: vec!["bob".into()],
+        }
+    }
+
+    fn sync_bob(sync: ScenarioRelaySyncModeV2) -> ScenarioStep {
+        ScenarioStep::SyncRelayHistory {
+            clients: vec!["bob".into()],
+            sync,
+        }
+    }
+
+    fn send(payload: &str) -> ScenarioStep {
+        ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: payload.into(),
+        }
+    }
+
+    fn accept_all() -> ScenarioStep {
+        ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: Default::default(),
+            outcome: SubjectOutboundOutcome::Accepted,
+        }
+    }
+
+    fn visibility_for_bob(selector: ScenarioMessageSelectorV2, visible: bool) -> ScenarioStep {
+        ScenarioStep::SetRelayEventVisibility {
+            relay: DEFAULT_RELAY_ID.into(),
+            selector,
+            clients: vec!["bob".into()],
+            visible,
+        }
+    }
+
+    async fn run_engine(scenario: &ScenarioSpec) -> crate::ScenarioReport {
+        let mut subject = EngineHarnessSubject::new(
+            &scenario.clients,
+            ProtocolProfile::Legacy,
+            HarnessStorageMode::InMemorySqlite,
+        )
+        .unwrap();
+        run_scenario_report_with_subject(scenario, None, vec![], &mut subject)
+            .await
+            .unwrap()
+    }
+
+    async fn run_retained(scenario: &ScenarioSpec) -> crate::ScenarioReport {
         let mut subject = RetainedRelaySubject::new(
             &scenario.clients,
             &scenario.topology,
@@ -1238,60 +1270,33 @@ mod tests {
         .unwrap();
         run_scenario_report_with_subject(scenario, None, vec![], &mut subject)
             .await
-            .expect(context)
+            .unwrap()
     }
 
     #[tokio::test]
     async fn offline_client_recovers_from_retained_history() {
-        let scenario = ScenarioSpec {
-            name: "retained-relay/offline-recovery".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "retained".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let scenario = scenario(
+            "retained-relay/offline-recovery",
+            vec![
+                create_group("retained"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
                 ScenarioStep::SetClientOffline {
                     client: "bob".into(),
                 },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "while-offline".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
+                send("while-offline"),
+                accept_all(),
                 ScenarioStep::DeliverAll,
                 ScenarioStep::ReconnectClient {
                     client: "bob".into(),
                 },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::FullHistory,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                sync_bob(ScenarioRelaySyncModeV2::FullHistory),
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let report = run_legacy_relay(&scenario, "retained relay scenario").await;
+        );
+        let report = run_retained(&scenario).await;
         let observation = &report.observed_trace.as_ref().unwrap().observations[0];
         assert_eq!(observation.received_payloads, vec!["while-offline"]);
         assert!(report.relay_sync_observations.iter().any(|observation| {
@@ -1318,12 +1323,7 @@ mod tests {
                 initial_admins: Some(vec!["alice".into()]),
                 pending: "create".into(),
             },
-            ScenarioStep::AcknowledgeOutbound {
-                client: "alice".into(),
-                publication: None,
-                selection: Default::default(),
-                outcome: SubjectOutboundOutcome::Accepted,
-            },
+            accept_all(),
             ScenarioStep::DeliverAll,
             ScenarioStep::Tick {
                 clients: vec!["bob".into(), "carol".into(), "dave".into()],
@@ -1349,16 +1349,8 @@ mod tests {
                 ScenarioStep::Tick {
                     clients: vec!["carol".into(), "dave".into()],
                 },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: payload.clone(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
+                send(payload),
+                accept_all(),
                 ScenarioStep::DeliverAll,
                 ScenarioStep::Tick {
                     clients: vec!["carol".into(), "dave".into()],
@@ -1369,26 +1361,14 @@ mod tests {
             ScenarioStep::ReconnectClient {
                 client: "bob".into(),
             },
-            ScenarioStep::SyncRelayHistory {
-                clients: vec!["bob".into()],
-                sync: ScenarioRelaySyncModeV2::Incremental,
-            },
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["bob".into()],
-            },
+            sync_bob(ScenarioRelaySyncModeV2::Incremental),
+            tick_bob(),
+            observe_bob(),
             ScenarioStep::RestartClient {
                 client: "bob".into(),
             },
-            ScenarioStep::SyncRelayHistory {
-                clients: vec!["bob".into()],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            },
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+            sync_bob(ScenarioRelaySyncModeV2::FullHistory),
+            tick_bob(),
             ScenarioStep::ObserveExact {
                 clients: vec!["bob".into()],
             },
@@ -1472,7 +1452,7 @@ mod tests {
         );
     }
 
-    async fn assert_device_vector(json: &str, context: &str) {
+    async fn check_account_devices_vector(json: &str) {
         let fixture: crate::VectorFixture = serde_json::from_str(json).expect("vector parses");
         let scenario = fixture.scenario;
         let mut subject = RetainedRelaySubject::new(
@@ -1490,7 +1470,7 @@ mod tests {
             &mut subject,
         )
         .await
-        .expect(context);
+        .expect("run account-devices vector over retained relays");
 
         assert!(
             report.expectation_failures.is_empty(),
@@ -1501,21 +1481,17 @@ mod tests {
 
     #[tokio::test]
     async fn account_devices_support_and_activation_run_over_retained_relays() {
-        assert_device_vector(
-            include_str!("../vectors/account-devices-activation-needs-support.v1.json"),
-            "run account-devices vector over retained relays",
-        )
+        check_account_devices_vector(include_str!(
+            "../vectors/account-devices-activation-needs-support.v1.json"
+        ))
         .await;
     }
 
     #[tokio::test]
     async fn own_device_removal_race_runs_over_retained_relays() {
-        assert_device_vector(
-            include_str!(
-                "../vectors/account-devices-own-device-removal-loses-to-admin-remove.v1.json"
-            ),
-            "run the own-device removal race over retained relays",
-        )
+        check_account_devices_vector(include_str!(
+            "../vectors/account-devices-own-device-removal-loses-to-admin-remove.v1.json"
+        ))
         .await;
     }
 
@@ -1525,59 +1501,37 @@ mod tests {
             name: "retained-relay/history-equalization".into(),
             spec_version: "2".into(),
             clients: vec!["alice".into(), "bob".into()],
-            topology: split_relay_topology(),
+            topology: relay_topology(&["relay:a", "relay:b"]),
             steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "before".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+                create_group("before"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::ReconcileRelayHistories {
                     relays: vec!["relay:a".into(), "relay:b".into()],
                 },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::SetReconciliation,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
+                sync_bob(ScenarioRelaySyncModeV2::SetReconciliation),
+                tick_bob(),
                 ScenarioStep::UpdateGroupData {
                     client: "alice".into(),
                     name: "after".into(),
                     pending: "rename".into(),
                 },
                 ScenarioStep::accept_publication("alice", "rename"),
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Incremental,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
+                sync_bob(ScenarioRelaySyncModeV2::Incremental),
+                tick_bob(),
                 ScenarioStep::ObserveExact {
                     clients: vec!["alice".into(), "bob".into()],
                 },
                 ScenarioStep::ReconcileRelayHistories {
                     relays: vec!["relay:a".into(), "relay:b".into()],
                 },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::SetReconciliation,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
+                sync_bob(ScenarioRelaySyncModeV2::SetReconciliation),
+                tick_bob(),
                 ScenarioStep::ObserveExact {
                     clients: vec!["alice".into(), "bob".into()],
                 },
             ],
         };
-        let report = run_legacy_relay(&scenario, "relay equalization scenario").await;
+        let report = run_retained(&scenario).await;
         let observations = &report.observed_trace.as_ref().unwrap().observations;
         assert_ne!(
             observations[0].canonical_state,
@@ -1604,44 +1558,17 @@ mod tests {
             clients: vec!["alice".into(), "bob".into()],
             topology: Default::default(),
             steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "identity-compat".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+                create_group("identity-compat"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
                 ScenarioStep::ObserveExact {
                     clients: vec!["alice".into(), "bob".into()],
                 },
             ],
         };
-        let mut engine = EngineHarnessSubject::new(
-            &scenario.clients,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let engine_report = run_scenario_report_with_subject(&scenario, None, vec![], &mut engine)
-            .await
-            .unwrap();
-        let mut retained = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let retained_report =
-            run_scenario_report_with_subject(&scenario, None, vec![], &mut retained)
-                .await
-                .unwrap();
+        let engine_report = run_engine(&scenario).await;
+        let retained_report = run_retained(&scenario).await;
 
         let expected = [
             "793dc81a03aead8b1f82608c9b9ea4a3de318fb0f4409d2e8e45ee09e570f9d3",
@@ -1680,98 +1607,38 @@ mod tests {
             class: Some(ScenarioTransportClass::Welcome),
             ..Default::default()
         };
-        let engine_scenario = ScenarioSpec {
-            name: "scenario-ir/create-action-id-engine".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "engine-create-id".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let engine_scenario = scenario(
+            "scenario-ir/create-action-id-engine",
+            vec![
+                create_group("engine-create-id"),
                 ScenarioStep::DuplicateMessage {
                     selector: create_selector.clone(),
                 },
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let mut engine = EngineHarnessSubject::new(
-            &engine_scenario.clients,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let engine_report =
-            run_scenario_report_with_subject(&engine_scenario, None, vec![], &mut engine)
-                .await
-                .unwrap();
+        );
+        let engine_report = run_engine(&engine_scenario).await;
         assert_eq!(
             engine_report.observed_trace.as_ref().unwrap().observations[0].member_count,
             2
         );
 
-        let retained_scenario = ScenarioSpec {
-            name: "scenario-ir/create-action-id-retained".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "retained-create-id".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let retained_scenario = scenario(
+            "scenario-ir/create-action-id-retained",
+            vec![
+                create_group("retained-create-id"),
                 ScenarioStep::accept_publication("alice", "create"),
-                ScenarioStep::SetRelayEventVisibility {
-                    relay: DEFAULT_RELAY_ID.into(),
-                    selector: create_selector.clone(),
-                    clients: vec!["bob".into()],
-                    visible: false,
-                },
-                ScenarioStep::SetRelayEventVisibility {
-                    relay: DEFAULT_RELAY_ID.into(),
-                    selector: create_selector,
-                    clients: vec!["bob".into()],
-                    visible: true,
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::FullHistory,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                visibility_for_bob(create_selector.clone(), false),
+                visibility_for_bob(create_selector, true),
+                sync_bob(ScenarioRelaySyncModeV2::FullHistory),
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let mut retained = RetainedRelaySubject::new(
-            &retained_scenario.clients,
-            &retained_scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let retained_report =
-            run_scenario_report_with_subject(&retained_scenario, None, vec![], &mut retained)
-                .await
-                .unwrap();
+        );
+        let retained_report = run_retained(&retained_scenario).await;
         assert_eq!(
             retained_report
                 .observed_trace
@@ -1785,12 +1652,9 @@ mod tests {
 
     #[tokio::test]
     async fn artifact_free_founding_create_does_not_leak_its_action_id() {
-        let scenario = ScenarioSpec {
-            name: "scenario-ir/artifact-free-create-action-id".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
+        let scenario = scenario(
+            "scenario-ir/artifact-free-create-action-id",
+            vec![
                 ScenarioStep::CreateGroup {
                     creator: "alice".into(),
                     name: "founding-create".into(),
@@ -1806,24 +1670,11 @@ mod tests {
                 },
                 ScenarioStep::accept_publication("alice", "invite"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let mut engine = EngineHarnessSubject::new(
-            &scenario.clients,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut engine)
-            .await
-            .unwrap();
+        );
+        let report = run_engine(&scenario).await;
 
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].member_count,
@@ -1833,82 +1684,33 @@ mod tests {
 
     #[tokio::test]
     async fn eose_does_not_heal_hidden_cursor_history_but_full_backfill_does() {
-        let scenario = ScenarioSpec {
-            name: "retained-relay/eose-versus-completeness".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "eose".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let application = || ScenarioMessageSelectorV2 {
+            sender: Some("alice".into()),
+            class: Some(ScenarioTransportClass::Application),
+            ..Default::default()
+        };
+        let scenario = scenario(
+            "retained-relay/eose-versus-completeness",
+            vec![
+                create_group("eose"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "hidden".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
-                ScenarioStep::SetRelayEventVisibility {
-                    relay: DEFAULT_RELAY_ID.into(),
-                    selector: ScenarioMessageSelectorV2 {
-                        sender: Some("alice".into()),
-                        class: Some(ScenarioTransportClass::Application),
-                        ..Default::default()
-                    },
-                    clients: vec!["bob".into()],
-                    visible: false,
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Incremental,
-                },
-                ScenarioStep::SetRelayEventVisibility {
-                    relay: DEFAULT_RELAY_ID.into(),
-                    selector: ScenarioMessageSelectorV2 {
-                        sender: Some("alice".into()),
-                        class: Some(ScenarioTransportClass::Application),
-                        ..Default::default()
-                    },
-                    clients: vec!["bob".into()],
-                    visible: true,
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Incremental,
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Since {
-                        timestamp: u64::MAX,
-                    },
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::FullHistory,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
+                send("hidden"),
+                accept_all(),
+                visibility_for_bob(application(), false),
+                sync_bob(ScenarioRelaySyncModeV2::Incremental),
+                visibility_for_bob(application(), true),
+                sync_bob(ScenarioRelaySyncModeV2::Incremental),
+                sync_bob(ScenarioRelaySyncModeV2::Since {
+                    timestamp: u64::MAX,
+                }),
+                sync_bob(ScenarioRelaySyncModeV2::FullHistory),
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let report = run_legacy_relay(&scenario, "hidden cursor scenario").await;
+        );
+        let report = run_retained(&scenario).await;
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
             vec!["hidden"]
@@ -1930,54 +1732,24 @@ mod tests {
 
     #[tokio::test]
     async fn since_query_does_not_consume_the_incremental_cursor() {
-        let scenario = ScenarioSpec {
-            name: "retained-relay/since-preserves-incremental-cursor".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "since-cursor".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let scenario = scenario(
+            "retained-relay/since-preserves-incremental-cursor",
+            vec![
+                create_group("since-cursor"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "below-since-floor".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Since {
-                        timestamp: u64::MAX,
-                    },
-                },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::Incremental,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                tick_bob(),
+                send("below-since-floor"),
+                accept_all(),
+                sync_bob(ScenarioRelaySyncModeV2::Since {
+                    timestamp: u64::MAX,
+                }),
+                sync_bob(ScenarioRelaySyncModeV2::Incremental),
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let report = run_legacy_relay(&scenario, "since query scenario").await;
+        );
+        let report = run_retained(&scenario).await;
 
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
@@ -1995,63 +1767,28 @@ mod tests {
 
     #[tokio::test]
     async fn relay_reverse_order_and_duplicates_are_explicit_and_deduplicated() {
-        let scenario = ScenarioSpec {
-            name: "retained-relay/order-duplicates".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "order".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
+        let scenario = scenario(
+            "retained-relay/order-duplicates",
+            vec![
+                create_group("order"),
                 ScenarioStep::accept_publication("alice", "create"),
                 ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "first".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "second".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
+                tick_bob(),
+                send("first"),
+                accept_all(),
+                send("second"),
+                accept_all(),
                 ScenarioStep::ConfigureRelay {
                     relay: DEFAULT_RELAY_ID.into(),
                     order: ScenarioRelayOrderV2::Reverse,
                     duplicate_copies: 2,
                 },
-                ScenarioStep::SyncRelayHistory {
-                    clients: vec!["bob".into()],
-                    sync: ScenarioRelaySyncModeV2::FullHistory,
-                },
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["bob".into()],
-                },
+                sync_bob(ScenarioRelaySyncModeV2::FullHistory),
+                tick_bob(),
+                observe_bob(),
             ],
-        };
-        let report = run_legacy_relay(&scenario, "relay ordering scenario").await;
+        );
+        let report = run_retained(&scenario).await;
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
             vec!["second", "first"]
@@ -2095,11 +1832,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let retained_before = subject
-            .relays
-            .values()
-            .map(|relay| relay.history.len())
-            .sum::<usize>();
+        let retained_count = |subject: &RetainedRelaySubject| {
+            subject
+                .relays
+                .values()
+                .map(|relay| relay.history.len())
+                .sum::<usize>()
+        };
+        let retained_before = retained_count(&subject);
 
         subject
             .send_application(SubjectSendApplication {
@@ -2113,11 +1853,7 @@ mod tests {
         assert_eq!(app.len(), 1);
         subject.deliver_all().unwrap();
         assert_eq!(
-            subject
-                .relays
-                .values()
-                .map(|relay| relay.history.len())
-                .sum::<usize>(),
+            retained_count(&subject),
             retained_before,
             "querying relays must not publish unresolved artifacts"
         );
@@ -2130,11 +1866,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            subject
-                .relays
-                .values()
-                .map(|relay| relay.history.len())
-                .sum::<usize>(),
+            retained_count(&subject),
             retained_before,
             "definite nonpublication must leave no retained event"
         );

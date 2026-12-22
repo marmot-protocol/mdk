@@ -1,5 +1,6 @@
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, ScenarioReport, generate_convergence_e2e_delivery_case,
+    FailureCapsuleSensitivity, GeneratedScenarioInputV1, ScenarioReport,
+    TerminalOutcomeClassification, generate_convergence_e2e_delivery_case, read_failure_capsule,
     resolve_scenario_input_bytes,
 };
 use std::path::Path;
@@ -124,11 +125,30 @@ fn strict_worker_failure_writes_a_portable_capsule() {
     assert_eq!(status.code(), Some(1));
 
     let stem = "convergence-e2e-delivery-v1-seed-42-case-0";
-    assert!(out.join(format!("{stem}.json")).is_file());
-    assert!(
-        out.join(format!("{stem}-failure-capsule.v1.json"))
-            .is_file()
+    let report: ScenarioReport = serde_json::from_slice(
+        &std::fs::read(out.join(format!("{stem}.json"))).expect("worker report reads"),
+    )
+    .expect("worker report parses");
+    assert!(!report.oracle.weak_oracle_warnings.is_empty());
+    let capsule = read_failure_capsule(&out.join(format!("{stem}-failure-capsule.v1.json")))
+        .expect("worker capsule validates");
+    assert_eq!(
+        capsule.sensitivity,
+        FailureCapsuleSensitivity::SyntheticShareable
     );
+    assert_eq!(
+        capsule.failure.classification,
+        TerminalOutcomeClassification::OracleViolation
+    );
+    assert!(
+        capsule
+            .failure
+            .failure_kind
+            .starts_with("weak_oracle_warning:")
+    );
+    assert!(capsule.captured_transport_artifacts.is_empty());
+    assert!(capsule.byte_replay.is_none());
+    assert_eq!(capsule.report, report);
 }
 
 #[test]

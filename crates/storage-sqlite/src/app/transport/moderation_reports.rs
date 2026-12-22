@@ -403,6 +403,11 @@ mod tests {
         }
         // The never-attempted report comes first, then the least recently tried.
         assert_eq!(ids(), "fa");
+        assert!(
+            app.record_moderation_report_attempt(&"a".repeat(32), AcceptedPending, 7_000)
+                .unwrap()
+        );
+        assert_eq!(ids(), "fb");
     }
 
     #[test]
@@ -425,15 +430,36 @@ mod tests {
 
     #[test]
     fn prune_and_purge_remove_the_right_rows() {
-        let app = staged(&[('a', 'd', 1_000), ('b', 'e', 2_000), ('f', 'f', 9_000)]);
-        app.record_moderation_report_attempt(&"b".repeat(32), Published, 2_500)
-            .unwrap();
+        let app = staged(&[
+            ('a', 'd', 1_000),
+            ('b', 'e', 2_000),
+            ('c', 'a', 1_500),
+            ('d', 'b', 3_000),
+            ('f', 'f', 9_000),
+        ]);
+        for (id, at) in [('b', 2_500), ('d', 3_500)] {
+            assert!(
+                app.record_moderation_report_attempt(&id.to_string().repeat(32), Published, at)
+                    .unwrap()
+            );
+        }
 
         // Published metadata before 3s goes; pending before 1.5s is abandoned.
         assert_eq!(app.prune_moderation_reports(3_000, 1_500).unwrap(), 1);
-        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 1);
+        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 3);
+        assert_eq!(
+            app.pending_moderation_reports(10).unwrap(),
+            [entry('c', 'a', 1_500), entry('f', 'f', 9_000)]
+        );
+        let retained = app
+            .moderation_report_by_dedupe_key(&"b".repeat(64), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.report_id, "d".repeat(32));
+        assert_eq!(retained.outcome, Published);
 
-        assert_eq!(app.purge_moderation_reports().unwrap(), 1);
+        assert_eq!(app.purge_moderation_reports().unwrap(), 3);
+        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 0);
         assert!(!app.has_pending_moderation_reports().unwrap());
     }
 
@@ -442,6 +468,8 @@ mod tests {
         let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let mut published = entry('a', 'd', 1_000);
         published.outcome = Published;
-        assert!(app.stage_moderation_report(&published).is_err());
+        assert!(matches!(app.stage_moderation_report(&published),
+            Err(StorageError::Backend(detail)) if detail == "staged moderation report must keep its wrap until published"));
+        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 0);
     }
 }

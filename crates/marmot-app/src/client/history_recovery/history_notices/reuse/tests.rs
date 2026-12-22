@@ -14,36 +14,27 @@ use marmot_session::ChangeStamp;
 use storage_sqlite::{SqliteAppStorage, TransportReconciliationRoute};
 
 use super::super::ledger_tests::{catching_up, fixture, rejoin};
-use super::super::{Fact, GroupFacts, LiveFacts};
+use super::super::{Fact, GroupFacts, LiveFacts, arm_gaps, hide_group};
 use super::{RecoveryAnswer, RecoveryInputs};
 use crate::client::AppClient;
 use crate::{AccountRecoveryStatus, AppError};
 
 /// A group's change stamp now, while the group is in the mirror.
 fn stamp_now(client: &AppClient, group_id: &[u8]) -> Option<ChangeStamp> {
-    let hex = hex::encode(group_id);
+    client.state.groups.get_hex(&hex::encode(group_id))?;
     client
-        .state
-        .groups
-        .get_hex(&hex)
-        .is_some()
-        .then(|| {
-            client
-                .runtime
-                .group_change_generations([&GroupId::new(group_id.to_vec())])
-                .pop()
-                .map(|generation| generation.state)
-        })
-        .flatten()
+        .runtime
+        .group_change_generations([&GroupId::new(group_id.to_vec())])
+        .pop()
+        .map(|generation| generation.state)
 }
 
 /// Facts as A's group entries give them: a mirror group's stamp read before
 /// its facts, the facts read live. `outside` reads as a group outside the
 /// mirror and `unsettled` as a group whose checks failed on something other
 /// than a fact about it.
-#[derive(Default)]
 struct EntryFacts<'a> {
-    client: Option<&'a AppClient>,
+    client: &'a AppClient,
     stamps: RefCell<HashMap<Vec<u8>, Option<ChangeStamp>>>,
     outside: Option<Vec<u8>>,
     unsettled: Option<Vec<u8>>,
@@ -52,17 +43,14 @@ struct EntryFacts<'a> {
 impl<'a> EntryFacts<'a> {
     fn of(client: &'a AppClient) -> Self {
         Self {
-            client: Some(client),
-            ..Self::default()
+            client,
+            stamps: RefCell::default(),
+            outside: None,
+            unsettled: None,
         }
     }
 
-    fn client(&self) -> &'a AppClient {
-        self.client.unwrap()
-    }
-
     fn settle(&self, group_id: &[u8], mut fact: Fact) -> Fact {
-        self.stamp(group_id);
         if self.unsettled.as_deref() == Some(group_id) {
             fact.settled = false;
         }
@@ -73,12 +61,12 @@ impl<'a> EntryFacts<'a> {
 impl GroupFacts for EntryFacts<'_> {
     fn host_may_see(&self, group_id: &[u8]) -> Fact {
         self.stamp(group_id);
-        self.settle(group_id, LiveFacts(self.client()).host_may_see(group_id))
+        self.settle(group_id, LiveFacts(self.client).host_may_see(group_id))
     }
 
     fn unrecoverable(&self, group_id: &[u8]) -> Fact {
         self.stamp(group_id);
-        self.settle(group_id, LiveFacts(self.client()).unrecoverable(group_id))
+        self.settle(group_id, LiveFacts(self.client).unrecoverable(group_id))
     }
 
     fn stamp(&self, group_id: &[u8]) -> Option<ChangeStamp> {
@@ -88,7 +76,7 @@ impl GroupFacts for EntryFacts<'_> {
         self.stamps
             .borrow_mut()
             .entry(group_id.to_vec())
-            .or_insert_with(|| stamp_now(self.client(), group_id))
+            .or_insert_with(|| stamp_now(self.client, group_id))
             .clone()
     }
 }
@@ -138,17 +126,20 @@ fn status(kept: &Option<RecoveryAnswer>) -> &AccountRecoveryStatus {
 
 /// Park an epoch-gap notice for `group`.
 fn park_gap(client: &AppClient, app: &SqliteAppStorage, group: &GroupId) {
-    app.arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-        group_id_hex: hex::encode(group.as_slice()),
-        stalled_epoch: client.group_mls_state(group).unwrap().epoch,
-    }])
-    .unwrap();
+    arm_gaps(client, app, [group]);
     let storage = client.app.account_storage("alice").unwrap();
     for demand in app.pending_recovery_demands().unwrap() {
         if demand.group_id.as_deref() == Some(group.as_slice()) {
             super::super::park_recovery_for_test(&storage, demand.ticket.id);
         }
     }
+}
+
+fn kept_answer(client: &AppClient) -> Option<RecoveryAnswer> {
+    let mut kept = None;
+    assert!(publish(client, &mut kept));
+    assert!(!publish(client, &mut kept), "nothing moved");
+    kept
 }
 
 /// What else the answer reads, to show a move changed only one field.
@@ -175,9 +166,7 @@ async fn a_recovery_notice_write_ends_the_kept_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (client, app, group, _) = fixture(&dir).await;
     park_gap(&client, &app, &group);
-    let mut kept = None;
-    assert!(publish(&client, &mut kept));
-    assert!(!publish(&client, &mut kept), "nothing moved");
+    let mut kept = kept_answer(&client);
     let parked_at = status(&kept).notices[0].parked_at_ms;
 
     let before = Others::now(&client, &group);
@@ -205,9 +194,7 @@ async fn a_route_change_ends_the_kept_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (client, app, group, route) = fixture(&dir).await;
     rejoin(&app, &group, &route);
-    let mut kept = None;
-    assert!(publish(&client, &mut kept));
-    assert!(!publish(&client, &mut kept), "nothing moved");
+    let mut kept = kept_answer(&client);
     assert_eq!(status(&kept).notices.len(), 1);
     let read = |kept: &Option<RecoveryAnswer>| {
         kept.as_ref()
@@ -243,9 +230,7 @@ async fn a_survey_ends_the_kept_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (client, _app, group, route) = fixture(&dir).await;
     catching_up(&client, &[&route]);
-    let mut kept = None;
-    assert!(publish(&client, &mut kept));
-    assert!(!publish(&client, &mut kept), "nothing moved");
+    let mut kept = kept_answer(&client);
     assert_eq!(
         status(&kept).catching_up_group_ids_hex,
         vec![hex::encode(group.as_slice())]
@@ -319,21 +304,11 @@ async fn a_named_groups_change_ends_the_kept_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (client, app, group, _) = fixture(&dir).await;
     park_gap(&client, &app, &group);
-    let mut kept = None;
-    assert!(publish(&client, &mut kept));
-    assert!(!publish(&client, &mut kept), "nothing moved");
+    let mut kept = kept_answer(&client);
     assert_eq!(status(&kept).notices.len(), 1);
 
     let before = Others::now(&client, &group);
-    assert!(
-        app.insert_device_group(&storage_sqlite::DeviceGroupRecord {
-            group_id_hex: hex::encode(group.as_slice()),
-            trust: storage_sqlite::DeviceGroupTrust::Untrusted,
-            key_package_ref_hex: None,
-            recorded_at: crate::unix_now_seconds(),
-        })
-        .unwrap()
-    );
+    hide_group(&app, &group);
     let after = Others::now(&client, &group);
     assert_eq!(after.inputs, before.inputs);
     assert!(!after.stamp.unwrap().unchanged_since(&before.stamp.unwrap()));

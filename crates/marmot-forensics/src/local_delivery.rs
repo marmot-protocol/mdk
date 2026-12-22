@@ -1861,6 +1861,21 @@ mod tests {
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let old = prepared_batch(&mut worker);
+        let other_state = state_dir.with_file_name("other-delivery");
+        let mut other = LocalAuditDelivery::open(&active, &other_state, "receiver-B").unwrap();
+        let other_batch = prepared_batch(&mut other);
+        assert_ne!(other_batch.token.destination(), old.token.destination());
+        assert_eq!(
+            other_batch.token,
+            DeliveryToken {
+                destination: other_batch.token.destination.clone(),
+                ..old.token.clone()
+            }
+        );
+        complete(&mut other, &old, DeliveryStep::Stale);
+        assert_eq!(other.state.journals[0].acknowledged, 0);
+        complete(&mut other, &other_batch, DeliveryStep::Accepted);
+
         recorder.rotate().unwrap();
         record(&recorder, "new");
         assert_step(&mut worker, DeliveryStep::Gap);
@@ -1869,12 +1884,6 @@ mod tests {
         complete(&mut worker, &old, DeliveryStep::Stale);
         assert_eq!(worker.state.journals[1].acknowledged, 0);
 
-        let other_state = state_dir.with_file_name("other-delivery");
-        let mut other = LocalAuditDelivery::open(&active, &other_state, "receiver-B").unwrap();
-        let other_batch = prepared_batch(&mut other);
-        complete(&mut other, &current, DeliveryStep::Stale);
-        assert_eq!(other.state.journals[0].acknowledged, 0);
-        complete(&mut other, &other_batch, DeliveryStep::Accepted);
         complete(&mut worker, &current, DeliveryStep::Accepted);
     }
 
@@ -2324,10 +2333,22 @@ mod tests {
             .filter(|gap| gap.reason == GapReason::CursorOverflow)
             .collect();
         assert!(!overflow.is_empty());
-        let stem = worker.state.source.strip_suffix(".jsonl").unwrap();
-        for batch in &sink.batches {
-            assert!(sealed_index(stem, &batch.segment).is_none_or(|index| index > floor));
-        }
+        let retained = &old[floor as usize..];
+        assert!(!retained.is_empty());
+        let mut sent: Vec<_> = sink
+            .batches
+            .iter()
+            .filter(|batch| batch.segment != worker.state.source)
+            .map(|batch| batch.segment.as_str())
+            .collect();
+        sent.sort_unstable();
+        assert!(
+            sent.into_iter().eq(retained.iter().map(|path| path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()))
+        );
         // Every untracked segment above the floor was still delivered once.
         let delivered = sink.batches.len();
         drain(&mut worker, &mut sink);
@@ -2521,14 +2542,61 @@ mod tests {
     fn delivered_segment_rewritten_with_restored_mtime_is_delivered_again() {
         let (_dir, active, state_dir, recorder) = setup();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        drain(&mut worker, &mut FakeReceiver::default());
+        let original = fs::read(&sealed).unwrap();
+        let (worker, sink) = open_drained(&active, &state_dir);
+        let name = sealed.file_name().unwrap().to_str().unwrap();
+        let first = sink
+            .batches
+            .iter()
+            .find(|batch| batch.segment == name)
+            .unwrap();
+        assert_eq!(first.bodies.concat(), original);
         drop(worker);
-        // Let the change-time clock tick past the original write.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let mut row: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        row["seq"] = serde_json::json!("9");
+        let mut replacement = serde_json::to_vec(&row).unwrap();
+        replacement.push(b'\n');
+        assert_eq!(replacement.len(), original.len());
+        assert_ne!(
+            &replacement[..FINGERPRINT_BYTES],
+            &original[..FINGERPRINT_BYTES]
+        );
+        let file = OpenOptions::new().write(true).open(&sealed).unwrap();
+        let before = file.metadata().unwrap();
+        (&file).write_all(&replacement).unwrap();
+        let restore_mtime = |before: &fs::Metadata| {
+            let mtime = before.modified().unwrap();
+            file.set_modified(mtime).unwrap();
+            #[cfg(unix)]
+            {
+                let start = std::time::Instant::now();
+                while change_time_ns(&file.metadata().unwrap()) == change_time_ns(before) {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(3),
+                        "ctime did not advance"
+                    );
+                    std::thread::yield_now();
+                    file.set_modified(mtime).unwrap();
+                }
+            }
+            assert_eq!(file.metadata().unwrap().modified().unwrap(), mtime);
+        };
+        restore_mtime(&before);
+        let (worker, sink) = open_drained(&active, &state_dir);
+        let [second] = sink.batches.as_slice() else {
+            panic!("expected only the rewritten segment")
+        };
+        assert_eq!(second.segment, name);
+        assert_eq!(second.bodies.concat(), replacement);
+        assert_ne!(second.token.generation(), first.token.generation());
+        drop(worker);
+
+        let before = file.metadata().unwrap();
         corrupt_segment_preserving_mtime(&sealed);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        drain(&mut worker, &mut FakeReceiver::default());
+        restore_mtime(&before);
+        let (worker, sink) = open_drained(&active, &state_dir);
+        assert!(sink.batches.is_empty());
         // The rewrite is a new generation, read from its first byte.
         assert!(worker.gaps().iter().any(|gap| {
             gap.reason == GapReason::InvalidRecord
@@ -3039,9 +3107,37 @@ mod tests {
         assert_eq!(worker.backlog(), DeliveryBacklog::default());
 
         // An undelivered source that disappears is a gap, not backlog.
-        record(&recorder, "lost");
-        prepared_batch(&mut worker);
         drop(recorder);
+        let mut lost_row: serde_json::Value = serde_json::from_str(
+            fs::read_to_string(&active)
+                .unwrap()
+                .lines()
+                .next_back()
+                .unwrap(),
+        )
+        .unwrap();
+        lost_row["seq"] = serde_json::json!("4");
+        let timestamp = first_wall_time(&active) + 1;
+        lost_row["wall_time_ms"] = serde_json::json!(timestamp.to_string());
+        let mut suffix = serde_json::to_vec(&lost_row).unwrap();
+        suffix.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(&active)
+            .unwrap()
+            .write_all(&suffix)
+            .unwrap();
+        let batch = prepared_batch(&mut worker);
+        assert_eq!(batch.bodies.concat(), suffix);
+        assert_eq!(
+            worker.backlog(),
+            DeliveryBacklog {
+                undelivered_bytes: suffix.len() as u64,
+                undelivered_segments: 1,
+                gaps: 0,
+                oldest_undelivered_wall_time_ms: Some(timestamp),
+            }
+        );
         let lost = active.with_file_name(format!("{stem}-seg000002.jsonl"));
         fs::rename(&active, &lost).unwrap();
         let _recorder = open_test_recorder(&active);

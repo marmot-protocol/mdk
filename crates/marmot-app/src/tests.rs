@@ -43,6 +43,8 @@ mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;
 #[cfg(feature = "test-policy-overrides")]
+mod push_pending_invitation;
+#[cfg(feature = "test-policy-overrides")]
 mod push_repair;
 #[cfg(feature = "test-policy-overrides")]
 mod push_snapshot;

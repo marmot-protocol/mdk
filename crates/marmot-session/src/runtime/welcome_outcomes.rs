@@ -603,17 +603,40 @@ mod tests {
     /// keeps the whole invite listed.
     #[test]
     fn an_invite_is_retained_until_all_its_welcomes_settle() {
-        let outcome = |state| WelcomeDeliveryOutcome {
-            record: record(1, 10),
-            state,
+        const THIRTY_DAYS: u64 = 30 * 24 * 60 * 60;
+        let accepted = WelcomeDeliveryOutcome {
+            record: WelcomeDeliveryRecord {
+                created_at: Timestamp(10),
+                last_attempt_at: Some(Timestamp(20)),
+                accepted_at: Some(Timestamp(30)),
+                ..record(1, 10)
+            },
+            state: WelcomeDeliveryState::RelayAccepted,
             deliver_until: None,
         };
-        let now = Timestamp(INVITE_DELIVERY_RETENTION_SECS);
-        let accepted = outcome(WelcomeDeliveryState::RelayAccepted);
-        let sending = outcome(WelcomeDeliveryState::Sending { last_problem: None });
-        assert!(past_retention(std::slice::from_ref(&accepted), now));
-        assert!(!past_retention(&[accepted.clone(), sending], now));
-        assert!(!past_retention(&[accepted], Timestamp(now.0 - 1)));
+        let mut devices = [
+            accepted,
+            WelcomeDeliveryOutcome {
+                record: WelcomeDeliveryRecord {
+                    created_at: Timestamp(15),
+                    last_attempt_at: Some(Timestamp(40)),
+                    ..record(2, 10)
+                },
+                state: WelcomeDeliveryState::Sending { last_problem: None },
+                deliver_until: None,
+            },
+        ];
+        assert!(!past_retention(&devices, Timestamp(40 + THIRTY_DAYS)));
+        devices[1].state = WelcomeDeliveryState::Undeliverable {
+            cause: WelcomeDeliveryProblem::RelaysUnreachable,
+        };
+        assert!(!past_retention(&devices, Timestamp(40 + THIRTY_DAYS - 1)));
+        assert!(past_retention(&devices, Timestamp(40 + THIRTY_DAYS)));
+        assert!(!past_retention(
+            &devices[..1],
+            Timestamp(30 + THIRTY_DAYS - 1)
+        ));
+        assert!(past_retention(&devices[..1], Timestamp(30 + THIRTY_DAYS)));
     }
 
     /// A pass short of a two-acknowledgement policy keeps its problem though
