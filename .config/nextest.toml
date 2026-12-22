@@ -98,6 +98,16 @@ filter = 'package(marmot-app) & test(=tests::device_pairing::three_device_journe
 threads-required = "num-cpus"
 priority = 90
 
+# Each PQ multi-device journey spawns 4-5 separate `cgka-conformance-node` OS
+# processes with encrypted SQLCipher stores and waits on live settlement and
+# 10 s local worker reads. Reserve the full nextest worker budget so competing
+# journeys and `offline_catchup_regression` runs cannot starve worker replies
+# on 4-vCPU runners.
+[[profile.default.overrides]]
+filter = 'package(cgka-conformance-simulator) & binary(app_runtime_journeys) & test(/^pq_multi_device_journeys::pq_md_/)'
+threads-required = "num-cpus"
+priority = 90
+
 # CI profile (`cargo nextest run --profile ci`).
 #
 # Retries are a safety net for transient infrastructure hiccups (mock-relay bind

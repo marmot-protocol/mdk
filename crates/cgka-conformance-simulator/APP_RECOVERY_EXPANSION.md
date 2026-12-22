@@ -82,7 +82,7 @@ must not replace initial failed verdicts. Expensive generated executions are opt
 only cheap generator/oracle contract tests join ordinary PR testing. Weekly/manual
 hardening runs the six-case expansion in its own matrix job, with serial catch-up,
 independent verdicts and a separate evidence artifact. The 72-case baseline job
-uses four-way catch-up to match the 4-vCPU hosted runner. The 48-cycle profile remains explicit manual coverage.
+uses two-way catch-up to leave headroom on the 4-vCPU hosted runner. The 48-cycle profile remains explicit manual coverage.
 
 ## Negative discovery scan investigation
 
