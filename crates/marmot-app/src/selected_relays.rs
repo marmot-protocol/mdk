@@ -40,7 +40,7 @@ impl MarmotApp {
     }
 
     /// Change where the account's later lookups and publications may go. A
-    /// copy already being sent to an indexer when this returns may still finish.
+    /// lookup, copy or one-shot setup call already under way may still finish.
     pub fn set_account_selected_relays_only(
         &self,
         account_ref: &str,

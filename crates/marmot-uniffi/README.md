@@ -1074,8 +1074,10 @@ What the choice does not do:
 - It covers this account's own lists and profile on this device. Finding other
   people's KeyPackages and opening public event previews can still ask the
   indexers, and a linked device keeps its own choice.
-- It withdraws nothing already published, and a copy already being sent when you
-  set it may finish.
+- It withdraws nothing already published. A lookup or copy already under way when
+  you set it may finish, and a `login` or identity-creation call already running
+  keeps the relay-list choice it started with, though it starts no new indexer
+  copy.
 
 `accountIdHex` / `normalizeMemberRef` accept `nprofile` and
 `nostr:nprofile` mentions and QR scans in addition to hex, `npub`,

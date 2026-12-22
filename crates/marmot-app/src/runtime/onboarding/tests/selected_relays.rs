@@ -300,40 +300,64 @@ async fn generated_identity_stays_off_indexers_until_the_host_widens_it() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restricting_an_account_stops_the_copy_of_a_publication_in_flight() {
-    let (_dir, runtime, network, _secrets) = generated_setup_fixture();
-    let created = runtime.create_identity(request(false)).await.unwrap();
-    drain_copies(&runtime).await;
-    let id = created.account.account_id_hex;
-    let mut kinds = network.indexer_publications();
-    kinds.sort_unstable();
-    assert_eq!(kinds, vec![0, 10002, 10050]);
-
-    network.block_publish.store(true, Ordering::SeqCst);
-    let publishing = tokio::spawn({
-        let runtime = runtime.clone();
-        let id = id.clone();
-        async move {
-            runtime
-                .publish_user_profile_using_account_relays_and_indexers(
-                    &id,
-                    UserProfileMetadata::default(),
-                    public_indexers(),
-                )
-                .await
-        }
-    });
-    while network.held_publishes.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
+// One thread, so the copy stays queued until this test awaits.
+#[tokio::test]
+async fn restricting_an_account_stops_an_indexer_copy_still_queued() {
+    for restricted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let network = Arc::new(Network::default());
+        let runtime = runtime(dir.path(), network.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let app = &runtime.accounts().app;
+        let account = app
+            .account_home()
+            .import_nostr_account_idempotent(&keys.secret_key().to_bech32().unwrap())
+            .unwrap()
+            .account()
+            .clone();
+        app.spawn_public_indexer_copy(
+            crate::PublicIndexerCopy::new(
+                network.clone(),
+                MemberId::new(keys.public_key().to_bytes().to_vec()),
+                vec![signed(&keys, 0, vec![], "{}", unix_now_seconds())],
+                public_indexers(),
+            )
+            .unwrap(),
+        );
+        app.set_account_selected_relays_only(&account.label, restricted)
+            .unwrap();
+        drain_copies(&runtime).await;
+        let expected: &[u64] = if restricted { &[] } else { &[0] };
+        assert_eq!(network.indexer_publications(), expected);
+        runtime.shutdown_and_close().await.unwrap();
     }
-    let app = &runtime.accounts().app;
-    app.set_account_selected_relays_only(&id, true).unwrap();
-    network.block_publish.store(false, Ordering::SeqCst);
-    network.release_publish.notify_waiters();
-    publishing.await.unwrap().unwrap();
-    drain_copies(&runtime).await;
-    assert_eq!(network.indexer_publications().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricting_an_account_during_the_inbox_lookup_prevents_automatic_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+    let setup = runtime.account_setup();
+    setup
+        .begin_with_keys(&keys, auto_inbox_options())
+        .await
+        .unwrap();
+    *network.during_inbox_lookup.lock() = Some(Box::new({
+        let app = runtime.accounts().app.clone();
+        let id = id.clone();
+        move || app.set_account_selected_relays_only(&id, true).unwrap()
+    }));
+    let snapshot = setup.run_onboarding(&id).await.unwrap();
+    assert!(network.during_inbox_lookup.lock().is_none());
+    assert_eq!(
+        snapshot.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::NeedsInput
+    );
+    assert!(network.attempts.lock().is_empty());
     runtime.shutdown_and_close().await.unwrap();
 }
 

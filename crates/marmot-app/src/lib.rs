@@ -4342,10 +4342,15 @@ impl MarmotApp {
 
     pub(crate) fn spawn_public_indexer_copy(&self, copy: PublicIndexerCopy) {
         let account_id_hex = hex::encode(copy.account_id.as_slice());
-        if !self.account_allows_public_indexers(&account_id_hex) {
-            return;
-        }
-        self.spawn_account_publication_copy(account_id_hex, copy.run());
+        let app = self.clone();
+        self.spawn_account_publication_copy(account_id_hex.clone(), async move {
+            // Read when the copy starts: the choice can change while it waits.
+            let allowed = app.account_allows_public_indexers(&account_id_hex);
+            drop(app);
+            if allowed {
+                copy.run().await;
+            }
+        });
     }
 
     /// Return the current cached or persisted replaceable-record timestamp

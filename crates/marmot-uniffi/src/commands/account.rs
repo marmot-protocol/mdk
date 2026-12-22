@@ -246,8 +246,8 @@ impl Marmot {
     /// Restrict the account to its selected and declared relays, or let it use
     /// public indexers again. Saved with the account on this device; it covers
     /// later setup retries, relay-list and profile edits, and relay repair. It
-    /// contacts nothing and withdraws nothing already published. A copy already
-    /// being sent may still finish.
+    /// contacts nothing and withdraws nothing already published. A lookup, copy
+    /// or one-shot setup call already under way may still finish.
     pub fn set_account_selected_relays_only(
         &self,
         account_ref: String,

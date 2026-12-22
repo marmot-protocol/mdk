@@ -126,6 +126,8 @@ struct Network {
     attempts: FixtureMutex<Vec<NostrTransportEvent>>,
     published_endpoints: FixtureMutex<Vec<Vec<String>>>,
     fail_reads: AtomicBool,
+    /// Runs once, while a relay serves the first inbox-list lookup.
+    during_inbox_lookup: FixtureMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Batched reads report that every relay finished its reply.
     complete_reads: AtomicBool,
     return_off_filter_events: AtomicBool,
@@ -248,6 +250,11 @@ impl DirectoryRelayFetcher for Network {
     ) -> Result<Vec<DirectoryRelayEventRecord>, transport_nostr::DirectoryInspectionError> {
         let kind = request.queries[0].kind;
         self.record_read(&request);
+        if kind == 10050
+            && let Some(during) = self.during_inbox_lookup.lock().take()
+        {
+            during();
+        }
         self.inspection_signers
             .lock()
             .push((kind, signer.is_some()));
