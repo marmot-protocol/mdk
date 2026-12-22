@@ -63,14 +63,20 @@ fn replay_fingerprint_on_connection(
         let mut rows = statement.query(params![group_id.as_slice()]).storage()?;
         while let Some(row) = rows.next().storage()? {
             hash.update([1]);
-            let name: String = row.get(0).storage()?;
+            let name = row
+                .get_ref(0)
+                .and_then(|value| Ok(value.as_str()?))
+                .storage()?;
             let epoch: i64 = row.get(2).storage()?;
             hash.update(epoch.to_be_bytes());
-            let bytes = SensitiveBytes::new(row.get(1).storage()?);
+            let bytes = row
+                .get_ref(1)
+                .and_then(|value| Ok(value.as_blob()?))
+                .storage()?;
             hash.update((name.len() as u64).to_be_bytes());
             hash.update(name.as_bytes());
             hash.update((bytes.len() as u64).to_be_bytes());
-            hash.update(bytes.as_slice());
+            hash.update(bytes);
         }
         hash.update([0]);
     }
@@ -172,18 +178,18 @@ pub(super) fn capture_group_state(
     group_id: &GroupId,
 ) -> StorageResult<GroupStateCheckpoint> {
     let mls_group_key = mls_group_key(group_id)?;
-    let group_blob: Vec<u8> = conn
+    let group = conn
         .query_row_cached(
             "SELECT record FROM cgka_groups WHERE id = ?1",
             params![group_id.as_slice()],
-            |row| row.get(0),
+            |row| Ok(decode_group(row.get_ref(0)?.as_blob()?)),
         )
         .optional()
         .storage()?
-        .ok_or(StorageError::NotFound)?;
+        .ok_or(StorageError::NotFound)??;
 
     Ok(GroupStateCheckpoint {
-        group: decode_group(&group_blob)?,
+        group,
         validated_tree_marker: validated_tree_marker(conn, group_id)?,
         openmls_values: openmls_values(conn, &mls_group_key)?,
     })

@@ -39,6 +39,27 @@ pub(crate) const TRANSPORT_FANOUT_VERSION: u16 = 1;
 pub(super) const MAX_FIELD_LEN: usize = 1 << 30;
 pub(super) const MAX_LIST_ITEMS: usize = 1 << 20;
 
+/// Write a canonical RFC 9000 QUIC varint directly from stack bytes without
+/// allocating a temporary `Vec`.
+pub(super) fn write_quic_varint(
+    value: usize,
+    mut write: impl FnMut(&[u8]) -> StorageResult<()>,
+) -> StorageResult<()> {
+    let value = u64::try_from(value).map_err(|_| serialization("encoded length exceeds u64"))?;
+    if value > cgka_traits::app_components::MAX_QUIC_VARINT {
+        return Err(serialization("encoded length exceeds QUIC varint limit"));
+    }
+    if value < 64 {
+        write(&[value as u8])
+    } else if value < 16_384 {
+        write(&(0x4000 | value as u16).to_be_bytes())
+    } else if value < 1_073_741_824 {
+        write(&(0x8000_0000 | value as u32).to_be_bytes())
+    } else {
+        write(&(0xC000_0000_0000_0000 | value).to_be_bytes())
+    }
+}
+
 /// Encode a `Group` record in `MDKGR` v1 binary form inside a zeroizing buffer
 /// (a `ReInitTombstone` may carry `openmls_reinit_info` secret material).
 pub(crate) fn encode_group(group: &Group) -> StorageResult<SensitiveBytes> {
@@ -913,10 +934,7 @@ impl SensitiveEncoder {
         if bytes.len() > MAX_FIELD_LEN {
             return Err(serialization("encoded field exceeds format limit"));
         }
-        let mut prefix = Vec::with_capacity(8);
-        cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, &mut prefix)
-            .map_err(serialization)?;
-        self.bytes(&prefix)?;
+        write_quic_varint(bytes.len(), |prefix| self.bytes(prefix))?;
         self.bytes(bytes)
     }
 
@@ -1543,5 +1561,38 @@ mod tests {
             decode_transport_fanout(&hex::decode(expected_compacted_hex).unwrap()).unwrap(),
             expected_compacted
         );
+    }
+
+    #[test]
+    fn write_quic_varint_matches_canonical_encoder_at_width_boundaries() {
+        for value in [
+            0usize,
+            1,
+            63,
+            64,
+            16_383,
+            16_384,
+            1_073_741_823,
+            1_073_741_824,
+            MAX_FIELD_LEN,
+        ] {
+            let mut expected = Vec::new();
+            cgka_traits::app_components::encode_quic_varint(value as u64, &mut expected).unwrap();
+            let mut actual = Vec::new();
+            write_quic_varint(value, |bytes| {
+                actual.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "varint mismatch at {value}");
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let overflow = (cgka_traits::app_components::MAX_QUIC_VARINT + 1) as usize;
+            assert!(matches!(
+                write_quic_varint(overflow, |_| Ok(())),
+                Err(StorageError::Serialization(_))
+            ));
+        }
     }
 }
