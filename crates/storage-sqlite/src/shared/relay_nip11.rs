@@ -10,14 +10,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use cgka_traits::storage::{StorageError, StorageResult};
-use rusqlite::{
-    OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
-};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::SqliteSharedStorage;
 use super::error::SharedSqliteResultExt;
 use crate::base::connection::{CachedSql, retry_on_busy};
-use crate::{SQLITE_BIND_PARAMETER_CHUNK, bool_i64};
+use crate::bool_i64;
 
 /// Maximum number of relays retained in `relay_nip11_cache`.
 /// Past this cap, writes evict expired / soonest-to-expire / oldest-fetched
@@ -39,13 +37,29 @@ pub const RELAY_NIP11_MAX_SOFTWARE_BYTES: usize = 256;
 /// Maximum UTF-8 byte length persisted for NIP-11 `version`.
 pub const RELAY_NIP11_MAX_VERSION_BYTES: usize = 64;
 
-const SELECT_COLUMNS: &str = "relay_url, status, fetched_at_unix, fresh_until_unix,
+macro_rules! select_columns {
+    () => {
+        "relay_url, status, fetched_at_unix, fresh_until_unix,
     max_limit, negentropy, max_message_length, max_content_length,
     min_pow_difficulty, auth_required, payment_required, restricted_writes,
     max_event_tags, created_at_lower_limit, supported_nips_json,
     name, software, version,
     learned_max_event_bytes, learned_max_event_fresh_until_unix,
-    learned_min_pow_difficulty, learned_min_pow_fresh_until_unix";
+    learned_min_pow_difficulty, learned_min_pow_fresh_until_unix"
+    };
+}
+
+const SELECT_BY_URL_SQL: &str = concat!(
+    "SELECT ",
+    select_columns!(),
+    " FROM relay_nip11_cache WHERE relay_url = ?1"
+);
+
+pub(super) const SELECT_MANY_SQL: &str = concat!(
+    "SELECT ",
+    select_columns!(),
+    " FROM relay_nip11_cache WHERE relay_url IN rarray(?1) ORDER BY relay_url"
+);
 
 /// Normalized, bounded public fields extracted from a relay's NIP-11 document.
 ///
@@ -179,8 +193,7 @@ impl SqliteSharedStorage {
         if relay_url.is_empty() || relay_url.len() > RELAY_NIP11_MAX_URL_BYTES {
             return Ok(None);
         }
-        let sql = format!("SELECT {SELECT_COLUMNS} FROM relay_nip11_cache WHERE relay_url = ?1");
-        conn.query_row_cached(&sql, params![relay_url], decode_row)
+        conn.query_row_cached(SELECT_BY_URL_SQL, params![relay_url], decode_row)
             .optional()
             .storage()?
             .transpose()
@@ -193,37 +206,23 @@ impl SqliteSharedStorage {
         &self,
         relay_urls: &[String],
     ) -> StorageResult<Vec<CachedRelayNip11>> {
-        let mut conn = self.lock()?;
-        let unique: Vec<&str> = relay_urls
+        let conn = self.lock()?;
+        let unique: BTreeSet<&str> = relay_urls
             .iter()
             .map(String::as_str)
             .filter(|url| !url.is_empty() && url.len() <= RELAY_NIP11_MAX_URL_BYTES)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
         if unique.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = conn.transaction().storage()?;
+        let mut stmt = conn.prepare_cached(SELECT_MANY_SQL).storage()?;
+        let rows = stmt
+            .query_map([super::text_array(unique)], decode_row)
+            .storage()?;
         let mut results = Vec::new();
-        for chunk in unique.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-            let placeholders = crate::in_placeholders(chunk.len());
-            let sql = format!(
-                "SELECT {SELECT_COLUMNS}
-                 FROM relay_nip11_cache
-                 WHERE relay_url IN ({placeholders})
-                 ORDER BY relay_url"
-            );
-            // Varying IN-list lengths must not evict cached hot queries.
-            let mut stmt = tx.prepare(&sql).storage()?;
-            let rows = stmt
-                .query_map(params_from_iter(chunk), decode_row)
-                .storage()?;
-            for row in rows {
-                results.push(row.storage()??);
-            }
+        for row in rows {
+            results.push(row.storage()??);
         }
-        tx.commit().storage()?;
         Ok(results)
     }
 
@@ -768,6 +767,7 @@ fn decode_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<CachedRelayNip11>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SQLITE_BIND_PARAMETER_CHUNK;
 
     fn sample_available(relay_url: &str, fetched_at: u64, fresh_until: u64) -> CachedRelayNip11 {
         CachedRelayNip11 {
