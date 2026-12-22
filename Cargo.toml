@@ -98,10 +98,7 @@ hkdf = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
-clap = { version = "4.6", features = ["derive"] }
-# General-category lookups for the terminal untrusted-text sanitizer (drop the
-# whole Cf format class instead of a drifting hardcoded denylist).
-unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+clap = { version = "4.6", default-features = false, features = ["derive"] }
 unicode-segmentation = "1"
 rand = "0.8"
 sha2 = "0.10"

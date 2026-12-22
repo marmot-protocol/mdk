@@ -17,7 +17,7 @@ base64.workspace = true
 cgka-engine.workspace = true
 cgka-traits.workspace = true
 chacha20poly1305.workspace = true
-clap.workspace = true
+clap = { workspace = true, default-features = true }
 fs-private.workspace = true
 hex.workspace = true
 hpke-rs.workspace = true

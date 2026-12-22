@@ -3,7 +3,9 @@
 //! Shared by non-JSON CLI/daemon writers. Machine-readable
 //! `--json` and IPC serialization stay lossless.
 
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+mod unicode;
+
+use unicode::{is_format, is_mongolian_letter};
 
 pub(crate) fn terminal_safe_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -55,8 +57,7 @@ pub(crate) fn terminal_safe_json_display(serialized: &str) -> String {
 ///   operator (U+2061–U+2064), deprecated shaping control (U+206A–U+206F),
 ///   interlinear-annotation control (U+FFF9–U+FFFB), SOFT HYPHEN, MONGOLIAN
 ///   VOWEL SEPARATOR, the musical-beam formatter, the BOM, and the language
-///   tag / tag characters (U+E0001, U+E0020–U+E007F) — now and for any future
-///   `Cf` additions, so the guard no longer drifts as Unicode evolves.
+///   tag / tag characters (U+E0001, U+E0020–U+E007F).
 /// - Drop a small, explicit set of invisible scalars that are *not* `Cf` (so a
 ///   category-only rule would miss them) and cannot be distinguished from
 ///   legitimate text by category alone: the Hangul fillers (category `Lo`,
@@ -77,13 +78,7 @@ pub(crate) fn terminal_safe_json_display(serialized: &str) -> String {
 /// U+E0100–U+E01EF) render as part of a visible base glyph and must not be
 /// stripped, or accented/Indic/Arabic/Mongolian/emoji text would be mangled.
 fn is_terminal_safe(ch: char) -> bool {
-    if ch.is_control() {
-        return false;
-    }
-    if matches!(ch.general_category(), GeneralCategory::Format) {
-        return false;
-    }
-    !is_invisible_non_format_glyph(ch)
+    !ch.is_control() && !is_format(ch) && !is_invisible_non_format_glyph(ch)
 }
 
 /// Mongolian free variation selectors (category `Mn`), which are valid shaping
@@ -91,17 +86,6 @@ fn is_terminal_safe(ch: char) -> bool {
 /// characters elsewhere.
 fn is_mongolian_free_variation_selector(ch: char) -> bool {
     matches!(ch, '\u{180b}'..='\u{180d}' | '\u{180f}')
-}
-
-/// Mongolian block base letters (Mongolian, Todo, Sibe, Manchu, Ali Gali)
-/// excluding unassigned code points and combining marks (`U+1885..=U+1886`,
-/// `U+18A9`).
-fn is_mongolian_letter(ch: char) -> bool {
-    matches!(ch, '\u{1820}'..='\u{18aa}')
-        && matches!(
-            ch.general_category(),
-            GeneralCategory::OtherLetter | GeneralCategory::ModifierLetter
-        )
 }
 
 /// Invisible scalars that are not Unicode `Cf` and therefore are not caught by
@@ -269,6 +253,17 @@ mod tests {
             terminal_safe_text("\u{182d}\u{200b}\u{180b}\u{1820}\u{182f}"),
             "\u{182d}\u{1820}\u{182f}"
         );
+    }
+
+    #[test]
+    fn mongolian_selectors_need_an_assigned_letter_not_just_a_block_neighbor() {
+        assert_eq!(
+            terminal_safe_text("\u{1843}\u{180b}\u{18aa}\u{180f}"),
+            "\u{1843}\u{180b}\u{18aa}\u{180f}"
+        );
+        for ch in ['\u{1879}', '\u{1885}', '\u{1886}', '\u{18a9}'] {
+            assert_eq!(terminal_safe_text(&format!("{ch}\u{180b}")), ch.to_string());
+        }
     }
 
     #[test]
