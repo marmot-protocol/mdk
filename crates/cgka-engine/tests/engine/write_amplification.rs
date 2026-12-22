@@ -18,11 +18,11 @@
 )]
 
 use crate::fault_storage::open_observer;
-use cgka_engine::Engine;
 use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationState};
 use cgka_engine::openmls_projection::{
     canonicalize_stored_openmls_messages, replay_openmls_messages,
 };
+use cgka_engine::{Engine, ManualConvergenceClock};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
@@ -79,12 +79,23 @@ fn build_client(
     storage: SqliteAccountStorage,
     peeler: Box<dyn TransportPeeler>,
 ) -> Engine<SqliteAccountStorage> {
-    support::signed_builder(storage, name)
+    build_client_with_clock(name, storage, peeler, None)
+}
+
+fn build_client_with_clock(
+    name: &[u8],
+    storage: SqliteAccountStorage,
+    peeler: Box<dyn TransportPeeler>,
+    clock: Option<&ManualConvergenceClock>,
+) -> Engine<SqliteAccountStorage> {
+    let mut builder = support::signed_builder(storage, name)
         .legacy_compatibility_profile()
         .feature_registry(selfremove_registry())
-        .peeler(peeler)
-        .build()
-        .expect("build engine")
+        .peeler(peeler);
+    if let Some(clock) = clock {
+        builder = builder.convergence_clock(Arc::new(clock.clone()));
+    }
+    builder.build().expect("build engine")
 }
 
 fn install_snapshot_audit_log(conn: &rusqlite::Connection) {
@@ -437,8 +448,18 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         Box::new(PEELER),
     );
+    // Pin Carol's convergence clock across reopen so wall-time drift past the
+    // 1 s quiescence cutoff under CI load cannot turn `retry_deferred_peels`'s
+    // trailing convergence check into a real rival-branch reorg into
+    // `cgka_group_snapshots`.
+    let carol_clock = ManualConvergenceClock::new(2_000, 10_000);
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
-    let mut carol = build_client(b"carol-probe", carol_storage.clone(), Box::new(PEELER));
+    let mut carol = build_client_with_clock(
+        b"carol-probe",
+        carol_storage.clone(),
+        Box::new(PEELER),
+        Some(&carol_clock),
+    );
 
     let group_id = create_trio(
         &mut alice,
@@ -501,10 +522,11 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         })
         .unwrap();
 
-    let mut carol = build_client(
+    let mut carol = build_client_with_clock(
         b"carol-probe",
         carol_storage.clone(),
         Box::new(UnreadablePeeler),
+        Some(&carol_clock),
     );
     carol.hydrate_all_stored_groups().unwrap();
 
