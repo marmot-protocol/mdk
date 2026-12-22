@@ -39,7 +39,7 @@ async fn publish_malformed_group_message_at(
     relay_url: &str,
     nostr_group_id_hex: &str,
     created_at: u64,
-) {
+) -> nostr::prelude::EventId {
     let short = b"too short";
     assert!(short.len() < NOSTR_GROUP_CONTENT_MIN_LEN);
     publish_probe(
@@ -49,16 +49,7 @@ async fn publish_malformed_group_message_at(
         short,
         "publish malformed kind-445 test event",
     )
-    .await;
-}
-
-fn account_sync_failures(runtime: &MarmotAppRuntime) -> u64 {
-    runtime
-        .shared_services()
-        .app_performance_telemetry()
-        .snapshot()
-        .account_sync
-        .failures
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -113,7 +104,7 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
 
     // Hostile input first (slightly in the past), then a real message behind
     // it — the delivery this test insists must survive the garbage.
-    publish_malformed_group_message_at(
+    let malformed = publish_malformed_group_message_at(
         &url,
         &nostr_group_id_hex,
         test_unix_now_seconds().saturating_sub(30),
@@ -126,6 +117,9 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
 
     // --- boot 2: the cold catch-up must drain past the garbage ---
     let app_bob_boot2 = open_store(&dir_bob, &url);
+    app_bob_boot2
+        .set_audit_log_settings(marmot_app::AuditLogSettings { enabled: true })
+        .unwrap();
     let runtime_bob_boot2 = MarmotAppRuntime::new(app_bob_boot2.clone());
     let mut events_bob_boot2 = runtime_bob_boot2.subscribe();
     runtime_bob_boot2.start().await.unwrap();
@@ -140,9 +134,26 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
     })
     .await
     .expect("runtime event");
+    runtime_bob_boot2.catch_up_accounts().await.unwrap();
+    let sync = runtime_bob_boot2
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot()
+        .account_sync;
+    assert!(sync.successes > 0);
+    let rows = crate::cursor_persistence::AuditRowTracker::new("Bob audit")
+        .new_rows(&app_bob_boot2, "bob");
+    let rejected =
+        marmot_forensics::v5::EngineMessageRef::from_message_id(malformed.as_bytes()).unwrap();
+    assert!(
+        rows.iter().any(|r| r["kind"]["type"] == "ingest_outcome"
+            && r["kind"]["message_ref"] == rejected.as_str()
+            && r["kind"]["outcome_kind"] == "ignored"
+            && r["kind"]["stale_reason"] == "invalid_encoding"),
+        "missing malformed delivery: {rows:?}"
+    );
     assert_eq!(
-        account_sync_failures(&runtime_bob_boot2),
-        0,
+        sync.failures, 0,
         "hostile wire input must classify as rejected inside the engine, never \
          surface as a sync failure",
     );

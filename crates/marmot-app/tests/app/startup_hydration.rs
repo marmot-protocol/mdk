@@ -243,18 +243,20 @@ async fn held_hydration_body() {
         .snapshot()
         .group_roster_read
         .attempts;
+    let (probed, page) = group_ids.split_last().unwrap();
     let page_started = Instant::now();
     let member_ids_page = tokio::time::timeout(
         Duration::from_millis(BATCH_HOLD_MS / 2),
-        runtime.group_member_ids_page(BENCH_ACCOUNT, &group_ids),
+        runtime.group_member_ids_page(BENCH_ACCOUNT, page),
     )
     .await
     .expect("bounded membership read must not wait out the hydration hold")
     .unwrap();
-    assert_eq!(member_ids_page.len(), GROUP_COUNT);
-    for (row, group_id) in member_ids_page.iter().zip(&group_ids) {
+    assert_eq!(member_ids_page.len(), page.len());
+    for (row, group_id) in member_ids_page.iter().zip(page) {
         assert_eq!(row.group_id_hex, hex::encode(group_id.as_slice()));
         assert_eq!(row.member_ids_hex.len(), 2);
+        assert!(row.member_ids_hex.contains(&creator_id));
         assert!(row.member_ids_hex.contains(&donor_id));
         assert!(
             row.admin_ids_hex.contains(&creator_id),
@@ -304,7 +306,6 @@ async fn held_hydration_body() {
     // A group read issued during the hold asks the worker to hydrate exactly
     // the group it names, if it still awaits hydration, and answers from the
     // version published after that: it must not wait out the hold.
-    let probed: &GroupId = group_ids.last().unwrap();
     let read_started = Instant::now();
     let members = tokio::time::timeout(
         Duration::from_millis(BATCH_HOLD_MS / 2),
@@ -313,9 +314,16 @@ async fn held_hydration_body() {
     .await
     .expect("group read during the hold must wait for its group only")
     .unwrap();
+    assert_eq!(members.len(), 2);
     assert!(
-        !members.is_empty(),
-        "per-group hydration must produce the real roster"
+        members
+            .iter()
+            .any(|m| m.local && m.member_id_hex == creator_id)
+    );
+    assert!(
+        members
+            .iter()
+            .any(|m| !m.local && m.member_id_hex == donor_id)
     );
     assert!(
         read_started.elapsed() < Duration::from_millis(BATCH_HOLD_MS / 2),
