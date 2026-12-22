@@ -11220,6 +11220,9 @@ fn schedule_push_work_after_turn(
     commands: &WorkerCommands,
 ) {
     client.retry_pending_member_add_push_shares();
+    if client.push_gossip_held() {
+        return; // The queued wake stays for the first turn after the hold.
+    }
     if client.take_queued_push_registration_share()
         || client.has_due_push_snapshot()
         || client.has_due_push_announce()
@@ -15114,12 +15117,8 @@ mod tests {
         client.test_push_device_can_fetch = Some(true);
         client.push_announce_timing.catch_up_settle = Duration::ZERO;
         client.advance_push_join_windows().await;
-        app.record_group_push_announce_owed(
-            &account.label,
-            &hex::encode(group.as_slice()),
-            client.push_now_ms(),
-        )
-        .unwrap();
+        // Owes the periodic announce and queues the wake that sends it.
+        client.send(&group, b"first message").await.unwrap();
         assert!(client.push_timing_owed());
         assert!(client.has_pending_push_registration_work());
         let (commands, _received) = test_worker_channel(2);
@@ -15129,7 +15128,12 @@ mod tests {
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
         assert!(!scheduled.is_armed());
         assert!(!client.push_timing_owed());
+        assert!(!client.has_due_push_announce());
         assert!(!client.has_pending_push_registration_work());
+        assert!(
+            client.take_queued_push_registration_share(),
+            "the queued wake is kept for a sign-out that ends without a wipe"
+        );
 
         drop(signing_out);
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
