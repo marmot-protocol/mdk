@@ -76,7 +76,7 @@ Scheduled lanes use the same binary to collect and enforce resource evidence aga
 
 The nightly workflow retains these files under `target/cgka-nightly-lane-evidence`; weekly/manual and
 release-hardening runs use `target/cgka-hardening-lane-evidence`. Release manifests must keep `output_dir` disjoint from
-the retained weekly, adversarial, and distributed-container artifact roots; nested roots are rejected to prevent
+the retained adversarial and distributed-container artifact roots; nested roots are rejected to prevent
 double-counting.
 
 ## Release hardening evidence

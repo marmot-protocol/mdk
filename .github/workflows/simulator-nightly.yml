@@ -200,6 +200,7 @@ jobs:
         with:
           name: cgka-conformance-simulator-nightly-reports
           path: |
+            target/cgka-adversarial-reliability-ci
             target/cgka-conformance-simulator-nightly-reports
             target/cgka-distributed-container-evidence
             target/cgka-nightly-lane-evidence

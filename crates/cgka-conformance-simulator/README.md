@@ -133,9 +133,9 @@ The `Justfile` wraps the CI lanes:
 | `just conformance` / `just conformance-slow` | The whole crate under nextest, default or slow property-test counts |
 | `just simulator-smoke` | PR-lane coverage without dedicated verification binaries or multi-minute generated batches |
 | `just simulator-full` | Nightly generic coverage with default features, plus `conformance-slow` counts for the property target |
-| `just adversarial-reliability-ci` | Adversarial catalog, test-policy A/B, resource sweeps, and one isolated process-campaign case |
+| `just adversarial-reliability-ci` | Adversarial catalog, test-policy A/B, resource sweeps, and four isolated process-campaign cases |
 | `just convergence-verification-ci` | Route assurance, independent reference model, lifecycle model, mutation adequacy, protocol-decision gate, and TLA+ liveness |
-| `just convergence-nightly-lane` / `just convergence-weekly-lane` | Scheduled lanes; weekly adds a four-case isolated campaign |
+| `just convergence-nightly-lane` | Everything the scheduled lanes run; a failed stage does not stop the rest, and the lane names each one that failed |
 | `just cross-route-restart-campaign` / `just cross-route-exact-restart-campaign` | The twelve-case restart catalogs (seed, cases, and output root are arguments) |
 | `just app-stack-campaign <out>` | Production-policy public app catalog, including explicitly ignored journeys |
 | `just tracing-audit` | Repository-wide production tracing privacy audit |
@@ -166,8 +166,8 @@ cargo run -p cgka-conformance-simulator --bin cgka-conformance-campaign -- \
 before spawning its worker; workers write the same reports, fixture candidates, and portable failure capsules as the
 report CLI, and the parent adds OS resource measurements. Repeat `--case-index N` to run selected cases only. The
 campaign runner refuses to overwrite a prior summary, generated input, report, fixture, or failure capsule, so use a new
-output directory for each run. The committed `adversarial-reliability-ci` and `convergence-weekly-lane` recipes remove
-their fixed output directories first, so they stay rerunnable. Its summary records family, seed, storage mode, timeout,
+output directory for each run. The committed `adversarial-reliability-ci` recipe removes its fixed output directory
+first, so it stays rerunnable. Its summary records family, seed, storage mode, timeout,
 sensitive-capture setting, per-case process measurements, and every artifact path. A normally exiting worker must leave
 a parseable report whose generated metadata and source digest match the saved input, plus its fixture candidate;
 otherwise `artifact_integrity_errors` fails the campaign. Cases are generated directly by index, so increasing

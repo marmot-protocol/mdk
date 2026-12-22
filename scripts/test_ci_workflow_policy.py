@@ -990,6 +990,61 @@ class RcReleasePolicyTests(unittest.TestCase):
             ),
         )
 
+    def test_convergence_lanes_run_every_stage_and_name_each_failure(self):
+        # An RC used to surface one failure at a time: the first failed stage hid the rest.
+        result = subprocess.run(
+            ["bash", "-c", "source scripts/keep_going.sh; run false; run echo second; run sh -c 'exit 3'"],
+            cwd=ROOT, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "second\n")
+        self.assertEqual(result.stderr, "error: 2 stage(s) failed:\n  false\n  sh -c exit 3\n")
+        passing = subprocess.run(["bash", "-c", "source scripts/keep_going.sh; run true"], cwd=ROOT)
+        self.assertEqual(passing.returncode, 0)
+
+        justfile = (ROOT / "Justfile").read_text()
+        for recipe in ("convergence-nightly-lane", "simulator-full", "simulator-pq-auto-upgrade",
+                       "adversarial-reliability-ci", "convergence-verification-ci"):
+            body = justfile.split(f"\n{recipe}:", 1)[1].split("\n\n", 1)[0]
+            shebang, source, *stages = [line.strip() for line in body.splitlines()[1:]]
+            self.assertEqual((shebang, source), ("#!/usr/bin/env bash", "source scripts/keep_going.sh"), recipe)
+            for stage in stages:
+                with self.subTest(recipe=recipe, stage=stage):
+                    self.assertRegex(stage, r"^(run|rm -rf --) ")
+                    if stage.startswith(("run cargo nextest run", "run cargo test")):
+                        self.assertIn(" --no-fail-fast ", f"{stage} ")
+
+    def test_rc_runs_the_shared_nightly_suite_once(self):
+        rc = _load_workflow_yaml(".github/workflows/rc-releases.yml")["jobs"]
+        hardening = _load_workflow_yaml(".github/workflows/convergence-hardening.yml")["jobs"]
+        # The RC skips the hardening job because it requires the nightly job for the same commit...
+        self.assertIs(rc["convergence-hardening"]["with"]["app_catalog_only"], True)
+        self.assertEqual(rc["simulator-nightly"]["with"]["source_sha"],
+                         rc["convergence-hardening"]["with"]["source_sha"])
+        self.assertNotIn("recovery_only", rc["simulator-nightly"]["with"])
+        self.assertEqual(hardening["hardening"]["if"], "${{ !inputs.app_catalog_only }}")
+        self.assertNotIn("if", hardening["app-catalog"])
+        # ...and because the nightly job runs all of it: the same recipe, and every container test.
+        nightly = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
+        weekly_steps = {step["name"]: step.get("run", "") for step in hardening["hardening"]["steps"]}
+        self.assertIn("-- just convergence-nightly-lane\n", weekly_steps["Run weekly/manual lane"])
+        self.assertIn("-- just convergence-nightly-lane\n", nightly)
+        # ...and keeps the evidence: every root the job budgets is also uploaded.
+        steps = {step["name"]: step for step in
+                 _load_workflow_yaml(".github/workflows/simulator-nightly.yml")["jobs"]["simulator-nightly"]["steps"]}
+        upload = steps["Upload nightly vector report"]
+        self.assertEqual(upload["if"], "always()")
+        roots = re.findall(r"--artifact-root (\S+)", steps["Collect nightly lane observation"]["run"])
+        self.assertIn("target/cgka-adversarial-reliability-ci", roots)
+        self.assertLessEqual(set(roots), set(upload["with"]["path"].split()))
+        container_tests = re.findall(
+            r"#\[ignore[^\n]*\]\nasync fn (\w+)",
+            (ROOT / "crates/convergence-campaign-runner/tests/campaign/container_runtime.rs").read_text(),
+        )
+        self.assertGreaterEqual(len(container_tests), 4)
+        for name in container_tests:
+            self.assertIn(f"test(=container_runtime::{name})", nightly)
+
     def test_simulator_nightly_alerts_via_explicit_workflow_call_input_from_scheduled_rc(self):
         sim = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
         rc = (ROOT / ".github/workflows/rc-releases.yml").read_text()

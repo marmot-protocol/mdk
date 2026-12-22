@@ -414,14 +414,14 @@ These are useful local core-test recipes:
 ```sh
 just simulator-smoke
 just convergence-nightly-lane
-just convergence-weekly-lane
 just focused-convergence-regressions
 just convergence-release-hardening-lane PATH_TO_MIXED_BUILD_MANIFEST
 ```
 
 The bare Just recipes do **not** collect or enforce the checked-in wall-clock, CPU, RSS, disk, artifact, retry, and
-flake budgets. `convergence-weekly-lane` and recipes it invokes also remove fixed output roots before rerunning, so use
-them as local test entrypoints rather than retained campaign evidence.
+flake budgets. `convergence-nightly-lane` also removes a fixed output root before rerunning, so use it as a local test
+entrypoint rather than retained campaign evidence. A failed stage does not stop the lane; it ends by naming every stage
+that failed.
 
 The GitHub workflows wrap the core commands with `observe-step`, `collect-observation`, `check-budget`, and artifact
 upload. Dispatch those workflows on the exact branch or tag to obtain a budget-evaluated, retained run:
