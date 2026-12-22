@@ -59,12 +59,6 @@
     "crates/cgka-engine/tests/engine/group_creation.rs": {
       "sleep": 1
     },
-    "crates/cgka-engine/tests/engine/publish_lifecycle.rs": {
-      "sleep": 1
-    },
-    "crates/cgka-engine/tests/engine/record_write_atomicity.rs": {
-      "sleep": 2
-    },
     "crates/cli/src/daemon/tests.rs": {
       "sleep": 4,
       "short_timeout": 2

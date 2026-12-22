@@ -1643,6 +1643,7 @@ struct ConfirmationFault {
     after_anchor: Arc<AtomicUsize>,
     replay: FailNext,
     replay_delay: FailNext,
+    monotonic: Arc<support::ManualMonotonicClock>,
 }
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on the
@@ -1770,7 +1771,7 @@ impl MessageStorage for FaultStorage {
         {
             // Exceed the public background quantum during preparation, before
             // replay gets the first complete row. The retry must still progress.
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            self.confirmation_fault.monotonic.advance_ms(600);
         }
         Ok(records)
     }
@@ -2502,6 +2503,7 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
             .feature_registry(registry_with_reactions())
             .peeler(Box::new(MockPeeler::DEFAULT))
             .convergence_clock(Arc::new(clock.clone()))
+            .monotonic_clock(fault.monotonic.clone())
             .build()
             .unwrap();
         let mut bob = build(b"replay-bob");
