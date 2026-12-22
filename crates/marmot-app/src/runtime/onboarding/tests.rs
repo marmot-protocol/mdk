@@ -12,6 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use transport_nostr::{DirectoryFetchRequest, DirectoryRelayFetcher};
 use transport_nostr_adapter::{NostrPublishOutcome, NostrRelayClient, NostrSubscription};
 
+pub(crate) fn seed_worker_allowed_incomplete_onboarding(
+    runtime: &MarmotAppRuntime,
+    account: &AccountSummary,
+) {
+    let setup = AccountSetup::new(&runtime.setup, &runtime.accounts);
+    let mut checkpoint =
+        OnboardingCheckpoint::new_attempt(account, OnboardingOptions::default(), 1, 0);
+    checkpoint.set(OnboardingStep::KeyPackage, OnboardingStatus::Passed, vec![]);
+    setup.create_onboarding_attempt(&mut checkpoint).unwrap();
+}
+
+pub(crate) fn mark_onboarding_ready(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let setup = AccountSetup::new(&runtime.setup, &runtime.accounts);
+    let mut checkpoint = setup.persisted_checkpoint(account_id_hex);
+    checkpoint.snapshot.ready = true;
+    setup.save_onboarding(&mut checkpoint).unwrap();
+}
+
 impl AccountSetup<'_> {
     fn persisted_checkpoint(&self, id: &str) -> OnboardingCheckpoint {
         self.records().onboarding_checkpoint(id).unwrap().unwrap()
@@ -14021,4 +14039,35 @@ async fn cached_inbox_connectivity_loss_with_incomplete_discovery_offers_retry_o
     );
     assert!(inbox_step.actions.contains(&OnboardingAction::Retry));
     runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_onboarding_checkpoint_defers_maintenance_without_error_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let manager = runtime(dir.path(), network);
+    let app = &manager.accounts.app;
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_bech32().unwrap();
+    let account = app
+        .account_home()
+        .import_nostr_account_idempotent(&secret)
+        .unwrap()
+        .account()
+        .clone();
+    assert!(!try_onboarding_defers_key_package_maintenance(app, &account.label).unwrap());
+    // Corrupt checkpoint JSON requires explicit host recovery (not automatic
+    // 15 s retries), so scheduling reads treat it as a quiet onboarding hold.
+    app.account_home()
+        .set_account_onboarding(&account.label, b"{not valid json")
+        .unwrap();
+    assert!(
+        try_onboarding_defers_key_package_maintenance(app, &account.label).unwrap(),
+        "corrupt onboarding checkpoint must defer quietly without surfacing a retryable read error"
+    );
+    assert!(onboarding_defers_key_package_maintenance(
+        app,
+        &account.label
+    ));
+    manager.shutdown_and_close().await.unwrap();
 }

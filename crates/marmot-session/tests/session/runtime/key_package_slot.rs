@@ -2340,3 +2340,360 @@ async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_r
         assert!(pq_reenabled.slot_withdrawal_pending_at.is_none(), "{label}");
     }
 }
+
+#[tokio::test]
+async fn key_package_maintenance_catch_up_plan_includes_current_not_after() {
+    let account = SlotAccount::new("kp catch-up plan current_not_after");
+    let mut runtime = account.open(RecordingKeyPackages::default());
+    runtime.publish_fresh_key_package().await.unwrap();
+
+    let mut lifecycle = slot_lifecycle(&runtime);
+    let published_at = lifecycle.authored_event_created_at.unwrap().0;
+    let expiry = Timestamp(published_at + 2 * DAY);
+    lifecycle.refresh_at = Some(Timestamp(published_at + 7 * DAY));
+    lifecycle.current_not_after = Some(expiry);
+    save_lifecycle(&runtime, &lifecycle);
+
+    account.wall.set(expiry.0 - 1);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(expiry),
+            incomplete: false,
+        },
+        "current_not_after earlier than refresh_at must be reported as the timed catch-up deadline"
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_next_due().unwrap(),
+        Some(expiry)
+    );
+
+    // Even with refresh_at absent, current_not_after still schedules catch-up.
+    lifecycle.refresh_at = None;
+    lifecycle.authored_event_created_at = None;
+    save_lifecycle(&runtime, &lifecycle);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(expiry),
+            incomplete: false,
+        }
+    );
+
+    account.wall.set(expiry.0);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: false,
+        },
+        "at current_not_after, catch-up is owed immediately"
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_next_due().unwrap(),
+        Some(expiry),
+        "legacy key_package_maintenance_next_due preserves elapsed expiry deadline"
+    );
+
+    // At the refresh_at boundary, catch-up plan reports owed immediately while
+    // `key_package_maintenance_next_due` still returns the overdue `refresh_at`.
+    let refresh_due = Timestamp(published_at + 3 * DAY);
+    lifecycle.refresh_at = Some(refresh_due);
+    lifecycle.current_not_after = Some(Timestamp(published_at + 30 * DAY));
+    save_lifecycle(&runtime, &lifecycle);
+    account.wall.set(refresh_due.0);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: false,
+        },
+        "at refresh_at, catch-up is owed immediately with no earlier future suite"
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_next_due().unwrap(),
+        Some(refresh_due),
+        "legacy key_package_maintenance_next_due preserves overdue refresh_at"
+    );
+}
+
+#[tokio::test]
+async fn key_package_maintenance_catch_up_plan_includes_secondary_dwell_end() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("kp catch-up plan secondary dwell");
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+
+    let device_group = GroupId::new(vec![0xDA; 16]);
+    let device_group_route = [0x7e; 32];
+    let device_group_relay = "wss://device-group-dwell.example";
+    let supported = device_components();
+    let laptop_path = dir.path().join("laptop.sqlite");
+    let open_laptop = |suites: &[u16]| {
+        let mut cfg = device_slot_config(
+            laptop_path.clone(),
+            duplicate_test_key(&key),
+            supported.clone(),
+        );
+        if !suites.is_empty() {
+            cfg = cfg.supported_ciphersuites(suites.iter().copied());
+        }
+        AccountDeviceSession::open(cfg).unwrap()
+    };
+
+    let phone_session = AccountDeviceSession::open(device_slot_config(
+        dir.path().join("phone.sqlite"),
+        duplicate_test_key(&key),
+        supported.clone(),
+    ))
+    .unwrap();
+    seed_slot(&phone_session, PHONE_SLOT);
+    let mut phone = slot_runtime(phone_session, RecordingKeyPackages::default(), &wall, 0, &[]);
+
+    let laptop_session = open_laptop(&[]);
+    seed_slot(&laptop_session, LAPTOP_SLOT);
+    let mut laptop = slot_runtime(
+        laptop_session,
+        RecordingKeyPackages::default(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    link_laptop(
+        &mut phone,
+        &mut laptop,
+        &device_group,
+        device_group_route,
+        device_group_relay,
+        [0x36; 32],
+        || now,
+    )
+    .await;
+    drop(laptop);
+
+    let publisher = RecordingKeyPackages::default();
+    let routing = key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+        device_group.clone(),
+        device_group_route.to_vec(),
+        vec![TransportEndpoint(device_group_relay.into())],
+    );
+    let mut runtime = routed_slot_runtime(
+        open_laptop(&[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        publisher.clone(),
+        wall.clone(),
+        0,
+        routing,
+    );
+    runtime.set_key_package_announcement_group(Some(device_group.clone()));
+
+    // First maintenance upgrades primary and SelfUpdates own device-group leaf
+    // to advertise PQ_ID; secondary suite enters its 15-minute dwell.
+    runtime.run_due_maintenance().await.unwrap();
+    let dwell_end = Timestamp(now + 15 * 60);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(dwell_end),
+            incomplete: false,
+        },
+        "dwelling secondary suite must expose its dwell-end deadline"
+    );
+
+    wall.set(dwell_end.0 - 1);
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(dwell_end),
+            incomplete: false,
+        }
+    );
+
+    wall.set(dwell_end.0);
+    let plan = runtime.key_package_maintenance_catch_up_plan().unwrap();
+    assert!(plan.owed, "secondary suite becomes owed as soon as dwell expires");
+    assert!(!plan.incomplete);
+    assert!(
+        plan.next_due.is_some_and(|at| at > dwell_end),
+        "remaining timed deadline belongs to primary refresh, not expired dwell: {:?}",
+        plan.next_due
+    );
+    drop(runtime);
+
+    // Reopen with deferred hydration so reading the secondary device-group leaf
+    // returns `GroupNotHydrated`. Verify:
+    // 1. A near-term primary refresh (5 s <= 15 s) is preserved instead of
+    //    being discarded for the 15 s error retry.
+    // 2. A distant primary refresh (60 s > 15 s) surfaces the error so the
+    //    worker retries the unread secondary suite in 15 s.
+    // 3. An already-owed primary refresh is never suppressed by the secondary
+    //    leaf read error.
+    let deferred_cfg = device_slot_config(
+        laptop_path.clone(),
+        duplicate_test_key(&key),
+        supported.clone(),
+    )
+    .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID])
+    .defer_group_hydration();
+    let deferred_session = AccountDeviceSession::open(deferred_cfg).unwrap();
+    let mut deferred_runtime = routed_slot_runtime(
+        deferred_session,
+        RecordingKeyPackages::default(),
+        wall.clone(),
+        0,
+        key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+            device_group.clone(),
+            device_group_route.to_vec(),
+            vec![TransportEndpoint(device_group_relay.into())],
+        ),
+    );
+    assert_eq!(
+        deferred_runtime.unhydrated_group_ids(),
+        vec![device_group.clone()],
+        "device_group must remain unhydrated to exercise secondary leaf read errors"
+    );
+    deferred_runtime.set_key_package_announcement_group(Some(device_group.clone()));
+    let check_now = wall.now().0;
+    let mut primary = slot_lifecycle_for(&deferred_runtime, DEFAULT_CIPHERSUITE_ID);
+
+    primary.refresh_at = Some(Timestamp(check_now + 5));
+    primary.current_not_after = Some(Timestamp(check_now + 30 * DAY));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(Timestamp(check_now + 5)),
+            incomplete: true,
+        },
+        "near-term primary refresh must be preserved alongside incomplete flag when secondary leaf read fails"
+    );
+
+    primary.refresh_at = Some(Timestamp(check_now + 60));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(Timestamp(check_now + 60)),
+            incomplete: true,
+        },
+        "distant primary refresh must still flag incomplete so worker retries secondary leaf read"
+    );
+    assert!(
+        !deferred_runtime
+            .key_package_maintenance_requires_catch_up()
+            .unwrap(),
+        "requires_catch_up preserves Ok(false) when secondary device group is unhydrated"
+    );
+    assert_eq!(
+        deferred_runtime.key_package_maintenance_next_due().unwrap(),
+        Some(Timestamp(check_now + 60)),
+        "next_due preserves readable primary deadline when secondary device group is unhydrated"
+    );
+
+    primary.refresh_at = Some(Timestamp(check_now));
+    deferred_runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    assert_eq!(
+        deferred_runtime
+            .key_package_maintenance_catch_up_plan()
+            .unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: true,
+            next_due: None,
+            incomplete: true,
+        },
+        "already-owed primary refresh must not be suppressed by secondary leaf read error"
+    );
+}
+
+#[tokio::test]
+async fn key_package_maintenance_catch_up_plan_ignores_consumed_or_pending_primary_when_secondary_is_eligible()
+ {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("kp catch-up plan consumed primary");
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let db = dir.path().join("alice.sqlite");
+    let publisher = RecordingKeyPackages::default();
+    let mut runtime = open_secondary_slot(&db, &key, publisher.clone(), &wall);
+    runtime.run_due_maintenance().await.unwrap();
+
+    let mut primary = slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID);
+    let mut secondary = slot_lifecycle_for(&runtime, PQ_ID);
+    let primary_due = Timestamp(now + 300);
+    let secondary_due = Timestamp(now + 900);
+    primary.refresh_at = Some(primary_due);
+    primary.current_not_after = Some(Timestamp(now + 30 * DAY));
+    primary.authored_event_created_at = Some(Timestamp(now));
+    secondary.refresh_at = Some(secondary_due);
+    secondary.current_not_after = Some(Timestamp(now + 30 * DAY));
+    secondary.authored_event_created_at = Some(Timestamp(now));
+
+    // Mark primary consumed while secondary remains eligible.
+    primary.last_consumed_key_package_ref = primary.current_key_package_ref.clone();
+    runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    runtime
+        .session()
+        .put_key_package_lifecycle_for(PQ_ID, &secondary)
+        .unwrap();
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(secondary_due),
+            incomplete: false,
+        },
+        "consumed primary suite must not mask secondary suite's future refresh deadline"
+    );
+
+    // Unconsume primary and stage a real pending replacement instead: still excluded.
+    primary.last_consumed_key_package_ref = None;
+    runtime
+        .session()
+        .put_key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID, &primary)
+        .unwrap();
+    runtime
+        .prepare_fresh_key_package(vec![TransportEndpoint(KEY_ENDPOINT.into())])
+        .await
+        .unwrap();
+    assert!(
+        slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID)
+            .pending_replacement
+            .is_some()
+    );
+    assert_eq!(
+        runtime.key_package_maintenance_catch_up_plan().unwrap(),
+        marmot_session::KeyPackageCatchUpPlan {
+            owed: false,
+            next_due: Some(secondary_due),
+            incomplete: false,
+        },
+        "pending-replacement primary suite must not mask secondary suite's future refresh deadline"
+    );
+}

@@ -124,32 +124,64 @@ where
         group_id: &GroupId,
         ciphersuite: u16,
     ) -> Option<Timestamp> {
+        let lifecycle = self
+            .session
+            .key_package_lifecycle_for(ciphersuite)
+            .ok()
+            .flatten();
+        self.secondary_advertisement_dwell_status(
+            group_id,
+            ciphersuite,
+            lifecycle.as_ref(),
+            self.wall_clock.now(),
+        )
+        .ok()
+        .and_then(|(_, ends)| ends)
+    }
+
+    /// Evaluate once whether this device's own leaf in `group_id` advertises
+    /// `ciphersuite` and, if so, when any first-publication dwell ends, using
+    /// an already-loaded `lifecycle` snapshot and single `now` sample so a
+    /// planner never re-reads storage or splits its clock across readiness and
+    /// deadline checks (mdk#3265).
+    ///
+    /// A missing or quarantined device group (`EngineError::UnknownGroup`)
+    /// reports `Ok((false, None))` and clears dwell state; transient or
+    /// unhydrated read errors preserve the recorded dwell start and propagate
+    /// `Err` so the worker keeps its earlier armed deadline instead of
+    /// disarming.
+    pub(super) fn secondary_advertisement_dwell_status(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+        lifecycle: Option<&KeyPackageLifecycleState>,
+        now: Timestamp,
+    ) -> AccountResult<(bool, Option<Timestamp>)> {
         let key = (group_id.clone(), ciphersuite);
+        let advertised = match self
+            .session
+            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)
+        {
+            Ok(advertised) => advertised,
+            Err(crate::SessionError::Engine(cgka_traits::error::EngineError::UnknownGroup(_))) => {
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut seen = self
             .secondary_advertised_since
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let advertised = self
-            .session
-            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)
-            .unwrap_or(false);
-        // An unreadable lifecycle waits, as one never published does.
-        let published_before = self
-            .session
-            .key_package_lifecycle_for(ciphersuite)
-            .ok()
-            .flatten()
-            .is_some_and(|lifecycle| {
-                lifecycle.authored_event_id.is_some() || lifecycle.current_key_package_ref.is_some()
-            });
+        let published_before = lifecycle.is_some_and(|lifecycle| {
+            lifecycle.authored_event_id.is_some() || lifecycle.current_key_package_ref.is_some()
+        });
         if !advertised || published_before {
             seen.remove(&key);
-            return None;
+            return Ok((advertised, None));
         }
-        let now = self.wall_clock.now();
         let since = *seen.entry(key).or_insert(now);
         let ends = Timestamp(since.0.saturating_add(SECONDARY_ADVERTISEMENT_DWELL_SECS));
-        (now < ends).then_some(ends)
+        Ok((advertised, (now < ends).then_some(ends)))
     }
 
     /// Maintenance's second KeyPackage step while a device group is set: ensure

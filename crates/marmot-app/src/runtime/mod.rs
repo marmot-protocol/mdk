@@ -172,7 +172,9 @@ pub(crate) use account_worker::{TestWorkerReceiver, test_worker_channel};
 pub(crate) use audit_tracker::{
     AuditLogTrackerUploader, post_audit_log_tracker_update_for_runtime,
 };
-pub(crate) use onboarding::onboarding_defers_key_package_maintenance;
+pub(crate) use onboarding::{
+    onboarding_defers_key_package_maintenance, try_onboarding_defers_key_package_maintenance,
+};
 
 // Surface the split-out `pub(crate)` items the test modules reach for: the
 // crate-root `src/tests.rs` via `crate::runtime::Item`, and `runtime/tests.rs`
@@ -10033,8 +10035,7 @@ impl AccountManager {
                 self.retry_and_reconcile_for_account(&account.account_id_hex)
                     .await?;
                 self.app
-                    .account_home()
-                    .complete_account_setup(&account.label)?;
+                    .complete_account_setup_and_wake(&account.label, &account.account_id_hex)?;
                 Ok(AccountSetupResult {
                     account,
                     relay_lists,
@@ -10240,9 +10241,10 @@ impl AccountManager {
                         // Journal cleanup may remove its first file before failing.
                         // A network-ready account and signer are already committed.
                         readiness = AccountSetupReadiness::NetworkReady;
-                        self.app
-                            .account_home()
-                            .complete_account_setup(&account.label)?;
+                        self.app.complete_account_setup_and_wake(
+                            &account.label,
+                            &account.account_id_hex,
+                        )?;
 
                         Ok((relay_lists, key_package_bytes))
                     };
@@ -11056,7 +11058,20 @@ impl AccountManager {
             }
             ExternalSetupOrigin::Promoted => {
                 self.erase_nip46_session(label, Nip46Removal::Recorded)?;
-                self.app.account_home().complete_account_setup(label)?;
+                let account_id_hex = self
+                    .app
+                    .account_home()
+                    .account(label)
+                    .map(|account| account.account_id_hex);
+                match account_id_hex {
+                    Ok(account_id_hex) => {
+                        self.app
+                            .complete_account_setup_and_wake(label, &account_id_hex)?;
+                    }
+                    Err(_) => {
+                        self.app.account_home().complete_account_setup(label)?;
+                    }
+                }
                 self.app
                     .account_home()
                     .revert_external_signer_upgrade(label)?;
