@@ -36,12 +36,16 @@ pub enum Nip46ErrorFfi {
     PermissionApprovalRequired,
     #[error("remote signer credential storage failed")]
     Storage,
-    #[error("remote signer is busy")]
+    #[error("local NIP-46 request queue full")]
     Busy,
     #[error("remote signer disconnected")]
     Disconnected,
     #[error("remote signer request not found")]
     RequestNotFound,
+    #[error("account already has a different NIP-46 pairing")]
+    AccountBound,
+    #[error("NIP-46 client key already in use")]
+    ClientKeyInUse,
 }
 
 impl From<Nip46Error> for Nip46ErrorFfi {
@@ -60,6 +64,8 @@ impl From<Nip46Error> for Nip46ErrorFfi {
             Nip46Error::PermissionApprovalRequired => Self::PermissionApprovalRequired,
             Nip46Error::Storage => Self::Storage,
             Nip46Error::Busy => Self::Busy,
+            Nip46Error::AccountBound => Self::AccountBound,
+            Nip46Error::ClientKeyInUse => Self::ClientKeyInUse,
             Nip46Error::Disconnected => Self::Disconnected,
             Nip46Error::RequestNotFound => Self::RequestNotFound,
         }
@@ -312,6 +318,21 @@ impl Marmot {
         session.check_owner(self)?;
         self.runtime
             .nip46_register(&account_ref, session.inner.clone())
+            .await?;
+        Ok(())
+    }
+
+    /// Replace the current session from nip46_resume with a Ready pairing for
+    /// the same user. Cancelling the wait does not cancel admitted adoption.
+    pub async fn nip46_replace(
+        &self,
+        current: Arc<Nip46SessionFfi>,
+        replacement: Arc<Nip46SessionFfi>,
+    ) -> Result<(), MarmotKitError> {
+        current.check_owner(self)?;
+        replacement.check_owner(self)?;
+        self.runtime
+            .nip46_replace(current.inner.clone(), replacement.inner.clone())
             .await?;
         Ok(())
     }

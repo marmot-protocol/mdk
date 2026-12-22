@@ -685,13 +685,22 @@ clearing or correcting the environment afterward does not unblock it.
    a missing account-identity proof can require bounded remote signing.
    No descriptor or host callback is needed.
    `marmot_nip46_export` remains an optional encrypted-vault backup. To import one,
-   use new/review/approve/connect/register. Remove an existing owned session with
-   `marmot_nip46_remove` before attaching a different one to the same account.
+   use new/review/approve/connect/register. To switch an existing pairing, pass
+   the resumed handle and a fresh connected handle for the same account to
+   `marmot_nip46_replace`. Keep both handles live until the call returns.
+   Older MDK versions cannot resume a pairing stored in the alternate key slot after replacement.
+
+`MARMOT_STATUS_NIP46_ACCOUNT_BOUND` (143) means another session owns the account.
+`MARMOT_STATUS_NIP46_CLIENT_KEY_IN_USE` (144) means the communication key is
+already bound. For NIP-46 requests `MARMOT_STATUS_RUNTIME_BUSY` (42) means the
+local queue is full. Wait for a request to finish before retrying.
 
 Poll `marmot_nip46_state` for compatibility JSON fields `state`, `detail`, and
 `auth_url`, plus typed `last_error`, `request_id`, and `generation`. Existing state
 strings remain; `permission_approval`, `listening`, `disconnected`, and `reconnecting` describe
 additional lifecycle states.
+During login, poll the same session for [login progress and signer activity](API-GUIDE.md#marmot_nip46_state).
+Free each JSON string with `marmot_string_free`.
 `marmot_nip46_status` returns a typed `MarmotNip46Status` with the full
 `MarmotNip46State`/`MarmotNip46Error` vocabulary. Only read `last_error` when
 `has_last_error` is true; auth URL and request ID strings are nullable. Release the

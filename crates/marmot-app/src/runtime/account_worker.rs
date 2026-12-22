@@ -1561,6 +1561,14 @@ async fn run_app_runtime_account_worker(
     if let Err(error) = &setup_key_package_priority {
         publish.failure(&client, "account setup state lookup failed", error);
     }
+    // A restart is not consent to ask a remote signer again. Only the live
+    // setup call can authorize this attempt and receive its result.
+    let external_reply = matches!(
+        setup_key_package_priority,
+        Ok(SetupKeyPackagePriority::ExternalRequest)
+    )
+    .then(|| shared.setup_publications.take(&account_label))
+    .flatten();
     if let Some(ready) = ready.take() {
         shared.observer.performance().record(
             AppPerformanceOperation::AccountWorkerReadiness,
@@ -1579,7 +1587,11 @@ async fn run_app_runtime_account_worker(
     // hydration and initial catch-up. General mutations, including the public
     // PublishKeyPackage command, remain on the ordinary startup FIFO.
     let mut setup_key_package_result = match setup_key_package_priority {
-        Ok(SetupKeyPackagePriority::PublishExactDurableInitial) => {
+        Ok(SetupKeyPackagePriority::ExternalRequest) if external_reply.is_none() => None,
+        Ok(
+            SetupKeyPackagePriority::PublishExactDurableInitial
+            | SetupKeyPackagePriority::ExternalRequest,
+        ) => {
             let started_at = PerformanceTimer::start();
             let result = crate::client::boxed(|| async {
                 let key_package = client.publish_setup_key_package().await?;
@@ -1600,7 +1612,12 @@ async fn run_app_runtime_account_worker(
                 Duration::ZERO,
                 result.is_ok(),
             );
-            Some(result)
+            if let Some(reply) = external_reply {
+                let _ = reply.send(result);
+                None
+            } else {
+                Some(result)
+            }
         }
         Ok(SetupKeyPackagePriority::Skip) => None,
         Err(error) => Some(Err(error)),
@@ -12209,6 +12226,7 @@ pub(crate) fn publish_app_runtime_group_state_updated(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetupKeyPackagePriority {
+    ExternalRequest,
     PublishExactDurableInitial,
     Skip,
 }
@@ -12216,7 +12234,14 @@ enum SetupKeyPackagePriority {
 fn setup_key_package_priority(
     state: Result<Option<AccountSetupState>, AccountHomeError>,
 ) -> Result<SetupKeyPackagePriority, AppError> {
-    let publish = state?.is_some_and(|state| {
+    let state = state?;
+    if state.as_ref().is_some_and(|s| {
+        s.kind == AccountSetupKind::ExternalSigner
+            && s.phase == AccountSetupPhase::KeyPackagePublicationStarted
+    }) {
+        return Ok(SetupKeyPackagePriority::ExternalRequest);
+    }
+    let publish = state.is_some_and(|state| {
         state.kind == AccountSetupKind::GeneratedIdentity
             && matches!(
                 state.phase,
@@ -13479,6 +13504,29 @@ mod tests {
                 .unwrap(),
                 SetupKeyPackagePriority::PublishExactDurableInitial,
                 "phase {phase:?} must select the lifecycle-owned initial KeyPackage"
+            );
+        }
+    }
+
+    #[test]
+    fn external_setup_priority_requires_key_package_intent() {
+        for phase in [
+            AccountSetupPhase::LocalStateCreated,
+            AccountSetupPhase::LocalReady,
+            AccountSetupPhase::BootstrapPublicationStarted,
+            AccountSetupPhase::BootstrapPublicationConfirmed,
+            AccountSetupPhase::KeyPackagePublicationStarted,
+            AccountSetupPhase::KeyPackagePublicationConfirmed,
+        ] {
+            let priority = setup_key_package_priority(Ok(Some(setup_state(
+                AccountSetupKind::ExternalSigner,
+                phase,
+            ))))
+            .unwrap();
+            assert_eq!(
+                priority == SetupKeyPackagePriority::ExternalRequest,
+                phase == AccountSetupPhase::KeyPackagePublicationStarted,
+                "phase {phase:?}"
             );
         }
     }

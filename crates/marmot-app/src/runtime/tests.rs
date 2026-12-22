@@ -2577,6 +2577,7 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
             true,
             false,
             None,
+            &crate::nip46::Login::default(),
         )
         .await
         .expect_err("failed discovery must not become a write of request defaults");
@@ -2605,6 +2606,7 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
             true,
             false,
             Some(missing),
+            &crate::nip46::Login::default(),
         )
         .await
         .expect("confirmed missing lists can be published");

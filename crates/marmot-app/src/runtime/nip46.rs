@@ -131,6 +131,74 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Replace the current pairing with a verified Ready session for the same user.
+    /// Obtain `current` from `nip46_resume`. Only one replacement of that handle
+    /// can commit. As with login, dropping the waiter does not cancel adoption.
+    pub async fn nip46_replace(
+        &self,
+        current: Nip46Session,
+        replacement: Nip46Session,
+    ) -> Result<(), AppError> {
+        self.require_own_nip46_session(&current)?;
+        let (user, generation) = self.ready_nip46_signer(&replacement)?;
+        if current.public_key()? != user {
+            return Err(Nip46Error::Mismatch.into());
+        }
+        if current.same_session(&replacement) {
+            return Err(Nip46Error::ClientKeyInUse.into());
+        }
+        let accounts = self.accounts.clone();
+        self.own_nip46_adoption(
+            replacement.clone(),
+            generation,
+            crate::client::boxed(move || async move {
+                let id = user.to_hex();
+                let gate = accounts.app.onboarding_transaction(&id);
+                let observer = (replacement.clone(), generation);
+                let _transaction =
+                    Nip46Session::during_adoption(Some(&observer), async { Ok(gate.lock().await) })
+                        .await?;
+                blocking_app_task(move || {
+                    accounts.shared.lifecycle().ensure_running()?;
+                    let mut sessions = accounts
+                        .app
+                        .inner
+                        .nip46_sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _storage = accounts.app.begin_storage_open("NIP-46 replacement")?;
+                    let account = accounts.resolve(&id)?;
+                    if account.signed_out || account.unlinked {
+                        return Err(Nip46Error::Unavailable.into());
+                    }
+                    if !sessions
+                        .get(&id)
+                        .ok_or(Nip46Error::Unavailable)?
+                        .same_session(&current)
+                    {
+                        return Err(Nip46Error::AccountBound.into());
+                    }
+                    let key = replacement.client_public_key()?;
+                    if sessions
+                        .values()
+                        .any(|session| session.client_public_key().ok() == Some(key))
+                    {
+                        return Err(Nip46Error::ClientKeyInUse.into());
+                    }
+                    replacement.replace_binding(account.label, &current, generation)?;
+                    accounts
+                        .app
+                        .pin_external_signer(&id, user, replacement.registered_signer());
+                    sessions.insert(id, replacement);
+                    current.retire_binding();
+                    Ok(())
+                })
+                .await
+            }),
+        )
+        .await
+    }
+
     async fn own_nip46_adoption<T: Send + 'static>(
         &self,
         session: Nip46Session,
@@ -356,7 +424,7 @@ impl MarmotAppRuntime {
                 id != &account.account_id_hex
                     && session.client_public_key().ok() == Some(keys.public_key())
             }) {
-                return Err(Nip46Error::Busy.into());
+                return Err(Nip46Error::ClientKeyInUse.into());
             }
             let session = Nip46Session::restore(&app, keys, record)?;
             app.pin_external_signer(
@@ -483,13 +551,13 @@ impl AccountManager {
             .get(&account.account_id_hex)
             .is_some_and(|current| !current.same_session(&session))
         {
-            return Err(Nip46Error::Busy.into());
+            return Err(Nip46Error::AccountBound.into());
         }
         let client_key = session.client_public_key()?;
         if sessions.iter().any(|(id, current)| {
             id != &account.account_id_hex && current.client_public_key().ok() == Some(client_key)
         }) {
-            return Err(Nip46Error::Busy.into());
+            return Err(Nip46Error::ClientKeyInUse.into());
         }
         let public_key = session.public_key()?;
         if public_key.to_hex() != account.account_id_hex {

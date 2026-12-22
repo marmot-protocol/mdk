@@ -268,6 +268,11 @@ struct LoginPeer {
     hold_kp: Arc<std::sync::atomic::AtomicBool>,
     kp_seen: Arc<tokio::sync::Notify>,
     kp_release: Arc<tokio::sync::Notify>,
+    hold_logout: Arc<std::sync::atomic::AtomicBool>,
+    logout_seen: Arc<tokio::sync::Notify>,
+    hold_decrypt: Arc<std::sync::atomic::AtomicBool>,
+    decrypt_seen: Arc<tokio::sync::Notify>,
+    decrypt_release: Arc<tokio::sync::Notify>,
     hold_public_key: Arc<std::sync::atomic::AtomicBool>,
     public_key_release: Arc<tokio::sync::Notify>,
     signed_profiles: Arc<std::sync::Mutex<Vec<::nostr::prelude::EventId>>>,
@@ -296,6 +301,11 @@ impl LoginPeer {
         let hold_kp = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kp_seen = Arc::new(tokio::sync::Notify::new());
         let kp_release = Arc::new(tokio::sync::Notify::new());
+        let hold_logout = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let logout_seen = Arc::new(tokio::sync::Notify::new());
+        let hold_decrypt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let decrypt_seen = Arc::new(tokio::sync::Notify::new());
+        let decrypt_release = Arc::new(tokio::sync::Notify::new());
         let hold_public_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let public_key_release = Arc::new(tokio::sync::Notify::new());
         let signed_profiles = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -308,6 +318,11 @@ impl LoginPeer {
             let hold_kp = hold_kp.clone();
             let kp_seen = kp_seen.clone();
             let kp_release = kp_release.clone();
+            let hold_logout = hold_logout.clone();
+            let logout_seen = logout_seen.clone();
+            let hold_decrypt = hold_decrypt.clone();
+            let decrypt_seen = decrypt_seen.clone();
+            let decrypt_release = decrypt_release.clone();
             let hold_public_key = hold_public_key.clone();
             let public_key_release = public_key_release.clone();
             let signed_profiles = signed_profiles.clone();
@@ -325,6 +340,10 @@ impl LoginPeer {
                     let request: serde_json::Value = serde_json::from_str(&plaintext).unwrap();
                     let params = request["params"].as_array().unwrap();
                     let result = match request["method"].as_str().unwrap() {
+                        "logout" if hold_logout.load(std::sync::atomic::Ordering::SeqCst) => {
+                            logout_seen.notify_one();
+                            continue;
+                        }
                         "connect" | "logout" => serde_json::json!("ack"),
                         "ping" => serde_json::json!("pong"),
                         "get_public_key" => {
@@ -385,14 +404,20 @@ impl LoginPeer {
                             )
                             .unwrap()
                         ),
-                        "nip44_decrypt" => serde_json::json!(
-                            nip44::decrypt(
-                                user.secret_key(),
-                                &PublicKey::from_hex(params[0].as_str().unwrap()).unwrap(),
-                                params[1].as_str().unwrap()
+                        "nip44_decrypt" => {
+                            if hold_decrypt.load(std::sync::atomic::Ordering::SeqCst) {
+                                decrypt_seen.notify_one();
+                                decrypt_release.notified().await;
+                            }
+                            serde_json::json!(
+                                nip44::decrypt(
+                                    user.secret_key(),
+                                    &PublicKey::from_hex(params[0].as_str().unwrap()).unwrap(),
+                                    params[1].as_str().unwrap()
+                                )
+                                .unwrap()
                             )
-                            .unwrap()
-                        ),
+                        }
                         method => panic!("unexpected signer fixture method: {method}"),
                     };
                     let response = serde_json::json!({"id":request["id"],"result":result});
@@ -422,6 +447,11 @@ impl LoginPeer {
             hold_kp,
             kp_seen,
             kp_release,
+            hold_logout,
+            logout_seen,
+            hold_decrypt,
+            decrypt_seen,
+            decrypt_release,
             hold_public_key,
             public_key_release,
             signed_profiles,
@@ -871,6 +901,87 @@ async fn nip46_login_needs_pairing() {
     );
 }
 
+fn progress(session: &Nip46Session) -> serde_json::Value {
+    serde_json::from_str(&session.state_json().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip46_login_precedes_inbox_decryption() {
+    use tokio::time::timeout;
+    let wait = Duration::from_secs(10);
+    let peer = LoginPeer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = login_app(&dir, home.clone(), relay.clone());
+    let runtime = app.runtime();
+    let session = peer.session(&app);
+    session.connect_async().await.unwrap();
+    let sender = Keys::generate();
+    let user = peer.user.public_key();
+    for index in 0..8 {
+        let rumor = EventBuilder::new(Kind::from(14), format!("old DM {index}"))
+            .tag(Tag::public_key(user))
+            .finalize_unsigned(sender.public_key());
+        let wrap = ::nostr::nips::nip59::GiftWrapBuilder::new(user, rumor)
+            .finalize(&sender)
+            .unwrap();
+        relay.stored_inbox.lock().unwrap().push(wrap);
+    }
+    peer.hold_kp
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    peer.hold_decrypt
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (publishing, acknowledge) = relay.hold_next_publish_of_kind(KEY_PACKAGE_KIND);
+    let login = spawn_login(&runtime, &session);
+    timeout(wait, peer.kp_seen.notified()).await.unwrap();
+    let signing = progress(&session);
+    assert_eq!(signing["login"]["phase"], "key_package");
+    assert_eq!(signing["rpc"]["method"], "sign_event");
+    assert_eq!(signing["rpc"]["sign_kind"], KEY_PACKAGE_KIND);
+    assert_eq!(signing["publishing_key_package"], false);
+    peer.kp_release.notify_one();
+    timeout(wait, publishing.notified()).await.unwrap();
+    let awaiting_ack = progress(&session);
+    assert_eq!(awaiting_ack["login"]["outcome"], "running");
+    assert_eq!(awaiting_ack["login"]["phase"], "key_package");
+    assert_eq!(awaiting_ack["publishing_key_package"], true);
+    assert!(awaiting_ack["rpc"].is_null());
+    assert!(!relay.stored_inbox.lock().unwrap().is_empty());
+    acknowledge.notify_one();
+
+    timeout(wait, peer.decrypt_seen.notified()).await.unwrap();
+    let account = timeout(wait, login)
+        .await
+        .expect("login must not wait for the first old message")
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.account_id_hex, user.to_hex());
+    assert!(home.account_setup_state(&account.label).unwrap().is_none());
+    let reading = progress(&session);
+    assert_eq!(reading["login"]["outcome"], "succeeded");
+    assert_eq!(reading["publishing_key_package"], false);
+    assert_eq!(reading["rpc"]["method"], "nip44_decrypt");
+    assert_eq!(reading["nip44_decryptions"], 0);
+    peer.decrypt_release.notify_one();
+    timeout(wait, peer.decrypt_seen.notified()).await.unwrap();
+    assert_eq!(progress(&session)["nip44_decryptions"], 1);
+    peer.hold_decrypt
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    peer.decrypt_release.notify_one();
+    timeout(wait, session.ping_async()).await.unwrap().unwrap();
+    // Each of the eight messages needs a wrap and a seal decryption.
+    timeout(wait, async {
+        while progress(&session)["nip44_decryptions"].as_u64().unwrap() < 16 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the signer must resume the inbox after setup");
+    runtime.shutdown_and_close().await.unwrap();
+    peer.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nip46_login_retains_retry() {
     let peer = LoginPeer::new().await;
@@ -888,6 +999,10 @@ async fn nip46_login_retains_retry() {
         .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
         .await
         .unwrap_err();
+    let failed = progress(&session);
+    assert_eq!(failed["login"]["phase"], "key_package");
+    assert_eq!(failed["login"]["outcome"], "failed");
+    assert!(failed["login"]["error"].is_string());
     let id = peer.user.public_key().to_hex();
     let account = home.account(&id).unwrap();
     assert!(!account.signed_out);
@@ -916,21 +1031,37 @@ async fn nip46_login_retains_retry() {
     drop(session);
     drop(runtime);
     drop(app);
-    relay.allow_all_publish_kinds();
     let app = open_app();
     let runtime = app.runtime();
     runtime.start().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    assert_eq!(
+        relay
+            .attempted_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event.kind == KEY_PACKAGE_KIND)
+            .unwrap()
+            .id,
+        rejected,
+        "catch-up must reuse the signed artifact while relays still reject it"
+    );
+    relay.allow_all_publish_kinds();
     let restored = runtime.nip46_resume(&id).await.unwrap();
     assert_eq!(restored.client_public_key().unwrap(), communication_key);
+    assert!(progress(&restored)["login"].is_null());
     restored.connect_async().await.unwrap();
     assert_eq!(
         runtime
-            .nip46_login(restored, endpoints(), endpoints(), Vec::new())
+            .nip46_login(restored.clone(), endpoints(), endpoints(), Vec::new())
             .await
             .unwrap()
             .account_id_hex,
         id
     );
+    assert_eq!(progress(&restored)["login"]["outcome"], "succeeded");
     let published = relay
         .published_events
         .lock()
@@ -1418,7 +1549,8 @@ impl AccountSecretStore for BindingHoldStore {
         keys: &Keys,
     ) -> AccountHomeResult<()> {
         self.inner.write_secret(account, keys)?;
-        if account.label.starts_with(".nip46-client/")
+        if (account.label.starts_with(".nip46-client/")
+            || account.label.starts_with(".nip46-client-alt/"))
             && self
                 .hold_once
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1455,6 +1587,133 @@ impl AccountSecretStore for BindingHoldStore {
     fn remove_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<()> {
         self.inner.remove_secret(account)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip46_logout_reports_closed_storage() {
+    let peer = LoginPeer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let app = login_app(
+        &dir,
+        home.clone(),
+        Arc::new(ScriptedPushRelayClient::default()),
+    );
+    let runtime = app.runtime();
+    let session = peer.session(&app);
+    session.connect_async().await.unwrap();
+    let account = spawn_login(&runtime, &session).await.unwrap().unwrap();
+    peer.hold_logout
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let logout = tokio::task::spawn_blocking(move || session.logout());
+    tokio::time::timeout(Duration::from_secs(4), peer.logout_seen.notified())
+        .await
+        .unwrap();
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(logout.await.unwrap(), Err(Nip46Error::Storage));
+    assert!(home.load_nip46_session(&account.label).unwrap().is_some());
+    peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip46_replacement_is_atomic() {
+    let peer = LoginPeer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BindingHoldStore {
+        inner: LocalFileSecretStore::new(dir.path()),
+        hold_once: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        released: std::sync::Mutex::new(false),
+        changed: std::sync::Condvar::new(),
+    });
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let open = || login_app(&dir, home.clone(), relay.clone());
+    let app = open();
+    let runtime = app.runtime();
+    let current = peer.session(&app);
+    current.connect_async().await.unwrap();
+    let account = spawn_login(&runtime, &current).await.unwrap().unwrap();
+    let id = &account.account_id_hex;
+    let signer = app
+        .account_signer_for_summary(&account)
+        .unwrap()
+        .as_nostr_signer();
+    let abandoned = peer.session(&app);
+    abandoned.connect_async().await.unwrap();
+    store
+        .hold_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pending = {
+        let runtime = runtime.clone();
+        let current = current.clone();
+        let candidate = abandoned.clone();
+        tokio::spawn(async move { runtime.nip46_replace(current, candidate).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), store.entered.notified())
+        .await
+        .unwrap();
+    current.ping_async().await.unwrap();
+    abandoned.cancel();
+    *store.released.lock().unwrap() = true;
+    store.changed.notify_one();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(AppError::Nip46(Nip46Error::Cancelled))
+    ));
+    assert_eq!(
+        home.load_nip46_session(id).unwrap().unwrap().0.public_key(),
+        current.client_public_key().unwrap()
+    );
+    let a = peer.session(&app);
+    let b = peer.session(&app);
+    a.connect_async().await.unwrap();
+    b.connect_async().await.unwrap();
+    assert!(matches!(
+        runtime
+            .nip46_login(a.clone(), endpoints(), endpoints(), Vec::new())
+            .await,
+        Err(AppError::Nip46(Nip46Error::AccountBound))
+    ));
+    let (left, right) = tokio::join!(
+        runtime.nip46_replace(current.clone(), a.clone()),
+        runtime.nip46_replace(current.clone(), b.clone()),
+    );
+    let winner = match (left, right) {
+        (Ok(()), Err(AppError::Nip46(Nip46Error::AccountBound | Nip46Error::LoggedOut))) => a,
+        (Err(AppError::Nip46(Nip46Error::AccountBound | Nip46Error::LoggedOut)), Ok(())) => b,
+        other => panic!("expected one winning replacement: {other:?}"),
+    };
+    let key = winner.client_public_key().unwrap();
+    assert_eq!(current.export(), Err(Nip46Error::LoggedOut));
+    assert_eq!(current.connect_async().await, Err(Nip46Error::LoggedOut));
+    current.erase_local().unwrap();
+    let mut unsigned =
+        EventBuilder::new(Kind::Metadata, "{}").finalize_unsigned(peer.user.public_key());
+    unsigned.ensure_id();
+    signer.sign_event(unsigned).await.unwrap().verify().unwrap();
+    drop(signer);
+    assert!(
+        runtime
+            .nip46_resume(id)
+            .await
+            .unwrap()
+            .same_session(&winner)
+    );
+    runtime.shutdown_and_close().await.unwrap();
+    let restarted = open().runtime();
+    let resumed = restarted.nip46_resume(id).await.unwrap();
+    assert_eq!(winner.erase_local(), Err(Nip46Error::Storage));
+    assert_eq!(resumed.client_public_key().unwrap(), key);
+    assert_eq!(
+        home.load_nip46_session(id).unwrap().unwrap().0.public_key(),
+        key
+    );
+    restarted.nip46_remove(id).await.unwrap();
+    assert!(home.load_nip46_session(id).unwrap().is_none());
+    assert_eq!(home.account(id).unwrap(), account);
+    restarted.shutdown_and_close().await.unwrap();
+    peer.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

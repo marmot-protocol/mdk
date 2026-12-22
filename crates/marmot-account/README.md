@@ -16,6 +16,8 @@ account identity.
 - Persists NIP-46 communication keys separately from user signing keys and database credentials, with
   crash-discoverable metadata and retryable local removal. Atomic stores return `Nip46SessionWrite`,
   distinguishing new credentials from the existing record retained on setup rollback.
+  `stage_nip46_replacement` verifies the next key in a separate vault slot. Dropping the
+  staged change leaves the current pairing active. `commit` switches the descriptor.
   The protocol and permission approval live in
   `marmot-app`; see [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions).
 - Journals account setup and onboarding so an interrupted setup can resume or be cancelled cleanly.

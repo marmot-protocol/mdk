@@ -26,6 +26,7 @@ use crate::secret_store::{
 const ACCOUNT_RECORD_FILE: &str = "account.json";
 pub(crate) const EXTERNAL_DATABASE_CREDENTIAL_PREFIX: &str = ".external-sqlcipher/";
 pub(crate) const NIP46_CREDENTIAL_PREFIX: &str = ".nip46-client/";
+pub(crate) const NIP46_ALTERNATE_PREFIX: &str = ".nip46-client-alt/";
 pub(crate) const ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX: &str = ".pq-identity-mldsa44/";
 const NIP46_SESSION_FILE: &str = ".nip46-session.json";
 const NIP46_REMOVING_FILE: &str = ".nip46-session-removing.json";
@@ -227,6 +228,72 @@ pub struct Nip46SessionRecord {
     pub name: String,
     pub permission_version: u32,
     pub permissions: Vec<String>,
+}
+
+// The descriptor selects exactly one vault slot. Legacy descriptors select the primary.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredPairing<T> {
+    Primary(T),
+    Alternate { alternate: T },
+}
+
+impl<T> StoredPairing<T> {
+    fn new(record: T, alternate: bool) -> Self {
+        if alternate {
+            Self::Alternate { alternate: record }
+        } else {
+            Self::Primary(record)
+        }
+    }
+}
+
+fn nip46_credential(account: &AccountSummary, alternate: bool) -> AccountSummary {
+    synthetic_credential(
+        account,
+        if alternate {
+            NIP46_ALTERNATE_PREFIX
+        } else {
+            NIP46_CREDENTIAL_PREFIX
+        },
+    )
+}
+
+/// A verified inactive key. Drop to abort, or commit to switch the descriptor.
+/// Holds the account home's mutation lock until consumed.
+pub struct Nip46Replacement<'a> {
+    home: &'a AccountHome,
+    _guard: std::sync::MutexGuard<'a, ()>,
+    path: PathBuf,
+    next: StoredPairing<&'a Nip46SessionRecord>,
+    discard: Option<AccountSummary>,
+    previous: AccountSummary,
+}
+
+impl Nip46Replacement<'_> {
+    /// The atomic rename commits the change. If directory sync fails after
+    /// rename, keep both keys so either descriptor survives a power loss.
+    pub fn commit(mut self) -> AccountHomeResult<()> {
+        let mut published = false;
+        let result = crate::io::publish_private_json(&self.path, &self.next, &mut published);
+        if !published {
+            return result;
+        }
+        self.discard = None;
+        if result.is_ok() {
+            // Both slots remain addressable for retry on removal or the next rotation.
+            let _ = self.home.secret_store.remove_secret(&self.previous);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Nip46Replacement<'_> {
+    fn drop(&mut self) {
+        if let Some(discard) = &self.discard {
+            let _ = self.home.secret_store.remove_secret(discard);
+        }
+    }
 }
 
 /// Credential ownership observed atomically while storing a pairing.
@@ -1493,9 +1560,56 @@ impl AccountHome {
         self.secret_store.load_raw_secret(cred).map(Some)
     }
 
+    /// Stage a new client key for an existing pairing without changing the active key.
+    /// The expected client must still own the descriptor.
+    pub fn stage_nip46_replacement<'a>(
+        &'a self,
+        account_ref: &str,
+        expected_client: &str,
+        keys: &Keys,
+        record: &'a Nip46SessionRecord,
+    ) -> AccountHomeResult<Nip46Replacement<'a>> {
+        let guard = self.lock_mutations();
+        let account = self.account(account_ref)?;
+        record.validate(&account)?;
+        let directory = self.account_dir(&account.label);
+        let path = directory.join(NIP46_SESSION_FILE);
+        let (previous, alternate) = Self::read_nip46_record(&account, &directory, &path)?
+            .ok_or(AccountHomeError::AccountIdMismatch)?;
+        if previous.client_public_key != expected_client
+            || record.client_public_key == expected_client
+            || record.client_public_key != keys.public_key().to_hex()
+            || account.signed_out
+            || account.unlinked
+        {
+            return Err(AccountHomeError::AccountIdMismatch);
+        }
+        let credential = nip46_credential(&account, !alternate);
+        let staged = Nip46Replacement {
+            home: self,
+            _guard: guard,
+            path,
+            next: StoredPairing::new(record, !alternate),
+            discard: Some(credential.clone()),
+            previous: nip46_credential(&account, alternate),
+        };
+        self.write_nip46_key(&credential, keys)?;
+        Ok(staged)
+    }
+
+    fn write_nip46_key(&self, credential: &AccountSummary, keys: &Keys) -> AccountHomeResult<()> {
+        self.secret_store.write_secret(credential, keys)?;
+        if self.secret_store.load_secret(credential)?.secret_key() != keys.secret_key() {
+            return Err(AccountHomeError::SecretStore(
+                "NIP-46 key verification failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Store a verified remote-signing session without storing its key in metadata.
     /// A confirmed missing key permits explicit re-pairing after an interrupted store.
-    /// Replacing an existing key requires explicit session removal first.
+    /// Use `stage_nip46_replacement` to replace an existing pairing.
     pub fn store_nip46_session(
         &self,
         account_ref: &str,
@@ -1510,8 +1624,10 @@ impl AccountHome {
         }
         let directory = self.account_dir(&account.label);
         let path = directory.join(NIP46_SESSION_FILE);
-        let previous = Self::read_nip46_record(&account, &directory, &path)?;
-        let credential = synthetic_credential(&account, NIP46_CREDENTIAL_PREFIX);
+        let (previous, alternate) = Self::read_nip46_record(&account, &directory, &path)?
+            .map_or((None, false), |(record, slot)| (Some(record), slot));
+        let descriptor = StoredPairing::new(record, alternate);
+        let credential = nip46_credential(&account, alternate);
         let stored_keys = match self.secret_store.load_secret(&credential) {
             Ok(keys) => Some(keys),
             Err(AccountHomeError::SecretNotFound(_)) => None,
@@ -1530,25 +1646,15 @@ impl AccountHome {
             if stored_keys.secret_key() != keys.secret_key() {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
-            write_private_json(&path, record)?;
+            write_private_json(&path, &descriptor)?;
             Ok(Nip46SessionWrite::Existing(
                 previous.unwrap_or_else(|| record.clone()),
             ))
         } else {
             // Publish a public descriptor before entering the secret store. A
             // crash after the key write remains discoverable on cold restore.
-            write_private_json(&path, record)?;
-            let written = self
-                .secret_store
-                .write_secret(&credential, keys)
-                .and_then(|()| {
-                    if self.secret_store.load_secret(&credential)?.secret_key() != keys.secret_key()
-                    {
-                        return Err(AccountHomeError::AccountIdMismatch);
-                    }
-                    Ok(())
-                });
-            if let Err(error) = written {
+            write_private_json(&path, &descriptor)?;
+            if let Err(error) = self.write_nip46_key(&credential, keys) {
                 self.secret_store.remove_secret(&credential)?;
                 fs::remove_file(&path)?;
                 sync_directory(&directory)?;
@@ -1566,14 +1672,14 @@ impl AccountHome {
         let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let directory = self.account_dir(&account.label);
-        let Some(record) =
+        let Some((record, alternate)) =
             Self::read_nip46_record(&account, &directory, &directory.join(NIP46_SESSION_FILE))?
         else {
             return Ok(None);
         };
         let keys = self
             .secret_store
-            .load_secret(&synthetic_credential(&account, NIP46_CREDENTIAL_PREFIX))?;
+            .load_secret(&nip46_credential(&account, alternate))?;
         if keys.public_key().to_hex() != record.client_public_key {
             return Err(AccountHomeError::AccountIdMismatch);
         }
@@ -1596,7 +1702,7 @@ impl AccountHome {
         account: &AccountSummary,
         directory: &Path,
         path: &Path,
-    ) -> AccountHomeResult<Option<Nip46SessionRecord>> {
+    ) -> AccountHomeResult<Option<(Nip46SessionRecord, bool)>> {
         if directory.join(NIP46_REMOVING_FILE).try_exists()? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1604,15 +1710,21 @@ impl AccountHome {
             )
             .into());
         }
-        let Some(record) = optional(read_private_json_bounded::<Nip46SessionRecord>(
-            path,
-            MAX_NIP46_RECORD_BYTES,
-        ))?
+        let Some(stored) = optional(
+            read_private_json_bounded::<StoredPairing<Nip46SessionRecord>>(
+                path,
+                MAX_NIP46_RECORD_BYTES,
+            ),
+        )?
         else {
             return Ok(None);
         };
+        let (record, alternate) = match stored {
+            StoredPairing::Primary(record) => (record, false),
+            StoredPairing::Alternate { alternate } => (alternate, true),
+        };
         record.validate(account)?;
-        Ok(Some(record))
+        Ok(Some((record, alternate)))
     }
 
     fn remove_nip46_session_inner(
@@ -1626,22 +1738,24 @@ impl AccountHome {
         if removal == Nip46Removal::Recorded && !path_present(&path)? && !path_present(&removing)? {
             return Ok(());
         }
-        let credential = synthetic_credential(account, NIP46_CREDENTIAL_PREFIX);
+        let credentials = [
+            nip46_credential(account, false),
+            nip46_credential(account, true),
+        ];
         if removal == Nip46Removal::IncludingOrphaned
             && !path.try_exists()?
             && !removing.try_exists()?
-        {
-            match self.secret_store.load_secret(&credential) {
-                Err(AccountHomeError::SecretNotFound(_)) => return Ok(()),
-                Err(AccountHomeError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Ok(());
+            && credentials.iter().all(|credential| {
+                match self.secret_store.load_secret(credential) {
+                    Err(AccountHomeError::SecretNotFound(_)) => true,
+                    Err(AccountHomeError::Io(error)) => {
+                        error.kind() == std::io::ErrorKind::NotFound
+                    }
+                    _ => false,
                 }
-                // Only confirmed absence permits a no-op. Deletion can still
-                // recover a credential that cannot be read or decoded.
-                _ => {}
-            }
+            })
+        {
+            return Ok(());
         }
         match fs::rename(&path, &removing) {
             Ok(()) => {
@@ -1656,7 +1770,9 @@ impl AccountHome {
             }
             Err(error) => return Err(error.into()),
         }
-        self.secret_store.remove_secret(&credential)?;
+        for credential in &credentials {
+            self.secret_store.remove_secret(credential)?;
+        }
         match fs::remove_file(removing) {
             Ok(()) => {
                 sync_directory(&directory)?;

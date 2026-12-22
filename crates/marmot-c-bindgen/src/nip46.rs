@@ -3,7 +3,13 @@ use super::*;
 use std::fmt::Write;
 
 pub(super) const SESSION: &str = "Nip46SessionFfi";
-const CLIENT_METHODS: &[&str] = &["nip46_new", "nip46_resume", "nip46_login", "nip46_register"];
+const CLIENT_METHODS: &[&str] = &[
+    "nip46_new",
+    "nip46_resume",
+    "nip46_login",
+    "nip46_register",
+    "nip46_replace",
+];
 
 pub fn client_method(name: &str) -> bool {
     CLIENT_METHODS.contains(&name)
@@ -101,6 +107,8 @@ fn error_map(ci: &ComponentInterface, out: &mut String) -> Result<()> {
             "Rejected" | "Cancelled" | "PermissionApprovalRequired" => "ExternalSignerRejected",
             "Mismatch" => "ExternalSignerMismatch",
             "Busy" => "RuntimeBusy",
+            "AccountBound" => "Nip46AccountBound",
+            "ClientKeyInUse" => "Nip46ClientKeyInUse",
             "Storage" => "Runtime",
             "Unavailable" | "RelayPublish" | "LoggedOut" | "Unsupported" | "Disconnected" => {
                 "ExternalSignerUnavailable"

@@ -86,12 +86,16 @@ pub enum Nip46Error {
     PermissionApprovalRequired,
     #[error("NIP-46 credential storage failed")]
     Storage,
-    #[error("remote signer request queue full")]
+    #[error("local NIP-46 request queue full")]
     Busy,
     #[error("remote signer disconnected")]
     Disconnected,
     #[error("no matching active NIP-46 request")]
     RequestNotFound,
+    #[error("account already has a different NIP-46 pairing")]
+    AccountBound,
+    #[error("NIP-46 client key already in use")]
+    ClientKeyInUse,
 }
 impl Nip46Error {
     fn signer_message(&self) -> String {
@@ -200,6 +204,86 @@ impl Drop for Config {
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct LoginStatus {
+    phase: &'static str,
+    outcome: &'static str,
+    error: Option<&'static str>,
+}
+
+/// One regular login, independent of transport operations and the setup journal.
+/// A later login replaces the snapshot, never the older task's update target.
+#[derive(Clone, Default)]
+pub(crate) struct Login(Option<Arc<Mutex<LoginStatus>>>);
+
+impl Login {
+    pub(crate) fn begin(adoption: Option<&(Nip46Session, u64)>) -> Result<Self> {
+        let Some((session, generation)) = adoption else {
+            return Ok(Self::default());
+        };
+        let mut data = lock(&session.core.shared.data);
+        Shared::check(&data, *generation)?;
+        let login = Self(Some(Arc::new(Mutex::new(LoginStatus {
+            phase: "waiting_for_account",
+            outcome: "running",
+            error: None,
+        }))));
+        data.login = login.clone();
+        Ok(login)
+    }
+
+    fn snapshot(&self) -> Option<LoginStatus> {
+        self.0.as_ref().map(|status| *lock(status))
+    }
+
+    pub(crate) fn phase(&self, phase: &'static str) {
+        if let Some(status) = &self.0 {
+            lock(status).phase = phase;
+        }
+    }
+
+    pub(crate) fn finish<T>(&self, result: &Result<T, crate::AppError>) {
+        if let Some(status) = &self.0 {
+            let mut status = lock(status);
+            status.outcome = match result {
+                Ok(_) => "succeeded",
+                Err(crate::AppError::Nip46(Nip46Error::Cancelled)) => "cancelled",
+                Err(_) => "failed",
+            };
+            status.error = result
+                .as_ref()
+                .err()
+                .map(crate::AppError::privacy_safe_kind);
+        }
+    }
+}
+
+pub(super) struct Publication(Arc<Shared>);
+
+impl Publication {
+    pub(super) fn begin(app: &MarmotApp, account_id: &str) -> Option<Self> {
+        let shared = lock(&app.inner.nip46_sessions)
+            .get(account_id)?
+            .core
+            .shared
+            .clone();
+        lock(&shared.data).publications += 1;
+        Some(Self(shared))
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        lock(&self.0.data).publications -= 1;
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct SignerRequest {
+    method: &'static str,
+    sign_kind: Option<u16>,
+}
+
 struct Data {
     keys: Option<Keys>,
     remote: Option<PublicKey>,
@@ -213,12 +297,22 @@ struct Data {
     reviewed: bool,
     verified: bool,
     status: Nip46Status,
+    rpc: Option<SignerRequest>,
+    decryptions: u64,
+    publications: usize,
+    login: Login,
     pending: HashMap<String, watch::Sender<bool>>,
     active: Option<String>,
     account: Option<String>,
     registration: Option<Weak<dyn crate::ExternalAccountSigner>>,
 }
 impl Data {
+    fn clear_request(&mut self) {
+        self.rpc = None;
+        self.status.auth_url = None;
+        self.status.request_id = None;
+    }
+
     fn require_approval(&self) -> Result<()> {
         if self
             .approved
@@ -234,6 +328,8 @@ impl Data {
 struct Shared {
     data: Mutex<Data>,
     owner: Weak<()>,
+    storage_closed: Arc<std::sync::atomic::AtomicBool>,
+    storage_lifecycle: Arc<std::sync::RwLock<()>>,
     sessions: Weak<Mutex<HashMap<String, Nip46Session>>>,
     signers: Weak<Mutex<HashMap<String, crate::RegisteredExternalSigner>>>,
     home: AccountHome,
@@ -441,9 +537,16 @@ impl Shared {
         }
         Ok(())
     }
-    fn set_request(&self, generation: u64, id: &str) -> Result<()> {
+    fn set_request(
+        &self,
+        generation: u64,
+        id: &str,
+        method: &'static str,
+        sign_kind: Option<u16>,
+    ) -> Result<()> {
         let mut data = lock(&self.data);
         Self::check(&data, generation)?;
+        data.rpc = Some(SignerRequest { method, sign_kind });
         data.status.request_id = Some(id.to_owned());
         data.status.auth_url = None;
         Ok(())
@@ -460,11 +563,16 @@ impl Core {
         }
         data.status.generation = data.status.generation.wrapping_add(1);
         data.verified = false;
+        if state == Nip46State::LoggedOut {
+            data.keys = None;
+            data.secret = None;
+            data.account = None;
+            data.registration = None;
+        }
         Shared::renew_offer(&mut data);
         data.status.state = state;
         data.status.last_error = Some(error);
-        data.status.auth_url = None;
-        data.status.request_id = None;
+        data.clear_request();
         for sender in data.pending.values() {
             sender.send_replace(true);
         }
@@ -491,7 +599,7 @@ impl Nip46Session {
                 .values()
                 .any(|session| session.client_public_key().ok() == Some(client_public_key))
             {
-                return Err(Nip46Error::Busy);
+                return Err(Nip46Error::ClientKeyInUse);
             }
         }
         Self::spawn(app, data, relay_policy)
@@ -504,6 +612,8 @@ impl Nip46Session {
         let shared = Arc::new(Shared {
             data: Mutex::new(data),
             owner: Arc::downgrade(&app.inner.nip46_owner),
+            storage_closed: app.inner.storage_closed.clone(),
+            storage_lifecycle: app.inner.storage_lifecycle.clone(),
             sessions: Arc::downgrade(&app.inner.nip46_sessions),
             signers: Arc::downgrade(&app.inner.external_signers),
             home: app.inner.account_home.clone(),
@@ -641,9 +751,23 @@ impl Nip46Session {
     pub fn status(&self) -> Nip46Status {
         lock(&self.core.shared.data).status.clone()
     }
+    /// Local snapshot including regular login progress and current signer activity.
     pub fn state_json(&self) -> Result<String> {
-        let status = self.status();
+        let (status, rpc, decryptions, publishing, login) = {
+            let data = lock(&self.core.shared.data);
+            (
+                data.status.clone(),
+                data.rpc,
+                data.decryptions,
+                data.publications != 0,
+                data.login.snapshot(),
+            )
+        };
         let mut value = serde_json::to_value(&status).map_err(|_| Nip46Error::Invalid)?;
+        value["login"] = json!(login);
+        value["publishing_key_package"] = json!(publishing);
+        value["rpc"] = json!(rpc);
+        value["nip44_decryptions"] = json!(decryptions);
         value["detail"] = Value::String(
             status
                 .last_error
@@ -687,9 +811,52 @@ impl Nip46Session {
             .shared
             .home
             .store_nip46_session(&account.label, &keys, &record)
-            .map_err(|_| Nip46Error::Storage)?;
+            .map_err(|error| match error {
+                marmot_account::AccountHomeError::AccountIdMismatch => Nip46Error::AccountBound,
+                _ => Nip46Error::Storage,
+            })?;
         data.account = Some(account.label);
         Ok(previous)
+    }
+    pub(crate) fn replace_binding(
+        &self,
+        label: String,
+        current: &Self,
+        generation: u64,
+    ) -> Result<()> {
+        let candidate = || {
+            let data = lock(&self.core.shared.data);
+            Shared::check(&data, generation)?;
+            if !data.verified || data.status.state != Nip46State::Ready || data.account.is_some() {
+                return Err(Nip46Error::Unavailable);
+            }
+            Ok(data)
+        };
+        let (keys, record) = Shared::record(&*candidate()?)?;
+        let expected = current.client_public_key()?.to_hex();
+        let staged = self
+            .core
+            .shared
+            .home
+            .stage_nip46_replacement(&label, &expected, &keys, &record)
+            .map_err(|_| Nip46Error::Storage)?;
+        // The registry lock keeps this candidate unbound, so its actor never
+        // waits on the home lock. Cancellation during vault I/O wins here.
+        let mut data = candidate()?;
+        if data
+            .relays
+            .iter()
+            .map(|relay| relay.as_str())
+            .ne(record.relays.iter().map(String::as_str))
+        {
+            return Err(Nip46Error::Disconnected);
+        }
+        staged.commit().map_err(|_| Nip46Error::Storage)?;
+        data.account = Some(label);
+        Ok(())
+    }
+    pub(crate) fn retire_binding(&self) {
+        self.core.stop(Nip46State::LoggedOut, Nip46Error::LoggedOut);
     }
     pub fn export(&self) -> Result<String> {
         let data = lock(&self.core.shared.data);
@@ -743,8 +910,7 @@ impl Nip46Session {
         }
         cancellation.send_replace(true);
         if data.status.request_id.as_deref() == Some(request_id) {
-            data.status.request_id = None;
-            data.status.auth_url = None;
+            data.clear_request();
         }
         Ok(())
     }
@@ -792,9 +958,21 @@ impl Nip46Session {
                     .is_some_and(|session| session.same_session(self))
             })
         });
-        // Registry -> session -> secret store is also the binding lock order.
-        // A retired handle must not erase a replacement session's credentials.
-        let mut data = lock(&self.core.shared.data);
+        // Close cancels actors under the write lock. Admit storage work before
+        // taking the session lock and finish it before the root lease can move.
+        let shared = &self.core.shared;
+        let _storage = shared
+            .storage_lifecycle
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut data = lock(&shared.data);
+        if data.account.is_some()
+            && shared
+                .storage_closed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Nip46Error::Storage);
+        }
         let removal = data
             .account
             .as_ref()
@@ -856,8 +1034,7 @@ impl Nip46Session {
                 }
                 BindingCleanup::Rollback { .. } => Nip46State::Disconnected,
             };
-            data.status.auth_url = None;
-            data.status.request_id = None;
+            data.clear_request();
             data.status.last_error = removal.as_ref().err().cloned();
             for sender in data.pending.values() {
                 sender.send_replace(true);
@@ -932,7 +1109,10 @@ impl Nip46Session {
                     cancellation: cancelled,
                     reply,
                 })
-                .map_err(|_| Nip46Error::Busy)?;
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => Nip46Error::Busy,
+                    mpsc::error::TrySendError::Closed(_) => Nip46Error::Unavailable,
+                })?;
             data.pending.insert(id.clone(), cancellation.clone());
         }
         Ok((

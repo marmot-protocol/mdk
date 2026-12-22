@@ -131,6 +131,12 @@ erase the communication key; terminal storage close preserves it for restart.
 Native login/register adoption is runtime-owned once admitted: dropping its future
 stops waiting, not adoption. First await successful session `connect`; `nip46_login`
 accepts only an already-verified `Ready` session and never silently connects.
+Poll `Nip46Session::state_json` for login progress, signer requests, and KeyPackage
+publication. The worker prioritizes initial external-signer publication over inbox catch-up.
+To change an existing pairing, call `nip46_replace(current, replacement)` with
+the handle from `nip46_resume` and a fresh `Ready` session for the same user.
+Login and registration refuse a different attached session with `AccountBound`.
+`ClientKeyInUse` means the communication key is bound. `Busy` means the local request queue is full.
 Pairing is separately caller-owned and cancellable, with no account mutation while unbound.
 Reconnect never resumes an adoption retired by an earlier disconnect.
 Rollback still cleans its binding without cancelling a newer generation.
@@ -139,7 +145,7 @@ a queued resume reports the removed account, leaving a fresh pairing free to log
 Explicit session cancellation, disconnect, or logout interrupts adoption; shutdown
 interrupts and settles owned adoption before returning. Failed completed-account
 rebind restores prior local signer state and activation, but does not retract
-already-published KeyPackages. Host callback/NIP-55 login behavior is unchanged.
+already-published KeyPackages. These rollback guarantees exclude host callback/NIP-55 login.
 See [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions)
 for pairing, permission versions, recovery, cancellation, and credential storage.
 

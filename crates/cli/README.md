@@ -169,8 +169,9 @@ wn reset --confirm
   SQLCipher key respect `--home` and `--secret-store file|keychain`. On `wnd` startup and restart, persisted NIP-46
   sessions are automatically restored independently by `MarmotAppRuntime::start()` so an unreachable remote signer does
   not block local accounts or crash `wnd`. `accounts nip46 register` attaches a NIP-46 session to an existing
-  external-signing account (run `accounts nip46 remove` first when replacing an active pairing, since only one
-  communication key can own an account), `accounts nip46 status` inspects persisted non-secret session metadata without
+  external-signing account. A different active pairing returns `nip46_account_bound`. A bound communication key
+  returns `nip46_client_key_in_use`. `nip46_busy` means the local request queue is full.
+  `accounts nip46 status` inspects persisted non-secret session metadata without
   mutating runtime state, and `accounts nip46 remove` erases local pairing credentials while preserving encrypted
   history.
 - `wn login <npub-or-hex>` adds a public-only identity. It only checks relay-list availability, and is useful for

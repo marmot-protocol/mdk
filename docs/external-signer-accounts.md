@@ -94,6 +94,20 @@ previously empty slot. Already-published KeyPackages are not retracted.
 Only credentials created by that attempt are removed; already-attached sessions
 remain bound. Completed setup does not imply that a signer or worker is available.
 
+To switch an existing pairing, call `nip46_resume` and keep its handle. Review,
+approve, and connect a fresh session for the same user. Call `nip46_replace`
+with the current and new handles. MDK checks ownership and identity, stages the
+new key, then switches the stored pairing and the account signer. The old signer
+remains usable until commit. Success retires the old handle without remote logout.
+Neither handle can undo another replacement that has already committed.
+Cancelling the candidate before commit leaves the old pairing in place.
+Dropping the waiter does not cancel admitted work. The switch does not run
+account setup, publish relay lists, or change account history.
+
+Login and registration return `AccountBound` for another attached pairing.
+`ClientKeyInUse` means a bound communication key cannot be imported again.
+`Busy` means the local request queue is full, not that the remote signer refused.
+
 Native login and registration adoption runs in runtime-owned work across Rust,
 UniFFI, and C. Once admitted, dropping the caller's future stops waiting but does
 not cancel adoption or trigger rollback. Pairing is a separate caller-owned, bounded,
@@ -113,8 +127,7 @@ closes storage. Local removal, sign-out, and wipe interrupt earlier admitted
 adoption for that account. Explicit reactivation waits for adoption to settle,
 so an older rollback cannot undo the later sign-in. Caller drop does not replace
 explicit account sign-out cleanup.
-These guarantees do not change legacy host-callback/NIP-55 login behavior or
-make failed host login transactional.
+These rollback guarantees do not apply to legacy host-callback/NIP-55 login.
 
 New, promoted, and incomplete accounts follow initial provisioning. Possibly
 exposed publication retains its pairing for restart retry when no prior callback
@@ -127,14 +140,19 @@ Concurrent session resume waits, then reports the removed account instead of ret
 a session that blocks a fresh pairing's login.
 
 MDK stores the communication secret through `AccountSecretStore` under
-`.nip46-client/<account label>`, with a separate SHA-256-derived credential id.
+`.nip46-client/<account label>` or `.nip46-client-alt/<account label>`, each with
+a separate SHA-256-derived credential id. Replacement writes and verifies the
+inactive slot before atomically renaming the descriptor. Older MDK versions
+cannot resume an alternate-slot descriptor. After commit MDK attempts to erase
+the retired key. If interrupted, the descriptor still selects one slot and
+explicit removal erases both.
 The private `.nip46-session.json` contains public keys, relays, a client name,
 and the approved permission snapshot, never the secret or one-use bunker token.
 The communication key, SQLCipher credential, and user's signing key are distinct.
 A crash before the first secret-store write can leave metadata without a key.
 Restoration reports the missing key; explicit approved pairing can repair that
 state after a credential load confirms absence. An unavailable or malformed key
-does not permit repair. An existing key is never overwritten.
+does not permit repair. Replacement never overwrites the active key.
 
 Runtime startup restores each stored session before reconciling account workers.
 Restoration is local; later signer work reconnects with a 90-second request
@@ -168,6 +186,32 @@ the RPC. Only a correlated final response from the pinned signer can do that.
 Never log status snapshots containing authentication URLs, pairing URIs, exports,
 or request payloads.
 
+Poll `Nip46Session::state_json`, `Nip46SessionFfi::state_json`, or
+`marmot_nip46_state` on the same session while login runs. The JSON adds:
+
+- `login`: the latest regular login attempt on this session, or `null` before
+  one starts. `phase` names the current or last step: `waiting_for_account`,
+  `binding`, `discovering_relays`, `publishing_relay_lists` (only when needed),
+  `key_package`, `refreshing_directory`, or `finalizing`. `outcome` is `running`,
+  `succeeded`, `failed`, or `cancelled`. `error` is a category or `null`.
+  Use the login result for account readiness. A `Ready` signer can still be
+  setting up the account. Restart clears this snapshot. Interactive onboarding
+  has its own snapshot and still waits for the user's decisions.
+- `rpc`: the active signer request's `method` and, for `sign_event`, its
+  numeric `sign_kind`. An idle signer has `rpc: null`. For example, kind
+  `30443` requests a KeyPackage signature.
+- `publishing_key_package`: whether a signed KeyPackage is with the relay
+  publisher. This does not imply acceptance.
+- `nip44_decryptions`: successful NIP-44 decrypt calls on this session, including
+  work after login. The signer handles one request at a time. A message can
+  need several decryptions, and not every decryption opens a message. The
+  number of remaining messages is unknown.
+
+When external setup has requested its initial KeyPackage, a starting account
+worker publishes it before opening older inbox messages. A failed publication
+keeps the signed artifact for retry. Reconnect if needed and retry login on
+the retained session. Inbox processing continues independently of login.
+
 Request-scoped cancellation, including dropping an async signer RPC wait, retires
 that request without cancelling another account. This differs from dropping an
 admitted Native login or registration wait, which leaves adoption running.
@@ -180,7 +224,9 @@ courtesy request and erases local communication credentials regardless of the
 remote result. Account sign-out, session removal, and wipe erase the key without
 requiring the signer; encrypted history and its database credential remain on
 reversible sign-out. `shutdown_and_close` cancels actors but preserves stored
-sessions. Delete any host-owned credential backups on logout too.
+sessions. If storage closes before logout can erase a bound pairing, logout
+returns a storage error. Remove the pairing after reopening the account.
+Delete any host-owned credential backups on logout too.
 If vault deletion fails, signing stays stopped and cleanup ownership remains
 retryable. Retry local erasure or `nip46_remove` after the vault recovers; pending
 removal cannot restore or authorize a signer.
@@ -193,9 +239,11 @@ was lost, retaining a removal intent when vault deletion fails.
 Every signer relay passes the shared retired-relay and endpoint policy and uses
 the configured process proxy. It retains the documented
 [Nostr SDK DNS-resolution residual](marmot-architecture/overview/dial-safety.md#accepted-residual).
-An unsupported `switch_relays` response, including `method not found`, keeps the
-current signer relays. Rejection, malformed responses, and transport failures still
-fail connection.
+After verifying the user key, MDK sends `switch_relays`. It keeps the current
+relays if the signer reports an unsupported method or sends no matching reply
+within two seconds of publication. A matching `auth_url` challenge ends that
+short wait and requires a final response. The original command deadline still
+applies. Rejection, invalid relay lists, and transport errors fail connection.
 See the [UniFFI lifecycle](../crates/marmot-uniffi/README.md#nip-46-accounts) and
 [C ownership rules](../crates/marmot-c/README.md#nip-46-accounts).
 

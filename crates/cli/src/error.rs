@@ -872,6 +872,8 @@ fn nip46_error_json(err: &marmot_app::Nip46Error) -> Value {
         Nip46Error::PermissionApprovalRequired => "nip46_permission_approval_required",
         Nip46Error::Storage => "nip46_storage",
         Nip46Error::Busy => "nip46_busy",
+        Nip46Error::AccountBound => "nip46_account_bound",
+        Nip46Error::ClientKeyInUse => "nip46_client_key_in_use",
         Nip46Error::Disconnected => "nip46_disconnected",
         Nip46Error::RequestNotFound => "nip46_request_not_found",
     };

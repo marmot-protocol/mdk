@@ -3650,9 +3650,17 @@ Before commit, a failed Native handoff restores the previous local callback and 
 
 ### `Marmot::nip46_register`
 
-Attach a verified imported session to an existing account, persist credentials, and activate the worker. A different attached session must be removed before replacement. A foreign-owner handle returns `ExternalSignerMismatch`. Ordinary cold startup restores MDK-owned sessions without this import path.
+Attach a verified imported session to an existing account, persist credentials, and activate the worker. A different attached session returns `AccountBound`. A foreign-owner handle returns `ExternalSignerMismatch`. Ordinary cold startup restores MDK-owned sessions without this import path.
 
 Admitted adoption outlives caller cancellation and is interrupted and settled by shutdown, as with `nip46_login`. If no prior callback exists, a verified pairing remains attached for recovery when worker startup fails.
+
+[Session lifecycle](README.md#nip-46-accounts)
+
+### `Marmot::nip46_replace`
+
+Pass the current `nip46_resume` handle and an unbound `Ready` session from the same Marmot object for the same user. MDK switches the local credential and signer without signing out, publishing, or contacting the old signer. A failed switch preserves the previous pairing. Success retires the old handle. Concurrent switches from that handle cannot overwrite the winner.
+
+Cancelling the wait does not stop admitted adoption. Cancel the candidate before commit to abandon the switch. Resume to check the current pairing after an interrupted wait.
 
 [Session lifecycle](README.md#nip-46-accounts)
 
@@ -3702,7 +3710,7 @@ Read local typed state, optional privacy-safe error, auth URL, request ID, and g
 
 ### `Nip46SessionFfi::state_json`
 
-Read the compatibility JSON status used by C. Existing state/detail/auth-url fields are retained with request, generation, and typed-error metadata. No network work.
+Read the compatibility JSON status used by C. Existing state/detail/auth-url fields are retained with request, generation, and typed-error metadata. Poll during login for `login`, `rpc`, `publishing_key_package`, and `nip44_decryptions` ([field meanings](../../docs/external-signer-accounts.md#nip-46-sessions)). No network work.
 
 ### `Nip46SessionFfi::ping`
 

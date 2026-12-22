@@ -1862,13 +1862,19 @@ Create an offline shared session from a bunker URI, pairing configuration, or ex
 
 ### `marmot_nip46_register`
 
-Attach an explicitly approved imported descriptor to an existing account, persist its verified credentials, and activate its worker. Ordinary cold startup restores owned sessions automatically; use `marmot_nip46_resume` for their handles. A different attached session must be removed before replacement.
+Attach an explicitly approved imported descriptor to an existing account, persist its verified credentials, and activate its worker. Ordinary cold startup restores owned sessions automatically; use `marmot_nip46_resume` for their handles. A different attached session returns `MARMOT_STATUS_NIP46_ACCOUNT_BOUND`.
 
 Admitted adoption follows the runtime-owned cancellation and shutdown contract of `marmot_nip46_login`; handles must remain live throughout active C calls. If no prior callback exists, a verified pairing remains attached for recovery when worker startup fails.
 
+### `marmot_nip46_replace`
+
+Run off the UI thread. Borrow the current `marmot_nip46_resume` handle and an unbound `Ready` handle from the same client for the same account. Keep both live until return. The switch is local. Success retires the old session without remote logout. Release its handle with `marmot_nip46_free`. A failed switch leaves the current pairing intact. Cancel the candidate before commit to abandon the switch.
+
+[Shared session contract](../marmot-uniffi/API-GUIDE.md#marmotnip46_replace)
+
 ### `marmot_nip46_state`
 
-Read nonblocking JSON status and any intermediate approval URL, without session keys or RPC payloads. Free with `marmot_string_free`.
+Read local JSON status and any intermediate approval URL, without session keys or RPC payloads. Poll during login for `login`, `rpc`, `publishing_key_package`, and `nip44_decryptions` ([field meanings](../../docs/external-signer-accounts.md#nip-46-sessions)). Free each result with `marmot_string_free`.
 
 ### `marmot_nip46_status`
 
