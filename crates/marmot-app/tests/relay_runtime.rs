@@ -3362,15 +3362,10 @@ async fn app_runtime_ignores_invalid_legacy_json_cache_when_publishing() {
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
-    // Identity creation now returns at local readiness. Use a worker mutation
-    // as a barrier so the asynchronous startup sync and open maintenance have
-    // completed before this test injects a synthetic legacy cache file.
-    runtime
-        .pause_maintenance(&created.account.account_id_hex)
-        .await
-        .unwrap();
-    runtime
-        .resume_maintenance(&created.account.account_id_hex)
+    // Identity creation returns at local readiness, and the open maintenance
+    // that ends startup removes a cached KeyPackage it cannot decode. Wait for
+    // startup to finish, so only the publish below sees the injected file.
+    marmot_app::worker_fences::worker_startup_finished(&runtime, &created.account.account_id_hex)
         .await
         .unwrap();
     let cache_path = dir
