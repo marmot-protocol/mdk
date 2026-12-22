@@ -186,15 +186,23 @@ async fn a_restart_while_withdrawing_the_slot_republishes_it() {
     runtime.publish_fresh_key_package().await.unwrap();
 
     // The process stops while the request is out.
-    publisher.hang.store(true, Ordering::Relaxed);
-    tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        runtime.withdraw_key_package_slot(),
-    )
-    .await
-    .unwrap_err();
+    publisher.hang.store(true, Ordering::Release);
+    let started = publisher.started.notified();
+    {
+        let mut withdraw = Box::pin(runtime.withdraw_key_package_slot());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = started => {}
+                result = &mut withdraw => {
+                    panic!("withdrawal must remain in flight: {result:?}");
+                }
+            }
+        })
+        .await
+        .expect("withdrawal must reach the publisher");
+    }
     drop(runtime);
-    publisher.hang.store(false, Ordering::Relaxed);
+    publisher.hang.store(false, Ordering::Release);
 
     // The withdrawal was recorded before it went out, so a relay may have
     // dropped the slot: the next run republishes into it.

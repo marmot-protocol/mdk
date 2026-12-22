@@ -674,7 +674,31 @@ async fn reopened_creator_can_send_valid_group_messages() {
 async fn session_ingest_schedules_auto_publish_work() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("session auto publish key");
-    let (mut alice, mut bob, group_id) = selfremove_pair(&dir, &key, "session-auto-publish").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let alice_clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+        0,
+        now * 1_000,
+    ));
+    let mut alice = AccountDeviceSession::open(
+        config(dir.path().join("alice.sqlite"), &key, b"alice")
+            .feature_registry(selfremove_registry())
+            .convergence_clock_for_test(alice_clock.clone()),
+    )
+    .unwrap();
+    let mut bob = AccountDeviceSession::open(
+        config(dir.path().join("bob.sqlite"), &key, b"bob").feature_registry(selfremove_registry()),
+    )
+    .unwrap();
+    let package = bob.fresh_key_package().await.unwrap();
+    let (group_id, welcome) = legacy_group_welcome(
+        &mut alice,
+        group_request("session-auto-publish", vec![package]),
+    )
+    .await;
+    bob.ingest(welcome).await.unwrap();
 
     let leave = bob
         .send(SendIntent::Leave {
@@ -712,7 +736,7 @@ async fn session_ingest_schedules_auto_publish_work() {
         .scheduled_self_remove_auto_commit_delay_ms(&group_id)
         .unwrap()
         .expect("accepted SelfRemove must keep its convergence wake armed");
-    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    alice_clock.advance_ms(delay);
     assert_eq!(
         alice
             .scheduled_self_remove_auto_commit_delay_ms(&group_id)
@@ -879,7 +903,7 @@ async fn session_advance_convergence_releases_queued_outbound_work() {
             advanced.pending_convergence.contains(&created.group_id),
             "queued outbound work must publish or schedule another convergence quantum"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         advanced = carol.advance_convergence(&created.group_id).await.unwrap();
     }
 
@@ -999,7 +1023,7 @@ async fn session_advance_convergence_announces_a_refused_queued_intent() {
             std::time::Instant::now() < deadline,
             "the refused intent was not retired within the convergence deadline"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 
     let refusals = events
