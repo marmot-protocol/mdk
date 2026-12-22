@@ -2113,12 +2113,7 @@ async fn profiles_for_account_ids_with_handles_matches_unbatched_and_bounds_sql_
     .unwrap();
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let plane = MarmotRelayPlane::full_history();
-    let directory = Directory::new(
-        Resources::new(local_author, "local", cache0.clone(), shared.clone()),
-        directory_config(),
-        plane.clone(),
-        DirectoryState::default(),
-    );
+    let directory = Resources::new(&local_author, &cache0, &shared).directory(&plane);
 
     let make_record = |id: &str, name: Option<&str>, created_at: u64| UserDirectoryRecord {
         account_id_hex: id.to_owned(),
