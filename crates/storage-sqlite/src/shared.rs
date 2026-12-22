@@ -28,9 +28,21 @@ use crate::{
     usize_to_i64,
 };
 use cgka_traits::storage::{StorageError, StorageResult};
-use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+const DIRECTORY_PROFILES_BY_IDS_SQL: &str = "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN rarray(?1)";
+
+// Bind a batch of text keys as one parameter so every batch size reuses the same cached statement.
+pub(super) fn text_array<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::vtab::array::Array {
+    std::rc::Rc::new(
+        values
+            .into_iter()
+            .map(|value| rusqlite::types::Value::Text(value.to_owned()))
+            .collect(),
+    )
+}
 
 const SHARED_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Shared-cache WAL autocheckpoint threshold (`32 + 250 * 4120 = ~0.98 MiB` at
@@ -370,6 +382,7 @@ impl SqliteSharedStorage {
         }
         crate::base::connection::configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
+        rusqlite::vtab::array::load_module(&conn).storage()?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
         directory_search::register(&conn).storage()?;
         Ok(Self {
@@ -837,21 +850,19 @@ impl SqliteSharedStorage {
                 profiles.push(profile);
             }
         } else {
-            for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
-                let placeholders = crate::in_placeholders(ids.len());
-                let sql = format!(
-                    "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN ({placeholders})"
-                );
-                // Varying IN-list lengths must not evict cached hot queries.
-                let mut statement = conn.prepare(&sql).storage()?;
-                for row in statement
-                    .query_map(params_from_iter(ids), read_row)
-                    .storage()?
-                {
-                    let (profile, malformed) = row.storage()?;
-                    malformed_profiles += usize::from(malformed);
-                    profiles.push(profile);
-                }
+            let mut statement = conn
+                .prepare_cached(DIRECTORY_PROFILES_BY_IDS_SQL)
+                .storage()?;
+            for row in statement
+                .query_map(
+                    [text_array(account_ids.iter().map(String::as_str))],
+                    read_row,
+                )
+                .storage()?
+            {
+                let (profile, malformed) = row.storage()?;
+                malformed_profiles += usize::from(malformed);
+                profiles.push(profile);
             }
         }
         if malformed_profiles > 0 {
@@ -871,28 +882,27 @@ impl SqliteSharedStorage {
         account_ids: &[String],
     ) -> StorageResult<Vec<PublicDirectoryProfileRecord>> {
         let conn = self.lock()?;
-        let mut profiles = Vec::new();
-        for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
-            let placeholders = crate::in_placeholders(ids.len());
-            // Varying IN-list lengths must not evict cached hot queries.
-            let mut statement = conn
-                .prepare(&format!(
-                    "SELECT account_id_hex, npub, profile_json FROM directory_users
-                 WHERE account_id_hex IN ({placeholders})"
-                ))
-                .storage()?;
-            let rows = statement
-                .query_map(params_from_iter(ids), |row| {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = conn
+            .prepare_cached(DIRECTORY_PROFILES_BY_IDS_SQL)
+            .storage()?;
+        let rows = statement
+            .query_map(
+                [text_array(account_ids.iter().map(String::as_str))],
+                |row| {
                     Ok(PublicDirectoryProfileRecord {
                         account_id_hex: row.get(0)?,
                         npub: row.get(1)?,
                         profile_json: row.get(2)?,
                     })
-                })
-                .storage()?;
-            for row in rows {
-                profiles.push(row.storage()?);
-            }
+                },
+            )
+            .storage()?;
+        let mut profiles = Vec::new();
+        for row in rows {
+            profiles.push(row.storage()?);
         }
         Ok(profiles)
     }
@@ -1590,6 +1600,7 @@ fn optional_i64_to_u64(value: Option<i64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params_from_iter;
 
     #[test]
     fn profile_batch_is_scoped() {
@@ -1633,7 +1644,7 @@ mod tests {
             storage.directory_profiles_for_ids(&ids).unwrap().len(),
             ids.len()
         );
-        assert_eq!(SELECTS.replace(0), 2);
+        assert_eq!(SELECTS.replace(0), 1);
         storage
             .lock()
             .unwrap()
@@ -3393,6 +3404,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rarray_batch_lookups_use_primary_key_indexes_and_single_cached_statement() {
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let account_a = "aa".repeat(32);
+        let account_b = "bb".repeat(32);
+        storage
+            .put_public_directory_user(&PublicDirectoryUserRecord {
+                account_id_hex: account_a.clone(),
+                npub: "npub1alice".into(),
+                profile_json: Some(r#"{"name":"Alice","created_at":10}"#.into()),
+                relay_lists_json: "{}".into(),
+                key_package_json: None,
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+        storage
+            .put_public_directory_user(&PublicDirectoryUserRecord {
+                account_id_hex: account_b.clone(),
+                npub: "npub1bob".into(),
+                profile_json: Some(r#"{"name":"Bob","created_at":20}"#.into()),
+                relay_lists_json: "{}".into(),
+                key_package_json: None,
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+        storage
+            .upsert_relay_nip11(&CachedRelayNip11 {
+                relay_url: "wss://relay-a.example".into(),
+                status: RelayNip11Status::Unavailable,
+                fetched_at_unix: 100,
+                fresh_until_unix: 200,
+                learned_limits: LearnedRelayLimits::default(),
+            })
+            .unwrap();
+        storage
+            .upsert_relay_nip11(&CachedRelayNip11 {
+                relay_url: "wss://relay-b.example".into(),
+                status: RelayNip11Status::Unavailable,
+                fetched_at_unix: 100,
+                fresh_until_unix: 200,
+                learned_limits: LearnedRelayLimits::default(),
+            })
+            .unwrap();
+
+        {
+            let conn = storage.lock().unwrap();
+            for (label, sql, sample) in [
+                (
+                    "directory_profiles_by_ids",
+                    DIRECTORY_PROFILES_BY_IDS_SQL,
+                    account_a.as_str(),
+                ),
+                (
+                    "relay_nip11_by_urls",
+                    relay_nip11::SELECT_MANY_SQL,
+                    "wss://relay-a.example",
+                ),
+            ] {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .expect(label);
+                let details: Vec<String> = stmt
+                    .query_map([text_array([sample])], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(
+                    details
+                        .iter()
+                        .any(|detail| detail.contains("SEARCH ") && detail.contains("USING INDEX")),
+                    "{label}: expected indexed SEARCH plan, got {details:?}"
+                );
+                assert!(
+                    !details.iter().any(|detail| detail.contains("TEMP B-TREE")),
+                    "{label}: unexpected TEMP B-TREE in plan: {details:?}"
+                );
+            }
+        }
+
+        // Batches past SQLITE_BIND_PARAMETER_CHUNK run in one rarray statement
+        // and deduplicate repeated keys across what used to be chunk boundaries.
+        let mut large_ids: Vec<String> = (0..crate::SQLITE_BIND_PARAMETER_CHUNK + 20)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        large_ids[0] = account_a.clone();
+        large_ids.push(account_a.clone());
+        large_ids.push(account_b.clone());
+
+        trace_stmts(&storage);
+        let single = storage
+            .directory_profiles_for_ids(std::slice::from_ref(&account_a))
+            .unwrap();
+        let batch = storage.directory_profiles_for_ids(&large_ids).unwrap();
+        let searched = storage
+            .public_directory_profiles("alice", &large_ids)
+            .unwrap();
+        let relays = storage
+            .get_relay_nip11_many(&[
+                "wss://relay-b.example".into(),
+                "wss://relay-a.example".into(),
+                "wss://relay-a.example".into(),
+            ])
+            .unwrap();
+        let traced = take_traced(&storage);
+
+        assert_eq!(single.len(), 1);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(searched.len(), 2);
+        assert_eq!(
+            relays
+                .iter()
+                .map(|r| r.relay_url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wss://relay-a.example", "wss://relay-b.example"]
+        );
+        assert_eq!(
+            traced,
+            vec![
+                DIRECTORY_PROFILES_BY_IDS_SQL,
+                DIRECTORY_PROFILES_BY_IDS_SQL,
+                DIRECTORY_PROFILES_BY_IDS_SQL,
+                relay_nip11::SELECT_MANY_SQL,
+            ]
+        );
     }
 
     thread_local! {
