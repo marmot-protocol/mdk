@@ -212,6 +212,49 @@ async fn restricted_login_never_replaces_relay_lists_it_could_not_find() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovering_an_incomplete_setup_keeps_the_restriction() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    network.complete_reads.store(true, Ordering::SeqCst);
+    let runtime = runtime(dir.path(), network.clone());
+    let nsec = nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_bech32()
+        .unwrap();
+    let app = runtime.accounts().app.clone();
+    let label = app
+        .account_home()
+        .import_nostr_account(&nsec)
+        .unwrap()
+        .label;
+    crate::tests::account_database_from_an_older_build(&app, &label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&label)
+        .unwrap();
+
+    // Recovery deletes the account and imports it again. The restriction is
+    // saved while recovery waits to do so.
+    let transaction = app.onboarding_transaction(&label);
+    let gate = transaction.lock().await;
+    let recovery = runtime.recover_incomplete_account_setup(
+        AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new(nsec)),
+            ..request(false)
+        },
+        true,
+    );
+    tokio::pin!(recovery);
+    assert!(futures::poll!(recovery.as_mut()).is_pending());
+    app.set_account_selected_relays_only(&label, true).unwrap();
+    drop(gate);
+    let error = recovery.await.unwrap_err();
+    assert!(matches!(error, AppError::MissingRelayLists(_)), "{error:?}");
+    assert!(network.contacted().contains("wss://default.example"));
+    assert!(network.contacted_indexers().is_empty());
+    assert!(network.attempts.lock().is_empty());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricted_reactivation_keeps_published_relay_lists() {
     // Signing back in by public key publishes the request's relays without
     // looking first. A restricted account must look, and must not publish.

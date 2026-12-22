@@ -7699,15 +7699,17 @@ impl MarmotAppRuntime {
     /// prevents a host crash from turning reset into a separate manual step.
     pub async fn recover_incomplete_account_setup(
         &self,
-        request: AccountSetupRequest,
+        mut request: AccountSetupRequest,
         acknowledge_possible_key_package_orphan: bool,
     ) -> Result<AccountSetupResult, AppError> {
         let nsec = request
             .import_nsec
             .as_deref()
             .ok_or(AppError::UnexpectedPrivateKey)?;
-        self.accounts
-            .reset_incomplete_account_setup(nsec, acknowledge_possible_key_package_orphan)
+        // The reset removes the saved choice with the account.
+        request.selected_relays_only |= self
+            .accounts
+            .remove_incomplete_account(nsec, acknowledge_possible_key_package_orphan)
             .await?;
         self.accounts.create_or_import_account(request).await
     }
@@ -8726,6 +8728,17 @@ impl AccountManager {
         nsec: &str,
         acknowledge_possible_key_package_orphan: bool,
     ) -> Result<(), AppError> {
+        self.remove_incomplete_account(nsec, acknowledge_possible_key_package_orphan)
+            .await
+            .map(|_| ())
+    }
+
+    /// Returns whether the removed account was restricted to its selected relays.
+    async fn remove_incomplete_account(
+        &self,
+        nsec: &str,
+        acknowledge_possible_key_package_orphan: bool,
+    ) -> Result<bool, AppError> {
         self.shared.lifecycle().ensure_running()?;
         if !acknowledge_possible_key_package_orphan {
             return Err(AppError::AccountSetupRecoveryRequired);
@@ -8777,9 +8790,8 @@ impl AccountManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .cancel_account(&account.account_id_hex);
                 }
-                removed?;
+                Ok(removed?)
             }
-            Ok(())
         }
         .await
     }
