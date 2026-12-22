@@ -59,6 +59,9 @@
     "crates/cgka-engine/tests/engine/group_creation.rs": {
       "sleep": 1
     },
+    "crates/cli/src/commands/messages.rs": {
+      "sleep": 1
+    },
     "crates/cli/src/daemon/tests.rs": {
       "sleep": 4,
       "short_timeout": 2
