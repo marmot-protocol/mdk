@@ -4176,42 +4176,15 @@ impl SqliteAppStorage {
     pub fn upsert_push_repair_ask(&self, ask: &StoredPushRepairAsk) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(&ask.group_id_hex);
         let source_epoch = u64_to_i64(ask.source_epoch)?;
-        Ok(self
-            .lock()?
-            .execute_cached(
-                "INSERT INTO group_push_repair_asks (
-                    group_id_hex, announcer_leaf_index, gossip_version, rank, source_epoch,
-                    have_prefixes, covered_json, decided_due_at_ms, decided_lacking_json,
-                    created_at_ms, claimed_at_ms
-                 )
-                 SELECT group_id_hex, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                 FROM account_groups
-                 WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
-                 ON CONFLICT(group_id_hex, announcer_leaf_index, gossip_version) DO UPDATE SET
-                    rank = excluded.rank,
-                    source_epoch = excluded.source_epoch,
-                    have_prefixes = excluded.have_prefixes,
-                    covered_json = excluded.covered_json,
-                    decided_due_at_ms = excluded.decided_due_at_ms,
-                    decided_lacking_json = excluded.decided_lacking_json,
-                    created_at_ms = excluded.created_at_ms,
-                    claimed_at_ms = excluded.claimed_at_ms",
-                params![
-                    group_id_hex.as_ref(),
-                    i64::from(ask.announcer_leaf_index),
-                    i64::from(ask.gossip_version),
-                    i64::from(ask.rank),
-                    source_epoch,
-                    ask.have_prefixes.as_slice(),
-                    ask.covered_json.as_str(),
-                    ask.decided_due_at_ms,
-                    ask.decided_lacking_json.as_deref(),
-                    ask.created_at_ms,
-                    ask.claimed_at_ms,
-                ],
-            )
-            .storage()?
-            > 0)
+        let conn = self.lock()?;
+        Ok(upsert_push_repair_ask_tx(
+            &conn,
+            group_id_hex.as_ref(),
+            ask.announcer_leaf_index,
+            ask.gossip_version,
+            ask,
+            source_epoch,
+        )? > 0)
     }
 
     /// Update the covered entries of a persisted push repair ask.
@@ -4281,21 +4254,13 @@ impl SqliteAppStorage {
         gossip_version: u8,
     ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        Ok(self
-            .lock()?
-            .execute_cached(
-                "DELETE FROM group_push_repair_asks
-                 WHERE group_id_hex = ?1
-                   AND announcer_leaf_index = ?2
-                   AND gossip_version = ?3",
-                params![
-                    group_id_hex.as_ref(),
-                    i64::from(announcer_leaf_index),
-                    i64::from(gossip_version),
-                ],
-            )
-            .storage()?
-            > 0)
+        let conn = self.lock()?;
+        Ok(delete_push_repair_ask_tx(
+            &conn,
+            group_id_hex.as_ref(),
+            announcer_leaf_index,
+            gossip_version,
+        )? > 0)
     }
 
     /// Atomically enforce active group membership and (on the first send step)
@@ -4349,18 +4314,12 @@ impl SqliteAppStorage {
                 .optional()
                 .storage()?;
             if active_member.is_none() {
-                conn.execute_cached(
-                    "DELETE FROM group_push_repair_asks
-                     WHERE group_id_hex = ?1
-                       AND announcer_leaf_index = ?2
-                       AND gossip_version = ?3",
-                    params![
-                        group_id_hex.as_ref(),
-                        i64::from(announcer_leaf_index),
-                        i64::from(gossip_version),
-                    ],
-                )
-                .storage()?;
+                delete_push_repair_ask_tx(
+                    &conn,
+                    group_id_hex.as_ref(),
+                    announcer_leaf_index,
+                    gossip_version,
+                )?;
                 return Ok(PushRepairClaimOutcome::GroupNotMember);
             }
 
@@ -4384,18 +4343,12 @@ impl SqliteAppStorage {
                 if let Some(replied_at_ms) = existing_replied_at_ms
                     && replied_at_ms > rate_limit_cutoff_ms
                 {
-                    conn.execute_cached(
-                        "DELETE FROM group_push_repair_asks
-                         WHERE group_id_hex = ?1
-                           AND announcer_leaf_index = ?2
-                           AND gossip_version = ?3",
-                        params![
-                            group_id_hex.as_ref(),
-                            i64::from(announcer_leaf_index),
-                            i64::from(gossip_version),
-                        ],
-                    )
-                    .storage()?;
+                    delete_push_repair_ask_tx(
+                        &conn,
+                        group_id_hex.as_ref(),
+                        announcer_leaf_index,
+                        gossip_version,
+                    )?;
                     return Ok(PushRepairClaimOutcome::RateLimited { replied_at_ms });
                 }
                 conn.execute_cached(
@@ -4419,50 +4372,21 @@ impl SqliteAppStorage {
             };
 
             if let (Some(ask), Some(source_epoch)) = (remaining_ask, remaining_source_epoch) {
-                conn.execute_cached(
-                    "INSERT INTO group_push_repair_asks (
-                        group_id_hex, announcer_leaf_index, gossip_version, rank, source_epoch,
-                        have_prefixes, covered_json, decided_due_at_ms, decided_lacking_json,
-                        created_at_ms, claimed_at_ms
-                     )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(group_id_hex, announcer_leaf_index, gossip_version) DO UPDATE SET
-                        rank = excluded.rank,
-                        source_epoch = excluded.source_epoch,
-                        have_prefixes = excluded.have_prefixes,
-                        covered_json = excluded.covered_json,
-                        decided_due_at_ms = excluded.decided_due_at_ms,
-                        decided_lacking_json = excluded.decided_lacking_json,
-                        created_at_ms = excluded.created_at_ms,
-                        claimed_at_ms = excluded.claimed_at_ms",
-                    params![
-                        group_id_hex.as_ref(),
-                        i64::from(announcer_leaf_index),
-                        i64::from(gossip_version),
-                        i64::from(ask.rank),
-                        source_epoch,
-                        ask.have_prefixes.as_slice(),
-                        ask.covered_json.as_str(),
-                        ask.decided_due_at_ms,
-                        ask.decided_lacking_json.as_deref(),
-                        ask.created_at_ms,
-                        ask.claimed_at_ms,
-                    ],
-                )
-                .storage()?;
+                upsert_push_repair_ask_tx(
+                    &conn,
+                    group_id_hex.as_ref(),
+                    announcer_leaf_index,
+                    gossip_version,
+                    ask,
+                    source_epoch,
+                )?;
             } else {
-                conn.execute_cached(
-                    "DELETE FROM group_push_repair_asks
-                     WHERE group_id_hex = ?1
-                       AND announcer_leaf_index = ?2
-                       AND gossip_version = ?3",
-                    params![
-                        group_id_hex.as_ref(),
-                        i64::from(announcer_leaf_index),
-                        i64::from(gossip_version),
-                    ],
-                )
-                .storage()?;
+                delete_push_repair_ask_tx(
+                    &conn,
+                    group_id_hex.as_ref(),
+                    announcer_leaf_index,
+                    gossip_version,
+                )?;
             }
 
             Ok(PushRepairClaimOutcome::Claimed {
@@ -4530,52 +4454,21 @@ impl SqliteAppStorage {
                 None => {}
             }
             if let (Some(ask), Some(source_epoch)) = (restore_ask, restored_source_epoch) {
-                conn.execute_cached(
-                    "INSERT INTO group_push_repair_asks (
-                        group_id_hex, announcer_leaf_index, gossip_version, rank, source_epoch,
-                        have_prefixes, covered_json, decided_due_at_ms, decided_lacking_json,
-                        created_at_ms, claimed_at_ms
-                     )
-                     SELECT group_id_hex, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                     FROM account_groups
-                     WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
-                     ON CONFLICT(group_id_hex, announcer_leaf_index, gossip_version) DO UPDATE SET
-                        rank = excluded.rank,
-                        source_epoch = excluded.source_epoch,
-                        have_prefixes = excluded.have_prefixes,
-                        covered_json = excluded.covered_json,
-                        decided_due_at_ms = excluded.decided_due_at_ms,
-                        decided_lacking_json = excluded.decided_lacking_json,
-                        created_at_ms = excluded.created_at_ms,
-                        claimed_at_ms = excluded.claimed_at_ms",
-                    params![
-                        group_id_hex.as_ref(),
-                        i64::from(ask.announcer_leaf_index),
-                        i64::from(ask.gossip_version),
-                        i64::from(ask.rank),
-                        source_epoch,
-                        ask.have_prefixes.as_slice(),
-                        ask.covered_json.as_str(),
-                        ask.decided_due_at_ms,
-                        ask.decided_lacking_json.as_deref(),
-                        ask.created_at_ms,
-                        ask.claimed_at_ms,
-                    ],
-                )
-                .storage()?;
+                upsert_push_repair_ask_tx(
+                    &conn,
+                    group_id_hex.as_ref(),
+                    ask.announcer_leaf_index,
+                    ask.gossip_version,
+                    ask,
+                    source_epoch,
+                )?;
             } else {
-                conn.execute_cached(
-                    "DELETE FROM group_push_repair_asks
-                     WHERE group_id_hex = ?1
-                       AND announcer_leaf_index = ?2
-                       AND gossip_version = ?3",
-                    params![
-                        group_id_hex.as_ref(),
-                        i64::from(announcer_leaf_index),
-                        i64::from(gossip_version),
-                    ],
-                )
-                .storage()?;
+                delete_push_repair_ask_tx(
+                    &conn,
+                    group_id_hex.as_ref(),
+                    announcer_leaf_index,
+                    gossip_version,
+                )?;
             }
             Ok(())
         })
@@ -6187,6 +6080,69 @@ fn group_push_gossip_state_from_row(
         announce_retry_count: i64_to_u32(announce_retry_count, 8)?,
         announce_retry_after_ms: row.get(9)?,
     })
+}
+
+fn upsert_push_repair_ask_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    announcer_leaf_index: u32,
+    gossip_version: u8,
+    ask: &StoredPushRepairAsk,
+    source_epoch: i64,
+) -> StorageResult<usize> {
+    conn.execute_cached(
+        "INSERT INTO group_push_repair_asks (
+            group_id_hex, announcer_leaf_index, gossip_version, rank, source_epoch,
+            have_prefixes, covered_json, decided_due_at_ms, decided_lacking_json,
+            created_at_ms, claimed_at_ms
+         )
+         SELECT group_id_hex, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+         FROM account_groups
+         WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
+         ON CONFLICT(group_id_hex, announcer_leaf_index, gossip_version) DO UPDATE SET
+            rank = excluded.rank,
+            source_epoch = excluded.source_epoch,
+            have_prefixes = excluded.have_prefixes,
+            covered_json = excluded.covered_json,
+            decided_due_at_ms = excluded.decided_due_at_ms,
+            decided_lacking_json = excluded.decided_lacking_json,
+            created_at_ms = excluded.created_at_ms,
+            claimed_at_ms = excluded.claimed_at_ms",
+        params![
+            group_id_hex,
+            i64::from(announcer_leaf_index),
+            i64::from(gossip_version),
+            i64::from(ask.rank),
+            source_epoch,
+            ask.have_prefixes.as_slice(),
+            ask.covered_json.as_str(),
+            ask.decided_due_at_ms,
+            ask.decided_lacking_json.as_deref(),
+            ask.created_at_ms,
+            ask.claimed_at_ms,
+        ],
+    )
+    .storage()
+}
+
+fn delete_push_repair_ask_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    announcer_leaf_index: u32,
+    gossip_version: u8,
+) -> StorageResult<usize> {
+    conn.execute_cached(
+        "DELETE FROM group_push_repair_asks
+         WHERE group_id_hex = ?1
+           AND announcer_leaf_index = ?2
+           AND gossip_version = ?3",
+        params![
+            group_id_hex,
+            i64::from(announcer_leaf_index),
+            i64::from(gossip_version),
+        ],
+    )
+    .storage()
 }
 
 fn push_repair_ask_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPushRepairAsk> {
