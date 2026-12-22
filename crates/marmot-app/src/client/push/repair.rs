@@ -831,7 +831,7 @@ impl AppClient {
     /// catching up on, or a reply whose slots have passed and whose group has
     /// settled after any restart catch-up.
     pub(crate) fn has_due_push_repair(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         let now_ms = self.push_now_ms();

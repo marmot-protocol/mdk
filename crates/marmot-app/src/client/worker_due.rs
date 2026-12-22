@@ -95,12 +95,11 @@ impl AppClient {
 
     /// Whether push gossip waits on fetch time or jitter now: a join window
     /// open, an announce owed, a due announce retry, a repair ask held, or an
-    /// inviter push snapshot waiting on its jitter window. `Frozen` (NSE)
-    /// runtimes never send push gossip and return `false`. Future announce
-    /// retries rest on [`Self::next_push_wall_deadline_secs`] instead of
-    /// polling here.
+    /// inviter push snapshot waiting on its jitter window. `false` while push
+    /// gossip is held ([`Self::push_gossip_held`]). Future announce retries
+    /// rest on [`Self::next_push_wall_deadline_secs`] instead of polling here.
     pub(crate) fn push_timing_owed(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         let now_ms = self.push_now_ms();
@@ -117,7 +116,7 @@ impl AppClient {
     /// unresponded-announce retry, so `Job::Push` rests cleanly until the
     /// backoff expires instead of polling every 15 s (#4666).
     pub(crate) fn next_push_wall_deadline_secs(&self) -> Option<u64> {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return None;
         }
         let now_ms = self.push_now_ms();

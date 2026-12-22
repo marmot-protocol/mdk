@@ -1300,11 +1300,17 @@ impl AppClient {
         ))
     }
 
+    /// Whether this client sends no push gossip: its device is signing out, or
+    /// it is a `Frozen` wake-collection pass (NSE), whose retries wait for an
+    /// `Advance` runtime (mdk#2628 D67). Every check that schedules a push
+    /// retry must read this too: work the retry will not send would be
+    /// scheduled again after every turn (mdk#4857).
+    pub(crate) fn push_gossip_held(&self) -> bool {
+        self.signing_out() || self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+    }
+
     pub(crate) async fn retry_pending_push_registration_shares_best_effort(&mut self) -> bool {
-        // A device signing out or running a Frozen wake-collection pass (NSE)
-        // announces no push token; its retries wait for an Advance runtime
-        // (mdk#2628 D67).
-        if self.signing_out() || self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         let snapshots_pending = self.send_owed_push_snapshots().await;
@@ -1344,7 +1350,7 @@ impl AppClient {
     }
 
     pub(crate) fn has_pending_push_registration_work(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         match self
@@ -1627,7 +1633,7 @@ impl AppClient {
 
     /// Whether a snapshot this device owes can be sent now.
     pub(crate) fn has_due_push_snapshot(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         let now_ms = self.push_now_ms();

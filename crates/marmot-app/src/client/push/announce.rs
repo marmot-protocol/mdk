@@ -1435,7 +1435,7 @@ impl AppClient {
 
     /// Whether an announce this device owes can be sent now.
     pub(crate) fn has_due_push_announce(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         match self.owed_push_announces() {

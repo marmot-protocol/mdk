@@ -15096,6 +15096,47 @@ mod tests {
         assert!(!client.has_due_push_announce());
     }
 
+    /// A sign-out sends no push gossip, so what is owed arms nothing until a
+    /// sign-out that ends without a wipe lets it send. An armed retry would
+    /// send nothing and be armed again after every turn, ahead of the wipe's
+    /// own commands in the queue (mdk#4857).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owed_push_gossip_schedules_nothing_during_a_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, account) = alice_app(&dir);
+        let mut client = app.client(&account.label).await.unwrap();
+        let group = client
+            .create_group("signing out", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("no members to resolve");
+        client.test_push_device_can_fetch = Some(true);
+        client.push_announce_timing.catch_up_settle = Duration::ZERO;
+        client.advance_push_join_windows().await;
+        app.record_group_push_announce_owed(
+            &account.label,
+            &hex::encode(group.as_slice()),
+            client.push_now_ms(),
+        )
+        .unwrap();
+        assert!(client.push_timing_owed());
+        assert!(client.has_pending_push_registration_work());
+        let (commands, _received) = test_worker_channel(2);
+        let mut scheduled = ScheduledRetry::new(RetryWork::PushRegistration);
+
+        let signing_out = app.begin_signing_out(&account.account_id_hex);
+        schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
+        assert!(!scheduled.is_armed());
+        assert!(!client.push_timing_owed());
+        assert!(!client.has_pending_push_registration_work());
+
+        drop(signing_out);
+        schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
+        assert!(scheduled.is_armed());
+        assert!(client.push_timing_owed());
+    }
+
     /// The watchdog reads push timing as owed while an announce is owed,
     /// which the tick needs for timing that appears without a worker turn
     /// (mdk#2923 step B).
