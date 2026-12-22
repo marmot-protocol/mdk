@@ -2042,27 +2042,13 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
         .into_iter()
         .map(protect_transport)
         .collect::<Vec<_>>();
-    // Every delivery's outcome carries its transport source; non-replay
-    // deliveries that already emitted `transport_received` omit the duplicate
-    // `wire` envelope from `record_context.transport`, while the replay
-    // (index 2) keeps `wire` on its sole `ingest_outcome` row.
-    let expected_outcomes = expected
-        .iter()
-        .enumerate()
-        .map(|(index, context)| {
-            let mut outcome_transport = context.clone();
-            if index != 2 {
-                outcome_transport.wire = None;
-            }
-            outcome_transport
-        })
-        .collect::<Vec<_>>();
+    // Every delivery's outcome carries its source, a replay's too.
     let outcomes = records
         .iter()
         .filter(|record| matches!(record.kind, AuditEventKind::IngestOutcome { .. }))
         .map(|record| record.context.as_ref().unwrap().transport.clone().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(outcomes, expected_outcomes);
+    assert_eq!(outcomes, expected);
     // The duplicate (the third delivery) records only its outcome; the others
     // open with their wire evidence.
     let wires = records
