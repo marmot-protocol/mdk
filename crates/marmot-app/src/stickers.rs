@@ -11,10 +11,7 @@ use nostr::prelude::{
     Timestamp as NostrTimestamp,
 };
 use serde::{Deserialize, Serialize};
-use sonar_stickers::{
-    InstalledPackList, PACK_FORMAT, PackAddress, STICKER_PACK_KIND, Sticker, StickerPack,
-    StickerRef, USER_STICKER_PACKS_KIND, sha256_hex,
-};
+use sha2::{Digest, Sha256};
 use storage_sqlite::{
     SqliteAppStorage, StoredSticker, StoredStickerOutboxEvent, StoredStickerPack,
     StoredStickerPackVersion,
@@ -28,6 +25,10 @@ use crate::{AppError, MarmotApp, ReceivedMessage, unix_now_seconds};
 use cgka_traits::MemberId;
 use transport_nostr_peeler::NostrTransportEvent;
 
+const STICKER_PACK_KIND: u16 = 30031;
+const USER_STICKER_PACKS_KIND: u16 = 10031;
+const PACK_FORMAT: &str = "sonar-sticker-pack-v1";
+const MAX_STICKERS_PER_PACK: usize = 200;
 const MAX_STICKER_ASSET_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DISCOVERY_PACKS: usize = 100;
 const MAX_INSTALLED_PACKS: usize = 100;
@@ -45,25 +46,59 @@ pub struct AppStickerRef {
     pub plaintext_sha256: String,
 }
 
-impl AppStickerRef {
-    fn to_sdk(&self) -> Result<StickerRef, AppError> {
-        StickerRef::new(
-            PackAddress::parse(&self.pack_coordinate)
-                .map_err(|_| invalid_sticker("invalid pack coordinate"))?,
-            self.shortcode.clone(),
-            self.plaintext_sha256.clone(),
-        )
-        .map_err(|_| invalid_sticker("invalid sticker reference"))
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PackAddress<'a> {
+    author: PublicKey,
+    identifier: &'a str,
+}
+
+impl<'a> PackAddress<'a> {
+    fn new(author: PublicKey, identifier: &'a str) -> Option<Self> {
+        ((1..=80).contains(&identifier.len())
+            && identifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        .then_some(Self { author, identifier })
+    }
+
+    fn parse(value: &'a str) -> Option<Self> {
+        let (author, identifier) = value.strip_prefix("30031:")?.split_once(':')?;
+        Self::new(PublicKey::from_hex(author).ok()?, identifier)
+    }
+
+    fn coordinate(&self) -> String {
+        format!("{STICKER_PACK_KIND}:{}:{}", self.author, self.identifier)
     }
 }
 
-impl From<StickerRef> for AppStickerRef {
-    fn from(value: StickerRef) -> Self {
-        Self {
-            pack_coordinate: value.pack.coordinate(),
-            shortcode: value.shortcode,
-            plaintext_sha256: value.plaintext_sha256,
+fn valid_shortcode(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl AppStickerRef {
+    fn validated(coordinate: &str, shortcode: &str, hash: &str) -> Result<Self, AppError> {
+        let address = PackAddress::parse(coordinate)
+            .ok_or_else(|| invalid_sticker("invalid pack coordinate"))?;
+        if !valid_shortcode(shortcode) || !valid_hash(hash) {
+            return Err(invalid_sticker("invalid sticker reference"));
         }
+        Ok(Self {
+            pack_coordinate: address.coordinate(),
+            shortcode: shortcode.to_owned(),
+            plaintext_sha256: hash.to_ascii_lowercase(),
+        })
+    }
+
+    fn normalized(&self) -> Result<Self, AppError> {
+        Self::validated(
+            &self.pack_coordinate,
+            &self.shortcode,
+            &self.plaintext_sha256,
+        )
     }
 }
 
@@ -141,9 +176,7 @@ pub fn sticker_ref_from_tags(kind: u64, tags: &[Vec<String>]) -> Option<AppStick
     if refs.next().is_some() {
         return None;
     }
-    StickerRef::new(PackAddress::parse(address).ok()?, shortcode, hash)
-        .ok()
-        .map(Into::into)
+    AppStickerRef::validated(address, shortcode, hash).ok()
 }
 
 pub fn sticker_ref_from_message(message: &ReceivedMessage) -> Option<AppStickerRef> {
@@ -151,22 +184,23 @@ pub fn sticker_ref_from_message(message: &ReceivedMessage) -> Option<AppStickerR
 }
 
 pub(crate) fn sticker_ref_tag(sticker_ref: &AppStickerRef) -> Result<Vec<String>, AppError> {
-    let reference = sticker_ref.to_sdk()?;
+    let reference = sticker_ref.normalized()?;
     Ok(vec![
         "sticker".to_owned(),
-        reference.pack.coordinate(),
+        reference.pack_coordinate,
         reference.shortcode,
         reference.plaintext_sha256,
     ])
 }
 
-fn installed_pack_list(tags: &Tags) -> InstalledPackList {
-    InstalledPackList::new(
-        tags.iter()
-            .filter(|tag| tag.kind() == "a")
-            .filter_map(|tag| PackAddress::parse(tag.content()?).ok())
-            .collect(),
-    )
+fn installed_pack_list(tags: &Tags) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tags.iter()
+        .filter(|tag| tag.kind() == "a")
+        .filter_map(|tag| PackAddress::parse(tag.content()?))
+        .filter(|address| seen.insert(*address))
+        .map(|address| address.coordinate())
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,7 +220,7 @@ fn parse_sticker_pack_input_with_relays(input: &str) -> Result<ParsedStickerPack
     if input.is_empty() || input.chars().count() > MAX_LINK_CHARS {
         return Err(invalid_sticker("invalid sticker pack link"));
     }
-    if let Ok(address) = PackAddress::parse(input) {
+    if let Some(address) = PackAddress::parse(input) {
         return Ok(ParsedStickerPackInput {
             coordinate: address.coordinate(),
             relay_hints: Vec::new(),
@@ -199,11 +233,8 @@ fn parse_sticker_pack_input_with_relays(input: &str) -> Result<ParsedStickerPack
         if nip19.coordinate.kind != Kind::Custom(STICKER_PACK_KIND) {
             return Err(invalid_sticker("sticker pack address has the wrong kind"));
         }
-        let address = PackAddress::new(
-            nip19.coordinate.public_key.to_hex(),
-            nip19.coordinate.identifier,
-        )
-        .map_err(|_| invalid_sticker("invalid sticker pack address"))?;
+        let address = PackAddress::new(nip19.coordinate.public_key, &nip19.coordinate.identifier)
+            .ok_or_else(|| invalid_sticker("invalid sticker pack address"))?;
         return Ok(ParsedStickerPackInput {
             coordinate: address.coordinate(),
             relay_hints: normalize_sticker_relay_hints(
@@ -314,7 +345,7 @@ fn safe_sticker_relays(
     )
 }
 
-fn build_sticker_share_link(address: &PackAddress, relays: &[TransportEndpoint]) -> String {
+fn build_sticker_share_link(address: &PackAddress<'_>, relays: &[TransportEndpoint]) -> String {
     let mut url = Url::parse(STICKER_SHARE_LINK_BASE).expect("valid sticker viewer URL");
     url.query_pairs_mut()
         .append_pair("a", &address.coordinate());
@@ -397,7 +428,7 @@ impl MarmotApp {
         coordinate: &str,
     ) -> Result<String, AppError> {
         let address = PackAddress::parse(coordinate)
-            .map_err(|_| invalid_sticker("invalid sticker pack coordinate"))?;
+            .ok_or_else(|| invalid_sticker("invalid sticker pack coordinate"))?;
         let account = self.account_home().account(account_ref)?;
         let storage = self.account_storage(&account.label)?.app_storage();
         let mut relays =
@@ -459,10 +490,10 @@ impl MarmotApp {
         account_ref: &str,
         sticker_ref: AppStickerRef,
     ) -> Result<AppStickerAsset, AppError> {
-        let sticker_ref = sticker_ref.to_sdk()?;
+        let sticker_ref = sticker_ref.normalized()?;
         let account = self.account_home().account(account_ref)?;
         let storage = self.account_storage(&account.label)?.app_storage();
-        let coordinate = sticker_ref.pack.coordinate();
+        let coordinate = sticker_ref.pack_coordinate;
         let mut stored = storage.sticker_for_ref(
             &coordinate,
             &sticker_ref.shortcode,
@@ -488,7 +519,7 @@ impl MarmotApp {
                 let _ = fetch_pack_into_storage(self, &context, &coordinate, &[]).await;
             }
             stored = storage.sticker_for_ref(
-                &sticker_ref.pack.coordinate(),
+                &coordinate,
                 &sticker_ref.shortcode,
                 &sticker_ref.plaintext_sha256,
             )?;
@@ -503,7 +534,7 @@ impl MarmotApp {
         .map_err(|_| AppError::StickerRelay("sticker asset download failed".into()))?;
         validate_downloaded_sticker(&stored, &bytes)?;
         Ok(AppStickerAsset {
-            sticker: app_sticker_from_stored(sticker_ref.pack.coordinate(), stored),
+            sticker: app_sticker_from_stored(coordinate, stored),
             bytes,
         })
     }
@@ -512,10 +543,10 @@ impl MarmotApp {
         storage: &SqliteAppStorage,
         sticker_ref: &AppStickerRef,
     ) -> Result<(), AppError> {
-        let sticker_ref = sticker_ref.to_sdk()?;
+        let sticker_ref = sticker_ref.normalized()?;
         storage
             .sticker_for_ref(
-                &sticker_ref.pack.coordinate(),
+                &sticker_ref.pack_coordinate,
                 &sticker_ref.shortcode,
                 &sticker_ref.plaintext_sha256,
             )?
@@ -666,21 +697,7 @@ impl MarmotApp {
     }
 
     /// Signal import is refused before any network call.
-    ///
-    /// The pinned `sonar-stickers` importer dials Signal's CDN with its own
-    /// `reqwest` client: proxies and redirects stay enabled, and resolved
-    /// addresses are not pinned. That bypasses this runtime's dial discipline.
-    /// The library does not accept an injected fetch, and its decrypt helpers
-    /// are private, so MDK cannot pin the download itself. The public command
-    /// stays in place and validates the link, then returns
-    /// [`AppError::StickerImport`] without reading account state or dialing.
     /// The link is zeroized and never persisted.
-    ///
-    /// Re-enable only after `sonar-stickers` accepts a caller-supplied fetch
-    /// that this runtime can pin the same way as Blossom and profile-image
-    /// downloads. External-signer accounts remain unsupported for that future
-    /// path: Blossom would otherwise require one authorization signature per
-    /// asset.
     pub async fn import_signal_sticker_pack(
         &self,
         _account_ref: &str,
@@ -733,13 +750,11 @@ async fn fetch_pack_into_storage(
     relay_hints: &[TransportEndpoint],
 ) -> Result<bool, AppError> {
     let address = PackAddress::parse(coordinate)
-        .map_err(|_| invalid_sticker("invalid sticker pack coordinate"))?;
-    let author = PublicKey::parse(&address.author_pubkey_hex)
-        .map_err(|_| invalid_sticker("invalid sticker pack author"))?;
+        .ok_or_else(|| invalid_sticker("invalid sticker pack coordinate"))?;
     let filter = Filter::new()
-        .author(author)
+        .author(address.author)
         .kind(Kind::Custom(STICKER_PACK_KIND))
-        .custom_tag(SingleLetterTag::LOWERCASE_D, address.identifier.clone())
+        .custom_tag(SingleLetterTag::LOWERCASE_D, address.identifier.to_owned())
         .limit(MAX_REPLACEABLE_VERSIONS_PER_FETCH);
     // Hints only add candidates. Versions from the hint relays and from the
     // pack read relays (account and configured) all pass through NIP-01
@@ -966,7 +981,7 @@ async fn refresh_installed_base(
         })
         .filter_map(|event| {
             let list = installed_pack_list(&event.tags);
-            (list.packs.len() <= MAX_INSTALLED_PACKS).then_some((event, list))
+            (list.len() <= MAX_INSTALLED_PACKS).then_some((event, list))
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|(left, _), (right, _)| {
@@ -980,14 +995,9 @@ async fn refresh_installed_base(
             event_id_hex: event.id.to_hex(),
             created_at: event.created_at.as_secs(),
         };
-        let packs = list
-            .packs
-            .into_iter()
-            .map(|address| address.coordinate())
-            .collect::<Vec<_>>();
         context
             .storage
-            .replace_installed_sticker_packs_if_newer(&version, &packs)?;
+            .replace_installed_sticker_packs_if_newer(&version, &list)?;
     }
     Ok(())
 }
@@ -1015,28 +1025,30 @@ async fn sign_installed_list(
     context: &StickerAccountContext,
     desired: &[String],
 ) -> Result<Event, AppError> {
-    if desired.len() > MAX_INSTALLED_PACKS {
-        return Err(invalid_sticker("too many installed sticker packs"));
-    }
-    let addresses = desired
-        .iter()
-        .map(|coordinate| {
-            PackAddress::parse(coordinate)
-                .map_err(|_| invalid_sticker("installed sticker address is invalid"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     sign_public_event(
         app,
         context,
         USER_STICKER_PACKS_KIND,
-        InstalledPackList::new(addresses)
-            .packs
-            .into_iter()
-            .map(|pack| Tag::custom("a", [pack.coordinate()]))
-            .collect(),
+        installed_list_tags(desired)?,
         next_installed_list_publication_timestamp(&context.storage)?,
     )
     .await
+}
+
+fn installed_list_tags(desired: &[String]) -> Result<Vec<Tag>, AppError> {
+    if desired.len() > MAX_INSTALLED_PACKS {
+        return Err(invalid_sticker("too many installed sticker packs"));
+    }
+    let mut seen = HashSet::new();
+    let mut tags = Vec::with_capacity(desired.len());
+    for coordinate in desired {
+        let pack = PackAddress::parse(coordinate)
+            .ok_or_else(|| invalid_sticker("installed sticker address is invalid"))?;
+        if seen.insert(pack) {
+            tags.push(Tag::custom("a", [pack.coordinate()]));
+        }
+    }
+    Ok(tags)
 }
 
 fn next_installed_list_publication_timestamp(storage: &SqliteAppStorage) -> Result<u64, AppError> {
@@ -1230,19 +1242,14 @@ fn apply_published_sticker_event(
         }
         Kind::Custom(USER_STICKER_PACKS_KIND) => {
             let list = installed_pack_list(&event.tags);
-            if list.packs.len() > MAX_INSTALLED_PACKS {
+            if list.len() > MAX_INSTALLED_PACKS {
                 return Err(invalid_sticker("too many installed sticker packs"));
             }
             let version = StoredStickerPackVersion {
                 event_id_hex: event.id.to_hex(),
                 created_at: event.created_at.as_secs(),
             };
-            let packs = list
-                .packs
-                .into_iter()
-                .map(|address| address.coordinate())
-                .collect::<Vec<_>>();
-            storage.commit_installed_sticker_publication(&version, &packs)?;
+            storage.commit_installed_sticker_publication(&version, &list)?;
         }
         _ => return Err(invalid_sticker("unsupported sticker outbox event")),
     }
@@ -1334,28 +1341,58 @@ fn app_sticker_from_stored(pack_coordinate: String, sticker: StoredSticker) -> A
     }
 }
 
-fn stored_sticker(sticker: Sticker) -> StoredSticker {
-    StoredSticker {
-        shortcode: sticker.shortcode,
-        url: sticker.url,
-        sha256: sticker.sha256,
-        mime: sticker.mime,
-        width: sticker.width,
-        height: sticker.height,
-        alt: sticker.alt,
-        emoji: sticker.emoji,
+fn parse_sticker(
+    shortcode: &str,
+    url: &str,
+    hash: &str,
+    mime: &str,
+    dim: &str,
+    alt: Option<&str>,
+    emoji: Option<&str>,
+) -> Option<StoredSticker> {
+    if !valid_shortcode(shortcode)
+        || !valid_hash(hash)
+        || alt.is_some_and(|text| text.chars().count() > 160)
+        || emoji.is_some_and(|text| text.chars().count() > 8)
+    {
+        return None;
     }
+    let mime = mime.to_ascii_lowercase();
+    if !matches!(
+        mime.as_str(),
+        "image/png" | "image/apng" | "image/webp" | "image/gif"
+    ) {
+        return None;
+    }
+    let sha256 = hash.to_ascii_lowercase();
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.path().to_ascii_lowercase().contains(&sha256)
+    {
+        return None;
+    }
+    let (width, height) = if dim.is_empty() {
+        (None, None)
+    } else {
+        let (w, h) = dim.split_once('x')?;
+        let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=4096).contains(n));
+        (Some(side(w)?), Some(side(h)?))
+    };
+    let nonblank = |text: &str| !text.trim().is_empty();
+    Some(StoredSticker {
+        shortcode: shortcode.to_owned(),
+        url: url.to_owned(),
+        sha256,
+        mime,
+        width,
+        height,
+        alt: alt.filter(|s| nonblank(s)).map(str::to_owned),
+        emoji: emoji.filter(|s| nonblank(s)).map(str::to_owned),
+    })
 }
 
-fn sticker_dimensions(value: &str) -> Option<(Option<u32>, Option<u32>)> {
-    if value.is_empty() {
-        return Some((None, None));
-    }
-    let (width, height) = value.split_once('x')?;
-    Some((Some(width.parse().ok()?), Some(height.parse().ok()?)))
-}
-
-fn parse_pack_event(event: &Event) -> Option<StickerPack> {
+fn parse_pack_event(event: &Event) -> Option<StoredStickerPack> {
     if event.kind != Kind::Custom(STICKER_PACK_KIND)
         || !event
             .tags
@@ -1365,62 +1402,74 @@ fn parse_pack_event(event: &Event) -> Option<StickerPack> {
         return None;
     }
     let first = |name: &str| event.tags.iter().find(|tag| tag.kind() == name);
-    let value = |name: &str| first(name)?.content().map(str::to_owned);
-    let address = PackAddress::new(event.pubkey.to_hex(), value("d")?).ok()?;
+    let value = |name: &str| first(name)?.content();
+    let address = PackAddress::new(event.pubkey, value("d")?)?;
     let title = value("title")?;
+    let description = value("description");
+    if title.trim().is_empty()
+        || title.chars().count() > 80
+        || description.is_some_and(|s| s.chars().count() > 500)
+    {
+        return None;
+    }
     let cover = if let Some(tag) = first("image") {
         let [_, url, hash, rest @ ..] = tag.as_slice() else {
             return None;
         };
-        let (width, height) = sticker_dimensions(rest.first().map_or("", String::as_str))?;
-        Some(
-            Sticker::new(
-                "cover",
-                url,
-                hash,
-                "image/webp",
-                width,
-                height,
-                Some("Sticker pack cover".to_owned()),
-                None,
-            )
-            .ok()?,
-        )
+        Some(parse_sticker(
+            "cover",
+            url,
+            hash,
+            "image/webp",
+            rest.first().map_or("", String::as_str),
+            Some("Sticker pack cover"),
+            None,
+        )?)
     } else {
         None
     };
-    let stickers = event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind() == "sticker")
-        .map(|tag| {
-            let [_, shortcode, url, hash, mime, dim, rest @ ..] = tag.as_slice() else {
-                return None;
-            };
-            let (width, height) = sticker_dimensions(dim)?;
-            let optional = |index: usize| rest.get(index).filter(|s| !s.is_empty()).cloned();
-            Sticker::new(
-                shortcode,
-                url,
-                hash,
-                mime,
-                width,
-                height,
-                optional(0),
-                optional(1),
-            )
-            .ok()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    StickerPack::new(
-        address,
-        title,
-        value("description"),
+    let mut stickers = Vec::new();
+    for tag in event.tags.iter().filter(|tag| tag.kind() == "sticker") {
+        if stickers.len() == MAX_STICKERS_PER_PACK {
+            return None;
+        }
+        let [_, shortcode, url, hash, mime, dim, rest @ ..] = tag.as_slice() else {
+            return None;
+        };
+        stickers.push(parse_sticker(
+            shortcode,
+            url,
+            hash,
+            mime,
+            dim,
+            rest.first().map(String::as_str),
+            rest.get(1).map(String::as_str),
+        )?);
+    }
+    let mut shortcodes = HashSet::new();
+    let mut hashes = HashSet::new();
+    if stickers.is_empty()
+        || stickers
+            .iter()
+            .any(|s| !shortcodes.insert(&s.shortcode) || !hashes.insert(&s.sha256))
+    {
+        return None;
+    }
+    let trimmed = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
+    Some(StoredStickerPack {
+        coordinate: address.coordinate(),
+        author_pubkey_hex: address.author.to_hex(),
+        identifier: address.identifier.to_owned(),
+        version: StoredStickerPackVersion {
+            event_id_hex: event.id.to_hex(),
+            created_at: event.created_at.as_secs(),
+        },
+        title: title.trim().to_owned(),
+        description: description.and_then(trimmed),
         cover,
         stickers,
-        value("license"),
-    )
-    .ok()
+        license: value("license").and_then(trimmed),
+    })
 }
 
 fn stored_pack_from_event(event: &Event) -> Result<StoredStickerPack, AppError> {
@@ -1433,23 +1482,7 @@ fn stored_pack_from_event(event: &Event) -> Result<StoredStickerPack, AppError> 
             "sticker pack timestamp is too far in the future",
         ));
     }
-    let pack = parse_pack_event(event)
-        .ok_or_else(|| invalid_sticker("sticker pack metadata is invalid"))?;
-    let coordinate = pack.address.coordinate();
-    Ok(StoredStickerPack {
-        coordinate,
-        author_pubkey_hex: pack.address.author_pubkey_hex,
-        identifier: pack.address.identifier,
-        version: StoredStickerPackVersion {
-            event_id_hex: event.id.to_hex(),
-            created_at: event.created_at.as_secs(),
-        },
-        title: pack.title,
-        description: pack.description,
-        cover: pack.cover.map(stored_sticker),
-        stickers: pack.stickers.into_iter().map(stored_sticker).collect(),
-        license: pack.license,
-    })
+    parse_pack_event(event).ok_or_else(|| invalid_sticker("sticker pack metadata is invalid"))
 }
 
 fn invalid_sticker(reason: &'static str) -> AppError {
@@ -1458,7 +1491,7 @@ fn invalid_sticker(reason: &'static str) -> AppError {
 
 fn validate_downloaded_sticker(sticker: &StoredSticker, bytes: &[u8]) -> Result<(), AppError> {
     validate_sticker_asset_size(bytes)?;
-    if sha256_hex(bytes) != sticker.sha256 {
+    if hex::encode(Sha256::digest(bytes)) != sticker.sha256 {
         return Err(invalid_sticker("sticker asset hash mismatch"));
     }
     let inspected = inspect_image(bytes)?;
@@ -1591,6 +1624,73 @@ mod tests {
     }
 
     #[test]
+    fn pack_wire_validation() {
+        let keys = Keys::generate();
+        let hash = "AB".repeat(32);
+        let url = format!("https://cdn.example/{}.png", hash.to_ascii_lowercase());
+        let parse = |extra: Tag| {
+            let event = EventBuilder::new(Kind::Custom(30031), "")
+                .tags([
+                    Tag::custom("d", ["Cats_2.0-a"]),
+                    Tag::custom("title", [" Cats "]),
+                    Tag::custom("pack_format", ["sonar-sticker-pack-v1"]),
+                    Tag::custom("description", ["   "]),
+                    Tag::custom("license", [" CC0 "]),
+                    Tag::custom(
+                        "sticker",
+                        ["Wave_1", &url, &hash, "IMAGE/PNG", "1x4096", " hi ", " "],
+                    ),
+                    extra,
+                ])
+                .finalize(&keys)
+                .unwrap();
+            stored_pack_from_event(&event)
+        };
+        let pack = parse(Tag::custom("image", [&url, &hash, "4096x1"])).unwrap();
+        assert_eq!(pack.title, "Cats");
+        assert_eq!(pack.description, None);
+        assert_eq!(pack.license.as_deref(), Some("CC0"));
+        assert_eq!(pack.cover.unwrap().width, Some(4096));
+        let sticker = &pack.stickers[0];
+        assert_eq!(sticker.sha256, "ab".repeat(32));
+        assert_eq!(sticker.mime, "image/png");
+        assert_eq!(sticker.alt.as_deref(), Some(" hi "));
+        assert_eq!(sticker.emoji, None);
+        let other = "cd".repeat(32);
+        let other_url = format!("https://cdn.example/{other}");
+        let insecure = format!("http://cdn.example/{other}");
+        for invalid in [
+            Tag::custom("image", [&url, &hash, "0x1"]),
+            Tag::custom("image", [&url, &hash, "1x4097"]),
+            Tag::custom("image", [&url, &other]),
+            Tag::custom("sticker", ["Wave_1", &other_url, &other, "image/png", ""]),
+            Tag::custom(
+                "sticker",
+                ["new", &url, &hash.to_ascii_lowercase(), "image/png", ""],
+            ),
+            Tag::custom("sticker", ["new", &other_url, &other, "image/png", "0x16"]),
+            Tag::custom(
+                "sticker",
+                ["new", &other_url, &other, "image/png", "4097x1"],
+            ),
+            Tag::custom("sticker", ["new", &other_url, &other, "image/jpeg", ""]),
+            Tag::custom("sticker", ["new", &insecure, &other, "image/png", ""]),
+            Tag::custom(
+                "sticker",
+                ["new", &other_url, &other, "image/png", "", &"a".repeat(161)],
+            ),
+            Tag::custom(
+                "sticker",
+                ["new", &other_url, &other, "image/png", "", "", "123456789"],
+            ),
+        ] {
+            assert!(
+                matches!(parse(invalid), Err(AppError::InvalidSticker(reason)) if reason == "sticker pack metadata is invalid")
+            );
+        }
+    }
+
+    #[test]
     fn pack_wire_preserves_optional_metadata() {
         let keys = Keys::generate();
         let signed = |tags| {
@@ -1665,6 +1765,17 @@ mod tests {
     fn installed_list_keeps_first_valid_addresses_in_order() {
         let first = coordinate();
         let second = format!("30031:{}:dogs", "ab".repeat(32));
+        let repeated = format!("30031:{}:dogs", "AB".repeat(32));
+        let desired = [
+            second.clone(),
+            first.clone(),
+            repeated.clone(),
+            first.clone(),
+        ];
+        assert_eq!(
+            installed_list_tags(&desired).unwrap(),
+            [Tag::custom("a", [&second]), Tag::custom("a", [&first])]
+        );
         let event = EventBuilder::new(Kind::Custom(USER_STICKER_PACKS_KIND), "")
             .tags([
                 Tag::custom("a", [&second, "relay"]),
@@ -1672,18 +1783,12 @@ mod tests {
                 Tag::custom("a", [] as [&str; 0]),
                 Tag::custom("A", [format!("30031:{}:birds", "ab".repeat(32))]),
                 Tag::custom("a", [&first]),
+                Tag::custom("a", [&repeated]),
                 Tag::custom("a", [&second]),
             ])
             .finalize(&Keys::generate())
             .unwrap();
-        assert_eq!(
-            installed_pack_list(&event.tags)
-                .packs
-                .iter()
-                .map(PackAddress::coordinate)
-                .collect::<Vec<_>>(),
-            [second, first]
-        );
+        assert_eq!(installed_pack_list(&event.tags), [second, first]);
     }
 
     async fn external_sticker_fixture() -> (
@@ -1995,6 +2100,59 @@ mod tests {
     }
 
     #[test]
+    fn sticker_reference_wire_validation() {
+        let author = "AB".repeat(32);
+        let address = format!("30031:{author}:cats");
+        let hash = "CD".repeat(32);
+        let tag = vec![
+            "sticker".into(),
+            address.clone(),
+            "Wave_1".into(),
+            hash.clone(),
+            "extra".into(),
+        ];
+        let expected = AppStickerRef {
+            pack_coordinate: coordinate(),
+            shortcode: "Wave_1".into(),
+            plaintext_sha256: "cd".repeat(32),
+        };
+        assert_eq!(
+            sticker_ref_from_tags(9, std::slice::from_ref(&tag)),
+            Some(expected)
+        );
+        assert_eq!(sticker_ref_from_tags(9, &[tag.clone(), tag.clone()]), None);
+        assert_eq!(
+            sticker_ref_tag(&AppStickerRef {
+                pack_coordinate: address,
+                shortcode: "Wave_1".into(),
+                plaintext_sha256: hash,
+            })
+            .unwrap(),
+            [
+                "sticker".to_owned(),
+                coordinate(),
+                "Wave_1".into(),
+                "cd".repeat(32)
+            ]
+        );
+        for (index, bad) in [
+            (1, format!("30030:{author}:cats")),
+            (1, format!("30031:{}:cats", "gg".repeat(32))),
+            (1, format!("30031:{author}:")),
+            (1, format!("30031:{author}:cats:more")),
+            (1, format!("30031:{author}:{}", "a".repeat(81))),
+            (2, "bad-code".into()),
+            (2, "a".repeat(65)),
+            (3, "a".repeat(63)),
+            (3, "z".repeat(64)),
+        ] {
+            let mut invalid = tag.clone();
+            invalid[index] = bad;
+            assert_eq!(sticker_ref_from_tags(9, &[invalid]), None);
+        }
+    }
+
+    #[test]
     fn sticker_tag_roundtrips_and_ambiguous_tags_are_rejected() {
         let sticker_ref = AppStickerRef {
             pack_coordinate: coordinate(),
@@ -2273,7 +2431,7 @@ mod tests {
         let sticker = StoredSticker {
             shortcode: "wave".to_owned(),
             url: "https://example.test/hash.png".to_owned(),
-            sha256: sha256_hex(&bytes),
+            sha256: hex::encode(Sha256::digest(&bytes)),
             mime: "image/png".to_owned(),
             width: Some(64),
             height: Some(32),

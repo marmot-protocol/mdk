@@ -4076,7 +4076,15 @@ async fn tagged_poll_sticker_peer() {
     runtime.shutdown_and_close().await.unwrap();
     gate.release();
 
-    let runtime = MarmotAppRuntime::new(durable_send_app(&dir, url));
+    let reopened = durable_send_app(&dir, url);
+    let pack = reopened
+        .sticker_pack(a, &sticker.pack_coordinate)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pack.event_id_hex, signed.id.to_hex());
+    let restored = pack.stickers[0].reference();
+    assert_eq!(restored, sticker);
+    let runtime = MarmotAppRuntime::new(reopened);
     let mut events = runtime.subscribe();
     assert_eq!(
         runtime.local_send_status(a, &group, token).unwrap(),
@@ -4133,6 +4141,23 @@ async fn tagged_poll_sticker_peer() {
             .unwrap_err(),
     );
     assert_sender_only_token(&runtime, a, b, &group_hex, &sent);
+    let fresh = runtime
+        .submit_tagged_sticker(a, &group, restored, vec![], "reopened-sticker".into())
+        .await
+        .unwrap();
+    wait_for_event(&mut events, |event| {
+        matches!(event, MarmotAppEvent::MessageReceived(m)
+            if &m.account_id_hex == b && m.message.message_id_hex == fresh.message_id_hex)
+    })
+    .await;
+    let received = runtime
+        .timeline_message(b, &group_hex, &fresh.message_id_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        marmot_app::sticker_ref_from_tags(received.kind, &received.tags),
+        Some(pack.stickers[0].reference())
+    );
     runtime.shutdown_and_close().await.unwrap();
 }
 

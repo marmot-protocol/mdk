@@ -50,7 +50,6 @@ prost.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sonar-stickers.workspace = true
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "io-util", "test-util"] }

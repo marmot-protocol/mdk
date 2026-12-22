@@ -1,5 +1,6 @@
 use nostr::prelude::Tag;
-use sonar_stickers::PACK_FORMAT;
+
+const PACK_FORMAT: &str = "sonar-sticker-pack-v1";
 
 pub fn pack_tags(identifier: &str, title: &str, shortcode: &str) -> Vec<Tag> {
     let hash = "11".repeat(32);
