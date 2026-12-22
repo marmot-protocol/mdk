@@ -1,8 +1,5 @@
 {
   "version": 1,
   "comment": "Agent-rule violations that predate the gate, as `rule path` -> count. Only decreases are expected; see scripts/check_agent_rules.py.",
-  "violations": {
-    "marmot-app-tokio-test-flavor crates/marmot-app/src/client/sync.rs": 2,
-    "marmot-app-tokio-test-flavor crates/marmot-app/src/runtime/local_submissions.rs": 1
-  }
+  "violations": {}
 }

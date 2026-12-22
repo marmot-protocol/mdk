@@ -778,6 +778,7 @@ async fn a_worker_repair_re_arms_after_the_quantum_in_flight_settles() {
 fn a_cancel_wins_over_a_covered_window_and_a_covered_window_over_the_deadline() {
     use super::super::{PassBound, RepairEnd};
     use super::verdict_end;
+    // Synchronous test entering a Tokio timer context solely for PassBound::within.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()

@@ -4005,7 +4005,7 @@ async fn availability_live_deletions_are_fenced() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_deleted_stays_not_found() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let owner = availability_owner(&app, &accounts[0]);

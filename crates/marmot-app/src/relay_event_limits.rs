@@ -224,7 +224,7 @@ mod tests {
         TransportEndpoint(relay.to_owned())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_configured_limit_matches_any_spelling_of_its_relay() {
         let limits = limits(&[
             ("wss://relay.example", 2_000),

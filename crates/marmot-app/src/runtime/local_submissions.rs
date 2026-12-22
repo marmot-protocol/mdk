@@ -1255,7 +1255,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stopped_runtime_releases_a_completed_upload_before_admission() {
         let dir = tempfile::tempdir().unwrap();
         let owner = AccountHome::open(dir.path())
