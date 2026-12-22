@@ -209,10 +209,10 @@ class G3TransportTest(unittest.TestCase):
         }
         self.assertEqual(self.run_rule(ok, "g3-nip59-single-wrap"), [])
         [violation] = self.run_rule(
-            {"crates/marmot-app/src/push.rs": "let wrap = GiftWrapBuilder::new(server, rumor);\n"},
+            {"crates/marmot-app/src/notifications.rs": "let wrap = GiftWrapBuilder::new(server, rumor);\n"},
             "g3-nip59-single-wrap",
         )
-        self.assertIn("crates/marmot-app/src/push.rs:1:", violation)
+        self.assertIn("crates/marmot-app/src/notifications.rs:1:", violation)
 
     def test_routing_tag_single(self):
         ok = {"crates/nostr-directory/src/a.rs": 'let slot = event.tag_value("d");\nlet g = event.single_tag_value("h")?;\n'}
