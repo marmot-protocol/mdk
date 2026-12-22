@@ -389,11 +389,11 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     }
     /// The routes the last survey found still catching up, for the account's
     /// recovery status. Called with the runner's merged status snapshot after
-    /// each non-empty survey; the host keeps the last.
+    /// the first survey and each non-empty one; the host keeps the last.
     fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>);
     /// Earliest wall-clock unix second at which a cached live-fence decision
     /// can expire purely from time passing (for example, a relay cooldown
-    /// ending or a tail-less member starting to owe at `T + 1`). Included in
+    /// ending or a tail-less member starting to owe). Included in
     /// the runner's idle deadline so expired fences refresh without waiting
     /// for an unrelated wake.
     fn next_fence_expiration(&self) -> Option<u64> {

@@ -3346,14 +3346,6 @@ struct AccountRoutes {
     activation_committed: bool,
 }
 
-/// Endpoint coverage for the account's live inbox and group batch REQs, as
-/// the most recent activation issued them and later group syncs repacked
-/// them.
-///
-/// Kept apart from the live routing table: a sync stages its batches here
-/// before their REQs go out and only then retires the ones they replace, so
-/// a route still wanted is always owed from no later a floor than before,
-/// and only a route the sync removed stops being owed.
 /// Per-account log of standing live tails that ended (on disconnect, post-EOSE
 /// `CLOSED`, subscription retirement/repack, boundary drop, deactivation, or
 /// replacement). Retained on [`AdapterState`] across deactivation, failed
@@ -3400,6 +3392,14 @@ impl LiveTailEndedLog {
     }
 }
 
+/// Endpoint coverage for the account's live inbox and group batch REQs, as
+/// the most recent activation issued them and later group syncs repacked
+/// them.
+///
+/// Kept apart from the live routing table: a sync stages its batches here
+/// before their REQs go out and only then retires the ones they replace, so
+/// a route still wanted is always owed from no later a floor than before,
+/// and only a route the sync removed stops being owed.
 #[derive(Default)]
 struct AccountReplayCoverage {
     wire_generation: u64,

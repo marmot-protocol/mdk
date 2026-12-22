@@ -121,8 +121,8 @@ impl LiveCount {
 
 /// Cached live-fence output along with any fenced groups whose status (held or
 /// omitted) can change purely from the wall clock reaching `expires_at` (e.g. a
-/// relay cooldown expiring or a tail-less active/pursued member with empty debt
-/// at `T` growing debt at `T + 1`).
+/// relay cooldown expiring or a tail-less active/pursued member without debt
+/// starting to owe).
 #[derive(Clone)]
 pub(super) struct LiveFenceSnapshot {
     pub(super) fences: Vec<LiveFence>,
@@ -232,8 +232,8 @@ struct Group {
     clock_expires_at: Option<u64>,
     /// Earliest wall-clock second at which this group's `frontier()` can
     /// change solely from clock progression (relay cooldown expiry or a
-    /// currently debt-free member starting to owe at `now + 1`; future-bounded
-    /// captures on members already owing older debt cannot move `frontier()`).
+    /// currently debt-free member starting to owe; future-bounded captures on
+    /// members already owing older debt cannot move `frontier()`).
     frontier_clock_expires_at: Option<u64>,
 }
 
@@ -1199,19 +1199,18 @@ impl<'t> Admission<'t> {
                 let needs_frontier_growth = position.is_none();
                 let needs_serving_growth =
                     position.is_none() && ((left && serves) || has_future_saturated);
-                if (needs_frontier_growth || needs_serving_growth)
-                    && let Some(goal_since) = turn.app.recovery_coverage_goal(&route.route)?
-                {
-                    let next_debt_at = goal_since.max(turn.now.saturating_add(1));
-                    if max_future_until.is_none_or(|cap| next_debt_at <= cap) {
-                        if needs_serving_growth {
-                            member_expires = super::sooner(member_expires, Some(next_debt_at));
-                        }
-                        if needs_frontier_growth {
-                            member_frontier_expires =
-                                super::sooner(member_frontier_expires, Some(next_debt_at));
-                        }
+                if needs_frontier_growth {
+                    let next_debt_at = next_owed_second(
+                        &turn,
+                        &route.route,
+                        relay,
+                        0,
+                        max_future_until.unwrap_or(u64::MAX),
+                    )?;
+                    if needs_serving_growth {
+                        member_expires = super::sooner(member_expires, next_debt_at);
                     }
+                    member_frontier_expires = super::sooner(member_frontier_expires, next_debt_at);
                 }
             }
             let member = Member {
@@ -1548,8 +1547,8 @@ struct SettledLiveCaptures {
     data_version: Option<i64>,
     /// Value is `(reconcile_at, eligibility_fp)`:
     /// - `reconcile_at`: `Some(t)` when the capture extends past `turn.now`
-    ///   (`until_seconds > turn.now`) and is not yet persisted, so wall-clock
-    ///   advance into `[now + 1, until]` re-runs durable fence persistence.
+    ///   (`until_seconds > turn.now`) and is not yet persisted: the first
+    ///   second it will owe, when durable fence persistence runs again.
     /// - `eligibility_fp`: fingerprint of the capture group's routes
     ///   (including `local_epoch`, `unrecoverable`, `goal_until`, required
     ///   relays/tails) when reconciled, so a parked/dismissed group whose
@@ -1588,7 +1587,7 @@ struct SettledStagedRoutes {
     /// Quiet staged groups evaluated under the marks above (not in `held`)
     /// whose staged rows were all blocked behind their frontiers (zero
     /// releasable and zero undecodable rows). Value is `(route_fps, recheck_at)`
-    /// where `recheck_at` is the group's `clock_expires_at`.
+    /// where `recheck_at` is the group's `frontier_clock_expires_at`.
     blocked_groups: BTreeMap<GroupKey, (BTreeMap<TransportReconciliationRoute, u64>, Option<u64>)>,
 }
 

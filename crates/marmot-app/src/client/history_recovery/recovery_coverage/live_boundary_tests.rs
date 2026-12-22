@@ -11,7 +11,7 @@ use transport_nostr_adapter::{
 
 use super::scenario_tests::{
     Fixture, RELAY, STORED_AT, await_admission, fault_connection, fixture, fixture_with_stored,
-    owed, reactivate, relay, release_receipt, routes, scripted_app, set_recent_cursor,
+    owed, reactivate, receipt, relay, release_receipt, routes, scripted_app, set_recent_cursor,
 };
 use super::{
     LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
@@ -786,6 +786,162 @@ async fn a_released_second_another_process_deletes_returns_to_the_tail() {
         tails.owed_until(&group, &relay(), later) < sent,
         "a deleted released second must not keep holding the tail back"
     );
+}
+
+thread_local! {
+    /// What another connection does just before each of the observation's
+    /// reads of the released bounds, the first after its changed-route scan.
+    static BEFORE_BOUND_READS: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn run_before_bound_read(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
+    if sql.contains("SELECT EXISTS(SELECT 1 FROM account_recovery_coverage_released)")
+        && let Some(write) = BEFORE_BOUND_READS.with(|writes| writes.borrow_mut().pop_front())
+    {
+        write();
+    }
+}
+
+/// `live_tails` at `now`, with the first of `writes` committed between its
+/// changed-route scan and its bound read, and each later one before the next
+/// time it reads the bounds again.
+async fn live_tails_around(
+    fixture: &Fixture,
+    app: &storage_sqlite::SqliteAppStorage,
+    now: u64,
+    writes: Vec<Box<dyn FnOnce()>>,
+) -> super::LiveTails {
+    use rusqlite::trace::TraceEventCodes;
+
+    // Loss on the inbox, through this process's own connection, is what makes
+    // a warm cache scan for changed routes and read a bound again. The scan
+    // names the inbox alone.
+    app.uncover_recovery_coverage(&[INBOX], now, storage_sqlite::CopyFloorReason::Loss)
+        .unwrap();
+    BEFORE_BOUND_READS.with(|slot| *slot.borrow_mut() = writes.into());
+    fixture
+        .storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(run_before_bound_read),
+        )
+        .unwrap();
+    let tails = fixture.client.live_tails(app, now).await;
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        BEFORE_BOUND_READS.with(|writes| writes.borrow().is_empty()),
+        "every write must land before a bound read"
+    );
+    tails
+}
+
+/// A second connection to the fixture's account, as another process holds.
+fn sibling_storage(
+    fixture: &Fixture,
+    app: &storage_sqlite::SqliteAppStorage,
+) -> storage_sqlite::SqliteAccountStorage {
+    let sibling = crate::MarmotApp::with_relays_and_config(
+        fixture._dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .account_storage("alice")
+    .unwrap();
+    assert!(
+        !sibling.app_storage().shares_connection_with(app),
+        "the sibling must commit through a second connection"
+    );
+    sibling
+}
+
+/// Another process can commit after the changed-route scan, on a route the
+/// scan did not name. The same observation still uses what that commit left:
+/// a second it released is owed at once, and one it deleted no longer holds
+/// the tail back. Its commit wakes nobody here, so the next observation could
+/// be a long way off (mdk#4625).
+#[tokio::test]
+async fn a_commit_between_the_scan_and_the_bound_read_moves_the_same_tail() {
+    use cgka_traits::storage::MessageStorage;
+
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let sent = unix_now_seconds();
+    let later = sent + 6 * HOUR;
+    let sibling = sibling_storage(&fixture, &app);
+    let receipt = receipt(&fixture, &app, &group, [0xfb; 32], sent);
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "the tail covers the second before its release"
+    );
+
+    let release = move || sibling.release_message_for_replay(&receipt).unwrap();
+    let tails = live_tails_around(&fixture, &app, later, vec![Box::new(release)]).await;
+    assert_eq!(
+        tails.owed_until(&group, &relay(), later),
+        sent,
+        "the observation the release landed in already owes the second"
+    );
+
+    let other_process = fault_connection(&fixture.client);
+    let delete = move || {
+        let deleted = other_process
+            .execute("DELETE FROM account_recovery_coverage_released", [])
+            .unwrap();
+        assert_eq!(deleted, 1, "the other process deletes the released second");
+    };
+    let tails = live_tails_around(&fixture, &app, later, vec![Box::new(delete)]).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "the observation the delete landed in already covers the second again"
+    );
+}
+
+/// An observation whose ledger moves during every one of its bound reads
+/// keeps no tail, so nothing it could not check is left out of replay. The
+/// next one reads a ledger that stands still and has its tail back.
+#[tokio::test]
+async fn an_observation_whose_ledger_never_stands_still_keeps_no_tail() {
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let later = unix_now_seconds() + 6 * HOUR;
+    let settled = fixture.client.live_tails(&app, later).await;
+    let covered_from = settled.owed_until(&group, &relay(), later);
+    assert!(covered_from < later, "the group starts with a tail");
+
+    let sibling = sibling_storage(&fixture, &app).app_storage();
+    let writes = (0..super::RELEASED_BOUNDS_READS)
+        .map(|_| {
+            let sibling = sibling.clone();
+            Box::new(move || {
+                sibling
+                    .uncover_recovery_coverage(
+                        &[INBOX],
+                        later,
+                        storage_sqlite::CopyFloorReason::Loss,
+                    )
+                    .unwrap();
+            }) as Box<dyn FnOnce()>
+        })
+        .collect();
+    let tails = live_tails_around(&fixture, &app, later, writes).await;
+    assert_eq!(
+        tails.owed_until(&group, &relay(), later),
+        later,
+        "bounds that never matched the ledger prove nothing"
+    );
+
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(tails.owed_until(&group, &relay(), later), covered_from);
 }
 
 /// A count that fences a group after the owner already synchronized its

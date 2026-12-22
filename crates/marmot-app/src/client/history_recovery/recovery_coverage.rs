@@ -116,17 +116,126 @@ impl LiveTails {
     }
 }
 
-/// Each current route's newest released second (`None` when it has none), and
-/// what the ledger looked like when they were read.
-struct CachedReleasedBounds {
+/// How often one observation tries to read the released bounds while other
+/// commits keep landing among its reads.
+const RELEASED_BOUNDS_READS: usize = 3;
+
+/// What the ledger looked like when released bounds were read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReleasedLedgerState {
     connection_serial: u64,
-    /// `PRAGMA data_version` from before the bounds were read. The other
-    /// fields count only this process's writes: another process can delete a
-    /// released second and move none of them.
+    /// `PRAGMA data_version`. Another process can delete a released second
+    /// and move neither field below: the revision counts this process's
+    /// deletes, and the mark counts no deletes.
     data_version: i64,
-    mark: RecoveryCoverageMark,
     delete_revision: u64,
-    bounds: BTreeMap<TransportReconciliationRoute, Option<u64>>,
+    mark: RecoveryCoverageMark,
+}
+
+impl ReleasedLedgerState {
+    fn read(app: &SqliteAppStorage) -> StorageResult<Self> {
+        Ok(Self {
+            connection_serial: app.connection_serial(),
+            data_version: app.data_version()?,
+            delete_revision: app.recovery_released_delete_revision(),
+            mark: app.recovery_coverage_mark()?,
+        })
+    }
+}
+
+/// Each route's newest released second, `None` when it has none.
+type ReleasedBounds = BTreeMap<TransportReconciliationRoute, Option<u64>>;
+
+/// The current routes' released bounds, and the ledger they were read from.
+struct CachedReleasedBounds {
+    ledger: ReleasedLedgerState,
+    bounds: ReleasedBounds,
+}
+
+impl CachedReleasedBounds {
+    /// The bounds of `routes`, reusing what `cached` still holds. A commit
+    /// that lands among the reads can release or delete a second on a route
+    /// already passed over, so a ledger that moved is read again in full, and
+    /// one that never stands still gives `None`: bounds known to be stale
+    /// could hide a second released for replay.
+    fn read(
+        app: &SqliteAppStorage,
+        mut cached: Option<Self>,
+        routes: &BTreeSet<TransportReconciliationRoute>,
+    ) -> StorageResult<Option<Self>> {
+        let mut ledger = ReleasedLedgerState::read(app)?;
+        for _ in 0..RELEASED_BOUNDS_READS {
+            let reused = match cached.take() {
+                Some(cached) => cached.refresh(app, ledger, routes)?,
+                None => None,
+            };
+            let bounds = match reused {
+                Some(bounds) => bounds,
+                None => read_released_bounds(app, routes)?,
+            };
+            let after = ReleasedLedgerState::read(app)?;
+            if after == ledger {
+                return Ok(Some(Self { ledger, bounds }));
+            }
+            ledger = after;
+        }
+        Ok(None)
+    }
+
+    /// These bounds brought up to `ledger` by reading only new routes and
+    /// those the un-cover log names since, or `None` when something else
+    /// moved or the log no longer reaches back that far.
+    fn refresh(
+        self,
+        app: &SqliteAppStorage,
+        ledger: ReleasedLedgerState,
+        routes: &BTreeSet<TransportReconciliationRoute>,
+    ) -> StorageResult<Option<ReleasedBounds>> {
+        let mark = self.ledger.mark;
+        if (ReleasedLedgerState {
+            mark: ledger.mark,
+            ..self.ledger
+        }) != ledger
+        {
+            return Ok(None);
+        }
+        let changed = if mark == ledger.mark {
+            Vec::new()
+        } else {
+            match app.recovery_coverage_uncovered_routes_since(mark)? {
+                Some(changed) => changed,
+                None => return Ok(None),
+            }
+        };
+        let mut bounds = self.bounds;
+        bounds.retain(|route, _| routes.contains(route));
+        let mut stale: BTreeSet<_> = changed
+            .into_iter()
+            .filter(|route| routes.contains(route))
+            .collect();
+        stale.extend(
+            routes
+                .iter()
+                .filter(|route| !bounds.contains_key(*route))
+                .cloned(),
+        );
+        if !stale.is_empty() {
+            bounds.extend(read_released_bounds(app, &stale)?);
+        }
+        Ok(Some(bounds))
+    }
+}
+
+/// The ledger's released bounds of `routes`.
+fn read_released_bounds(
+    app: &SqliteAppStorage,
+    routes: &BTreeSet<TransportReconciliationRoute>,
+) -> StorageResult<ReleasedBounds> {
+    let newest = app.recovery_coverage_newest_released(routes)?;
+    Ok(routes
+        .iter()
+        .map(|route| (route.clone(), newest.get(route).copied()))
+        .collect())
 }
 
 /// What the live-boundary recorder keeps between observations.
@@ -1483,86 +1592,24 @@ impl AppClient {
                 })
                 .collect::<Vec<_>>()
         };
-        // Refresh cached released-receipt bounds incrementally using the
-        // uncover mark and delete counter, so releasing a single receipt never
-        // causes every observation to run `SELECT MAX(second)` per quiet route.
+        // While the ledger stands still, observations share one read of the
+        // released bounds instead of each asking for every quiet route's.
         let current_routes: BTreeSet<TransportReconciliationRoute> = facts
             .iter()
             .flat_map(|fact| fact.routes.iter().cloned())
             .collect();
-        let existing_cache = live.released_cache.take();
-        let Some(updated_cache) =
+        let cached = live.released_cache.take();
+        let Some(Some(released)) =
             coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
-                let connection_serial = app.connection_serial();
-                // Everything the cache is checked against is read before the
-                // bounds, so a write that lands among these reads no longer
-                // matches at the next observation, which reads them all again.
-                let data_version = app.data_version()?;
-                let delete_revision = app.recovery_released_delete_revision();
-                let post_mark = app.recovery_coverage_mark()?;
-                let incremental = match existing_cache {
-                    Some(mut cache)
-                        if cache.connection_serial == connection_serial
-                            && cache.data_version == data_version
-                            && cache.delete_revision == delete_revision =>
-                    {
-                        let affected = if cache.mark == post_mark {
-                            Some(Vec::new())
-                        } else {
-                            app.recovery_coverage_uncovered_routes_since(cache.mark)?
-                        };
-                        affected.map(|affected_routes| -> StorageResult<CachedReleasedBounds> {
-                            let mut to_refresh: BTreeSet<TransportReconciliationRoute> =
-                                current_routes
-                                    .iter()
-                                    .filter(|route| !cache.bounds.contains_key(*route))
-                                    .cloned()
-                                    .collect();
-                            for route in affected_routes {
-                                if current_routes.contains(&route) {
-                                    to_refresh.insert(route);
-                                }
-                            }
-                            cache
-                                .bounds
-                                .retain(|route, _| current_routes.contains(route));
-                            if !to_refresh.is_empty() {
-                                let fresh = app.recovery_coverage_newest_released(&to_refresh)?;
-                                for route in to_refresh {
-                                    let bound = fresh.get(&route).copied();
-                                    cache.bounds.insert(route, bound);
-                                }
-                            }
-                            cache.mark = post_mark;
-                            Ok(cache)
-                        })
-                    }
-                    _ => None,
-                };
-                let cache = match incremental {
-                    Some(result) => result?,
-                    None => {
-                        let fresh = app.recovery_coverage_newest_released(&current_routes)?;
-                        let bounds = current_routes
-                            .iter()
-                            .map(|route| (route.clone(), fresh.get(route).copied()))
-                            .collect();
-                        CachedReleasedBounds {
-                            connection_serial,
-                            data_version,
-                            mark: post_mark,
-                            delete_revision,
-                            bounds,
-                        }
-                    }
-                };
-                Ok(cache)
+                CachedReleasedBounds::read(app, cached, &current_routes)
             }))
         else {
+            // No tail this time, so everything past the recorded boundaries
+            // stays owed.
             return Some(live_read);
         };
-        live.tails = live.tails(&facts, &updated_cache.bounds);
-        live.released_cache = Some(updated_cache);
+        live.tails = live.tails(&facts, &released.bounds);
+        live.released_cache = Some(released);
         Some(live_read)
     }
 

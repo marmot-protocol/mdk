@@ -9283,6 +9283,86 @@ async fn paused_future_capture_sleeps_until_the_first_second_it_will_owe() {
     }
 }
 
+/// A staged event held behind one relay's debt waits for that debt. Another
+/// relay of the group that owes nothing is looked at again when it next owes,
+/// not every second while its coverage already reaches past now, and sooner
+/// if it loses that coverage (mdk#4625).
+#[tokio::test]
+async fn paused_blocked_staging_sleeps_until_a_covered_relay_next_owes() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - 300;
+    let route = group(76);
+    account.goal(&route, floor);
+    let staged = event([76; 32], t0 - 150);
+    account.swept(
+        &route,
+        OTHER_RELAY,
+        std::slice::from_ref(&staged),
+        floor,
+        t0 + 600,
+    );
+    let owing = ModelRelay::new(RELAY, caps(500, false)).build();
+    let covered = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let host = account.paired_host(&clock, &route, &owing, &covered);
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + 601),
+        "nothing about the group changes before its covered relay owes"
+    );
+    account.loss(&route, t0 + 300);
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + 300),
+        "lost coverage brings the wake forward"
+    );
+    clock.advance_to(t0 + 300);
+    assert_eq!(
+        idle(runner.step().await),
+        None,
+        "both relays owe, so the clock alone changes nothing more"
+    );
+    assert!(
+        account.admitted().is_empty(),
+        "the event stays staged behind the owing relay"
+    );
+    assert_eq!(owing.requests() + covered.requests(), 0, "still paused");
+}
+
+/// A relay that stopped answering still serves its group while it owes
+/// nothing, so what the group may release can change once it owes again. The
+/// cached fences last until that second, past what the relay already covers
+/// (mdk#4625).
+#[tokio::test]
+async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
+    let (account, clock, t0) = timed_account();
+    let route = group(77);
+    let policy = test_policy();
+    account.goal(&route, t0 - HOUR);
+    account.swept(&route, RELAY, &[], t0 - HOUR, t0 + 600);
+    account
+        .app
+        .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
+        .unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.single_host(&clock, &route, &relay);
+    host.track_live_fences.store(true, Ordering::SeqCst);
+    host.set_counts(vec![LiveCount {
+        routes: vec![route.clone()],
+        relay: RELAY.to_owned(),
+        since: t0,
+        oldest_seen: Some(t0 + 300),
+    }]);
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    idle(runner.step().await);
+    assert_eq!(host.next_fence_expiration(), Some(t0 + 601));
+    assert_eq!(relay.requests(), 0, "a paused runner fetches nothing");
+}
+
 /// An account can start or reconnect paused before it has any route. Its
 /// first survey still says nothing is catching up, instead of leaving the
 /// status at "never surveyed"; later surveys that looked at nothing stay

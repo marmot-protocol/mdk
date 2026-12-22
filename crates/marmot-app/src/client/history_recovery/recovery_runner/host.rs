@@ -462,7 +462,7 @@ impl AccountRunnerHost {
                             // quiet fenced group whose cached status
                             // expired at or before `now` (e.g. a relay
                             // cooldown ending or a clock-bounded active
-                            // member's debt growing at `T + 1`).
+                            // member starting to owe).
                             scope.extend(prev.dirty_routes.iter().cloned());
                             if !prev.dirty_relays.is_empty() {
                                 for route in &routes {

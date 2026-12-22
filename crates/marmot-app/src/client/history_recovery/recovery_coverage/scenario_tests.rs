@@ -249,13 +249,15 @@ pub(super) fn group_route(
         .expect("the group's route")
 }
 
-pub(super) fn release_receipt(
+/// A receipt for `event_id` on `group_route`, sent at `sent`, whose stored
+/// message can be released for replay.
+pub(super) fn receipt(
     fixture: &Fixture,
     app: &SqliteAppStorage,
     group_route: &TransportReconciliationRoute,
     event_id: [u8; 32],
     sent: u64,
-) {
+) -> cgka_traits::MessageRecord {
     use cgka_traits::storage::MessageStorage;
     let item = storage_sqlite::TransportReconciliationItem {
         event_id,
@@ -272,6 +274,19 @@ pub(super) fn release_receipt(
         deferred_peel: None,
     };
     fixture.storage.put_message(&record).unwrap();
+    record
+}
+
+/// Release a new [`receipt`] for replay.
+pub(super) fn release_receipt(
+    fixture: &Fixture,
+    app: &SqliteAppStorage,
+    group_route: &TransportReconciliationRoute,
+    event_id: [u8; 32],
+    sent: u64,
+) {
+    use cgka_traits::storage::MessageStorage;
+    let record = receipt(fixture, app, group_route, event_id, sent);
     fixture.storage.release_message_for_replay(&record).unwrap();
 }
 
