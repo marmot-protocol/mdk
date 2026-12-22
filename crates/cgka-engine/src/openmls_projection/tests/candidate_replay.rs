@@ -422,6 +422,41 @@ fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
         ),
         "direct replay (rejected_proposals = None) must fail closed with RejectedProposal(UnsupportedProposal): {result:?}"
     );
+    let (commit, _, _) = alice_mls
+        .commit_builder()
+        .consume_proposal_store(true)
+        .load_psks(alice_provider.storage())
+        .unwrap()
+        .build(alice_provider.crypto(), &signer, |_| true)
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap()
+        .into_messages();
+    let commit = group_message(&group_id, &commit.tls_serialize_detached().unwrap());
+    let digest = super::project_mls_message(&commit.payload)
+        .unwrap()
+        .message_digest;
+    let mut rejected = Vec::new();
+    let probe = super::probe_candidate_path(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        vec![commit],
+        &[digest],
+        &super::PendingReplayMessages::new(&[msg]).unwrap(),
+        &super::PrevalidatedOwnCommits::default(),
+        &mut super::ReplayBudget::for_pass(1, V1_MAX_REWIND_COMMITS),
+        ReplayProfilePolicy {
+            reject_legacy_group_additions: true,
+        },
+        &mut rejected,
+    )
+    .unwrap();
+    assert!(rejected.iter().any(|drop| drop.message_id == msg_hex));
+    assert!(
+        matches!(probe, super::CandidatePathProbeResult::Materialized(None)),
+        "{probe:?}"
+    );
 }
 
 // --- Graph fixtures ------------------------------------------------------

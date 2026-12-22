@@ -91,21 +91,6 @@ fn semantic_or_coupled_change_requires_a_new_required_component() {
     );
 }
 
-#[derive(Clone, Copy)]
-struct OperationalVariant {
-    admitted_per_pass: usize,
-    fail_resource_before_pass: Option<usize>,
-    wake_delay_ticks: usize,
-}
-
-#[derive(Debug)]
-struct DriveReport {
-    intermediate_winners: Vec<Option<String>>,
-    settled_winner: Option<String>,
-    resource_refusals: usize,
-    idle_ticks: usize,
-}
-
 fn candidate(id: &str, depth: u64, digest: u8) -> ReferenceCandidate {
     ReferenceCandidate {
         id: id.into(),
@@ -148,79 +133,55 @@ fn closed_input() -> ReferenceInput {
     }
 }
 
-fn drive_closed_input(input: &ReferenceInput, variant: OperationalVariant) -> DriveReport {
-    assert!(variant.admitted_per_pass > 0);
-    let mut admitted = 0usize;
-    let mut pass = 0usize;
-    let mut resource_refusals = 0usize;
-    let mut idle_ticks = 0usize;
-    let mut intermediate_winners = Vec::new();
-    let mut failed_once = false;
-    while admitted < input.app_messages.len() {
-        // Scheduler delay is observable latency only; no input is admitted and
-        // no result is called settled during these ticks.
-        idle_ticks += variant.wake_delay_ticks;
-        if !failed_once && variant.fail_resource_before_pass == Some(pass) {
-            resource_refusals += 1;
-            failed_once = true;
-            pass += 1;
-            continue;
-        }
-        admitted = (admitted + variant.admitted_per_pass).min(input.app_messages.len());
-        let partial = ReferenceInput {
-            app_messages: input.app_messages[..admitted].to_vec(),
-            ..input.clone()
-        };
-        intermediate_winners.push(evaluate(&partial).selected_branch_id);
-        pass += 1;
-    }
-    DriveReport {
-        settled_winner: evaluate(input).selected_branch_id,
-        intermediate_winners,
-        resource_refusals,
-        idle_ticks,
-    }
-}
-
 #[test]
 fn scheduler_and_resource_variants_cannot_change_closed_input_settlement() {
-    let input = closed_input();
-    let variants = [
-        OperationalVariant {
-            admitted_per_pass: 2,
-            fail_resource_before_pass: None,
-            wake_delay_ticks: 0,
-        },
-        OperationalVariant {
-            admitted_per_pass: 1,
-            fail_resource_before_pass: None,
-            wake_delay_ticks: 7,
-        },
-        OperationalVariant {
-            admitted_per_pass: 1,
-            fail_resource_before_pass: Some(0),
-            wake_delay_ticks: 2,
-        },
-    ];
-    let reports: Vec<_> = variants
-        .into_iter()
-        .map(|variant| drive_closed_input(&input, variant))
-        .collect();
-    assert_eq!(reports[0].settled_winner.as_deref(), Some("online"));
-    assert!(
-        reports
-            .iter()
-            .all(|report| report.settled_winner == reports[0].settled_winner)
-    );
-    assert_ne!(
-        reports[0].intermediate_winners,
-        reports[1].intermediate_winners
-    );
-    assert_eq!(reports[2].resource_refusals, 1);
-    assert_eq!(reports[2].intermediate_winners.len(), 2);
-    assert_eq!(reports[0].idle_ticks, 0);
-    assert_eq!(reports[1].idle_ticks, 14);
-    assert_eq!(reports[2].idle_ticks, 6);
+    use cgka_conformance_simulator::lifecycle_model::{
+        LifecycleActionKind::*, LifecycleModel, LifecycleState, PassPhase,
+    };
+    let model = LifecycleModel {
+        fair_after_input_closure: false,
+    };
+    for (incremental, interrupt) in [(false, false), (true, false), (true, true)] {
+        let mut input = closed_input();
+        let mut witnesses = std::mem::take(&mut input.app_messages).into_iter();
+        let mut state = LifecycleState::default();
+        if incremental {
+            state = model.next_state(&state, DeliverHistory).unwrap();
+            input
+                .app_messages
+                .extend(witnesses.by_ref().take(state.history_b.into()));
+            assert_eq!(
+                evaluate(&input).selected_branch_id.as_deref(),
+                Some("deeper")
+            );
+        }
+        state = model.next_state(&state, SelfUpdate).unwrap();
+        state = model.next_state(&state, CloseInput).unwrap();
+        assert!(model.next_state(&state, FreezePass).is_none());
+        if interrupt {
+            state = model.next_state(&state, FailResource).unwrap();
+            assert!(!state.resource_available);
+            assert!(model.next_state(&state, DeliverHistory).is_none());
+            assert!(model.next_state(&state, SettlePass).is_none());
+            state = model.next_state(&state, RecoverResource).unwrap();
+            assert_eq!((state.history_a, state.history_b), (2, 1));
+        }
+        state = model.next_state(&state, DeliverHistory).unwrap();
+        state = model.next_state(&state, FreezePass).unwrap();
+        state = model.next_state(&state, SettlePass).unwrap();
+        assert_eq!(state.phase, PassPhase::Settled);
+        assert!(state.admin_applied && !state.admin_pending);
+        let settled = usize::from(state.staged_revision.unwrap());
+        input
+            .app_messages
+            .extend(witnesses.by_ref().take(settled - input.app_messages.len()));
+        assert_eq!(input.app_messages.len(), settled);
+        assert!(witnesses.next().is_none());
+        assert_eq!(
+            evaluate(&input).selected_branch_id.as_deref(),
+            Some("online")
+        );
+    }
 }
 
 #[test]

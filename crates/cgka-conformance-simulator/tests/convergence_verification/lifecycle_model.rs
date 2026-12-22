@@ -173,30 +173,23 @@ fn committed_counterexample_is_canonical_scenario_ir_with_stable_action_ids() {
     ))
     .expect("counterexample is Scenario IR JSON");
     let compiled = compile_scenario(&spec).expect("counterexample compiles");
-    let mut compiled_actions = compiled.actions.iter();
-    let projected_ids = trace
-        .scenario_step_kinds()
-        .map(|expected_kind| {
-            compiled_actions
-                .find(|action| {
-                    action
-                        .schedule
-                        .action_id
-                        .rsplit_once(':')
-                        .is_some_and(|(_, kind)| kind == expected_kind)
-                })
-                .unwrap_or_else(|| panic!("counterexample has no {expected_kind} projection"))
-                .schedule
-                .action_id
-                .clone()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(projected_ids.len(), trace.actions.len());
+    let tail = &compiled.actions[4..];
     assert_eq!(
-        projected_ids
-            .iter()
-            .map(|action_id| action_id.rsplit_once(':').unwrap().1)
+        tail.iter()
+            .map(|a| a.schedule.action_id.as_str())
             .collect::<Vec<_>>(),
-        trace.scenario_step_kinds().collect::<Vec<_>>()
+        [
+            "step-4:self_update",
+            "step-5:update_admin_policy",
+            "step-6:barrier"
+        ]
+    );
+    assert_eq!(trace.actions.len(), 2);
+    assert!(trace.scenario_step_kinds().eq([
+        tail[0].schedule.action_type.as_str(),
+        tail[2].schedule.action_type.as_str()
+    ]));
+    assert!(
+        matches!(&tail[1].step, cgka_conformance_simulator::ScenarioStep::UpdateAdminPolicy {client, admins, pending} if client == "alice" && admins == &["alice", "bob"] && pending == "admin-change")
     );
 }

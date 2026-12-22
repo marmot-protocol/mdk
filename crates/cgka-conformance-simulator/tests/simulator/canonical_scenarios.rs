@@ -1249,11 +1249,18 @@ fn bounded_convergence_pressure_family_generates_the_declared_campaign_shape() {
         );
         // Bounded queue behavior, and the bounded-time claim carried by the
         // quiescence driver's own watchdog budget.
-        assert!(
-            steps
-                .iter()
-                .any(|step| matches!(step, ScenarioStep::Assert { .. })),
-            "{} must bound the pending-input queue",
+        let queue_bounds = steps.iter().enumerate().filter_map(|(i,step)| matches!(step,
+            ScenarioStep::Assert { assertion: cgka_conformance_simulator::ScenarioAssertionV2::Resource {
+                metric: cgka_conformance_simulator::ScenarioResourceMetric::ScenarioInputsPending,
+                comparison: cgka_conformance_simulator::ScenarioComparison::LessThanOrEqual,
+                value: 24,
+            }}).then_some(i)).collect::<Vec<_>>();
+        let admin_observation =
+            position(|step| matches!(step, ScenarioStep::ObserveAdminPolicy { .. }));
+        assert_eq!(
+            queue_bounds,
+            [restart + 2, admin_observation - 1],
+            "{}",
             case.scenario.name
         );
         assert!(
@@ -1311,22 +1318,90 @@ fn bounded_convergence_pressure_family_generates_the_declared_campaign_shape() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bounded_convergence_pressure_family_settles_every_seeded_permutation() {
     for case in &generate_bounded_convergence_pressure_family(2026, 6) {
-        let report = run_generated_case_report(case, None)
-            .await
-            .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+        let report = assert_strict_generated_case(case).await;
+        let trace = report.observed_trace.unwrap();
+        let sends: Vec<_> = case
+            .scenario
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                ScenarioStep::SendAppMessage { sender, payload } => Some((sender, payload)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends.len(), 5);
+        for client in &case.scenario.clients {
+            let observation = trace
+                .observations
+                .iter()
+                .rev()
+                .find(|o| &o.client == client)
+                .unwrap();
+            for (sender, payload) in &sends {
+                let entry = observation
+                    .scenario_input_ledger
+                    .iter()
+                    .find(|e| e.kind == ScenarioInputKind::Application && &e.payload == *payload)
+                    .expect("window application");
+                if *sender == client {
+                    assert_eq!(entry.published, 1, "{payload}");
+                } else {
+                    assert_eq!(entry.delivered, 1, "{client}: {payload}");
+                    assert_eq!(entry.disposition, ScenarioInputDisposition::Delivered);
+                    assert_eq!(
+                        observation
+                            .received_payloads
+                            .iter()
+                            .filter(|p| *p == *payload)
+                            .count(),
+                        1,
+                        "{client}: {payload}, {:?}",
+                        observation.received_payloads
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_completed(case: &GeneratedScenarioCase, report: &ScenarioReport) {
+    assert_eq!(
+        report.step_log.len(),
+        case.scenario.steps.len(),
+        "{}: {:?}",
+        case.scenario.name,
+        report.step_log.last()
+    );
+    for step in &report.step_log {
         assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
+            matches!(
+                step.status,
+                cgka_conformance_simulator::ScenarioStepStatus::Completed
+            ),
+            "{}: {step:?}",
+            case.scenario.name
         );
     }
+}
+
+async fn assert_strict_generated_case(case: &GeneratedScenarioCase) -> ScenarioReport {
+    let report = run_generated_case_report(case, None)
+        .await
+        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+    assert!(
+        report.expectation_failures.is_empty(),
+        "{} expectation failures: {:#?}",
+        case.scenario.name,
+        report.expectation_failures
+    );
+    assert!(
+        report.invariant_failures.is_empty(),
+        "{} invariant failures: {:#?}",
+        case.scenario.name,
+        report.invariant_failures
+    );
+    assert_completed(case, &report);
+    report
 }
 
 #[tokio::test]
@@ -1594,14 +1669,21 @@ async fn convergence_chaos_family_generates_specs_with_semantic_expectations() {
     );
 
     for (case_index, case) in cases.iter().enumerate() {
+        let Some(ScenarioStep::ObserveExact { clients }) = case.scenario.steps.last() else {
+            panic!("missing terminal exact observation")
+        };
+        assert!(!clients.is_empty());
+        if clients.len() > 1 {
+            assert!(case.expected_outcomes.iter().any(|e| matches!(e, TraceExpectation::ClientsExactlyEquivalent {clients: scope} if scope == clients)));
+        }
         assert_eq!(case.family_name, "convergence-chaos/v1");
         assert_eq!(case.generator_version, "6");
         assert_eq!(case.seed, 123);
         assert_eq!(case.case_index, case_index as u64);
     }
 
-    let baseline_cases = cases.into_iter().map(without_strict_reliability_outcomes);
-    for_each_chaos_case_concurrently(baseline_cases, |case, report| {
+    for_each_chaos_case_concurrently(cases.into_iter(), |case, report| {
+        assert_completed(case, report);
         assert_eq!(report.expected_outcomes, case.expected_outcomes);
         assert!(
             report.expectation_failures.is_empty(),
@@ -2026,6 +2108,14 @@ async fn add_then_self_remove_via_harness() {
         "carol proposal outcomes: {carol_proposal_outcomes:?}"
     );
 
+    assert_eq!(alice_proposal_outcomes.len(), 1);
+    assert_eq!(carol_proposal_outcomes.len(), 1);
+    assert_eq!(alice.pending_publication_refs().len(), 1);
+    assert_eq!(carol.pending_publication_refs().len(), 1);
+    assert_eq!(bus.queued_len(), 2);
+
+    alice.confirm(alice.pending_publication_refs()[0]).await;
+    carol.confirm(carol.pending_publication_refs()[0]).await;
     // Both SelfRemove-only commits go onto the bus. Competing same-epoch
     // commits are expected; convergence chooses the canonical one.
     bus.deliver_all();
@@ -2040,6 +2130,17 @@ async fn add_then_self_remove_via_harness() {
     assert_eq!(alice.epoch().0, 2);
     assert_eq!(alice.members().len(), 2);
     assert_eq!(bob.epoch().0, 2, "bob outcomes: {bob_outcomes:?}");
+    assert_eq!(bob_outcomes.len(), 2);
+    assert!(bob_outcomes.iter().all(Result::is_ok), "{bob_outcomes:?}");
+    assert_eq!(alice_outcomes.len(), 1);
+    assert_eq!(carol_outcomes.len(), 1);
+    assert_eq!(carol.epoch().0, 2);
+    assert_eq!(alice.canonical_group_snapshot().epoch, 2);
+    assert_eq!(
+        alice.canonical_group_snapshot(),
+        carol.canonical_group_snapshot()
+    );
+    assert!(!alice.members().iter().any(|m| m.id == bob.member_id()));
     assert!(
         carol_outcomes.iter().all(Result::is_ok),
         "carol outcomes: {carol_outcomes:?}"
@@ -2263,7 +2364,18 @@ async fn canonical_vector_fixtures_match_generated_traces() {
     // stable. Fork-recovery fixtures use semantic expectations because commit
     // digest bytes come from randomized MLS envelopes.
     let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors");
-    let mut fixtures = std::fs::read_dir(vectors)
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../vectors/manifest.v1.json")).unwrap();
+    let mut inventory = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "scenario_vector")
+        .map(|entry| vectors.join(entry["artifact"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert!(!inventory.is_empty());
+    inventory.sort();
+    let mut fixtures = std::fs::read_dir(&vectors)
         .expect("vectors dir exists")
         .map(|entry| entry.expect("vector entry").path())
         .filter(|path| {
@@ -2285,6 +2397,7 @@ async fn canonical_vector_fixtures_match_generated_traces() {
         }),
     );
     fixtures.sort();
+    assert_eq!(fixtures, inventory);
 
     for path in fixtures {
         let fixture_name = path
@@ -3014,9 +3127,11 @@ async fn failed_invite_staging_does_not_poison_fork_detection_via_harness() {
     let duplicate_bob_kp = bob.fresh_key_package().await;
     let failed = alice.try_invite(vec![duplicate_bob_kp]).await;
     assert!(
-        failed.is_err(),
-        "duplicate-member invite must fail during staging"
+        matches!(&failed, Err(cgka_traits::EngineError::Other(reason)) if reason == "the invite adds no device: each one is already in the group"),
+        "{failed:?}"
     );
+    assert_eq!(bus.queued_len(), 0);
+    assert!(alice.pending_publication_refs().is_empty());
 
     // Partition Dave away so he stays at epoch 1 and never sees Bob's
     // commit. Bob invites Carol; Alice advances to epoch 2 purely by
@@ -3129,50 +3244,100 @@ async fn removed_member_rejoins_via_fresh_welcome() {
 
 #[tokio::test]
 async fn commit_missing_proposal_defers_and_applies_after_proposal_backfill() {
-    // Carol's SelfRemove proposal never reaches Bob (partition drop), so
-    // Alice's removal commit arrives at Bob referencing a proposal he does
-    // not hold. The commit must stay deferred, and a later re-delivery of
-    // the proposal (relay backfill) must complete the removal at Bob.
-    let bus = TransportBus::ordered();
-    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
-
-    join_group(
-        "missing-proposal",
-        &bus,
-        &mut alice,
-        &mut [&mut bob, &mut carol],
-        vec![],
-    )
-    .await;
-
-    // Carol leaves while only Alice can hear her.
-    bus.set_partition(Some(vec![alice.bus_id]));
-    let proposal_msg = carol.leave_capture().await.expect("leave proposal");
-    bus.deliver_all();
-    bus.set_partition(None);
-    tick_ok(&mut alice, "alice").await; // ingest proposal + auto-commit
-
-    // The removal commit reaches Bob without its proposal.
-    bus.deliver_all();
-    tick_ok(&mut bob, "bob").await;
-    assert_eq!(alice.epoch().0, 2);
-    assert_eq!(
-        bob.epoch().0,
-        1,
-        "bob cannot apply a commit whose proposal he never saw"
-    );
-
-    // Relay backfill: the proposal is re-delivered, and Bob completes.
-    bus.send(carol.bus_id, proposal_msg);
-    bus.deliver_all();
-    tick_ok(&mut bob, "bob backfill").await;
-    tick_ok(&mut bob, "bob settle").await;
-    assert_eq!(
-        bob.epoch().0,
-        2,
-        "backfilled proposal must let bob apply the retained commit"
-    );
-    assert_eq!(bob.members().len(), 2);
+    for (backfill, restart) in [(false, false), (true, false), (true, true)] {
+        let bus = TransportBus::ordered();
+        let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
+        join_group(
+            "missing-proposal",
+            &bus,
+            &mut alice,
+            &mut [&mut bob, &mut carol],
+            vec![],
+        )
+        .await;
+        if backfill {
+            bus.set_partition(Some(vec![alice.bus_id]));
+        }
+        carol.name_next_scenario_input("carol-leave");
+        let proposal = carol.leave_capture().await.unwrap();
+        bus.deliver_all();
+        bus.set_partition(None);
+        alice.name_next_scenario_input("alice-removal");
+        tick_ok(&mut alice, "alice").await;
+        assert_eq!(bus.queued_len(), 1);
+        let pending = alice.pending_publication_refs();
+        assert_eq!(pending.len(), 1);
+        alice.confirm(pending[0]).await;
+        assert_eq!(alice.epoch().0, 2);
+        let removal = |client: &mut HarnessClient| {
+            let entry = client
+                .scenario_input_ledger()
+                .into_iter()
+                .find(|e| e.scenario_id == "alice-removal")
+                .expect("Alice's removal commit");
+            assert_eq!(entry.kind, ScenarioInputKind::Commit);
+            assert_eq!(entry.ingest_attempts, 1);
+            entry.disposition
+        };
+        bus.deliver_all();
+        let outcomes = bob.tick().await;
+        if backfill {
+            assert!(matches!(
+                outcomes.as_slice(),
+                [Ok(IngestOutcome::Buffered {
+                    epoch: EpochId(1),
+                    ..
+                })]
+            ));
+            assert_eq!(bob.epoch().0, 1);
+            assert!(!bob.has_pending_convergence_inputs());
+            assert_eq!(removal(&mut bob), ScenarioInputDisposition::Deferred);
+            if restart {
+                bob.restart();
+                assert_eq!(removal(&mut bob), ScenarioInputDisposition::Deferred);
+                assert!(!bob.has_pending_convergence_inputs());
+            }
+            bus.send(carol.bus_id, proposal);
+            bus.deliver_all();
+            assert!(matches!(
+                bob.tick().await.as_slice(),
+                [Ok(IngestOutcome::Processed)]
+            ));
+            tick_ok(&mut bob, "bob settle").await;
+        } else {
+            assert!(matches!(
+                outcomes.as_slice(),
+                [
+                    Ok(IngestOutcome::Processed),
+                    Ok(IngestOutcome::Buffered {
+                        epoch: EpochId(1),
+                        ..
+                    })
+                ]
+            ));
+        }
+        assert_eq!(
+            removal(&mut bob),
+            ScenarioInputDisposition::Accepted,
+            "backfill={backfill}, restart={restart}"
+        );
+        let ledger = bob.scenario_input_ledger();
+        let leave = ledger
+            .iter()
+            .find(|e| e.scenario_id == "carol-leave")
+            .unwrap();
+        assert_eq!(leave.kind, ScenarioInputKind::Proposal);
+        assert_eq!(leave.ingest_attempts, 1);
+        assert_eq!(leave.disposition, ScenarioInputDisposition::Accepted);
+        assert!(bob.pending_publication_refs().is_empty());
+        assert_eq!(bus.queued_len(), 0);
+        assert_eq!(bob.epoch().0, 2);
+        assert_eq!(bob.members().len(), 2);
+        assert_eq!(
+            bob.canonical_group_snapshot(),
+            alice.canonical_group_snapshot()
+        );
+    }
 }
 
 #[tokio::test]

@@ -85,6 +85,7 @@ pub(super) struct CandidateSearch {
     unresolved_commit_ids: BTreeSet<String>,
     invalid_commit_drops: Vec<DroppedMessage>,
     replay_rejected_commit_ids: BTreeSet<String>,
+    waiting_for_proposal: BTreeSet<String>,
     materialized_commit_ids: BTreeSet<String>,
     seen_paths: BTreeSet<Vec<[u8; 32]>>,
 }
@@ -123,6 +124,7 @@ impl CandidateSearch {
             unresolved_commit_ids,
             invalid_commit_drops: Vec::new(),
             replay_rejected_commit_ids: BTreeSet::new(),
+            waiting_for_proposal: BTreeSet::new(),
             materialized_commit_ids: BTreeSet::new(),
             seen_paths: BTreeSet::from([Vec::new()]),
         })
@@ -227,6 +229,11 @@ impl CandidateSearch {
                             .insert(commit.message.id.to_string());
                         candidate
                     }
+                    CandidatePathProbeResult::MissingProposal => {
+                        self.waiting_for_proposal
+                            .insert(commit.message.id.to_string());
+                        continue;
+                    }
                     CandidatePathProbeResult::Materialized(None) => {
                         self.replay_rejected_commit_ids
                             .insert(commit.message.id.to_string());
@@ -283,6 +290,11 @@ impl CandidateSearch {
             .replay_rejected_commit_ids
             .difference(&self.materialized_commit_ids)
         {
+            // Another parent may have rejected the same commit. A missing
+            // dependency still leaves one path open for later validation.
+            if self.waiting_for_proposal.contains(message_id) {
+                continue;
+            }
             self.invalid_commit_drops.push(DroppedMessage {
                 message_id: message_id.clone(),
                 kind: MessageKind::Commit,
@@ -638,7 +650,8 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                         work.profile_policy,
                         work.paths
                             .as_mut()
-                            .map(|paths| &mut paths.invalid_commit_drops),
+                            .map(|paths| ReplayFeedback::new(&mut paths.invalid_commit_drops))
+                            .as_mut(),
                         super::LateApplicationEnrichment::Skip,
                     )?);
                 work.next_path += 1;
