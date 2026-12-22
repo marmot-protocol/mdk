@@ -974,6 +974,42 @@ fn nip46_secret_isolation() {
 }
 
 #[test]
+fn nip46_replacement_preserves_committed_pairing() {
+    let (dir, store, home) = memory_home(false);
+    let (user, original, account, first) = nip46_setup(&home);
+    store_session(&home, &account, &original, &first);
+    let next = Keys::generate();
+    let second = nip46_record(&user, &next);
+    let stage =
+        || home.stage_nip46_replacement(&account.label, &first.client_public_key, &next, &second);
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(matches!(stage(), Err(AccountHomeError::SecretStore(_))));
+    store.fail_write.store(false, Ordering::SeqCst);
+    assert_session(&home, &account, &original, &first);
+    let staged = stage().unwrap();
+    let reopen = || AccountHome::open_with_secret_store(dir.path(), store.clone());
+    assert_session(&reopen(), &account, &original, &first);
+    drop(staged);
+    assert_eq!(store.keys.lock().unwrap().len(), 1);
+    store.fail_remove.store(true, Ordering::SeqCst);
+    stage().unwrap().commit().unwrap();
+    store.fail_remove.store(false, Ordering::SeqCst);
+    let reopened = reopen();
+    assert_session(&reopened, &account, &next, &second);
+    assert!(matches!(stage(), Err(AccountHomeError::AccountIdMismatch)));
+    assert!(matches!(
+        home.store_nip46_session(&account.label, &original, &first),
+        Err(AccountHomeError::AccountIdMismatch)
+    ));
+    let mut updated = second.clone();
+    updated.name = "Updated".into();
+    store_session(&reopened, &account, &next, &updated);
+    assert_session(&home, &account, &next, &updated);
+    reopened.remove_account(&account.label).unwrap();
+    assert!(store.keys.lock().unwrap().is_empty());
+}
+
+#[test]
 fn nip46_interrupted_store() {
     let (dir, store, home) = memory_home(false);
     let (_user, client, account, record) = nip46_setup(&home);
@@ -3475,6 +3511,7 @@ fn account_labels_cannot_name_a_credential_directory() {
     for label in [
         ".pq-identity-mldsa44",
         ".nip46-client",
+        ".nip46-client-alt",
         ".external-sqlcipher",
         ".PQ-Identity-MLDSA44",
     ] {

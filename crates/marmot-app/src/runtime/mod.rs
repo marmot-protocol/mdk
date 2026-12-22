@@ -658,8 +658,41 @@ pub(crate) struct LiveReceiptFaultTarget {
     pub(crate) transport_group_id: Option<Vec<u8>>,
 }
 
+type PublicationReply = oneshot::Sender<Result<usize, AppError>>;
+
+// A starting worker can claim the waiting caller's reply before catch-up.
+// A claimed slot stays reserved until the caller leaves, including cancellation.
+#[derive(Default)]
+struct SetupPublications(StdMutex<HashMap<String, Option<PublicationReply>>>);
+
+struct SetupWaiter<'a> {
+    pending: &'a SetupPublications,
+    label: &'a str,
+}
+
+impl Drop for SetupWaiter<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.label);
+    }
+}
+
+impl SetupPublications {
+    fn take(&self, label: &str) -> Option<PublicationReply> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(label)?
+            .take()
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeSharedServices {
+    setup_publications: Arc<SetupPublications>,
     /// Orders worker drains, subscription attachment and completion markers.
     catch_up_sequence: CatchUpSequenceTracker,
     /// Every production runtime points at the same process capacity. The
@@ -796,6 +829,7 @@ impl MessageSubscriptionSeenIds {
 impl Default for RuntimeSharedServices {
     fn default() -> Self {
         Self {
+            setup_publications: Arc::default(),
             catch_up_sequence: CatchUpSequenceTracker::default(),
             recovery_credits: Arc::new(StdMutex::new(
                 account_worker::recovery_credits::shared_recovery_credit_pool(),
@@ -918,6 +952,7 @@ impl RuntimeSharedServices {
             audit_retention.clone(),
         );
         Self {
+            setup_publications: Arc::default(),
             catch_up_sequence: CatchUpSequenceTracker::default(),
             recovery_credits: Arc::new(StdMutex::new(
                 account_worker::recovery_credits::shared_recovery_credit_pool(),
@@ -9930,6 +9965,7 @@ impl AccountManager {
                             imports_private_key,
                             creates_new_private_key,
                             recent_relay_lists,
+                            &crate::nip46::Login::default(),
                         )
                         .await
                     {
@@ -10101,6 +10137,7 @@ impl AccountManager {
             crate::ProductUnit::Attempt,
         );
         let work = async move {
+            let mut login = crate::nip46::Login::default();
             let result = async {
                 self.shared.lifecycle().ensure_running()?;
                 let signer_public_key = match &signer {
@@ -10121,6 +10158,7 @@ impl AccountManager {
                     } => Some((session.clone(), *generation)),
                     ExternalSetupSigner::Host(_) => None,
                 };
+                login = crate::nip46::Login::begin(native_adoption.as_ref())?;
                 let gate = self.app.onboarding_transaction(&account_id_hex);
                 let _transaction =
                     crate::Nip46Session::during_adoption(native_adoption.as_ref(), async {
@@ -10131,6 +10169,7 @@ impl AccountManager {
                     self.shared.lifecycle().ensure_running()?;
                     self.app.ensure_storage_open("NIP-46 adoption")?;
                 }
+                login.phase("binding");
                 let account_home = self.app.account_home();
                 let previous_setup = match account_home.account(&account_id_hex).ok() {
                     Some(account) => {
@@ -10145,6 +10184,7 @@ impl AccountManager {
                                     signer_public_key,
                                     signer,
                                     request,
+                                    &login,
                                 )
                                 .await;
                         }
@@ -10175,9 +10215,12 @@ impl AccountManager {
                     let network = async {
                         let directory_bootstrap_relays =
                             directory_bootstrap_relays_for_setup(&request);
-                        let relay_lists = self.resolve_external_relays(&account, &request).await?;
+                        let relay_lists = self
+                            .resolve_external_relays(&account, &request, &login)
+                            .await?;
 
                         let key_package_bytes = if request.publish_initial_key_package {
+                            login.phase("key_package");
                             if account.signed_out {
                                 account = self
                                     .app
@@ -10219,6 +10262,7 @@ impl AccountManager {
                         };
 
                         // Single-hop advisory refresh keeps the shorter profile-refresh bound.
+                        login.phase("refreshing_directory");
                         let _ = bounded_advisory_step(
                             self.shared.observer.performance(),
                             ACCOUNT_SETUP_ADVISORY_WAIT,
@@ -10236,6 +10280,7 @@ impl AccountManager {
                                 .set_account_signed_out(&account.label, false)?;
                             self.app.inner.presentation_signals.catalog_changed();
                         }
+                        login.phase("finalizing");
                         self.retry_and_reconcile_for_account(&account.account_id_hex)
                             .await?;
                         // Journal cleanup may remove its first file before failing.
@@ -10331,6 +10376,7 @@ impl AccountManager {
                 }
             }
             .await;
+            login.finish(&result);
             self.app.inner.presentation_signals.catalog_changed();
             result
         };
@@ -10367,8 +10413,10 @@ impl AccountManager {
         &self,
         account: &AccountSummary,
         request: &AccountSetupRequest,
+        login: &crate::nip46::Login,
     ) -> Result<AccountRelayListStatus, AppError> {
         // Discovery precedes default publication so existing relay lists are not clobbered.
+        login.phase("discovering_relays");
         let recent = bounded_advisory_step(
             self.shared.observer.performance(),
             ACCOUNT_DIRECTORY_PREFLIGHT_WAIT,
@@ -10380,7 +10428,7 @@ impl AccountManager {
         )
         .await
         .flatten();
-        self.setup_relay_lists_for_account(account, request, true, false, recent)
+        self.setup_relay_lists_for_account(account, request, true, false, recent, login)
             .await
     }
 
@@ -10390,6 +10438,7 @@ impl AccountManager {
         public_key: nostr::prelude::PublicKey,
         signer: ExternalSetupSigner,
         request: AccountSetupRequest,
+        login: &crate::nip46::Login,
     ) -> Result<AccountSetupResult, AppError> {
         let reactivating = account.signed_out;
         let native_adoption = match &signer {
@@ -10405,7 +10454,9 @@ impl AccountManager {
         // A completed account owns no setup journal. Relay repair and signer adoption
         // must not turn its maintenance work into first-time provisioning.
         let adoption = async {
-            let relay_lists = self.resolve_external_relays(&account, &request).await?;
+            let relay_lists = self
+                .resolve_external_relays(&account, &request, login)
+                .await?;
             if account.signed_out {
                 account = self
                     .app
@@ -10414,6 +10465,7 @@ impl AccountManager {
                 self.app.inner.presentation_signals.catalog_changed();
             }
             let key_package_bytes = if request.publish_initial_key_package {
+                login.phase("key_package");
                 Some(
                     self.publish_initial_key_package_for_account(&account)
                         .await?,
@@ -10421,6 +10473,7 @@ impl AccountManager {
             } else {
                 None
             };
+            login.phase("refreshing_directory");
             let _ = bounded_advisory_step(
                 self.shared.observer.performance(),
                 ACCOUNT_SETUP_ADVISORY_WAIT,
@@ -10431,6 +10484,7 @@ impl AccountManager {
                 ),
             )
             .await;
+            login.phase("finalizing");
             self.retry_and_reconcile_for_account(&account.account_id_hex)
                 .await?;
             Ok((relay_lists, key_package_bytes))
@@ -10717,6 +10771,7 @@ impl AccountManager {
         imports_private_key: bool,
         creates_new_private_key: bool,
         recent_relay_lists: Option<AccountRelayListStatus>,
+        login: &crate::nip46::Login,
     ) -> Result<AccountRelayListStatus, AppError> {
         if account.can_sign() {
             if creates_new_private_key && request.default_relays.is_empty() {
@@ -10782,6 +10837,7 @@ impl AccountManager {
                     Err(AppError::MissingRelayLists(current_status.missing.clone()))
                 } else {
                     self.mark_bootstrap_publication_started(&account.label)?;
+                    login.phase("publishing_relay_lists");
                     let status = self
                         .app
                         .publish_missing_account_relay_lists_from_status(
@@ -10901,6 +10957,28 @@ impl AccountManager {
                 .app
                 .mark_key_package_cutover_replacement_pending(&account.label);
             return Err(AppError::AccountSetupRecoveryRequired);
+        }
+        if account.external_signing {
+            let pending = &self.shared.setup_publications;
+            let label = account.label.as_str();
+            let (send, receive) = oneshot::channel();
+            {
+                let mut slots = pending.0.lock().unwrap_or_else(|e| e.into_inner());
+                if slots.contains_key(label) {
+                    return Err(AppError::AccountSetupRecoveryRequired);
+                }
+                slots.insert(label.to_owned(), Some(send));
+            }
+            let _waiter = SetupWaiter { pending, label };
+            let commands = self.worker_commands_for_setup(label).await?;
+            // An already running worker takes the normal FIFO path.
+            if let Some(respond) = pending.take(label) {
+                commands
+                    .send(AccountWorkerCommand::PublishSetupKeyPackage { respond })
+                    .await
+                    .map_err(|_| AppError::TransportClosed)?;
+            }
+            return account_worker_response(receive).await;
         }
         // Publishing through the managed worker avoids the former one-shot
         // session open followed by a second worker session open. The command's

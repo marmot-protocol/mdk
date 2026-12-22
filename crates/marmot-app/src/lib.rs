@@ -11351,10 +11351,14 @@ impl KeyPackagePublisher for AppKeyPackagePublisher {
                 "persisted KeyPackage event no longer matches its publication",
             ));
         }
-        let relay_client = self.app.relay_client_for_account_id(
-            &hex::encode(publication.account_id.as_slice()),
-            self.signer.as_nostr_signer(),
-        );
+        let account_id_hex = hex::encode(publication.account_id.as_slice());
+        let relay_client = self
+            .app
+            .relay_client_for_account_id(&account_id_hex, self.signer.as_nostr_signer());
+        let publishing = match self.signer {
+            AccountSigner::External(_) => nip46::Publication::begin(&self.app, &account_id_hex),
+            AccountSigner::Local(_) => None,
+        };
         let outcome = NostrKeyPackagePublisher::new(relay_client)
             .publish_prepared_key_package(&nostr_publication, &event)
             .await
@@ -11373,6 +11377,7 @@ impl KeyPackagePublisher for AppKeyPackagePublisher {
                     )
                     .with_endpoint_failures(endpoint_failures)
             })?;
+        drop(publishing);
         let accepted = outcome
             .accepted
             .into_iter()
@@ -11388,7 +11393,6 @@ impl KeyPackagePublisher for AppKeyPackagePublisher {
         // is only a best-effort projection for local invite lookups, which
         // otherwise could reuse a consumed package until the next relay fetch.
         if !accepted.is_empty() {
-            let account_id_hex = hex::encode(publication.account_id.as_slice());
             let relay_lists = self
                 .app
                 .directory()

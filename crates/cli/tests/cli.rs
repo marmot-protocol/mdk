@@ -9391,10 +9391,10 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     );
 
     // 7. Attempting to register a second communication key while a session is still active must
-    // fail cleanly (`nip46_busy`), preserving MDK's one-active-communication-key invariant.
+    // fail cleanly (`nip46_account_bound`), preserving MDK's one-active-communication-key invariant.
     let rebind_secret = "rebind-secret-8852";
     let rebind_uri = signer.bunker_uri(rebind_secret);
-    let busy_rebind = spawn_with_stdin(
+    let bound_rebind = spawn_with_stdin(
         wn(home.path()),
         &[
             "--socket",
@@ -9409,13 +9409,13 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
         &format!("{rebind_uri}\n"),
     )
     .wait_with_output()
-    .expect("run busy register");
-    assert!(!busy_rebind.status.success());
-    let busy_json: Value = serde_json::from_slice(&busy_rebind.stdout).expect("busy json");
-    assert_eq!(busy_json["error"]["code"], "nip46_busy");
+    .expect("run conflicting register");
+    assert!(!bound_rebind.status.success());
+    let bound_json: Value = serde_json::from_slice(&bound_rebind.stdout).expect("conflict json");
+    assert_eq!(bound_json["error"]["code"], "nip46_account_bound");
     assert!(
-        !String::from_utf8_lossy(&busy_rebind.stdout).contains(rebind_secret)
-            && !String::from_utf8_lossy(&busy_rebind.stderr).contains(rebind_secret),
+        !String::from_utf8_lossy(&bound_rebind.stdout).contains(rebind_secret)
+            && !String::from_utf8_lossy(&bound_rebind.stderr).contains(rebind_secret),
         "bunker secret must not leak on register failure"
     );
 

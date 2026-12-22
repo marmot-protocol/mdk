@@ -750,6 +750,25 @@ fn nip46_live_lifecycle() {
             && !export.contains("fixture-a")
             && !export.contains("fixture-b")
     );
+    assert_eq!(
+        unsafe { marmot_nip46_register(client.0, account_ref.as_ptr(), independent.0) },
+        MarmotStatus::Nip46AccountBound
+    );
+    let duplicate = std::ffi::CString::new(export).unwrap();
+    let mut refused = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe { marmot_nip46_new(client.0, duplicate.as_ptr(), &mut refused) },
+        MarmotStatus::Nip46ClientKeyInUse
+    );
+    assert!(refused.is_null());
+    assert_eq!(
+        unsafe { marmot_nip46_replace(client.0, session.0, independent.0) },
+        MarmotStatus::Ok
+    );
+    assert_eq!(
+        unsafe { marmot_nip46_logout(session.0) },
+        MarmotStatus::ExternalSignerUnavailable
+    );
     drop(independent);
     let resumed = OwnedSession::resume(&client, &account_ref, &peers);
     drop(session);

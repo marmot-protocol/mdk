@@ -3866,6 +3866,8 @@ fn app_error(error: AppError) -> SubjectError {
             | Nip46Error::Busy
             | Nip46Error::Disconnected => SubjectFailureCategory::Resource,
             Nip46Error::Rejected
+            | Nip46Error::AccountBound
+            | Nip46Error::ClientKeyInUse
             | Nip46Error::Mismatch
             | Nip46Error::Cancelled
             | Nip46Error::LoggedOut

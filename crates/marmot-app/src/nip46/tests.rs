@@ -391,6 +391,36 @@ async fn live_session_isolation() {
                             json!(user.public_key().to_hex())
                         }
                         "switch_relays" => {
+                            if event.pubkey == keys(8).public_key() {
+                                peer.send_event(&response(
+                                    &remote,
+                                    event.pubkey,
+                                    json!({"id":id,"error":"denied"}),
+                                ))
+                                .await
+                                .unwrap();
+                                return;
+                            }
+                            if event.pubkey == keys(10).public_key()
+                                || event.pubkey == keys(11).public_key()
+                                || event.pubkey == keys(12).public_key()
+                            {
+                                if event.pubkey == keys(11).public_key() {
+                                    peer.send_event(&response(
+                                        &remote,
+                                        event.pubkey,
+                                        json!({"id":id,"result":"auth_url","error":"https://signer.example/approve"}),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                }
+                                let (release, released) = tokio::sync::oneshot::channel();
+                                entered
+                                    .send((method.into(), id.clone(), release))
+                                    .await
+                                    .unwrap();
+                                let _ = released.await;
+                            }
                             if event.pubkey == b_client {
                                 peer.send_event(&response(
                                     &remote,
@@ -407,7 +437,17 @@ async fn live_session_isolation() {
                                 json!(json!([url]).to_string())
                             }
                         }
-                        "ping" => json!("pong"),
+                        "ping" => {
+                            if event.pubkey == keys(10).public_key() {
+                                let (release, released) = tokio::sync::oneshot::channel();
+                                entered
+                                    .send((method.into(), id.clone(), release))
+                                    .await
+                                    .unwrap();
+                                let _ = released.await;
+                            }
+                            json!("pong")
+                        }
                         "logout" => json!("ack"),
                         "nip44_encrypt" => json!(
                             nip44::encrypt(
@@ -468,6 +508,10 @@ async fn live_session_isolation() {
                     ))
                     .await
                     .unwrap();
+                    if method == "switch_relays" && event.pubkey == keys(10).public_key() {
+                        let (sent, _) = tokio::sync::oneshot::channel();
+                        entered.send(("late".into(), id, sent)).await.unwrap();
+                    }
                 });
             }
         })
@@ -508,6 +552,10 @@ async fn live_session_isolation() {
     );
     assert_eq!(b.status().state, Nip46State::Ready);
     assert_eq!(b.public_key().unwrap(), user_b.public_key());
+    assert!(matches!(
+        app.runtime().nip46_replace(a.clone(), b.clone()).await,
+        Err(crate::AppError::Nip46(Nip46Error::Mismatch))
+    ));
     let pairing_keys = keys(6);
     let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let unavailable_url = format!("ws://{}", unavailable.local_addr().unwrap());
@@ -594,6 +642,66 @@ async fn live_session_isolation() {
     let switched = make(&keys(7));
     cancel_on_failure.0.push(switched.clone());
     assert_eq!(connect(switched).await.unwrap(), Err(Nip46Error::Invalid));
+    let rejected = make(&keys(8));
+    cancel_on_failure.0.push(rejected.clone());
+    assert_eq!(rejected.connect_async().await, Err(Nip46Error::Rejected));
+
+    // Keep an acknowledged challenge pending throughout another session's
+    // entire silence window. Only a response or explicit cancellation ends it.
+    let challenged = make(&keys(11));
+    cancel_on_failure.0.push(challenged.clone());
+    let connecting = connect(challenged.clone());
+    let (_, request, release) = next_entry(&mut entries).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while challenged.status().auth_url.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    challenged.complete_auth(&request).unwrap();
+
+    let silent = make(&keys(10));
+    cancel_on_failure.0.push(silent.clone());
+    let connected = connect(silent.clone());
+    let (method, _, late) = next_entry(&mut entries).await;
+    assert_eq!(method, "switch_relays");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), connected)
+            .await
+            .expect("a silent optional switch must not consume the signer deadline")
+            .unwrap()
+            .unwrap(),
+        user_b.public_key().to_hex()
+    );
+    let ping = tokio::spawn({
+        let session = silent.clone();
+        async move { session.ping_async().await }
+    });
+    let (method, _, pong) = next_entry(&mut entries).await;
+    assert_eq!(method, "ping");
+    late.send(()).unwrap();
+    assert_eq!(next_entry(&mut entries).await.0, "late");
+    pong.send(()).unwrap();
+    ping.await.unwrap().unwrap();
+
+    challenged.cancel_request(&request).unwrap();
+    let state: Value = serde_json::from_str(&challenged.state_json().unwrap()).unwrap();
+    assert!(state["rpc"].is_null());
+    assert_eq!(connecting.await.unwrap(), Err(Nip46Error::Cancelled));
+    drop(release);
+
+    let short = make(&keys(12));
+    cancel_on_failure.0.push(short.clone());
+    let short_call = tokio::spawn(async move {
+        short
+            .call_async(Operation::Connect, Duration::from_millis(1500))
+            .await
+    });
+    let (method, _, timeout_release) = next_entry(&mut entries).await;
+    assert_eq!(method, "switch_relays");
+    assert_eq!(short_call.await.unwrap(), Err(Nip46Error::Timeout));
+    drop(timeout_release);
     let ciphertext = a
         .nip44_encrypt(&user_b.public_key(), "account-private content")
         .await
@@ -615,6 +723,11 @@ async fn live_session_isolation() {
     let held = sign(a.clone(), unsigned(&user_a, "held"));
     let (kind, request, release) = next_entry(&mut entries).await;
     assert_eq!(kind, "held");
+    let queued: Vec<_> = (1..MAX_PENDING)
+        .map(|_| a.start_call(Operation::Ping, REQUEST_TIMEOUT).unwrap())
+        .collect();
+    assert_eq!(a.ping_async().await, Err(Nip46Error::Busy));
+    drop(queued);
     let isolated = sign(b.clone(), unsigned(&user_b, "independent"))
         .await
         .unwrap()

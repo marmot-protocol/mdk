@@ -5,6 +5,8 @@ use nostr_sdk::prelude::{Client, ClientNotification};
 use protocol::{Response, matching_response, pairing_response, validated_payload};
 use std::pin::Pin;
 
+const SWITCH_REPLY_WAIT: Duration = Duration::from_secs(2);
+
 type Notifications = Pin<Box<dyn Stream<Item = ClientNotification> + Send>>;
 struct Transport {
     client: Client,
@@ -179,18 +181,40 @@ impl Transport {
         };
         context.sequence += 1;
         let id = format!("{}:{}:{}", context.generation, context.id, context.sequence);
-        shared.set_request(context.generation, &id)?;
+        shared.set_request(context.generation, &id, method, context.sign_kind)?;
         self.send(
             &keys,
             remote,
             json!({"id":id,"method":method,"params":params}),
         )
         .await?;
+        // Only silence after a successful send is optional. Unrelated replies
+        // cannot restart the wait, and an approval keeps the command deadline.
+        let mut switch_deadline =
+            (method == "switch_relays").then(|| tokio::time::Instant::now() + SWITCH_REPLY_WAIT);
         loop {
-            let (_, payload) = self.next(&keys, Some(remote)).await?;
+            let next = self.next(&keys, Some(remote));
+            let (_, payload) = if let Some(deadline) = switch_deadline {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if tokio::time::Instant::now() >= context.deadline {
+                            return Err(Nip46Error::Timeout);
+                        }
+                        let mut data = lock(&shared.data);
+                        Shared::check(&data, context.generation)?;
+                        data.rpc = None;
+                        return Ok(Value::Null);
+                    }
+                    reply = next => reply?,
+                }
+            } else {
+                next.await?
+            };
             match matching_response(&payload, &id) {
                 Response::Ignore => {}
                 Response::Approval(url) => {
+                    switch_deadline = None;
                     let mut data = lock(&shared.data);
                     Shared::check(&data, context.generation)?;
                     data.status.state = Nip46State::Approval;
@@ -199,6 +223,7 @@ impl Transport {
                 Response::Complete(result) => {
                     let mut data = lock(&shared.data);
                     Shared::check(&data, context.generation)?;
+                    data.rpc = None;
                     data.status.auth_url = None;
                     data.status.state = if data.verified {
                         Nip46State::Ready
@@ -340,6 +365,8 @@ struct Context<'a> {
     id: &'a str,
     generation: u64,
     sequence: u32,
+    deadline: tokio::time::Instant,
+    sign_kind: Option<u16>,
 }
 
 pub(super) async fn run(
@@ -360,6 +387,7 @@ pub(super) async fn run(
             command = commands.recv() => match command { Some(command) => command, None => break },
         };
         let mut command = command;
+        let decrypting = matches!(&command.operation, Operation::Crypto("nip44_decrypt", _));
         let admission = {
             let mut data = lock(&shared.data);
             Shared::check(&data, command.generation).and_then(|()| {
@@ -382,6 +410,8 @@ pub(super) async fn run(
                 id: &command.id,
                 generation: command.generation,
                 sequence: 0,
+                deadline: command.deadline.into(),
+                sign_kind: None,
             };
             let operation = async {
                 match command.operation {
@@ -392,6 +422,7 @@ pub(super) async fn run(
                         .map(|key| Reply::Text(key.to_hex())),
                     Operation::Sign(unsigned, payload) => {
                         current.connect(&shared, &mut context).await?;
+                        context.sign_kind = Some(unsigned.kind.as_u16());
                         let response = current
                             .rpc(&shared, &mut context, "sign_event", vec![payload])
                             .await?;
@@ -460,11 +491,13 @@ pub(super) async fn run(
                     Nip46State::Cancelled | Nip46State::LoggedOut
                 )
             {
-                data.status.auth_url = None;
-                data.status.request_id = None;
+                data.clear_request();
                 data.active = None;
                 match &result {
                     Ok(_) => {
+                        if decrypting {
+                            data.decryptions = data.decryptions.saturating_add(1);
+                        }
                         data.status.state = if data.verified {
                             Nip46State::Ready
                         } else {

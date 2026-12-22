@@ -625,9 +625,21 @@ Local-key accounts and separate remote signers can run in the same runtime.
    Use `nip46Resume` to obtain the restored handle, not a host-managed signer
    callback or exported client secret. Resume retains the persisted grant snapshot;
    a changed required set needs another explicit review.
+5. To switch signers, resume the current session and connect a new one for the
+   same user. Call `nip46Replace` with both handles. Until commit the old signer
+   stays active. On success discard the retired handle. If another replacement
+   won, resume again before asking the user to confirm another switch.
+   Older MDK versions cannot resume a pairing stored in the alternate key slot after replacement.
+
+`AccountBound` means the account already has another pairing. `ClientKeyInUse`
+means the communication key is already bound. Create a fresh pairing instead of
+reusing an export. `Busy` means the local request queue is full. Retry after a
+request completes.
 
 `status` returns `Nip46StatusFfi`: typed state, optional `Nip46ErrorFfi`, auth URL,
 request ID, and generation. It contains no keys, pairing URI, or request payload.
+Poll `stateJson` on the session for [login progress](../../docs/external-signer-accounts.md#nip-46-sessions)
+and signer activity. A `Ready` signer does not mean login has finished.
 Read status locally. Async `connect` and `ping` use the independently driven
 transport; cancelling a pending foreign call cancels its scoped request.
 Permission persistence and bounded `logout` run on blocking workers and complete
@@ -649,7 +661,7 @@ pairing can be registered after local erasure succeeds. A vault deletion error
 leaves signing stopped; retry `logout` or `nip46Remove` after the vault recovers.
 It does not replace MDK account sign-out.
 
-Once Native `nip46Login` or `nip46Register` adoption is admitted, cancelling the
+Once `nip46Login`, `nip46Register`, or `nip46Replace` is admitted, cancelling the
 foreign call only stops waiting. Runtime-owned adoption continues without rollback
 on caller cancellation. Pairing is a separate bounded, caller-cancellable `connect`
 call and makes no account changes while unbound. Cancel and discard abandoned pairing

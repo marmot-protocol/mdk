@@ -273,12 +273,20 @@ pub(crate) fn write_private_json<T: Serialize>(
     path: impl AsRef<Path>,
     value: &T,
 ) -> AccountHomeResult<()> {
+    publish_private_json(path.as_ref(), value, &mut false)
+}
+
+pub(crate) fn publish_private_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    published: &mut bool,
+) -> AccountHomeResult<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    write_file_atomically(path.as_ref(), &bytes, FileMode::Private, |_| {})
+    write_file_atomically(path, &bytes, FileMode::Private, published, |_| {})
 }
 
 pub(crate) fn write_private_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> AccountHomeResult<()> {
-    write_file_atomically(path.as_ref(), bytes, FileMode::Private, |_| {})
+    write_file_atomically(path.as_ref(), bytes, FileMode::Private, &mut false, |_| {})
 }
 
 /// Key material only: read it back with [`read_secret_json`].
@@ -287,7 +295,13 @@ pub(crate) fn write_secret_json<T: Serialize>(
     value: &T,
 ) -> AccountHomeResult<()> {
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(value)?);
-    write_file_atomically(path.as_ref(), bytes.as_slice(), FileMode::Secret, |_| {})
+    write_file_atomically(
+        path.as_ref(),
+        bytes.as_slice(),
+        FileMode::Secret,
+        &mut false,
+        |_| {},
+    )
 }
 
 /// Every mode publishes by renaming a synced owner-only temp file over the
@@ -309,6 +323,7 @@ fn write_file_atomically(
     path: &Path,
     bytes: &[u8],
     mode: FileMode,
+    published: &mut bool,
     after_temp_write: impl FnOnce(&Path),
 ) -> AccountHomeResult<()> {
     let parent = path
@@ -346,6 +361,7 @@ fn write_file_atomically(
             None
         };
         replace_file(&temp_path, path)?;
+        *published = true;
         // The handle still refers to the replaced inode after the atomic rename,
         // so scrub it without creating a window where the live secret path is
         // zeroed if replacement fails. Best-effort, matching secret deletion.
@@ -597,6 +613,7 @@ pub(crate) fn validate_account_label(label: &str) -> AccountHomeResult<()> {
     let reserved = [
         crate::home::EXTERNAL_DATABASE_CREDENTIAL_PREFIX,
         crate::home::NIP46_CREDENTIAL_PREFIX,
+        crate::home::NIP46_ALTERNATE_PREFIX,
         crate::home::ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX,
     ];
     if reserved
@@ -712,9 +729,15 @@ mod tests {
         let secret = br#"{"secret":"key"}"#;
         let mut temp = None;
 
-        let err = write_file_atomically(&secret_path, secret, FileMode::Secret, |temp_path| {
-            temp = Some((temp_path.to_path_buf(), File::open(temp_path).unwrap()));
-        })
+        let err = write_file_atomically(
+            &secret_path,
+            secret,
+            FileMode::Secret,
+            &mut false,
+            |temp_path| {
+                temp = Some((temp_path.to_path_buf(), File::open(temp_path).unwrap()));
+            },
+        )
         .unwrap_err();
 
         assert!(

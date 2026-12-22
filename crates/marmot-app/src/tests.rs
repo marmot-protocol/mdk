@@ -1024,6 +1024,7 @@ pub(crate) struct ScriptedPushRelayClient {
     /// When set, each REQ's reply carries one stored event created at this
     /// second before its EOSE.
     pub(crate) stored_before_eose: std::sync::Mutex<Option<u64>>,
+    stored_inbox: std::sync::Mutex<Vec<nostr_sdk::prelude::Event>>,
     /// Every relay reads as connected on this attempt, as its own state, so
     /// moving it is a reconnect no notification reports.
     pub(crate) connection_attempt: std::sync::atomic::AtomicUsize,
@@ -1625,6 +1626,11 @@ impl ScriptedPushRelayClient {
                     endpoint.clone(),
                 ));
                 continue;
+            }
+            if matches!(subscription, NostrSubscription::AccountInbox { .. }) {
+                for event in self.stored_inbox.lock().unwrap().drain(..) {
+                    self.messages.event(endpoint, id, event);
+                }
             }
             self.answer(endpoint, id);
         }
