@@ -1,7 +1,8 @@
 //! Kinds sent only in a device group (mdk#2628): heartbeats (457), gap-fill claims (458), private
 //! KeyPackage requests and hand-offs (459, 460), sibling Welcomes (461),
-//! history deliveries (473) and small-state updates and broadcast requests
-//! (475, 476). A device reads them only in the device group it trusts. In an
+//! history deliveries (473), small-state updates and broadcast requests
+//! (475, 476), link chat inventories (477) and account PQ seeds (478).
+//! A device reads them only in the device group it trusts. In an
 //! ordinary chat they make no row, no host message and no notification, and no
 //! host sends one as a custom event.
 
@@ -10,11 +11,11 @@ use crate::notifications::{
     NotificationResolver, notification_update_from_event_cached, recover_notification_updates,
 };
 
-const DEVICE_GROUP_KINDS: [u64; 8] = [457, 458, 459, 460, 461, 473, 475, 476];
+const DEVICE_GROUP_KINDS: [u64; 10] = [457, 458, 459, 460, 461, 473, 475, 476, 477, 478];
 
 /// Alice cannot send any of them as a custom event, so she sends each the way
 /// a device-group message goes out. Bob's chat shows the custom event and the
-/// chat message she sends after them, and nothing of the eight.
+/// chat message she sends after them, and no device-group messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_group_kinds_in_a_chat_are_ignored_and_never_sent_as_custom_events() {
     let (_dir, relay, app, bob_id, mut bob, mut alice) = history::alice_and_bob().await;
@@ -65,7 +66,7 @@ async fn device_group_kinds_in_a_chat_are_ignored_and_never_sent_as_custom_event
         .collect();
     assert_eq!(kinds, vec![30078, MARMOT_APP_EVENT_KIND_CHAT]);
 
-    // Nothing of the eight is stored, in the timeline or the app events.
+    // No device-group kind is stored in the timeline or app events.
     let timeline: Vec<u64> = app
         .timeline_messages_with_query(
             "bob",

@@ -215,20 +215,19 @@ async fn a_sibling_is_inactive_thirty_days_after_its_last_heartbeat() {
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let (laptop_slot, linked_at) = entry_of(&mut devices.phone, &devices.laptop);
     let now = crate::unix_now_seconds();
+    const DAY: u64 = 24 * 60 * 60;
+    let last_active = now - 30 * DAY;
     let storage = devices_storage(&devices.phone);
     storage.track_device_activity(&[], now).unwrap();
     storage
-        .track_device_activity(
-            &[(laptop_slot.clone(), linked_at)],
-            now - INACTIVE_AFTER_SECS - 10 * 24 * 60 * 60,
-        )
+        .track_device_activity(&[(laptop_slot.clone(), linked_at)], now - 40 * DAY)
         .unwrap();
     storage
-        .note_device_active(&laptop_slot, linked_at, now - INACTIVE_AFTER_SECS - 60, now)
+        .note_device_active(&laptop_slot, linked_at, last_active, now)
         .unwrap();
     let laptop = listed(&mut devices.phone, &devices.laptop);
     assert!(laptop.inactive);
-    assert_eq!(laptop.last_active_at, Some(now - INACTIVE_AFTER_SECS - 60));
+    assert_eq!(laptop.last_active_at, Some(last_active));
 
     devices.phone.take_linked_devices_changed();
     devices.phone.run_due_maintenance().await.unwrap();
@@ -327,16 +326,37 @@ async fn a_device_heartbeat_waits_for_randomized_jitter_past_the_hourly_floor() 
     let now = crate::unix_now_seconds();
     let mut sent = heartbeat_sent(&devices.laptop).expect("a heartbeat was sent");
     // Place the last heartbeat exactly one hour ago: jitter must still hold it back.
-    sent.sent_at = now - HEARTBEAT_INTERVAL_SECS;
+    sent.sent_at = now - 3600;
     devices_storage(&devices.laptop)
         .put_device_heartbeat_sent(Some(&sent))
         .unwrap();
 
-    let expected_due = devices.laptop.next_device_heartbeat_at(&sent);
+    for jitter in [60, 15 * 60] {
+        *devices.laptop.device_heartbeat_jitter.lock().unwrap() =
+            Some((sent.group_id_hex.clone(), sent.sent_at, jitter));
+        assert_eq!(
+            devices.laptop.device_group_due(&[]).unwrap().at,
+            Some(now + jitter)
+        );
+    }
+    // Each distinct send time requires a fresh sample. Finish at the stored time.
+    let mut jitters = [0; 16];
+    for (offset, jitter) in jitters.iter_mut().enumerate().rev() {
+        let floor = now - offset as u64;
+        sent.sent_at = floor - 3600;
+        let deadline = devices.laptop.next_device_heartbeat_at(&sent);
+        assert!((floor + 60..=floor + 15 * 60).contains(&deadline));
+        *jitter = deadline - floor;
+    }
+    assert!(
+        jitters.iter().any(|&jitter| jitter != jitters[0]),
+        "fixed jitter: {jitters:?}"
+    );
+    let expected_due = now + jitters[0];
     let due = devices.laptop.device_group_due(&[]).unwrap();
     let due_at = due.at.expect("heartbeat deadline scheduled");
-    let min_due = sent.sent_at + HEARTBEAT_INTERVAL_SECS + 60;
-    let max_due = sent.sent_at + HEARTBEAT_INTERVAL_SECS + 15 * 60;
+    let min_due = now + 60;
+    let max_due = now + 15 * 60;
     assert_eq!(due_at, expected_due);
     assert!(
         (min_due..=max_due).contains(&due_at),
@@ -351,7 +371,11 @@ async fn a_device_heartbeat_waits_for_randomized_jitter_past_the_hourly_floor() 
         "heartbeat must not fire at exact +3600 s"
     );
 
-    // At the scheduled jittered deadline, the heartbeat goes out.
+    devices
+        .laptop
+        .device_heartbeat_upkeep(&[], due_at - 1)
+        .await;
+    assert_eq!(group_messages_since(&devices.relay, before), 0);
     devices.laptop.device_heartbeat_upkeep(&[], due_at).await;
     assert_eq!(group_messages_since(&devices.relay, before), 1);
 }

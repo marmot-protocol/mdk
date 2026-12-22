@@ -937,10 +937,32 @@ async fn chat_history_imports_are_empty_and_silent_with_device_groups_off() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = super::ordinary_app_on(&dir, Arc::new(ScriptedPushRelayClient::default()));
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = super::ordinary_app_on(&dir, relay.clone());
     let mut client = app.client("alice").await.unwrap();
     assert!(!client.take_chat_history_imports_changed());
+    let chat = create_chat(&mut client, "team", &[]).await;
+    let hide_parked = "ALTER TABLE history_deliveries_parked RENAME TO held_aside";
+    let storage = alice_storage(&app);
+    storage.execute_batch_for_test(hide_parked).unwrap();
     assert!(client.chat_history_imports().unwrap().is_empty());
+    storage
+        .execute_batch_for_test("ALTER TABLE held_aside RENAME TO history_deliveries_parked")
+        .unwrap();
+    drop((storage, client, app));
+
+    let enabled_app = device_group_app_at(&dir, relay);
+    let enabled = enabled_app.client("alice").await.unwrap();
+    assert!(enabled.state_group_record(&chat).is_some());
+    alice_storage(&enabled_app)
+        .execute_batch_for_test(hide_parked)
+        .unwrap();
+    let error = enabled.chat_history_imports().unwrap_err();
+    assert!(
+        matches!(&error, AppError::Storage(cgka_traits::storage::StorageError::Backend(detail))
+            if detail.contains("no such table: history_deliveries_parked")),
+        "{error:?}"
+    );
 }
 
 /// A delivery sealed to a key other than the laptop's is refused: nothing is
@@ -950,17 +972,63 @@ async fn a_delivery_the_receiver_cannot_open_is_refused() {
     let (mut devices, group, chat, first) = history_devices().await;
     let chat_hex = hex::encode(chat.as_slice());
     add_laptop(&mut devices, &chat).await;
-    let phone_key = devices.phone.runtime.history_public_key().unwrap();
+    let suite = devices.phone.runtime.group_ciphersuite_id(&group).unwrap();
+    let phone_key = devices
+        .phone
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
+    let laptop_key = devices
+        .laptop
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
+    assert_ne!(phone_key, laptop_key);
     edit_laptop_entry(&mut devices, &group, |entry| {
         entry.history_key = Some(phone_key);
     })
     .await;
+    let before = published_count(&devices.relay);
+    let phone_storage = alice_storage(&devices.phone_app);
     devices.phone.drive_history_deliveries().await;
-    assert!(unsent(&alice_storage(&devices.phone_app)).is_empty());
-    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert!(unsent(&phone_storage).is_empty());
+    let account = devices.laptop_app.account_home().account("alice").unwrap();
+    let delivery = {
+        let events = devices.relay.published_events.lock().unwrap();
+        let [event] = &events[before..] else {
+            panic!("expected one new history carrier")
+        };
+        assert_eq!(
+            event.kind,
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE
+        );
+        group_delivery(&account.account_id_hex, event)
+    };
+    devices
+        .laptop
+        .ingest_received_delivery(delivery)
+        .await
+        .unwrap();
     let laptop_storage = alice_storage(&devices.laptop_app);
     assert!(!has_message(&laptop_storage, &chat_hex, &first));
     assert!(parked_chats(&laptop_storage).is_empty());
+
+    let (_, event_id, _, _) = phone_storage
+        .device_group_messages()
+        .unwrap()
+        .into_iter()
+        .find(|(.., kind)| *kind == KIND_HISTORY_DELIVERY)
+        .expect("the phone sent kind 473");
+    devices.phone.history_delivery_failed(&event_id).unwrap();
+    assert_eq!(unsent(&phone_storage).len(), 1);
+    edit_laptop_entry(&mut devices, &group, |entry| {
+        entry.history_key = Some(laptop_key)
+    })
+    .await;
+    let mut cursor = published_count(&devices.relay);
+    devices.phone.drive_history_deliveries().await;
+    deliver_and_sync(&mut devices.laptop, &devices.relay, &mut cursor).await;
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
 }
 
 /// A history whose delivery reached no relay stays owed and goes at the

@@ -9,9 +9,7 @@
 use super::heartbeats::{age_heartbeat, entry_of, heartbeat_sent, listed};
 use super::*;
 use crate::DeviceLinkOp;
-use crate::client::device_inactivity::{
-    MARK_INACTIVE_AFTER_SECS, REMOVE_INACTIVE_AFTER_SECS, RUNNING_GAP_SECS,
-};
+use crate::client::device_inactivity::{MARK_INACTIVE_AFTER_SECS, RUNNING_GAP_SECS};
 use storage_sqlite::{
     DeviceInactivityClock, RecoveryCoverageProof, RecoveryCoverageSlice,
     TransportReconciliationRoute,
@@ -82,7 +80,7 @@ fn prove_history_from(
 /// Make `reader` find `device` `age` ago and have counted no activity of it
 /// since, with its own clock running for at least as long, its last
 /// caught-up pass `last_caught_up` ago.
-fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught_up: u64) {
+fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught_up: u64) -> u64 {
     let entry = entry_of(reader, device);
     let now = crate::unix_now_seconds();
     let storage = devices_storage(reader);
@@ -94,6 +92,7 @@ fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught
             restarted_at: now - age,
         })
         .unwrap();
+    now
 }
 
 fn assert_laptop_status(devices: &Devices, group: &GroupId, expected: DeviceStatusV1) {
@@ -109,12 +108,7 @@ fn assert_laptop_status(devices: &Devices, group: &GroupId, expected: DeviceStat
 async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark() {
     let (mut devices, group) = settled_linked_devices().await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    age_sibling(
-        &mut devices.phone,
-        &devices.laptop,
-        MARK_INACTIVE_AFTER_SECS + 60,
-        60,
-    );
+    age_sibling(&mut devices.phone, &devices.laptop, 30 * DAY, 60);
 
     let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
@@ -122,7 +116,11 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
     assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
 
     prove_history(&devices.phone, &group);
-    devices.phone.run_due_maintenance().await.unwrap();
+    let now = age_sibling(&mut devices.phone, &devices.laptop, 30 * DAY - 1, 60);
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
+    let now = age_sibling(&mut devices.phone, &devices.laptop, 30 * DAY, 60);
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
     assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
     assert_eq!(
         listed(&mut devices.phone, &devices.laptop).status,
@@ -311,20 +309,21 @@ async fn an_inactive_sibling_is_removed_at_ninety_days_unless_kept() {
     deliver_all(&mut devices.laptop, &devices.relay).await;
     prove_history(&devices.phone, &group);
     let laptop_slot = own_slot(&devices.laptop);
+    let now = age_sibling(&mut devices.phone, &devices.laptop, 90 * DAY - 1, 60);
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
+
     devices
         .phone
         .update_linked_device_settings(&laptop_slot, None, None, Some(true))
         .await
         .unwrap();
-    age_sibling(
-        &mut devices.phone,
-        &devices.laptop,
-        REMOVE_INACTIVE_AFTER_SECS + 60,
-        60,
-    );
-    devices.phone.run_due_maintenance().await.unwrap();
+    let now = age_sibling(&mut devices.phone, &devices.laptop, 90 * DAY, 60);
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
     assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
-    devices.phone.run_due_maintenance().await.unwrap();
+    Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
     assert!(
         roster(&devices.phone, &group)
             .devices
@@ -339,6 +338,12 @@ async fn an_inactive_sibling_is_removed_at_ninety_days_unless_kept() {
     // Kept out of the test's inline future frame, which the chat outgrows.
     Box::pin(async move {
         let mut devices = with_phone_audit_log(devices).await;
+        Box::pin(devices.phone.device_inactivity_upkeep(&[], now)).await;
+        assert!(
+            !roster(&devices.phone, &group)
+                .devices
+                .contains_key(&slot_of(&devices.laptop))
+        );
         devices.phone.run_due_maintenance().await.unwrap();
         devices.phone.run_due_maintenance().await.unwrap();
         let roster = roster(&devices.phone, &group);
