@@ -161,7 +161,8 @@ const ASSIGNMENTS: &[Assignment] = statuses! {
     /// Signal sticker import was refused or failed. Import is refused before
     /// any network call while its fetch cannot be pinned.
     StickerImport = 114,
-    /// Signal sticker import is not available for external-signing accounts.
+    /// Signal sticker import is currently unavailable. Reserved while import
+    /// is disabled; kept so hosts' exhaustive status handling stays stable.
     StickerImportUnsupported = 115,
     /// This device was unlinked from the account by its other devices. The
     /// account stays signed out here: wipe it, then link the device again.
