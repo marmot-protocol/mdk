@@ -4,6 +4,7 @@ use super::rows::{
 use crate::base::codec::{SensitiveBytes, serialize_sensitive};
 use crate::protocol::storage::record_codec::{
     Decoder, MAX_FIELD_LEN, MAX_LIST_ITEMS, decode_group_binary, encode_group, serialization,
+    write_quic_varint,
 };
 use crate::{deserialize, i64_to_u64, message_state_from_i64, message_state_to_i64, serialize};
 use cgka_traits::message::MessageRecord;
@@ -39,33 +40,45 @@ pub(super) fn encode(snapshot: &Snapshot) -> StorageResult<SensitiveBytes> {
 
 fn encode_ref(snapshot: &SnapshotRef<'_>) -> StorageResult<SensitiveBytes> {
     let prepared = PreparedSnapshot::new(snapshot)?;
-    let encoded_len = snapshot_encoded_len(snapshot, &prepared)?;
-    let mut encoder = Encoder::new(encoded_len);
+    let lengths = snapshot_encoded_len(snapshot, &prepared)?;
+    let mut encoder = Encoder::new(lengths.total);
     encoder.bytes(SNAPSHOT_MAGIC)?;
     encoder.u16(SNAPSHOT_VERSION)?;
     encoder.var(prepared.group.as_slice())?;
-    encoder.option_list(snapshot.messages, |message, index, encoder| {
-        encoder.u64(i64_to_u64(message.insert_order)?)?;
-        encode_message(
-            &message.record,
-            prepared.message_deferred[index].as_deref(),
-            encoder,
-        )
-    })?;
-    encoder.option_list(snapshot.queued_outbound, |queued, index, encoder| {
-        encoder.u64(i64_to_u64(queued.insert_order)?)?;
-        encoder.var(prepared.queued[index].as_slice())
-    })?;
+    encoder.option_list_with_len(
+        snapshot.messages,
+        lengths.messages_body,
+        |message, index, encoder| {
+            encoder.u64(i64_to_u64(message.insert_order)?)?;
+            encode_message(
+                &message.record,
+                prepared.message_deferred[index].as_deref(),
+                encoder,
+            )
+        },
+    )?;
+    encoder.option_list_with_len(
+        snapshot.queued_outbound,
+        lengths.queued_body,
+        |queued, index, encoder| {
+            encoder.u64(i64_to_u64(queued.insert_order)?)?;
+            encoder.var(prepared.queued[index].as_slice())
+        },
+    )?;
     // Retired member-capability list: always an empty body.
     encoder.var(&[])?;
     encoder.option_bytes(snapshot.convergence_policy)?;
     encoder.option_bytes(snapshot.validated_tree_marker)?;
-    encoder.list(snapshot.openmls_values, |value, _, encoder| {
-        encoder.var(&value.label)?;
-        encoder.var(&value.storage_key)?;
-        encoder.var(&value.group_key)?;
-        encoder.var(value.value.as_slice())
-    })?;
+    encoder.list_with_len(
+        snapshot.openmls_values,
+        lengths.openmls_body,
+        |value, _, encoder| {
+            encoder.var(&value.label)?;
+            encoder.var(&value.storage_key)?;
+            encoder.var(&value.group_key)?;
+            encoder.var(value.value.as_slice())
+        },
+    )?;
     encoder.finish()
 }
 
@@ -215,14 +228,23 @@ fn encode_message(
     encoder.option_bytes(deferred)
 }
 
-// Compute the complete length without materializing secret-bearing output.
+struct SnapshotEncodedLengths {
+    total: usize,
+    messages_body: Option<usize>,
+    queued_body: Option<usize>,
+    openmls_body: usize,
+}
+
+// Compute the complete length and per-list body lengths so encoding writes
+// directly into one exact-capacity zeroizing envelope without intermediate
+// list buffers.
 fn snapshot_encoded_len(
     snapshot: &SnapshotRef<'_>,
     prepared: &PreparedSnapshot,
-) -> StorageResult<usize> {
+) -> StorageResult<SnapshotEncodedLengths> {
     let mut len = SNAPSHOT_MAGIC.len() + 2 + var_len(prepared.group.len())?;
     len = checked_add(len, 1)?;
-    if let Some(messages) = &snapshot.messages {
+    let messages_body = if let Some(messages) = &snapshot.messages {
         let mut body = 0;
         for (index, message) in messages.iter().enumerate() {
             body = checked_add(body, 8)?;
@@ -232,16 +254,22 @@ fn snapshot_encoded_len(
             )?;
         }
         len = checked_add(len, var_len(body)?)?;
-    }
+        Some(body)
+    } else {
+        None
+    };
     len = checked_add(len, 1)?;
-    if let Some(queued) = &snapshot.queued_outbound {
+    let queued_body = if let Some(queued) = &snapshot.queued_outbound {
         let mut body = 0;
         for (index, _) in queued.iter().enumerate() {
             body = checked_add(body, 8)?;
             body = checked_add(body, var_len(prepared.queued[index].len())?)?;
         }
         len = checked_add(len, var_len(body)?)?;
-    }
+        Some(body)
+    } else {
+        None
+    };
     len = checked_add(len, var_len(0)?)?;
     len = checked_add(len, option_len(snapshot.convergence_policy)?)?;
     len = checked_add(len, option_len(snapshot.validated_tree_marker)?)?;
@@ -256,7 +284,13 @@ fn snapshot_encoded_len(
             openmls_body = checked_add(openmls_body, var_len(field_len)?)?;
         }
     }
-    checked_add(len, var_len(openmls_body)?)
+    let total = checked_add(len, var_len(openmls_body)?)?;
+    Ok(SnapshotEncodedLengths {
+        total,
+        messages_body,
+        queued_body,
+        openmls_body,
+    })
 }
 
 fn message_encoded_len(message: &MessageRecord, deferred: Option<&[u8]>) -> StorageResult<usize> {
@@ -329,10 +363,7 @@ impl Encoder {
         if bytes.len() > MAX_FIELD_LEN {
             return Err(serialization("snapshot field exceeds format limit"));
         }
-        let mut prefix = Vec::with_capacity(8);
-        cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, &mut prefix)
-            .map_err(serialization)?;
-        self.bytes(&prefix)?;
+        write_quic_varint(bytes.len(), |prefix| self.bytes(prefix))?;
         self.bytes(bytes)
     }
 
@@ -346,34 +377,45 @@ impl Encoder {
         }
     }
 
-    fn list<T>(
+    fn list_with_len<T>(
         &mut self,
         values: &[T],
+        body_len: usize,
         mut encode: impl FnMut(&T, usize, &mut Encoder) -> StorageResult<()>,
     ) -> StorageResult<()> {
         if values.len() > MAX_LIST_ITEMS {
             return Err(serialization("snapshot list exceeds item limit"));
         }
-        let start = self.out.len();
-        // Reserve the prefix by first measuring the list body independently.
-        let mut body = Encoder::new(self.expected_len.saturating_sub(start));
-        for (index, value) in values.iter().enumerate() {
-            encode(value, index, &mut body)?;
+        if body_len > MAX_FIELD_LEN {
+            return Err(serialization("snapshot field exceeds format limit"));
         }
-        self.var(body.out.as_slice())
+        write_quic_varint(body_len, |prefix| self.bytes(prefix))?;
+        let body_start = self.out.len();
+        for (index, value) in values.iter().enumerate() {
+            encode(value, index, self)?;
+        }
+        let written = self.out.len() - body_start;
+        if written != body_len {
+            return Err(serialization(format!(
+                "snapshot list length mismatch: expected {body_len}, wrote {written}"
+            )));
+        }
+        Ok(())
     }
 
-    fn option_list<T>(
+    fn option_list_with_len<T>(
         &mut self,
         values: Option<&[T]>,
+        body_len: Option<usize>,
         encode: impl FnMut(&T, usize, &mut Encoder) -> StorageResult<()>,
     ) -> StorageResult<()> {
-        match values {
-            None => self.u8(0),
-            Some(values) => {
+        match (values, body_len) {
+            (None, None) => self.u8(0),
+            (Some(values), Some(body_len)) => {
                 self.u8(1)?;
-                self.list(values, encode)
+                self.list_with_len(values, body_len, encode)
             }
+            _ => Err(serialization("snapshot optional list length mismatch")),
         }
     }
 
@@ -584,5 +626,76 @@ mod tests {
                 if message == "group-state checkpoint contains rollback-only fields"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn direct_list_encoding_roundtrips_populated_snapshot_and_rejects_body_mismatch() {
+        use crate::base::test_support::{mid, sample_message, sample_queued_intent};
+
+        let group_id = gid(9);
+        let mut message = sample_message(mid(1), group_id.clone(), 5);
+        message.payload = vec![0x5a; 200];
+        let snapshot = Snapshot {
+            group: sample_group(group_id.clone(), 5, 3),
+            messages: Some(vec![OrderedMessage {
+                insert_order: 11,
+                record: message,
+            }]),
+            queued_outbound: Some(vec![OrderedQueuedOutbound {
+                insert_order: 22,
+                record: sample_queued_intent(mid(7), group_id),
+            }]),
+            convergence_policy: Some(b"policy".to_vec()),
+            validated_tree_marker: Some(b"marker".to_vec()),
+            openmls_values: vec![
+                OpenMlsValueSnapshot {
+                    label: b"Tree".to_vec(),
+                    storage_key: vec![0x01; 24],
+                    group_key: vec![0x02; 16],
+                    value: SensitiveBytes::new(vec![0x33; 17_000]),
+                },
+                OpenMlsValueSnapshot {
+                    label: b"GroupContext".to_vec(),
+                    storage_key: vec![0x03; 24],
+                    group_key: vec![0x02; 16],
+                    value: SensitiveBytes::new(vec![0x44; 128]),
+                },
+            ],
+        };
+
+        let encoded = encode(&snapshot).unwrap();
+        assert_eq!(encoded.capacity(), encoded.len());
+        let decoded = decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.group, snapshot.group);
+        assert_eq!(
+            decoded.messages.as_ref().map(Vec::len),
+            snapshot.messages.as_ref().map(Vec::len)
+        );
+        assert_eq!(
+            decoded.queued_outbound.as_ref().map(Vec::len),
+            snapshot.queued_outbound.as_ref().map(Vec::len)
+        );
+        assert_eq!(decoded.convergence_policy, snapshot.convergence_policy);
+        assert_eq!(
+            decoded.validated_tree_marker,
+            snapshot.validated_tree_marker
+        );
+        assert_eq!(decoded.openmls_values.len(), snapshot.openmls_values.len());
+        for (actual, expected) in decoded.openmls_values.iter().zip(&snapshot.openmls_values) {
+            assert_eq!(actual.label, expected.label);
+            assert_eq!(actual.storage_key, expected.storage_key);
+            assert_eq!(actual.group_key, expected.group_key);
+            assert_eq!(actual.value.as_slice(), expected.value.as_slice());
+        }
+
+        // Fail closed when a caller passes a body length that disagrees with
+        // the bytes actually encoded into the list.
+        let mut bad_encoder = Encoder::new(32);
+        let mismatch = bad_encoder.list_with_len(&[1u8], 4, |byte, _, enc| enc.u8(*byte));
+        assert!(matches!(
+            mismatch,
+            Err(StorageError::Serialization(ref message))
+                if message == "snapshot list length mismatch: expected 4, wrote 1"
+        ));
     }
 }
