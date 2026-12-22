@@ -10,6 +10,7 @@ pub mod raw_inbox;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
@@ -29,7 +30,7 @@ use cgka_traits::error::PeelerError;
 
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::maintenance::WallClock;
+use cgka_traits::maintenance::{MonotonicClock, WallClock};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::transport::{
@@ -617,6 +618,22 @@ pub fn v5_protect_transport(
         .context
         .and_then(|ctx| ctx.transport)
         .expect("protected transport context")
+}
+
+/// Monotonic clock that moves only when a test advances it.
+#[derive(Default)]
+pub struct ManualMonotonicClock(AtomicU64);
+
+impl ManualMonotonicClock {
+    pub fn advance_ms(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl MonotonicClock for ManualMonotonicClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::SeqCst))
+    }
 }
 
 pub fn signed_builder<S: StorageProvider>(storage: S, seed: &[u8]) -> EngineBuilder<S> {
