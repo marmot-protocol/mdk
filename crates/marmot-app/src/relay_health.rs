@@ -1489,6 +1489,39 @@ fn observation_to_record(
     }
 }
 
+fn observations_from_records(
+    records: &[RelayHealthObservationRecord],
+) -> BTreeMap<(String, ProbeKind), RelayObservation> {
+    let mut out = BTreeMap::new();
+    for record in records {
+        if let Some((probe_kind, obs)) = observation_from_record(record) {
+            out.insert((record.relay_url.clone(), probe_kind), obs);
+        }
+    }
+    out
+}
+
+/// Overlay live in-memory check observations onto decoded persisted rows
+/// whenever the live observation is at least as fresh (`>=`).
+fn merge_check_snapshot(
+    persisted: &[RelayHealthObservationRecord],
+    live: &CheckSnapshot,
+) -> CheckSnapshot {
+    let mut results = observations_from_records(persisted);
+    for (key, live_obs) in &live.results {
+        let replace = results
+            .get(key)
+            .is_none_or(|persisted_obs| live_obs.checked_at_unix >= persisted_obs.checked_at_unix);
+        if replace {
+            results.insert(key.clone(), *live_obs);
+        }
+    }
+    CheckSnapshot {
+        results,
+        checking: live.checking.clone(),
+    }
+}
+
 fn dismissal_from_record(record: &RelayWarningDismissalRecord) -> Option<WarningDismissal> {
     Some(WarningDismissal {
         kind: RelayWarningKind::from_storage_str(&record.warning_kind)?,
@@ -1540,13 +1573,7 @@ impl crate::MarmotApp {
         let records = cache
             .relay_health_observations()
             .map_err(crate::AppError::from)?;
-        let mut out = BTreeMap::new();
-        for record in &records {
-            if let Some((probe_kind, obs)) = observation_from_record(record) {
-                out.insert((record.relay_url.clone(), probe_kind), obs);
-            }
-        }
-        Ok(out)
+        Ok(observations_from_records(&records))
     }
 
     /// Persist updated per-relay, per-probe-kind observations for `label` into
@@ -1634,6 +1661,23 @@ impl crate::MarmotApp {
         Ok(health.checkable_relays())
     }
 
+    fn project_relay_health(
+        &self,
+        lists: &AccountRelayListStatus,
+        checks: &CheckSnapshot,
+        dismissals: &[WarningDismissal],
+        now_unix: u64,
+    ) -> (AccountRelayHealth, Vec<WarningDismissal>) {
+        account_relay_health_with_dismissals(
+            lists,
+            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
+            checks,
+            |url| self.relay_capabilities_summary(url),
+            dismissals,
+            now_unix,
+        )
+    }
+
     /// Pure read-only load of cached relay lists, merged persisted + live
     /// check observations, and projected relay health for repair planning and
     /// revalidation. Performs zero network I/O and writes nothing to SQLite.
@@ -1644,38 +1688,18 @@ impl crate::MarmotApp {
         now_unix: u64,
     ) -> Result<(AccountRelayListStatus, CheckSnapshot, AccountRelayHealth), crate::AppError> {
         let cache = self.relay_health_cache(label)?;
-        let mut merged_results = BTreeMap::new();
-        if let Some(cache) = &cache {
-            let (obs_rows, _) = cache
-                .relay_health_snapshot()
-                .map_err(crate::AppError::from)?;
-            for record in &obs_rows {
-                if let Some((probe_kind, obs)) = observation_from_record(record) {
-                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
-                }
+        let obs_rows = match &cache {
+            Some(cache) => {
+                cache
+                    .relay_health_snapshot()
+                    .map_err(crate::AppError::from)?
+                    .0
             }
-        }
-        let lists = self.account_relay_list_status(label)?;
-        for (key, live) in &checks.results {
-            let replace = merged_results
-                .get(key)
-                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
-            if replace {
-                merged_results.insert(key.clone(), *live);
-            }
-        }
-        let merged_snapshot = CheckSnapshot {
-            results: merged_results,
-            checking: checks.checking.clone(),
+            None => Vec::new(),
         };
-        let (health, _) = account_relay_health_with_dismissals(
-            &lists,
-            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
-            &merged_snapshot,
-            |url| self.relay_capabilities_summary(url),
-            &[],
-            now_unix,
-        );
+        let lists = self.account_relay_list_status(label)?;
+        let merged_snapshot = merge_check_snapshot(&obs_rows, checks);
+        let (health, _) = self.project_relay_health(&lists, &merged_snapshot, &[], now_unix);
         Ok((lists, merged_snapshot, health))
     }
 
@@ -1691,43 +1715,24 @@ impl crate::MarmotApp {
         lists: &AccountRelayListStatus,
         checks: &CheckSnapshot,
     ) -> AccountRelayHealth {
-        let mut merged_results = BTreeMap::new();
-        let mut dismissals = Vec::new();
-        if let Ok(Some(cache)) = self.relay_health_cache(label)
-            && let Ok((obs_rows, dismissal_records)) = cache.relay_health_snapshot()
-        {
-            for record in &obs_rows {
-                if let Some((probe_kind, obs)) = observation_from_record(record) {
-                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
-                }
-            }
-            for record in dismissal_records {
-                if let Some(dismissal) = dismissal_from_record(&record) {
-                    dismissals.push(dismissal);
-                }
-            }
-        }
-        for (key, live) in &checks.results {
-            let replace = merged_results
-                .get(key)
-                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
-            if replace {
-                merged_results.insert(key.clone(), *live);
-            }
-        }
-        let merged_snapshot = CheckSnapshot {
-            results: merged_results,
-            checking: checks.checking.clone(),
-        };
-        let (health, _) = account_relay_health_with_dismissals(
+        let (obs_rows, dismissal_records) = self
+            .relay_health_cache(label)
+            .ok()
+            .flatten()
+            .and_then(|cache| cache.relay_health_snapshot().ok())
+            .unwrap_or_default();
+        let dismissals: Vec<_> = dismissal_records
+            .iter()
+            .filter_map(dismissal_from_record)
+            .collect();
+        let merged_snapshot = merge_check_snapshot(&obs_rows, checks);
+        self.project_relay_health(
             lists,
-            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &merged_snapshot,
-            |url| self.relay_capabilities_summary(url),
             &dismissals,
             crate::unix_now_seconds(),
-        );
-        health
+        )
+        .0
     }
 
     /// Account relay health for a local account, merging persisted observations
@@ -1757,49 +1762,25 @@ impl crate::MarmotApp {
         // switch nor a completed check can cause a stale reader to delete a
         // newer dismissal or observation.
         let cache = self.relay_health_cache(label)?;
-        let mut observation_records = Vec::new();
-        let mut merged_results = BTreeMap::new();
-        let mut dismissals = Vec::new();
-        if let Some(cache) = &cache {
-            let (obs_rows, dismissal_records) = cache
+        let (observation_records, dismissal_records) = match &cache {
+            Some(cache) => cache
                 .relay_health_snapshot()
-                .map_err(crate::AppError::from)?;
-            for record in &obs_rows {
-                if let Some((probe_kind, obs)) = observation_from_record(record) {
-                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
-                }
-            }
-            observation_records = obs_rows;
-            for record in dismissal_records {
-                if let Some(dismissal) = dismissal_from_record(&record) {
-                    dismissals.push(dismissal);
-                }
-            }
-        }
+                .map_err(crate::AppError::from)?,
+            None => (Vec::new(), Vec::new()),
+        };
+        let dismissals: Vec<_> = dismissal_records
+            .iter()
+            .filter_map(dismissal_from_record)
+            .collect();
         let lists = self.account_relay_list_status(label)?;
         let inbox_known = lists.inbox.created_at > 0 || !lists.inbox.relays.is_empty();
         let nip65_known = lists.nip65.created_at > 0 || !lists.nip65.relays.is_empty();
-        // Overlay live in-memory observations whenever they are at least as fresh.
-        for (key, live) in &checks.results {
-            let replace = merged_results
-                .get(key)
-                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
-            if replace {
-                merged_results.insert(key.clone(), *live);
-            }
-        }
-        let merged_snapshot = CheckSnapshot {
-            results: merged_results,
-            checking: checks.checking.clone(),
-        };
-        let now_unix = crate::unix_now_seconds();
-        let (health, stale_dismissals) = account_relay_health_with_dismissals(
+        let merged_snapshot = merge_check_snapshot(&observation_records, checks);
+        let (health, stale_dismissals) = self.project_relay_health(
             &lists,
-            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &merged_snapshot,
-            |url| self.relay_capabilities_summary(url),
             &dismissals,
-            now_unix,
+            crate::unix_now_seconds(),
         );
         if let Some(cache) = &cache {
             if !stale_dismissals.is_empty() {
@@ -4121,5 +4102,95 @@ mod tests {
         );
         assert!(after_b.dismissed);
         assert_eq!(after.active_highest_severity, None);
+    }
+
+    #[test]
+    fn merge_check_snapshot_prefers_live_on_equal_or_newer_timestamp() {
+        let persisted = vec![
+            observation_to_record(
+                "wss://persisted-newer.example",
+                ProbeKind::Inbox,
+                &simple_obs(RelayHealthState::Healthy, None, 200),
+            ),
+            observation_to_record(
+                "wss://tie.example",
+                ProbeKind::Inbox,
+                &simple_obs(RelayHealthState::Healthy, None, 150),
+            ),
+            observation_to_record(
+                "wss://live-newer.example",
+                ProbeKind::Nip65,
+                &simple_obs(RelayHealthState::Healthy, None, 100),
+            ),
+            RelayHealthObservationRecord {
+                relay_url: "wss://invalid.example".into(),
+                probe_kind: "unknown-kind".into(),
+                last_healthy_unix: None,
+                first_unhealthy_unix: None,
+                consecutive_failures: 0,
+                last_state: "healthy".into(),
+                last_fault: None,
+                checked_at_unix: 300,
+            },
+        ];
+        let mut live_results = BTreeMap::new();
+        live_results.insert(
+            ("wss://persisted-newer.example".into(), ProbeKind::Inbox),
+            simple_obs(
+                RelayHealthState::Suspected,
+                Some(RelayHealthFault::Unreachable),
+                199,
+            ),
+        );
+        live_results.insert(
+            ("wss://tie.example".into(), ProbeKind::Inbox),
+            simple_obs(
+                RelayHealthState::Failing,
+                Some(RelayHealthFault::Restricted),
+                150,
+            ),
+        );
+        live_results.insert(
+            ("wss://live-newer.example".into(), ProbeKind::Nip65),
+            simple_obs(
+                RelayHealthState::Suspected,
+                Some(RelayHealthFault::Unreachable),
+                101,
+            ),
+        );
+        let live = CheckSnapshot {
+            results: live_results,
+            checking: BTreeSet::from(["wss://in-flight.example".into()]),
+        };
+
+        let merged = merge_check_snapshot(&persisted, &live);
+        assert_eq!(
+            merged
+                .results
+                .get(&("wss://persisted-newer.example".into(), ProbeKind::Inbox))
+                .map(|o| (o.state, o.checked_at_unix)),
+            Some((RelayHealthState::Healthy, 200))
+        );
+        assert_eq!(
+            merged
+                .results
+                .get(&("wss://tie.example".into(), ProbeKind::Inbox))
+                .map(|o| (o.state, o.checked_at_unix)),
+            Some((RelayHealthState::Failing, 150))
+        );
+        assert_eq!(
+            merged
+                .results
+                .get(&("wss://live-newer.example".into(), ProbeKind::Nip65))
+                .map(|o| (o.state, o.checked_at_unix)),
+            Some((RelayHealthState::Suspected, 101))
+        );
+        assert!(
+            !merged
+                .results
+                .keys()
+                .any(|(url, _)| url == "wss://invalid.example")
+        );
+        assert_eq!(merged.checking, live.checking);
     }
 }
