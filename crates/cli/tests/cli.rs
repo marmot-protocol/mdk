@@ -1259,6 +1259,7 @@ fn run_json_until_child_exits(
             if child.child().try_wait().expect("child status").is_some() {
                 return (value, child.output());
             }
+            drop(child.child().stdin.take());
             command_value = Some(value);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1275,24 +1276,31 @@ fn run_json_until_child_exits(
 #[test]
 fn run_json_until_child_exits_does_not_repeat_successful_command() {
     let home = tempfile::tempdir().expect("tempdir");
-    let child = KillOnDrop::spawn(
-        Command::new("sh")
-            .args(["-c", "sleep 0.2"])
+    let mut child = KillOnDrop::spawn(
+        Command::new("cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     );
-    let calls = std::cell::Cell::new(0);
+    child
+        .child()
+        .stdin
+        .as_mut()
+        .expect("cat stdin")
+        .write_all(b"sent")
+        .expect("write to cat");
+    let mut calls = 0;
 
     let (value, output) =
         run_json_until_child_exits(home.path(), child, Duration::from_secs(2), |_| {
-            let next = calls.get() + 1;
-            calls.set(next);
-            assert_eq!(next, 1, "successful command must not be repeated");
+            calls += 1;
+            assert_eq!(calls, 1, "successful command must not be repeated");
             Ok(serde_json::json!({ "sent": true }))
         });
 
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls, 1);
     assert!(output.status.success());
+    assert_eq!(output.stdout, b"sent");
     assert_eq!(value["sent"], true);
 }
 
@@ -3461,14 +3469,21 @@ fn relay_health_check_probes_one_shot_and_through_daemon() {
     assert_eq!(checked_json["inbox_list"], "published");
     assert_eq!(checked_json["highest_severity"], Value::Null);
     assert_eq!(checked_json["warnings"], serde_json::json!([]));
-    let rows = checked_json["rows"].as_array().expect("checked rows");
-    assert_eq!(rows.len(), 2, "{checked_json}");
-    for row in rows {
-        assert_eq!(row["state"], "healthy", "{row}");
-        assert_eq!(row["fault"], Value::Null, "{row}");
-        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
-        assert_eq!(row["checking"], false, "{row}");
-    }
+    let checked_times = |snapshot: &Value| {
+        let rows = snapshot["rows"].as_array().expect("checked rows");
+        assert_eq!(rows.len(), 2, "{snapshot}");
+        [relay_a.url(), relay_b.url()].map(|url| {
+            let row = rows
+                .iter()
+                .find(|row| row["url"] == url)
+                .unwrap_or_else(|| panic!("missing {url}: {snapshot}"));
+            assert_eq!(row["state"], "healthy", "{row}");
+            assert_eq!(row.get("fault"), Some(&Value::Null), "{row}");
+            assert_eq!(row["checking"], false, "{row}");
+            row["checked_at_unix"].as_u64().expect("check timestamp")
+        })
+    };
+    checked_times(&checked_json);
 
     let checked_plain = run_plain(
         home.path(),
@@ -3514,13 +3529,7 @@ fn relay_health_check_probes_one_shot_and_through_daemon() {
         "health",
         "--check",
     ]);
-    let daemon_rows = daemon_checked["rows"].as_array().expect("daemon rows");
-    assert_eq!(daemon_rows.len(), 2, "{daemon_checked}");
-    for row in daemon_rows {
-        assert_eq!(row["state"], "healthy", "{row}");
-        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
-        assert_eq!(row["checking"], false, "{row}");
-    }
+    let probe_times = checked_times(&daemon_checked);
 
     // Subsequent local read through the daemon preserves the worker's cached check results.
     let daemon_local = cli(home.path()).run(&[
@@ -3531,10 +3540,7 @@ fn relay_health_check_probes_one_shot_and_through_daemon() {
         "relays",
         "health",
     ]);
-    for row in daemon_local["rows"].as_array().expect("daemon local rows") {
-        assert_eq!(row["state"], "healthy", "{row}");
-        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
-    }
+    assert_eq!(checked_times(&daemon_local), probe_times);
 
     stop_daemon_cleanly(&socket);
 }
@@ -3820,23 +3826,33 @@ fn account_import_rejects_invalid_relay_before_creating_account() {
 
 #[test]
 fn account_relay_lists_checks_a_pubkey_from_bootstrap_relays() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let publisher = tempfile::tempdir().expect("publisher");
+    let reader = tempfile::tempdir().expect("reader");
     let relay = test_relay_url();
-    let (_default_relay_a, _default_relay_b, default_relays) = two_default_relays();
+    let (a, b, default_relays) = two_default_relays();
 
-    let created = create_account_with_relays(home.path(), &default_relays, relay);
+    let created = create_account_with_relays(publisher.path(), &default_relays, relay);
     let account_id = created["account_id"].as_str().expect("account id");
 
-    let checked = cli(home.path()).run(&[
-        "account",
-        "relay-lists",
-        account_id,
-        "--bootstrap-relays",
-        relay,
-    ]);
+    let checked = run_json_without_relay(
+        reader.path(),
+        &[
+            "account",
+            "relay-lists",
+            account_id,
+            "--bootstrap-relays",
+            relay,
+        ],
+    );
 
     assert_eq!(checked["account_id"], account_id);
     assert_eq!(checked["relay_lists"]["complete"], true);
+    for kind in ["nip65", "inbox"] {
+        assert_eq!(
+            checked["relay_lists"][kind]["relays"],
+            relay_pair_json(&a, &b)
+        );
+    }
     assert_eq!(
         checked["relay_lists"]["bootstrap_relays"],
         serde_json::json!([relay])
@@ -4012,8 +4028,10 @@ fn global_account_selects_subject_for_keys_fetch_and_relay_lists() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = test_relay_url();
 
+    let other = create_local_account_id(home.path());
     let created = create_account_with_relays(home.path(), relay, relay);
     let account_id = created["account_id"].as_str().expect("account id");
+    assert_ne!(other, account_id);
 
     let account_cli = cli(home.path()).account(account_id);
     let relay_lists = account_cli.run(&["account", "relay-lists", "--bootstrap-relays", relay]);
@@ -5808,7 +5826,7 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
 fn chats_list_archived_rows_carry_projection_keys() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let (_alice, bob, created_group) = create_pair_group(home.path(), "group", "general");
+    let (alice, bob, created_group) = create_pair_group(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
@@ -5816,18 +5834,42 @@ fn chats_list_archived_rows_carry_projection_keys() {
     let archived = bob_cli.run(&["chats", "archive", group_id]);
     assert_eq!(archived["group"]["archived"], true);
 
-    // `chats list-archived` goes through the same batched projection read as
-    // `chats list`, so its rows carry the same five additive projection keys
-    // (empty defaults for a chat with no messages or reads).
     let listed = bob_cli.run(&["chats", "list-archived"]);
     let row = &listed["chats"][0];
     assert_eq!(row["group_id"], group_id);
     assert_eq!(row["archived"], true);
     assert_eq!(row["unread_count"], 0);
     assert_eq!(row["has_unread"], false);
-    assert!(row["last_message"].is_null());
-    assert!(row["last_read_message_id_hex"].is_null());
-    assert!(row["last_read_timeline_at"].is_null());
+    for key in [
+        "last_message",
+        "last_read_message_id_hex",
+        "last_read_timeline_at",
+    ] {
+        assert_eq!(row.get(key), Some(&Value::Null), "{key}: {row}");
+    }
+
+    bob_cli.run(&["chats", "unarchive", group_id]);
+    let seed = bob_cli.run(&["message", "send", "--group", group_id, "seed"]);
+    let seed_id = seed["message_ids"][0].as_str().expect("seed id");
+    sync_until_message(home.path(), test_relay_url(), &alice, "seed");
+    let alice_cli = cli(home.path()).account(&alice);
+    advance_peer_epoch(alice_cli, bob_cli, group_id, "updated");
+    let reply = alice_cli.run(&["message", "send", "--group", group_id, "reply"]);
+    let reply_id = reply["message_ids"][0].as_str().expect("reply id");
+    sync_until_message(home.path(), test_relay_url(), &bob, "reply");
+    bob_cli.run(&["chats", "archive", group_id]);
+
+    let listed = bob_cli.run(&["chats", "list-archived"]);
+    let row = &listed["chats"][0];
+    assert_eq!(row["group_id"], group_id);
+    assert_eq!(row["archived"], true);
+    assert_eq!(row["unread_count"], 1);
+    assert_eq!(row["has_unread"], true);
+    assert_eq!(row["last_message"]["message_id_hex"], reply_id);
+    assert_eq!(row["last_message"]["sender"], alice);
+    assert_eq!(row["last_message"]["plaintext"], "reply");
+    assert_eq!(row["last_read_message_id_hex"], seed_id);
+    assert!(row["last_read_timeline_at"].is_u64(), "{row}");
 }
 
 #[test]
