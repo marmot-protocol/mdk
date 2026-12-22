@@ -880,14 +880,20 @@ async fn an_app_publish_after_an_unnoted_removal_is_refused() {
     let (devices, group) = tagging_devices().await;
     let (_dirs, relay, laptop_app) = reopen_after_unnoted_removal(devices, &group).await;
     let attempted = relay.attempted_events().len();
-    laptop_app
+    let profile = laptop_app
         .publish_user_profile("alice", UserProfileMetadata::default(), profile_bootstrap())
         .await
         .unwrap_err();
-    laptop_app
+    let lists = laptop_app
         .publish_account_relay_lists("alice", profile_bootstrap())
         .await
         .unwrap_err();
+    for error in [profile, lists] {
+        assert!(
+            matches!(&error, AppError::Transport(cgka_traits::TransportAdapterError::Publish(reason)) if reason == "this device is unlinked"),
+            "{error:?}"
+        );
+    }
     assert_eq!(
         relay.attempted_events().len(),
         attempted,
@@ -2302,51 +2308,93 @@ async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_r
 
     const PQ_ID: u16 = 0x0020;
 
-    let (devices, group) = tagging_devices().await;
+    // Keep the laptop's original classical leaf on the phone. Only the
+    // sign-in read tells the phone about the new secondary slot.
+    let classical = || {
+        device_group_defaults()
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID])
+            .with_directory_max_future_skew(std::time::Duration::from_secs(60 * 60))
+    };
+    let mut devices = phone_and_laptop_with(classical(), DEFAULT_CIPHERSUITE_ID).await;
+    let group = found_device_group(
+        &mut devices.phone,
+        &mut devices.laptop,
+        devices.link.clone(),
+    )
+    .await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    exchange_tag_updates(&mut devices.phone, &mut devices.laptop, &devices.relay).await;
+    assert_eq!(
+        devices.phone.runtime.group_ciphersuite_id(&group).unwrap(),
+        DEFAULT_CIPHERSUITE_ID
+    );
     let Devices {
         _dirs,
         relay,
         phone_app,
         mut phone,
         laptop,
+        laptop_app,
         ..
     } = devices;
     let laptop_primary_hex = own_slot(&laptop);
     let laptop_slot = slot_of(&laptop);
     let derived_pq_slot = hex::encode(derive_suite_slot(&laptop_slot, PQ_ID));
     let account_id_hex = account_id_hex(&phone_app);
-    drop(laptop);
+    drop((laptop, laptop_app));
 
     // Reopen laptop with `[0x0001, 0x0020]` so it advertises `0x0020` and publishes
     // its derived secondary slot; phone journals that slot on a sign-in read.
-    let laptop_pq_app = MarmotApp::with_relay_and_config(
-        _dirs[1].path(),
-        "wss://relay.example",
-        MarmotAppConfig::default()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-    )
-    .with_test_relay_client(relay.clone());
-    let mut cursor = published_count(&relay);
+    let laptop_pq_app = device_group_app_with(
+        &_dirs[1],
+        relay.clone(),
+        device_group_defaults().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+    );
+    remember_test_member_inbox(&laptop_pq_app, &account_id_hex, "wss://relay.example");
     let mut laptop_pq = laptop_pq_app.client("alice").await.unwrap();
+    let clock = Arc::new(crate::tests::welcome_routes::TestClock(
+        std::sync::atomic::AtomicU64::new(unix_now_seconds()),
+    ));
+    *laptop_pq.runtime = laptop_pq.runtime.with_maintenance_sources(
+        clock.clone(),
+        Arc::new(marmot_session::SystemMonotonicClock::default()),
+        Arc::new(marmot_session::OsEntropy),
+    );
+    laptop_pq.publish_key_package().await.unwrap();
     laptop_pq.run_due_maintenance().await.unwrap();
-    deliver_and_sync(&mut phone, &relay, &mut cursor).await;
+    // Secondary publication waits 15 minutes after the laptop advertises the suite.
+    clock
+        .0
+        .fetch_add(16 * 60, std::sync::atomic::Ordering::SeqCst);
+    published_key_package(&mut laptop_pq, &relay).await;
+    assert!(relay_serves_slot(&relay, &derived_pq_slot));
     phone.check_sign_ins().await.unwrap();
-    drop(laptop_pq);
+    drop((laptop_pq, laptop_pq_app));
+    relay_empties_slot(&relay, &derived_pq_slot);
 
-    // Reopen phone as default `[0x0001]`-only so in-memory `observed_account_slot_ciphersuites`
-    // is empty; removal must still discover `derived_pq_slot` from the persisted journal
-    // (`observed_account_slot_ids`) and withdraw both primary and derived secondary slots.
-    drop(phone);
+    drop((phone, phone_app));
+    let phone_app = device_group_app_with(&_dirs[0], relay.clone(), classical());
+    assert!(
+        phone_app
+            .directory()
+            .observed_account_slot_ids(&account_id_hex)
+            .unwrap()
+            .contains(&derived_pq_slot)
+    );
     let mut phone_reopened = phone_app.client("alice").await.unwrap();
+    assert_eq!(
+        phone_reopened.runtime.supported_ciphersuite_ids(),
+        [DEFAULT_CIPHERSUITE_ID]
+    );
+    assert_eq!(
+        slot_deletions(&relay, &account_id_hex, &laptop_primary_hex),
+        0
+    );
+    assert_eq!(slot_deletions(&relay, &account_id_hex, &derived_pq_slot), 0);
     phone_reopened
         .remove_linked_device(&laptop_primary_hex)
         .await
         .unwrap();
-    let _ = group;
     phone_reopened.run_due_maintenance().await.unwrap();
 
     assert!(

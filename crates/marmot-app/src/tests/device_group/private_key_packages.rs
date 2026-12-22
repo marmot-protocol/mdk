@@ -1300,27 +1300,24 @@ async fn a_withdrawn_sibling_welcome_joins_nothing() {
     assert!(devices.phone.state_group_record(&chat).is_some());
 }
 
-/// Deliver every group message on `relay` to `client`, whatever projecting
-/// it does.
-async fn deliver_group_messages_letting_projection_fail(
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-) -> usize {
-    let events = relay.published_events.lock().unwrap().clone();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    let mut failed = 0;
-    for event in events
-        .iter()
-        .filter(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
-    {
-        let delivery = group_delivery(&account.account_id_hex, event);
-        failed += usize::from(client.ingest_received_delivery(delivery).await.is_err());
-    }
-    failed
+async fn welcome_projection_error(devices: &mut Devices, before: usize) -> AppError {
+    let account = devices.phone_app.account_home().account("alice").unwrap();
+    let delivery = {
+        let events = devices.relay.published_events.lock().unwrap();
+        let [event] = &events[before..] else {
+            panic!("expected one new Welcome carrier")
+        };
+        assert_eq!(
+            event.kind,
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE
+        );
+        group_delivery(&account.account_id_hex, event)
+    };
+    devices
+        .phone
+        .ingest_received_delivery(delivery)
+        .await
+        .unwrap_err()
 }
 
 /// A second connection to the phone's account database, for a test to make
@@ -1354,15 +1351,23 @@ fn account_database(app: &MarmotApp) -> rusqlite::Connection {
 async fn a_sibling_welcome_whose_admission_read_fails_is_kept_on_retry() {
     let (mut devices, group, [chat]) = tagging_devices_with_chats::<1>().await;
     let welcome = adding_the_phone(&mut devices, &chat).await;
+    let before = published_count(&devices.relay);
     send_sibling_welcome(&mut devices.laptop, &group, &welcome).await;
 
     let connection = phone_database(&devices);
     connection
         .execute_batch("ALTER TABLE cgka_private_key_packages RENAME TO held_aside")
         .unwrap();
-    let failed =
-        deliver_group_messages_letting_projection_fail(&mut devices.phone, &devices.relay).await;
-    assert!(failed > 0);
+    let failed = welcome_projection_error(&mut devices, before).await;
+    assert!(
+        matches!(
+            failed.as_engine_error(),
+            Some(cgka_traits::error::EngineError::Storage(
+                cgka_traits::storage::StorageError::Backend(detail)
+            )) if detail.contains("no such table: cgka_private_key_packages")
+        ),
+        "{failed:?}"
+    );
     assert_eq!(stashed(&devices.phone), 0);
 
     connection
@@ -1381,6 +1386,7 @@ async fn a_sibling_welcome_whose_admission_read_fails_is_kept_on_retry() {
 async fn a_sibling_welcome_whose_stash_write_fails_is_kept_on_retry() {
     let (mut devices, group, [chat]) = tagging_devices_with_chats::<1>().await;
     let welcome = adding_the_phone(&mut devices, &chat).await;
+    let before = published_count(&devices.relay);
     send_sibling_welcome(&mut devices.laptop, &group, &welcome).await;
 
     let connection = phone_database(&devices);
@@ -1390,9 +1396,11 @@ async fn a_sibling_welcome_whose_stash_write_fails_is_kept_on_retry() {
              BEGIN SELECT RAISE(ABORT, 'injected stash failure'); END;",
         )
         .unwrap();
-    let failed =
-        deliver_group_messages_letting_projection_fail(&mut devices.phone, &devices.relay).await;
-    assert!(failed > 0);
+    let failed = welcome_projection_error(&mut devices, before).await;
+    assert!(
+        matches!(&failed, AppError::Storage(cgka_traits::storage::StorageError::Backend(detail)) if detail.contains("injected stash failure")),
+        "{failed:?}"
+    );
     assert_eq!(stashed(&devices.phone), 0);
 
     connection.execute_batch("DROP TRIGGER fail_stash").unwrap();
@@ -3741,7 +3749,9 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
             let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
 
             // Dual-suite phone must NOT issue 0x0020 stock to classical-only laptop.
-            assert!(issued(&phone).iter().all(|r| {
+            let stock = issued(&phone);
+            assert!(!stock.is_empty());
+            assert!(stock.iter().all(|r| {
                 marmot_session::private_key_package_ciphersuite_id(&r.key_package)
                     == Some(DEFAULT_CIPHERSUITE_ID)
             }));
@@ -3755,38 +3765,79 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
                 want: 5,
                 ciphersuite: PQ_SUITE,
             };
-            phone
-                .send_device_group_message(
-                    &group,
-                    KIND_PRIVATE_KEY_PACKAGE_REQUEST,
-                    v2_pq_req.encode(),
-                )
-                .await
-                .unwrap();
+            assert!(
+                phone
+                    .send_device_group_message(
+                        &group,
+                        KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+                        v2_pq_req.encode(),
+                    )
+                    .await
+                    .unwrap()
+            );
             deliver_all(&mut laptop, &relay).await;
             assert_eq!(issued(&laptop).len(), issued_before);
 
-            // Phone sends a mixed `[0x0001, 0x0020]` `kind 460` hand-off to classical-only
-            // laptop: laptop atomically drops the whole hand-off and stores neither package.
-            let received_before = received_from(&laptop, &phone_slot).len();
-            let classical_kp = phone
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
-                .unwrap();
-            let pq_kp = phone
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(PQ_SUITE)
-                .unwrap();
-            let mixed = PrivateKeyPackageHandOff {
-                from: phone_slot,
-                to: laptop_slot,
-                key_packages: vec![classical_kp, pq_kp],
+            let now = crate::unix_now_seconds();
+            let roster = roster(&laptop, &group);
+            let mut issue = |suite| {
+                assert_eq!(
+                    phone
+                        .runtime
+                        .issue_private_key_packages_for_ciphersuite(
+                            &laptop_slot,
+                            1,
+                            None,
+                            now,
+                            suite
+                        )
+                        .unwrap(),
+                    1
+                );
+                let record = issued_in(&phone, suite)
+                    .into_iter()
+                    .find(|r| !r.hand_off_queued && r.recipient_slot == laptop_slot)
+                    .unwrap();
+                let package = KeyPackage::new(record.key_package)
+                    .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
+                let metadata =
+                    marmot_session::validate_received_private_key_package_for_ciphersuite(
+                        &package,
+                        &laptop.runtime.self_id(),
+                        &roster,
+                        &phone_slot,
+                        now,
+                        DEFAULT_CIPHERSUITE_ID,
+                    )
+                    .unwrap();
+                assert_eq!(metadata.ciphersuite, suite);
+                package
             };
-            send_hand_off(&mut phone, &group, &mixed).await;
-            deliver_all(&mut laptop, &relay).await;
-            assert_eq!(received_from(&laptop, &phone_slot).len(), received_before);
+            let classical = issue(DEFAULT_CIPHERSUITE_ID);
+            let pq = issue(PQ_SUITE);
+            let before = received_from(&laptop, &phone_slot);
+            for (key_packages, accepted) in [
+                (vec![classical.clone(), pq.clone()], false),
+                (vec![pq], false),
+                (vec![classical.clone()], true),
+            ] {
+                let hand_off = PrivateKeyPackageHandOff {
+                    from: phone_slot,
+                    to: laptop_slot,
+                    key_packages,
+                };
+                let mut cursor = published_count(&relay);
+                send_hand_off(&mut phone, &group, &hand_off).await;
+                assert_eq!(group_messages_since(&relay, cursor), 1);
+                deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
+                let after = received_from(&laptop, &phone_slot);
+                if accepted {
+                    assert_eq!(after.len(), before.len() + 1);
+                    assert!(after.iter().any(|r| r.key_package == classical.bytes()));
+                } else {
+                    assert_eq!(after, before);
+                }
+            }
         })
     }
     scenario().await;
