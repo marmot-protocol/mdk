@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -9,12 +10,11 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-use nostr::nips::nip59::GiftWrapBuilder;
 #[cfg(test)]
 use nostr::prelude::FinalizeEvent;
 use nostr::prelude::{
-    Event, EventBuilder, FinalizeEventAsync, FinalizeUnsignedEvent, Keys, Kind, PublicKey,
-    Signature, Tag, Timestamp, UnsignedEvent,
+    Event, EventBuilder, FinalizeUnsignedEvent, Keys, Kind, PublicKey, Signature, Tag, Timestamp,
+    UnsignedEvent,
 };
 use rand::{RngCore, rngs::OsRng};
 use secp256k1::{
@@ -26,7 +26,7 @@ use serde::{
     de::{DeserializeOwned, Error as _, IgnoredAny, SeqAccess, Visitor},
 };
 use sha2::{Digest, Sha256};
-use transport_nostr_peeler::{MarmotNostrSigner, NostrTransportEvent};
+use transport_nostr_peeler::{MarmotNostrSigner, NostrTransportEvent, gift_wrap_rumor};
 use zeroize::Zeroizing;
 
 use cgka_traits::MARMOT_APP_EVENT_KIND_POLL;
@@ -1236,8 +1236,7 @@ pub async fn build_notification_gift_wrap(
     let content = build_notification_rumor_content(tokens)?;
     let seal_keys = Keys::generate();
     let rumor = notification_rumor(seal_keys.public_key(), PushGossipVersion::V1, content);
-    let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
-        .finalize_async(&seal_keys)
+    let gift_wrap = gift_wrap_rumor(Arc::new(seal_keys), server_pubkey, rumor)
         .await
         .map_err(|err| AppError::Publish(format!("notification gift wrap: {err}")))?;
     NostrTransportEvent::from_nostr_event(&gift_wrap)
@@ -4132,8 +4131,7 @@ pub(crate) mod push_v2 {
         })?;
         let seal_keys = Keys::generate();
         let rumor = build_notification_rumor_v2(seal_keys.public_key(), tokens)?;
-        let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
-            .finalize_async(&seal_keys)
+        let gift_wrap = gift_wrap_rumor(Arc::new(seal_keys), server_pubkey, rumor)
             .await
             .map_err(|err| AppError::Publish(format!("notification v2 gift wrap: {err}")))?;
         NostrTransportEvent::from_nostr_event(&gift_wrap)

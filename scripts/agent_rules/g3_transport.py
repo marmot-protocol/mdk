@@ -94,9 +94,6 @@ NIP59_WRAP = re.compile(
     r"\b(?:GiftWrapBuilder|GiftWrapSealBuilder|EventBuilder::gift_wrap\w*|nip59::(?:gift_wrap(?!_rumor)\w*|make_seal))\b"
 )
 NIP59_HOME = "crates/transport-nostr-peeler/src/nip59.rs"
-# Production wraps that predate the rule; route them through `gift_wrap_rumor`
-# and drop the entry.
-LEGACY_NIP59_WRAP_BASELINE = {"crates/marmot-app/src/notifications.rs"}
 
 ROUTING_TAG_READ = re.compile(r"\.tag_values?\(\s*(?:\"[hp]\"|GROUP_TAG|RECIPIENT_TAG)\s*\)")
 NIP104_KIND = re.compile(r"\bKind::(?:MlsKeyPackage|MlsKeyPackageRelays)\b|\bKind::(?:Custom|from)\(\s*(?:443|10_?051)(?:u16)?\s*\)")
@@ -343,7 +340,7 @@ def check(root: Path) -> list[str]:
     rust = list(_production_rust(root, "crates"))
     violations += _scan(
         root,
-        [rel for rel in rust if rel.as_posix() != NIP59_HOME and rel.as_posix() not in LEGACY_NIP59_WRAP_BASELINE],
+        [rel for rel in rust if rel.as_posix() != NIP59_HOME],
         NIP59_WRAP,
         "NIP-59 wrap built outside transport_nostr_peeler::gift_wrap_rumor",
         "g3-nip59-single-wrap",
