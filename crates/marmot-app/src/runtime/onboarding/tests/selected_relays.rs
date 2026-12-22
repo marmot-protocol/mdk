@@ -362,6 +362,44 @@ async fn restricting_an_account_during_the_inbox_lookup_prevents_automatic_creat
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricting_an_account_before_the_first_send_prevents_automatic_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = Arc::new(runtime(dir.path(), network.clone()));
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+    let setup = runtime.account_setup();
+    setup
+        .begin_with_keys(&keys, auto_inbox_options())
+        .await
+        .unwrap();
+    let hold = OnboardingTestHold::new();
+    *setup
+        .state
+        .onboarding_test_holds
+        .auto_inbox_send
+        .lock()
+        .unwrap() = Some(hold.clone());
+    let task = spawn_onboarding(&runtime, &id);
+    hold.wait_until_entered().await;
+    runtime
+        .accounts()
+        .app
+        .set_account_selected_relays_only(&id, true)
+        .unwrap();
+    hold.release.notify_one();
+    let snapshot = task.await.unwrap().unwrap();
+    assert_eq!(
+        snapshot.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::NeedsInput
+    );
+    assert!(network.attempts.lock().is_empty());
+    assert!(setup.persisted_checkpoint(&id).auto_inbox.is_none());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricting_an_account_retires_an_automatic_inbox_list_no_relay_received() {
     let dir = tempfile::tempdir().unwrap();
     let network = Arc::new(Network::default());

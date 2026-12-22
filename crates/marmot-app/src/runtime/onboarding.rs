@@ -284,6 +284,7 @@ struct OnboardingTestHolds {
     pub setup_cleanup: StdMutex<Option<Arc<OnboardingTestHold>>>,
     pub worker_reap: StdMutex<Option<Arc<OnboardingTestHold>>>,
     pub cancellation_recovery: StdMutex<Option<Arc<OnboardingTestHold>>>,
+    pub auto_inbox_send: StdMutex<Option<Arc<OnboardingTestHold>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -4018,10 +4019,6 @@ impl AccountSetup<'_> {
                 ));
             }
             if let Some(recommended) = recommended_inbox
-                // The choice can change while the lookup runs.
-                && self
-                    .app()
-                    .account_allows_public_indexers(&c.snapshot.account_id_hex)
                 && !c.seen_signed_inbox_list
                 && c.records[OnboardingStep::InboxRelays.index()].is_none()
                 && !self.has_cached_inbox_list(&c.snapshot.account_id_hex)
