@@ -1668,6 +1668,23 @@ mod tests {
             .unwrap()
             .json;
         assert_eq!(reply_again, reply);
+        // Identical sender, kind, content, tags, and second produce the same
+        // NIP-01 event id and are refused as a message identity collision
+        // (LOCAL-SENDS.md). Wait until the clock passes `first`'s second so
+        // the deliberate second send under a new token has a distinct id.
+        let first_created_at = app
+            .timeline_message("alice", &group_id, parent)
+            .unwrap()
+            .unwrap()
+            .timeline_at;
+        while SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            <= first_created_at
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let twin = send_as("alert-2", None, "nginx is down")
             .await
             .unwrap()
