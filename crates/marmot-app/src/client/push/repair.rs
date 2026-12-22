@@ -805,7 +805,7 @@ impl AppClient {
     /// (`NotYet`) groups return `None` so `Job::Push` never busy-loops on a
     /// zero-duration wait.
     pub(super) fn next_future_push_repair_due_at_ms(&self, now_ms: i64) -> Option<i64> {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return None;
         }
         self.push_repairs
@@ -857,7 +857,7 @@ impl AppClient {
     /// state. Called from `Job::Push` right after advancing the fetch clock so
     /// jittered reply deadlines are armed directly without an extra retry hop.
     pub(crate) fn decide_due_push_repairs(&mut self) {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+        if self.push_gossip_held()
             || (self.push_repairs.asks.is_empty() && self.push_repairs.replied_at_ms.is_empty())
         {
             return;
@@ -914,9 +914,7 @@ impl AppClient {
     /// sends an already-decided reply) only once it has processed the backlog,
     /// and replies others already sent can cancel its own.
     pub(crate) async fn send_due_push_repairs(&mut self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
-            || self.push_repairs.asks.is_empty()
-        {
+        if self.push_gossip_held() || self.push_repairs.asks.is_empty() {
             return false;
         }
         let now_ms = self.push_now_ms();

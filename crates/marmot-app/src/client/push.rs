@@ -1300,11 +1300,13 @@ impl AppClient {
         ))
     }
 
-    /// Whether this client sends no push gossip: its device is signing out, or
-    /// it is a `Frozen` wake-collection pass (NSE), whose retries wait for an
-    /// `Advance` runtime (mdk#2628 D67). Every check that schedules a push
-    /// retry must read this too: work the retry will not send would be
-    /// scheduled again after every turn (mdk#4857).
+    /// Whether this client holds back its announces, snapshots, repair replies
+    /// and share retries: its device is signing out, or it is a `Frozen`
+    /// wake-collection pass (NSE), whose retries wait for an `Advance` runtime
+    /// (mdk#2628 D67). What sends them and what schedules them both read this:
+    /// work that is scheduled but not sent would be scheduled again after
+    /// every turn (mdk#4857). A host's own push command still shares or
+    /// removes its token.
     pub(crate) fn push_gossip_held(&self) -> bool {
         self.signing_out() || self.app.cursor_persistence() == crate::CursorPersistence::Frozen
     }
@@ -1584,7 +1586,7 @@ impl AppClient {
     /// Whether any owed push snapshot is ready to send once its jitter window
     /// finishes, so the worker's `Job::Push` timer stays armed until it comes due.
     pub(crate) fn has_pending_push_snapshot_jitter(&self) -> bool {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return false;
         }
         let now_ms = self.push_now_ms();
@@ -1605,7 +1607,7 @@ impl AppClient {
     /// fallback tick. Already-due work and held groups return `None` so
     /// `Job::Push` falls back to the retry timer instead of busy-looping.
     pub(crate) fn next_push_jitter_wait(&self) -> Option<std::time::Duration> {
-        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        if self.push_gossip_held() {
             return None;
         }
         let now_ms = self.push_now_ms();

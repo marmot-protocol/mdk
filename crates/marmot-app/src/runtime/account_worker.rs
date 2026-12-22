@@ -15134,6 +15134,13 @@ mod tests {
             client.take_queued_push_registration_share(),
             "the queued wake is kept for a sign-out that ends without a wipe"
         );
+        // A host push command reaches this without going through the retry.
+        client.send_due_push_announces().await;
+        let gossip = app
+            .group_push_gossip_state(&account.label, &hex::encode(group.as_slice()))
+            .unwrap()
+            .expect("the owed announce is recorded");
+        assert_eq!(gossip.last_announced_at_ms, None);
 
         drop(signing_out);
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
