@@ -915,6 +915,8 @@ pub(crate) struct MarmotAppInner {
     #[cfg(test)]
     pub(crate) local_open_gates: local_open_test_gate::LocalOpenGates,
     #[cfg(test)]
+    pub(crate) contended_storage_closes: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     pub(crate) legacy_projection_open_hook: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
     #[cfg(test)]
     pub(crate) inventory_snapshot_between_reads: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
@@ -2512,6 +2514,8 @@ impl MarmotApp {
                 directory_handle_acquire_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
                 local_open_gates: local_open_test_gate::LocalOpenGates::default(),
+                #[cfg(test)]
+                contended_storage_closes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
                 legacy_projection_open_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
@@ -8768,6 +8772,15 @@ impl MarmotApp {
         // existed. Holding the writer means every opener has either published
         // (so the drain below closes it) or has not yet checked the flag (so it
         // will refuse).
+        #[cfg(test)]
+        if matches!(
+            self.inner.storage_lifecycle.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            self.inner
+                .contended_storage_closes
+                .fetch_add(1, Ordering::Release);
+        }
         let _lifecycle = self
             .inner
             .storage_lifecycle
