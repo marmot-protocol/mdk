@@ -34,6 +34,11 @@ on:
         required: false
         default: ""
         type: string
+      app_catalog_only:
+        description: Run only the public app catalogs, for a caller that also requires simulator-nightly.yml on this commit
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -54,6 +59,8 @@ env:
 jobs:
   hardening:
     name: Weekly or release convergence hardening
+    # Everything a weekly_manual run does here, simulator-nightly.yml also does.
+    if: ${{ !inputs.app_catalog_only }}
     runs-on: ubuntu-latest
     # GitHub-hosted jobs are capped at six hours. Lane wall budgets stay below
     # this ceiling so collection, enforcement, and upload retain headroom.
@@ -88,7 +95,6 @@ jobs:
         run: |
           install -d -m 700 \
             "$CGKA_LANE_EVIDENCE_DIR/steps" \
-            target/cgka-weekly-reliability \
             target/cgka-adversarial-reliability-ci \
             target/cgka-distributed-container-evidence
 
@@ -165,7 +171,7 @@ jobs:
             observe-step \
             --name weekly-core \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/weekly-core.json" \
-            -- just convergence-weekly-lane
+            -- just convergence-nightly-lane
 
       - name: Run weekly/manual real-container campaigns
         if: github.event_name == 'schedule' || inputs.lane == 'weekly_manual'
@@ -195,7 +201,6 @@ jobs:
           cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
-            --artifact-root target/cgka-weekly-reliability \
             --artifact-root target/cgka-adversarial-reliability-ci \
             --artifact-root target/cgka-distributed-container-evidence \
             --disk-root target \
@@ -218,7 +223,6 @@ jobs:
           cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
-            --artifact-root target/cgka-weekly-reliability \
             --artifact-root target/cgka-adversarial-reliability-ci \
             --artifact-root target/cgka-distributed-container-evidence \
             "${manifest_args[@]}" \
@@ -256,7 +260,6 @@ jobs:
         with:
           name: convergence-hardening-${{ github.run_id }}
           path: |
-            target/cgka-weekly-reliability
             target/cgka-adversarial-reliability-ci
             target/cgka-distributed-container-evidence
             target/cgka-hardening-lane-evidence

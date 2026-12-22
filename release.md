@@ -136,7 +136,8 @@ promote a verified RC directly via `.github/workflows/promote-release.yml` (`jus
   monotonically across all tracks and deleted tag names are never reused. No version change is committed on
   `master` for an RC.
 - **Publication gates.** `simulator-nightly` and `convergence-hardening` run on the exact `origin/canary` commit
-  before acquiring the shared macOS `release-lane`. MarmotKit and Marmot C then build in parallel and stage draft
+  before acquiring the shared macOS `release-lane`. The nightly job runs the shared simulator suite once for both, so
+  the hardening gate runs only the public app catalogs. MarmotKit and Marmot C then build in parallel and stage draft
   pre-releases. After the C bundle is ready, the upgrade gate pins the latest published Stable and uses the candidate
   Linux library to open its encrypted accounts. It checks queued delivery, sealed and unsealed Welcomes, and a commit
   the relay stored without acknowledging it to the writer. The publish job requires the upgrade result for the exact

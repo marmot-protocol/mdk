@@ -235,7 +235,7 @@ fn nightly_slow_properties_keep_wide_counts_without_rebuilding_every_test_target
             );
             if recipe == "simulator-full" {
                 assert!(
-                    command.trim_start().starts_with("cargo nextest run ")
+                    command.trim_start().starts_with("run cargo nextest run ")
                         && !command.contains("--no-run"),
                     "nightly must execute the wide property tests"
                 );

@@ -289,9 +289,12 @@ simulator-smoke:
 # Complete generic simulator coverage for the nightly lane. Only the property
 # target uses wider conformance-slow counts; a crate-wide feature build duplicates
 # every linked test binary. Dedicated verification runs in later recipes.
-simulator-full: simulator-filter-contract
-    cargo nextest run -p cgka-conformance-simulator --locked --profile ci -E '{{simulator-dedicated-filter}} and not binary(proptest_invariants)'
-    cargo nextest run -p cgka-conformance-simulator --features conformance-slow --test proptest_invariants --locked --profile ci
+simulator-full:
+    #!/usr/bin/env bash
+    source scripts/keep_going.sh
+    run just simulator-filter-contract
+    run cargo nextest run -p cgka-conformance-simulator --locked --profile ci --no-fail-fast -E '{{simulator-dedicated-filter}} and not binary(proptest_invariants)'
+    run cargo nextest run -p cgka-conformance-simulator --features conformance-slow --test proptest_invariants --locked --profile ci --no-fail-fast
 
 # Deliberately test-filtered: `test-policy-overrides` also switches the
 # harness's default constructor to marmot-app's instant-settlement test
@@ -303,8 +306,10 @@ simulator-fast-maintenance:
 # Post-quantum auto-upgrade and fast-maintenance journeys through the public app
 # runtime and distributed process campaign (mdk#3976, multi-device ReInit & Push v2).
 simulator-pq-auto-upgrade:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --no-tests fail --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor) | test(=pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart) | test(=pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock)'
-    cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --locked --profile ci --no-tests fail --test campaign -E 'test(=mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor)'
+    #!/usr/bin/env bash
+    source scripts/keep_going.sh
+    run cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --no-tests fail --no-fail-fast --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor) | test(=pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart) | test(=pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock)'
+    run cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --locked --profile ci --no-tests fail --no-fail-fast --test campaign -E 'test(=mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
@@ -342,23 +347,27 @@ simulator-filter-contract:
 # Full adversarial reliability gate: all catalog families, test-policy A/B,
 # resource sweeps, sustained headline workloads, and the isolated process runner.
 adversarial-reliability-ci:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -E 'test(/^adversarial_reliability_campaigns::/)'
-    cargo test -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -- adversarial_reliability_campaigns:: --ignored
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -E 'test(/^policy_sweeps::/)'
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test simulator --locked -E 'test(=offline_catchup_family::test_override_reproduces_256_row_capacity_refetch)'
+    #!/usr/bin/env bash
+    source scripts/keep_going.sh
+    run cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked --no-fail-fast -E 'test(/^adversarial_reliability_campaigns::/)'
+    run cargo test -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked --no-fail-fast -- adversarial_reliability_campaigns:: --ignored
+    run cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked --no-fail-fast -E 'test(/^policy_sweeps::/)'
+    run cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test simulator --locked --no-fail-fast -E 'test(=offline_catchup_family::test_override_reproduces_256_row_capacity_refetch)'
     rm -rf -- target/cgka-adversarial-reliability-ci
-    cargo run -p cgka-conformance-simulator --features test-policy-overrides --bin cgka-conformance-campaign --locked -- --cases 1 --case-timeout-secs 300 --out target/cgka-adversarial-reliability-ci --storage file
+    run cargo run -p cgka-conformance-simulator --features test-policy-overrides --bin cgka-conformance-campaign --locked -- --cases 4 --case-timeout-secs 300 --out target/cgka-adversarial-reliability-ci --storage file
 
 # Independent convergence model, lifecycle/fairness, mutation adequacy, and
 # protocol decision gates.
 convergence-verification-ci:
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^route_assurance::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^independent_reference_model::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^lifecycle_model::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^mutation_adequacy::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^protocol_decision_gate::/)'
-    just tla-liveness
-    just tla-liveness-counterexample
+    #!/usr/bin/env bash
+    source scripts/keep_going.sh
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^route_assurance::/)'
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^independent_reference_model::/)'
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^lifecycle_model::/)'
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^mutation_adequacy::/)'
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^protocol_decision_gate::/)'
+    run just tla-liveness
+    run just tla-liveness-counterexample
 
 # Validate the versioned execution-lane policy, all resource/retention/flake
 # budgets, and the release evidence-bundle completeness contract.
@@ -379,14 +388,18 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
-    cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
-    cargo nextest run -p convergence-campaign-runner --locked
-
-convergence-weekly-lane: convergence-nightly-lane
-    rm -rf -- target/cgka-weekly-reliability
-    cargo run -p cgka-conformance-simulator --features test-policy-overrides --bin cgka-conformance-campaign --locked -- --cases 4 --case-timeout-secs 300 --out target/cgka-weekly-reliability --storage file
+convergence-nightly-lane:
+    #!/usr/bin/env bash
+    source scripts/keep_going.sh
+    run just convergence-lane-policy
+    run just simulator-full
+    run just simulator-fast-maintenance
+    run just simulator-pq-auto-upgrade
+    run just adversarial-reliability-ci
+    run just convergence-verification-ci
+    run cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked --no-fail-fast -E 'test(/^semantic_reduction::/)'
+    run cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked --no-fail-fast
+    run cargo nextest run -p convergence-campaign-runner --locked --no-fail-fast
 
 # Current-build four-party route assurance with one additional durable reopen
 # per reviewed transition boundary. Twelve cases cover the complete v1 catalog;
@@ -403,7 +416,7 @@ cross-route-exact-restart-campaign seed="0" cases="12" out="target/cross-route-e
 # A release run must name a reviewed mixed-build manifest rather
 # than silently falling back to a current-build-only campaign.
 convergence-release-hardening-lane manifest:
-    just convergence-weekly-lane
+    just convergence-nightly-lane
     cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- validate "{{manifest}}" --require-mixed-builds
     cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- run "{{manifest}}"
 
