@@ -366,27 +366,11 @@
     "crates/marmot-observability/src/relay_telemetry_export.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-session/tests/session/runtime.rs": {
-      "sleep": 2
-    },
-    "crates/marmot-session/tests/session/runtime/account_devices_advertising.rs": {
-      "sleep": 2
-    },
     "crates/marmot-session/tests/session/runtime/frozen_fanout.rs": {
-      "sleep": 4,
-      "short_timeout": 3
-    },
-    "crates/marmot-session/tests/session/runtime/interrupted_attempt.rs": {
-      "sleep": 1
+      "short_timeout": 1
     },
     "crates/marmot-session/tests/session/runtime/key_package_slot.rs": {
       "short_timeout": 1
-    },
-    "crates/marmot-session/tests/session/runtime/key_package_slot_withdrawal.rs": {
-      "short_timeout": 1
-    },
-    "crates/marmot-session/tests/session/session_lifecycle.rs": {
-      "sleep": 3
     },
     "crates/marmot-uniffi/src/commands/mod.rs": {
       "sleep": 1

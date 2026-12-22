@@ -313,6 +313,29 @@ fn session(
     session_with_registry(path, key, identity, FeatureRegistry::new())
 }
 
+fn manual_convergence_clock() -> Arc<cgka_engine::convergence_clock::ManualConvergenceClock> {
+    Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+        0,
+        unix_now() * 1_000,
+    ))
+}
+
+fn session_with_convergence_clock(
+    path: impl Into<std::path::PathBuf>,
+    key: &SqlCipherKey,
+    identity: &[u8],
+    clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+) -> AccountDeviceSession {
+    AccountDeviceSession::open(
+        mock_session_config(path, key, identity, Arc::new(MockSealer))
+            .legacy_compatibility_profile()
+            .feature_registry(FeatureRegistry::new())
+            .supported_app_components(default_group_components())
+            .convergence_clock_for_test(clock),
+    )
+    .unwrap()
+}
+
 fn deferred_session(
     path: impl Into<std::path::PathBuf>,
     key: &SqlCipherKey,
@@ -3817,7 +3840,17 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("marmot removed obligation key");
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-removed-obl");
-    let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-removed-obl");
+    let bob_clock = manual_convergence_clock();
+    let mut bob = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("bob.sqlite"),
+            &key,
+            b"bob-removed-obl",
+            Arc::new(MockSealer),
+        )
+        .convergence_clock_for_test(bob_clock.clone()),
+    )
+    .unwrap();
     let group_id = join_founding_group(&mut alice, &mut bob, "removed obligation").await;
 
     let mut bob_runtime =
@@ -3854,10 +3887,7 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     // Settle through the session, not the runtime: the runtime's own drain is
     // what runs the event-driven disenrollment, and the hazard is precisely a
     // removal that reached the durable record without it.
-    tokio::time::sleep(std::time::Duration::from_millis(
-        cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
-    ))
-    .await;
+    bob_clock.advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200);
     bob_runtime
         .session_mut()
         .advance_convergence(&group_id)
@@ -5939,12 +5969,20 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
 
     // Build alice (admin) and bob with the MIP-03 self-remove feature so a
     // `Leave` from bob becomes a remove *proposal* that alice auto-commits.
-    let mut alice = session_with_registry(
-        dir.path().join("alice.sqlite"),
-        &key,
-        b"alice",
-        selfremove_registry(),
-    );
+    let alice_clock = manual_convergence_clock();
+    let mut alice = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("alice.sqlite"),
+            &key,
+            b"alice",
+            Arc::new(MockSealer),
+        )
+        .legacy_compatibility_profile()
+        .feature_registry(selfremove_registry())
+        .supported_app_components(default_group_components())
+        .convergence_clock_for_test(alice_clock.clone()),
+    )
+    .unwrap();
     let mut bob = session_with_registry(
         dir.path().join("bob.sqlite"),
         &key,
@@ -6026,7 +6064,12 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
         "ingest should schedule the delayed auto-commit, not publish it immediately"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(2_050)).await;
+    let delay = runtime
+        .session_mut()
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("accepted SelfRemove must arm its auto-commit schedule");
+    alice_clock.advance_ms(delay);
     let advanced = runtime.advance_convergence(&group_id).await.unwrap();
 
     // The auto-published commit was accepted by a relay but missed required_acks
