@@ -2393,13 +2393,6 @@ impl AppRuntimeHarness {
         Ok(accounts)
     }
 
-    fn has_shared_accounts(&self) -> bool {
-        let mut seen = BTreeSet::new();
-        self.participants
-            .values()
-            .any(|p| !seen.insert(&p.account_id))
-    }
-
     fn record_accepted_publication(&mut self, client: &str, publication: &str) {
         self.accepted_publications
             .entry(client.to_owned())
@@ -2620,25 +2613,18 @@ impl ConvergenceSubject for AppRuntimeHarness {
             let message_ids = self
                 .apply_admin_set(action.creator, &group_id, action.initial_admins)
                 .await?;
-            if self.has_shared_accounts() {
-                self.record_exact_ids_and_welcomes_action_events(
-                    action.action_id,
-                    before,
-                    founding_welcome_count,
-                    &message_ids,
-                )
-                .await
-            } else {
-                self.record_relay_action_events(
-                    action.action_id,
-                    action.creator,
-                    before,
-                    true,
-                    founding_welcome_count + message_ids.len(),
-                    &message_ids,
-                )
-                .await
-            }
+            // Match anonymous founding Welcomes strictly as GiftWrap events
+            // alongside the exact admin-promotion commit ids, so background
+            // MlsGroupMessage traffic (for example a kind-447 push announce on
+            // an existing group or device-group upkeep) never trips a count
+            // mismatch or gets attributed to `create_group`.
+            self.record_exact_ids_and_welcomes_action_events(
+                action.action_id,
+                before,
+                founding_welcome_count,
+                &message_ids,
+            )
+            .await
         }
         .await;
         result.and(self.set_all_maintenance_paused(false).await)?;
