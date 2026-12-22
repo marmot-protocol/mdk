@@ -1400,7 +1400,13 @@ mod tests {
             (relay, dir, app, runtime, group, window)
         });
         let _ = &relay;
-        let rev = window.snapshot().unwrap().revision;
+        // A sequence the window never published is always stale. The actor
+        // answers it without reading the group, so neither the deletion below
+        // nor a busy account worker can change the reply.
+        let stale = ConversationWindowRevisionFfi {
+            sequence: u64::MAX,
+            ..window.snapshot().unwrap().revision
+        };
         let cache_guard = window
             .conversion_cache
             .lock()
@@ -1425,29 +1431,34 @@ mod tests {
                 while Arc::strong_count(&race_window.conversion_cache) < 2 {
                     tokio::task::yield_now().await;
                 }
+                // Park a command that has reached the actor but whose reply the
+                // caller has not read. Retry if the actor answers within this
+                // first poll, which would leave nothing in flight.
+                let mut parked = loop {
+                    let mut command = Box::pin(race_window.return_to_latest(stale.clone(), 30_000));
+                    if futures::poll!(&mut command).is_pending() {
+                        break command;
+                    }
+                };
+                // The actor answers commands in order, so this reply proves the
+                // parked command was answered before the group is deleted.
+                let answered = race_window.return_to_latest(stale, 30_000).await;
                 let deleted = race_runtime
                     .delete_group_local("alice", &race_group)
                     .await
                     .unwrap();
-                // Submit `return_to_latest` to the native actor and park it
-                // before the actor replies; then poll `next()` through terminal
-                // retirement and a follow-up `Ok(None)` BEFORE resuming
-                // `cmd_fut`. Because retiring `next()` does not drop
-                // `state.inner`, the native handle's close token stays
-                // uncancelled and `cmd_fut` still surfaces the actor's typed
-                // `StorageError::NotFound` reply.
-                let mut cmd_fut = Box::pin(race_window.return_to_latest(rev, 30_000));
-                let early_cmd = match futures::poll!(&mut cmd_fut) {
-                    std::task::Poll::Pending => None,
-                    std::task::Poll::Ready(res) => Some(res),
-                };
+                // Retire `next()` before the parked caller resumes. Retiring
+                // keeps `state.inner`, so the native handle's close token stays
+                // uncancelled and cannot replace the reply already waiting.
                 let first_next = next_task.await.unwrap();
                 let second_next = race_window.next().await;
-                let cmd_result = match early_cmd {
-                    Some(res) => res,
-                    None => cmd_fut.await,
-                };
-                (deleted, first_next, second_next, cmd_result)
+                (
+                    answered,
+                    deleted,
+                    first_next,
+                    second_next,
+                    parked.as_mut().await,
+                )
             });
             let _ = done_tx.send(outcome);
         });
@@ -1456,9 +1467,13 @@ mod tests {
         // conversion regression unblocks the sole Tokio worker and fails
         // cleanly instead of hanging CI.
         drop(cache_guard);
-        let (deleted, first_next, second_next, cmd_result) =
+        let (answered, deleted, first_next, second_next, parked) =
             phase_result.expect("terminal retirement race completed without blocking sole worker");
         driver.join().unwrap();
+        assert!(
+            matches!(answered, Err(MarmotKitError::ConversationWindowStale)),
+            "the actor must answer an unknown revision as stale (got {answered:?})"
+        );
         assert!(deleted);
         assert!(
             matches!(
@@ -1472,11 +1487,8 @@ mod tests {
             "second next() after terminal retirement must return Ok(None)"
         );
         assert!(
-            matches!(
-                cmd_result,
-                Err(MarmotKitError::Runtime { ref details }) if details == "record not found"
-            ),
-            "retiring next() must not cancel ConversationWindowHandle and mask the concurrent command's typed error (got {cmd_result:?})"
+            matches!(parked, Err(MarmotKitError::ConversationWindowStale)),
+            "retiring next() must not cancel ConversationWindowHandle and mask the concurrent command's typed error (got {parked:?})"
         );
         rt.block_on(async {
             window.cancel().await;
