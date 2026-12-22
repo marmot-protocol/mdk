@@ -5806,6 +5806,7 @@ async fn a_ready_worker_completes_one_span_per_startup_stage() {
     runtime.shutdown().await;
 }
 
+// Single-threaded runtime so yield_now() steps shutdown into is_stopping() before releasing the gate.
 #[tokio::test(flavor = "current_thread")]
 async fn account_startup_observation_tracks_active_and_cancelled_opens() {
     let dir = tempfile::tempdir().expect("tempdir");

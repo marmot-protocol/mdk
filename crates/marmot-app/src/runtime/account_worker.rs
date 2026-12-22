@@ -13628,7 +13628,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn avatar_dispatch_skips_public_jobs_when_disabled() {
         use storage_sqlite::{ChatListAvatar, SelectedAvatar};
 

@@ -677,7 +677,8 @@ async fn liveness_cache_failure() {
     relay.shutdown();
 }
 
-#[tokio::test]
+// Calls `tokio::time::pause()` mid-test after real-socket activation; Tokio pauses only a current-thread clock.
+#[tokio::test(flavor = "current_thread")]
 async fn late_activation_liveness() {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 

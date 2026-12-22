@@ -370,6 +370,7 @@ async fn park_observer(
             let runtime = runtime.clone();
             let handle = tokio::runtime::Handle::current();
             std::thread::spawn(move || {
+                // Simulates an independent single-threaded host observer outside the MDK runtime.
                 let host = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

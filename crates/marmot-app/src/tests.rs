@@ -11326,7 +11326,7 @@ async fn commit_respects_inflight_delete() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_respects_late_delete() {
     use nostr_directory::{
         Directory, DirectoryAccount, DirectoryCache, DirectoryConfig, DirectoryObserver,

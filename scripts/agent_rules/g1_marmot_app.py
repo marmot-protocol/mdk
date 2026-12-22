@@ -39,23 +39,6 @@ TOKIO_TEST = re.compile(r"^\s*#\[tokio::test(?:\((?P<args>.*)\))?\]")
 ONE_THREAD_CALL = re.compile(r"\bnew_current_thread\(\)|\brun_composed_app_runtime_test_on_one_thread\(")
 FN_NAME = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 
-# One-thread tests that predate the rule and carry no reason yet, keyed by
-# (path, test fn). Shrink only: give a new test a `//` reason instead.
-LEGACY_ONE_THREAD_BASELINE = {
-    ("crates/marmot-app/src/client/history_recovery/recovery_runner/repair/tests.rs",
-     "a_cancel_wins_over_a_covered_window_and_a_covered_window_over_the_deadline"),
-    ("crates/marmot-app/src/media/blossom.rs", "vetted_media_resolver_sends_vetted_ip_through_socks5_proxy"),
-    ("crates/marmot-app/src/relay_event_limits.rs", "a_configured_limit_matches_any_spelling_of_its_relay"),
-    ("crates/marmot-app/src/runtime/account_worker.rs", "avatar_dispatch_skips_public_jobs_when_disabled"),
-    ("crates/marmot-app/src/runtime/account_worker/tests/read_state_tests.rs",
-     "park_observer"),
-    ("crates/marmot-app/src/runtime/tests.rs", "account_startup_observation_tracks_active_and_cancelled_opens"),
-    ("crates/marmot-app/src/tests.rs", "commit_respects_late_delete"),
-    ("crates/marmot-app/src/tests/device_group/idle_maintenance.rs", "a_settled_linked_account_runs_no_idle_maintenance"),
-    ("crates/marmot-app/src/tests/key_package_selection.rs", "availability_deleted_stays_not_found"),
-    ("crates/marmot-app/src/tests/relay_plane_runtime.rs", "late_activation_liveness"),
-}
-
 LEGACY_UNBOUNDED_MULTI_THREAD_BASELINE = {
     (f"{CRATE}/src/runtime/onboarding/tests.rs", name)
     for name in (
@@ -110,7 +93,7 @@ def check_tokio_test_flavor(root: Path) -> list[str]:
         lines = [line for _, line in numbered_lines(path)]
         for index, line in enumerate(lines):
             message = None
-            baseline = LEGACY_ONE_THREAD_BASELINE
+            baseline = ()
             match = TOKIO_TEST.match(line)
             if match:
                 args = (match.group("args") or "").replace(" ", "")

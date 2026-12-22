@@ -3647,7 +3647,7 @@ mod resolver_tests {
         assert!(resolve(&dev, "10.1.2.3").await.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[expect(
         clippy::disallowed_methods,
         reason = "the test builds a raw client against a local SOCKS5 proxy"

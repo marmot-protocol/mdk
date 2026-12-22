@@ -134,6 +134,7 @@ fn a_settled_linked_account_runs_no_idle_maintenance() {
         close_devices(devices)
     });
     drop(setup);
+    // Tokio only pauses and advances time on a current-thread runtime (`idle_maintenance_runs` pauses the clock).
     let idle = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
