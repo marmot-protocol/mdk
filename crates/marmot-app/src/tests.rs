@@ -1502,6 +1502,7 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
             records: retained,
             complete: complete && answered.len() == endpoints.len(),
             complete_endpoints: if complete { answered } else { Vec::new() },
+            stalled_endpoints: Vec::new(),
         })
     }
 }
@@ -2091,6 +2092,7 @@ impl ScriptedPushRelayClient {
             records,
             complete: answering.len() == request.endpoints.len(),
             complete_endpoints: answering,
+            stalled_endpoints: Vec::new(),
         })
     }
 
@@ -2271,6 +2273,7 @@ impl transport_nostr::DirectoryRelayFetcher for ScriptedPushRelayClient {
                 (true, false) => endpoints,
                 (true, true) => endpoints.into_iter().take(1).collect(),
             },
+            stalled_endpoints: Vec::new(),
         })
     }
 }

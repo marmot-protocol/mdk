@@ -162,6 +162,7 @@ mod tests {
             records: Vec::new(),
             complete: true,
             complete_endpoints: vec![endpoint("wss://relay.example")],
+            stalled_endpoints: Vec::new(),
         };
         assert_eq!(
             MemberKeyPackageReadCoverage::of_read(
@@ -516,6 +517,279 @@ mod tests {
         assert_eq!(
             select_packages_for_chosen_suite_and_proof(frank_v2_only, suite_2v1, pref_2v1).len(),
             1
+        );
+    }
+
+    fn make_relay_list_record(
+        keys: &nostr_sdk::prelude::Keys,
+        relay: &str,
+        inbox: &str,
+    ) -> transport_nostr::DirectoryRelayEventRecord {
+        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Kind, Tag};
+
+        let event = EventBuilder::new(Kind::from(KIND_MARMOT_INBOX_RELAY_LIST as u16), "")
+            .tags([Tag::custom("relay", [inbox])])
+            .finalize(keys)
+            .unwrap();
+        transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![TransportEndpoint(relay.to_owned())],
+            event: transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&event).unwrap(),
+        }
+    }
+
+    fn empty_target(account_id_hex: String) -> MemberTarget {
+        MemberTarget {
+            account_id_hex,
+            relay_lists: AccountRelayListStatus::empty(),
+            cached_relay_lists: AccountRelayListStatus::empty(),
+            relay_records: Vec::new(),
+            completed_relay_records: Vec::new(),
+            tied_relays: Vec::new(),
+            relay_list_coverage: RelayListCoverage::Unconfirmed,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_list_hop_skips_stalled_endpoints_on_single_author_fallback() {
+        use nostr_sdk::prelude::Keys;
+        use std::sync::{Arc, Mutex};
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let healthy = TransportEndpoint("wss://healthy.example".into());
+        let stalled = TransportEndpoint("wss://stalled.example".into());
+        let closed = TransportEndpoint("wss://closed.example".into());
+        let alice_rec =
+            make_relay_list_record(&alice, healthy.as_str(), "wss://alice-inbox.example");
+        let bob_rec = make_relay_list_record(&bob, closed.as_str(), "wss://bob-inbox.example");
+
+        // Case 1: healthy completed the batch and the only incomplete relay stalled -> skip fallback entirely.
+        let calls_case1 = Arc::new(Mutex::new(Vec::<(Vec<TransportEndpoint>, usize)>::new()));
+        let mut targets1 = vec![
+            empty_target(alice.public_key().to_hex()),
+            empty_target(bob.public_key().to_hex()),
+        ];
+        let progress1 = resolve_relay_list_hop_with(
+            || crate::published_records::DirectoryFreshness::at(u64::MAX, Duration::ZERO),
+            &mut targets1,
+            vec![(
+                vec![healthy.clone(), stalled.clone()],
+                vec![0, 1],
+                RelayListRead::Settling,
+            )],
+            None,
+            {
+                let calls = calls_case1.clone();
+                let healthy = healthy.clone();
+                let stalled = stalled.clone();
+                let alice_rec = alice_rec.clone();
+                move |_read, endpoints, queries| {
+                    let calls = calls.clone();
+                    let healthy = healthy.clone();
+                    let stalled = stalled.clone();
+                    let alice_rec = alice_rec.clone();
+                    async move {
+                        let author_count = queries.first().map_or(0, |q| q.authors.len());
+                        calls.lock().unwrap().push((endpoints, author_count));
+                        Ok(DirectoryFetchOutcome {
+                            records: vec![alice_rec],
+                            complete: false,
+                            complete_endpoints: vec![healthy],
+                            stalled_endpoints: vec![stalled],
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls_case1.lock().unwrap().len(),
+            1,
+            "batch with only stalled incomplete relays must not trigger per-member fallback"
+        );
+        assert!(progress1.completed.is_empty());
+        assert_eq!(progress1.cleared.len(), 2);
+        assert_eq!(
+            targets1[1].relay_lists.bootstrap_relays,
+            vec![healthy.0.clone(), stalled.0.clone()]
+        );
+
+        // Case 2: healthy completed, closed rejected batch, stalled timed out -> fallback retries
+        // only non-stalled relays (healthy + closed), never re-dials stalled, and stays incomplete.
+        let calls_case2 = Arc::new(Mutex::new(
+            Vec::<(Vec<TransportEndpoint>, Vec<String>)>::new(),
+        ));
+        let mut targets2 = vec![
+            empty_target(alice.public_key().to_hex()),
+            empty_target(bob.public_key().to_hex()),
+        ];
+        let progress2 = resolve_relay_list_hop_with(
+            || crate::published_records::DirectoryFreshness::at(u64::MAX, Duration::ZERO),
+            &mut targets2,
+            vec![(
+                vec![healthy.clone(), closed.clone(), stalled.clone()],
+                vec![0, 1],
+                RelayListRead::Settling,
+            )],
+            None,
+            {
+                let calls = calls_case2.clone();
+                let healthy = healthy.clone();
+                let closed = closed.clone();
+                let stalled = stalled.clone();
+                let alice_rec = alice_rec.clone();
+                let bob_rec = bob_rec.clone();
+                move |_read, endpoints, queries| {
+                    let calls = calls.clone();
+                    let healthy = healthy.clone();
+                    let closed = closed.clone();
+                    let stalled = stalled.clone();
+                    let alice_rec = alice_rec.clone();
+                    let bob_rec = bob_rec.clone();
+                    async move {
+                        let authors = queries
+                            .first()
+                            .map(|q| q.authors.clone())
+                            .unwrap_or_default();
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push((endpoints.clone(), authors.clone()));
+                        if authors.len() > 1 {
+                            Ok(DirectoryFetchOutcome {
+                                records: vec![alice_rec],
+                                complete: false,
+                                complete_endpoints: vec![healthy],
+                                stalled_endpoints: vec![stalled],
+                            })
+                        } else {
+                            let recs = if authors[0] == bob_rec.event.pubkey {
+                                vec![bob_rec]
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(DirectoryFetchOutcome {
+                                records: recs,
+                                complete: true,
+                                complete_endpoints: vec![healthy, closed],
+                                stalled_endpoints: Vec::new(),
+                            })
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let calls2 = calls_case2.lock().unwrap();
+        assert_eq!(calls2.len(), 3, "1 batch + 2 single-author fallbacks");
+        for (retry_endpoints, authors) in calls2.iter().skip(1) {
+            assert_eq!(authors.len(), 1);
+            assert!(
+                !retry_endpoints
+                    .iter()
+                    .any(|ep| transport_nostr::same_relay(ep.as_str(), stalled.as_str())),
+                "stalled endpoint must be excluded from single-author fallback: {retry_endpoints:?}"
+            );
+        }
+        assert!(
+            progress2.completed.is_empty(),
+            "skipping a stalled endpoint must prevent marking hop complete"
+        );
+        assert!(
+            targets2[1]
+                .relay_lists
+                .inbox
+                .relays
+                .iter()
+                .any(|r| r == "wss://bob-inbox.example"),
+            "single-author fallback on non-stalled relay must still deliver Bob's inbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_list_hop_retains_single_author_fallback_for_non_stalled_incomplete_relays()
+     {
+        use nostr_sdk::prelude::Keys;
+        use std::sync::{Arc, Mutex};
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let healthy = TransportEndpoint("wss://healthy.example".into());
+        let closed = TransportEndpoint("wss://closed.example".into());
+        let bob_rec = make_relay_list_record(&bob, closed.as_str(), "wss://bob-inbox.example");
+
+        let calls = Arc::new(Mutex::new(Vec::<(Vec<TransportEndpoint>, usize)>::new()));
+        let mut targets = vec![
+            empty_target(alice.public_key().to_hex()),
+            empty_target(bob.public_key().to_hex()),
+        ];
+        let progress = resolve_relay_list_hop_with(
+            || crate::published_records::DirectoryFreshness::at(u64::MAX, Duration::ZERO),
+            &mut targets,
+            vec![(
+                vec![healthy.clone(), closed.clone()],
+                vec![0, 1],
+                RelayListRead::Complete,
+            )],
+            None,
+            {
+                let calls = calls.clone();
+                let healthy = healthy.clone();
+                let closed = closed.clone();
+                let bob_rec = bob_rec.clone();
+                move |_read, endpoints, queries| {
+                    let calls = calls.clone();
+                    let healthy = healthy.clone();
+                    let closed = closed.clone();
+                    let bob_rec = bob_rec.clone();
+                    async move {
+                        let authors = queries
+                            .first()
+                            .map(|q| q.authors.clone())
+                            .unwrap_or_default();
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push((endpoints.clone(), authors.len()));
+                        if authors.len() > 1 {
+                            Ok(DirectoryFetchOutcome {
+                                records: Vec::new(),
+                                complete: false,
+                                complete_endpoints: vec![healthy],
+                                stalled_endpoints: Vec::new(),
+                            })
+                        } else {
+                            let recs = if authors[0] == bob_rec.event.pubkey {
+                                vec![bob_rec]
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(DirectoryFetchOutcome {
+                                records: recs,
+                                complete: true,
+                                complete_endpoints: vec![healthy, closed],
+                                stalled_endpoints: Vec::new(),
+                            })
+                        }
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "1 batch + 2 single-author fallbacks");
+        assert_eq!(progress.completed.len(), 2);
+        assert!(
+            targets[1]
+                .relay_lists
+                .inbox
+                .relays
+                .iter()
+                .any(|r| r == "wss://bob-inbox.example")
         );
     }
 }
@@ -1632,143 +1906,18 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, RelayListRead)>,
         cut_off: Option<tokio::time::Instant>,
     ) -> Result<HopProgress, DirectoryError> {
-        let specs = groups
-            .into_iter()
-            .flat_map(|(endpoints, indices, read)| {
-                indices
-                    .chunks(MEMBER_RESOLUTION_AUTHORS_PER_QUERY)
-                    .map(|chunk| {
-                        let members = chunk
-                            .iter()
-                            .map(|index| (*index, targets[*index].account_id_hex.clone()))
-                            .collect::<Vec<_>>();
-                        (endpoints.clone(), members, read)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
         let directory = self.clone();
-        // One item per reply: a batch that answered, or one member's
-        // single-author retry. A read that would start after the cut-off does
-        // not start, and its members are left uncleared.
-        let work = specs.into_iter().map(move |(endpoints, members, read)| {
-            let directory = directory.clone();
-            Box::pin(
-                stream::once(started_before(cut_off, async move {
-                    let authors = members.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-                    let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-                        .into_iter()
-                        .map(|kind| {
-                            DirectoryEventQuery::new(
-                                kind,
-                                authors.clone(),
-                                authors.len() * RELAY_LIST_EVENTS_PER_AUTHOR,
-                            )
-                        })
-                        .collect();
-                    // An incomplete batch is read again member by member;
-                    // a truncated batch never establishes a member's coverage.
-                    let outcome = directory
-                        .fetch_relay_lists(read, endpoints.clone(), queries)
-                        .await
-                        .map_err(DirectoryError::RelayDirectory);
-                    (directory, endpoints, members, outcome)
-                }))
-                .filter_map(future::ready)
-                .flat_map(move |(directory, endpoints, members, outcome)| {
-                    let outcome = match outcome {
-                        Ok(outcome) => outcome,
-                        Err(error) => return stream::iter(vec![Err(error)]).left_stream(),
-                    };
-                    if members.len() == 1 || outcome.complete {
-                        let reply = members
-                            .into_iter()
-                            .map(|(index, _)| {
-                                (index, endpoints.clone(), outcome.clone(), Vec::new())
-                            })
-                            .collect::<Vec<_>>();
-                        return stream::iter(vec![Ok(reply)]).left_stream();
-                    }
-                    // CLOSED and other incomplete outcomes need the same
-                    // fallback as a rejected batch. The batch's records stay
-                    // route hints beside the single-author retry's reply.
-                    stream::iter(members.into_iter().map(move |(index, account_id)| {
-                        let directory = directory.clone();
-                        let endpoints = endpoints.clone();
-                        let hints = outcome
-                            .records
-                            .iter()
-                            .filter(|record| record.event.pubkey == account_id)
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        started_before(cut_off, async move {
-                            let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-                                .into_iter()
-                                .map(|kind| {
-                                    DirectoryEventQuery::new(
-                                        kind,
-                                        vec![account_id.clone()],
-                                        RELAY_LIST_EVENTS_PER_AUTHOR,
-                                    )
-                                })
-                                .collect();
-                            let retry = directory
-                                .fetch_relay_lists(read, endpoints.clone(), queries)
-                                .await
-                                .map_err(DirectoryError::RelayDirectory)?;
-                            Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
-                        })
-                    }))
-                    .buffer_unordered(MEMBER_RESOLUTION_FALLBACK_CONCURRENCY)
-                    .filter_map(future::ready)
-                    .right_stream()
-                }),
-            )
-        });
-        let mut results = stream::iter(work).flatten_unordered(MEMBER_RESOLUTION_RELAY_CONCURRENCY);
-        // Keep each reply as it arrives, and judge them all when the hop ends,
-        // as Atomic always has: a relay list's freshness is read then.
-        let mut received = Vec::new();
-        while let Some(reply) = next_before(&mut results, cut_off).await {
-            received.extend(reply?);
-        }
-        drop(results);
-        let mut progress = HopProgress::default();
-        for (index, endpoints, outcome, hints) in received {
-            let target = &mut targets[index];
-            let records = outcome
-                .records
-                .into_iter()
-                .filter(|record| record.event.pubkey == target.account_id_hex)
-                .collect::<Vec<_>>();
-            if outcome.complete {
-                target
-                    .completed_relay_records
-                    .extend(records.iter().cloned());
-            }
-            target
-                .relay_records
-                .extend(hints.into_iter().chain(records));
-            let fresh = fresh_relay_list_status_from_records(
-                &target.account_id_hex,
-                target.relay_records.clone(),
-                self.directory_freshness(),
-            );
-            let mut status = fresh.value;
-            if status.bootstrap_relays.is_empty() {
-                status.bootstrap_relays =
-                    endpoints.into_iter().map(|endpoint| endpoint.0).collect();
-            }
-            target.relay_lists = merge_relay_list_status(target.cached_relay_lists.clone(), status);
-            progress.cleared.insert(index);
-            if fresh.rejected_future {
-                continue;
-            }
-            if outcome.complete {
-                progress.completed.insert(index);
-            }
-        }
-        Ok(progress)
+        resolve_relay_list_hop_with(
+            || self.directory_freshness(),
+            targets,
+            groups,
+            cut_off,
+            move |read, endpoints, queries| {
+                let directory = directory.clone();
+                async move { directory.fetch_relay_lists(read, endpoints, queries).await }
+            },
+        )
+        .await
     }
 
     /// Read `members`' relay lists on the deployment's discovery indexers,
@@ -2656,6 +2805,188 @@ fn relay_identities(relays: &[String]) -> BTreeSet<RelayUrl> {
         .iter()
         .filter_map(|relay| RelayUrl::parse(relay).ok())
         .collect()
+}
+
+async fn resolve_relay_list_hop_with<F, Fut>(
+    freshness: impl Fn() -> crate::published_records::DirectoryFreshness,
+    targets: &mut [MemberTarget],
+    groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, RelayListRead)>,
+    cut_off: Option<tokio::time::Instant>,
+    fetch: F,
+) -> Result<HopProgress, DirectoryError>
+where
+    F: Fn(RelayListRead, Vec<TransportEndpoint>, Vec<DirectoryEventQuery>) -> Fut + Clone,
+    Fut: Future<Output = Result<DirectoryFetchOutcome, String>>,
+{
+    let specs = groups
+        .into_iter()
+        .flat_map(|(endpoints, indices, read)| {
+            indices
+                .chunks(MEMBER_RESOLUTION_AUTHORS_PER_QUERY)
+                .map(|chunk| {
+                    let members = chunk
+                        .iter()
+                        .map(|index| (*index, targets[*index].account_id_hex.clone()))
+                        .collect::<Vec<_>>();
+                    (endpoints.clone(), members, read)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // One item per reply: a batch that answered, or one member's
+    // single-author retry. A read that would start after the cut-off does
+    // not start, and its members are left uncleared.
+    let work = specs.into_iter().map(move |(endpoints, members, read)| {
+        let fetch = fetch.clone();
+        Box::pin(
+            stream::once(started_before(cut_off, {
+                let fetch = fetch.clone();
+                async move {
+                    let authors = members.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+                    let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
+                        .into_iter()
+                        .map(|kind| {
+                            DirectoryEventQuery::new(
+                                kind,
+                                authors.clone(),
+                                authors.len() * RELAY_LIST_EVENTS_PER_AUTHOR,
+                            )
+                        })
+                        .collect();
+                    // An incomplete batch is read again member by member;
+                    // a truncated batch never establishes a member's coverage.
+                    let outcome = fetch(read, endpoints.clone(), queries)
+                        .await
+                        .map_err(DirectoryError::RelayDirectory);
+                    (endpoints, members, outcome)
+                }
+            }))
+            .filter_map(future::ready)
+            .flat_map(move |(endpoints, members, outcome)| {
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) => return stream::iter(vec![Err(error)]).left_stream(),
+                };
+                if members.len() == 1 || outcome.complete {
+                    let reply = members
+                        .into_iter()
+                        .map(|(index, _)| (index, endpoints.clone(), outcome.clone(), Vec::new()))
+                        .collect::<Vec<_>>();
+                    return stream::iter(vec![Ok(reply)]).left_stream();
+                }
+                let stalled: HashSet<String> = outcome
+                    .stalled_endpoints
+                    .iter()
+                    .map(|endpoint| transport_nostr::canonical_relay(endpoint.as_str()))
+                    .collect();
+                let complete: HashSet<String> = outcome
+                    .complete_endpoints
+                    .iter()
+                    .map(|endpoint| transport_nostr::canonical_relay(endpoint.as_str()))
+                    .collect();
+                let fallback_endpoints: Vec<TransportEndpoint> = endpoints
+                    .iter()
+                    .filter(|endpoint| {
+                        !stalled.contains(&transport_nostr::canonical_relay(endpoint.as_str()))
+                    })
+                    .cloned()
+                    .collect();
+                let skipped_stalled = fallback_endpoints.len() < endpoints.len();
+                let has_non_stalled_incomplete = fallback_endpoints.iter().any(|endpoint| {
+                    !complete.contains(&transport_nostr::canonical_relay(endpoint.as_str()))
+                });
+                if skipped_stalled && !has_non_stalled_incomplete {
+                    let reply = members
+                        .into_iter()
+                        .map(|(index, _)| (index, endpoints.clone(), outcome.clone(), Vec::new()))
+                        .collect::<Vec<_>>();
+                    return stream::iter(vec![Ok(reply)]).left_stream();
+                }
+                // CLOSED and other incomplete outcomes need the same
+                // fallback as a rejected batch. Skip endpoints that already
+                // stalled in this hop's batch read so fallback does not pay
+                // settle-grace timeouts again per member. The batch's records
+                // stay route hints beside the single-author retry's reply.
+                let fetch = fetch.clone();
+                stream::iter(members.into_iter().map(move |(index, account_id)| {
+                    let fetch = fetch.clone();
+                    let endpoints = endpoints.clone();
+                    let fallback_endpoints = fallback_endpoints.clone();
+                    let hints = outcome
+                        .records
+                        .iter()
+                        .filter(|record| record.event.pubkey == account_id)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    started_before(cut_off, async move {
+                        let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
+                            .into_iter()
+                            .map(|kind| {
+                                DirectoryEventQuery::new(
+                                    kind,
+                                    vec![account_id.clone()],
+                                    RELAY_LIST_EVENTS_PER_AUTHOR,
+                                )
+                            })
+                            .collect();
+                        let mut retry = fetch(read, fallback_endpoints, queries)
+                            .await
+                            .map_err(DirectoryError::RelayDirectory)?;
+                        if skipped_stalled {
+                            retry.complete = false;
+                        }
+                        Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
+                    })
+                }))
+                .buffer_unordered(MEMBER_RESOLUTION_FALLBACK_CONCURRENCY)
+                .filter_map(future::ready)
+                .right_stream()
+            }),
+        )
+    });
+    let mut results = stream::iter(work).flatten_unordered(MEMBER_RESOLUTION_RELAY_CONCURRENCY);
+    // Keep each reply as it arrives, and judge them all when the hop ends,
+    // as Atomic always has: a relay list's freshness is read then.
+    let mut received = Vec::new();
+    while let Some(reply) = next_before(&mut results, cut_off).await {
+        received.extend(reply?);
+    }
+    drop(results);
+    let mut progress = HopProgress::default();
+    for (index, endpoints, outcome, hints) in received {
+        let target = &mut targets[index];
+        let records = outcome
+            .records
+            .into_iter()
+            .filter(|record| record.event.pubkey == target.account_id_hex)
+            .collect::<Vec<_>>();
+        if outcome.complete {
+            target
+                .completed_relay_records
+                .extend(records.iter().cloned());
+        }
+        target
+            .relay_records
+            .extend(hints.into_iter().chain(records));
+        let fresh = fresh_relay_list_status_from_records(
+            &target.account_id_hex,
+            target.relay_records.clone(),
+            freshness(),
+        );
+        let mut status = fresh.value;
+        if status.bootstrap_relays.is_empty() {
+            status.bootstrap_relays = endpoints.into_iter().map(|endpoint| endpoint.0).collect();
+        }
+        target.relay_lists = merge_relay_list_status(target.cached_relay_lists.clone(), status);
+        progress.cleared.insert(index);
+        if fresh.rejected_future {
+            continue;
+        }
+        if outcome.complete {
+            progress.completed.insert(index);
+        }
+    }
+    Ok(progress)
 }
 
 /// The relays `endpoints` name.

@@ -683,6 +683,11 @@ pub struct DirectoryFetchOutcome {
     /// The relays whose own read finished that way, whether or not the
     /// others did: what one of them did not return, it does not serve.
     pub complete_endpoints: Vec<TransportEndpoint>,
+    /// The relays that timed out or were still stalled when the fetch's
+    /// budget or settle grace elapsed (disjoint from `complete_endpoints`,
+    /// and excluding relays that answered with `CLOSED`, `more`, `auth`, or
+    /// a full/truncated page).
+    pub stalled_endpoints: Vec<TransportEndpoint>,
 }
 
 type DirectoryFetchResult = Result<Vec<DirectoryRelayEventRecord>, String>;
@@ -2127,7 +2132,15 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             let task_cancel = cancel.clone();
             let key = key.clone();
             tasks.spawn(async move {
-                strict_fetch_endpoint(relay_url, queries, task_cancel, key, brief_deadline).await
+                let outcome = strict_fetch_endpoint(
+                    relay_url.clone(),
+                    queries,
+                    task_cancel,
+                    key,
+                    brief_deadline,
+                )
+                .await;
+                (relay_url, outcome)
             });
         }
 
@@ -2135,6 +2148,7 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             complete: true,
             ..DirectoryFetchOutcome::default()
         };
+        let mut finished_urls = HashSet::with_capacity(relay_urls.len());
         let mut settle_by = None;
         loop {
             let joined = match settle_by {
@@ -2145,6 +2159,13 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
                         // stops its socket (`ScopedDirectoryClient`'s drop).
                         tasks.abort_all();
                         outcome.complete = false;
+                        for relay_url in &relay_urls {
+                            if !finished_urls.contains(relay_url) {
+                                outcome
+                                    .stalled_endpoints
+                                    .push(TransportEndpoint(relay_url.to_string()));
+                            }
+                        }
                         break;
                     }
                 },
@@ -2154,7 +2175,8 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
                 break;
             };
             match result {
-                Ok(endpoint) => {
+                Ok((relay_url, endpoint)) => {
+                    finished_urls.insert(relay_url);
                     if request.wait == DirectoryReadWait::AfterRecords
                         && settle_by.is_none()
                         && endpoint.complete
@@ -2167,6 +2189,7 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
                     outcome
                         .complete_endpoints
                         .extend(endpoint.complete_endpoints);
+                    outcome.stalled_endpoints.extend(endpoint.stalled_endpoints);
                 }
                 Err(_) => return Err("directory relay fetch task failed".to_owned()),
             }
@@ -3034,16 +3057,22 @@ async fn strict_fetch_endpoint(
         })
         .filter(|cached| !cached.is_disconnected());
     let reused = cached.is_some();
+    let endpoint = TransportEndpoint(relay_url.to_string());
     let mut connection = match cached {
         Some(cached) => cached,
         None => {
             match StrictConnection::connect(&relay_url, key.is_some(), deadline, &cancel).await {
                 Ok(connection) => connection,
-                Err(_) => return DirectoryFetchOutcome::default(),
+                Err(StrictConnectError::TimedOut) => {
+                    return DirectoryFetchOutcome {
+                        stalled_endpoints: vec![endpoint],
+                        ..DirectoryFetchOutcome::default()
+                    };
+                }
+                Err(StrictConnectError::Failed) => return DirectoryFetchOutcome::default(),
             }
         }
     };
-    let endpoint = TransportEndpoint(relay_url.to_string());
     let outcome = async {
         let mut filters = Vec::with_capacity(queries.len());
         for query in &queries {
@@ -3062,13 +3091,19 @@ async fn strict_fetch_endpoint(
         let mut records = Vec::new();
         let mut seen_event_ids = HashSet::new();
         let mut complete = true;
+        let mut stalled = false;
         for (chunk, (queries, filters)) in queries
             .chunks(DIRECTORY_MAX_FILTERS_PER_REQ)
             .zip(filters.chunks(DIRECTORY_MAX_FILTERS_PER_REQ))
             .enumerate()
         {
-            if cancel.is_cancelled() || brief_deadline.is_some_and(|at| Instant::now() >= at) {
+            if cancel.is_cancelled() {
                 complete = false;
+                break;
+            }
+            if brief_deadline.is_some_and(|at| Instant::now() >= at) {
+                complete = false;
+                stalled = true;
                 break;
             }
             let fetch = async |connection: &StrictConnection, deadline: Option<Instant>| {
@@ -3098,11 +3133,19 @@ async fn strict_fetch_endpoint(
             {
                 // Disconnected can include a frame the transport could not
                 // decode. Only replace a read whose REQ never reached the sink.
-                let Ok(fresh) =
-                    StrictConnection::connect(&relay_url, key.is_some(), deadline, &cancel).await
-                else {
-                    return DirectoryFetchOutcome::default();
-                };
+                let fresh =
+                    match StrictConnection::connect(&relay_url, key.is_some(), deadline, &cancel)
+                        .await
+                    {
+                        Ok(fresh) => fresh,
+                        Err(StrictConnectError::TimedOut) => {
+                            return DirectoryFetchOutcome {
+                                stalled_endpoints: vec![endpoint],
+                                ..DirectoryFetchOutcome::default()
+                            };
+                        }
+                        Err(StrictConnectError::Failed) => return DirectoryFetchOutcome::default(),
+                    };
                 connection = fresh;
                 reply = fetch(&connection, Some(deadline)).await;
             }
@@ -3156,14 +3199,25 @@ async fn strict_fetch_endpoint(
                     .zip(&query_counts)
                     .all(|(query, count)| *count < query.limit.min(RELAY_REPLAY_PAGE_LIMIT));
             complete &= chunk_complete;
+            if reply.end == FiniteEnd::TimedOut {
+                stalled = true;
+            }
             if matches!(reply.end, FiniteEnd::Disconnected | FiniteEnd::Cancelled) {
                 break;
             }
         }
+        let (complete_endpoints, stalled_endpoints) = if complete {
+            (vec![endpoint], Vec::new())
+        } else if stalled {
+            (Vec::new(), vec![endpoint])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         DirectoryFetchOutcome {
             records,
             complete,
-            complete_endpoints: if complete { vec![endpoint] } else { Vec::new() },
+            complete_endpoints,
+            stalled_endpoints,
         }
     }
     .await;
@@ -3258,6 +3312,11 @@ mod tests {
         /// EOSE with NIP-67's `auth` and `finish`: the relay holds events back
         /// until the client authenticates.
         Auth,
+        /// Relay explicitly rejects the REQ with `CLOSED`.
+        Closed,
+        /// Stalls the first REQ (triggers `FiniteEnd::TimedOut`), then answers
+        /// subsequent REQs with `EOSE`.
+        StallFirstReqThenEose,
         Stalled,
         DelayedHandshakeThenStalled,
     }
@@ -3310,6 +3369,13 @@ mod tests {
                     }
                     QueryRelayEnd::Auth => {
                         replies.push(json!(["EOSE", request[1], ["auth", "finish"]]));
+                    }
+                    QueryRelayEnd::Closed => {
+                        replies.push(json!(["CLOSED", request[1], "error: batch unsupported"]));
+                    }
+                    QueryRelayEnd::StallFirstReqThenEose if !answered => {}
+                    QueryRelayEnd::StallFirstReqThenEose => {
+                        replies.push(json!(["EOSE", request[1]]));
                     }
                     QueryRelayEnd::Stalled => {}
                 }
@@ -3380,6 +3446,7 @@ mod tests {
             QueryRelayEnd::DelayedHandshakeThenStalled,
         )
         .await;
+        let request_endpoint = endpoint.clone();
         let mut request = author_request(
             vec![endpoint],
             &keys.public_key().to_hex(),
@@ -3401,6 +3468,11 @@ mod tests {
             .unwrap();
         assert!(!outcome.complete);
         assert!(outcome.complete_endpoints.is_empty());
+        assert_eq!(outcome.stalled_endpoints.len(), 1);
+        assert!(crate::same_relay(
+            outcome.stalled_endpoints[0].as_str(),
+            request_endpoint.as_str(),
+        ));
         let [record] = outcome.records.as_slice() else {
             panic!("{:?}", outcome.records)
         };
@@ -3420,7 +3492,7 @@ mod tests {
             let (stalled, stalled_server) =
                 spawn_query_relay(Vec::new(), QueryRelayEnd::Stalled).await;
             let request = author_request(
-                vec![healthy.clone(), stalled],
+                vec![healthy.clone(), stalled.clone()],
                 &keys.public_key().to_hex(),
                 &[1],
                 4,
@@ -3446,6 +3518,10 @@ mod tests {
                 panic!("settles={settles}: {:?}", outcome.complete_endpoints);
             };
             assert!(crate::same_relay(named.as_str(), healthy.as_str()));
+            let [stalled_named] = outcome.stalled_endpoints.as_slice() else {
+                panic!("settles={settles}: {:?}", outcome.stalled_endpoints);
+            };
+            assert!(crate::same_relay(stalled_named.as_str(), stalled.as_str()));
             if settles {
                 assert!(
                     elapsed < DIRECTORY_RELAY_FETCH_WAIT,
@@ -3463,6 +3539,123 @@ mod tests {
                 assert!(outcome.records.is_empty());
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_fetch_distinguishes_stalled_endpoints_from_closed_and_truncated() {
+        let keys = Keys::generate();
+        let note_a = signed_event(&keys, Kind::from(1_u16), "a");
+        let note_b = signed_event(&keys, Kind::from(1_u16), "b");
+
+        let (healthy, healthy_server) =
+            spawn_query_relay(vec![note_a.clone()], QueryRelayEnd::Eose).await;
+        let (closed, closed_server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Closed).await;
+        let (truncated, truncated_server) =
+            spawn_query_relay(vec![note_a.clone(), note_b.clone()], QueryRelayEnd::Eose).await;
+        let (stalled, stalled_server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Stalled).await;
+
+        let request = author_request(
+            vec![
+                healthy.clone(),
+                closed.clone(),
+                truncated.clone(),
+                stalled.clone(),
+            ],
+            &keys.public_key().to_hex(),
+            &[1],
+            2,
+        )
+        .settling();
+        let outcome = timeout(
+            Duration::from_secs(10),
+            NostrSdkDirectoryRelayFetcher::standalone()
+                .fetch_directory_events_with_completion(request),
+        )
+        .await
+        .expect("strict fetch settles")
+        .unwrap();
+
+        for server in [
+            healthy_server,
+            closed_server,
+            truncated_server,
+            stalled_server,
+        ] {
+            server.abort();
+            let _ = server.await;
+        }
+
+        assert!(!outcome.complete);
+        assert_eq!(outcome.complete_endpoints.len(), 1);
+        assert!(crate::same_relay(
+            outcome.complete_endpoints[0].as_str(),
+            healthy.as_str(),
+        ));
+        assert_eq!(outcome.stalled_endpoints.len(), 1);
+        assert!(crate::same_relay(
+            outcome.stalled_endpoints[0].as_str(),
+            stalled.as_str(),
+        ));
+        assert!(
+            !outcome.stalled_endpoints.iter().any(|ep| crate::same_relay(
+                ep.as_str(),
+                closed.as_str()
+            ) || crate::same_relay(
+                ep.as_str(),
+                truncated.as_str()
+            ) || crate::same_relay(
+                ep.as_str(),
+                healthy.as_str()
+            )),
+            "CLOSED, truncated, and healthy endpoints must not be marked stalled: {:?}",
+            outcome.stalled_endpoints
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_fetch_timeout_on_first_chunk_continues_to_later_chunks() {
+        let keys = Keys::generate();
+        let later_note = signed_event(&keys, Kind::from(4_u16), "second chunk record");
+        let (endpoint, server) = spawn_query_relay(
+            vec![later_note.clone()],
+            QueryRelayEnd::StallFirstReqThenEose,
+        )
+        .await;
+
+        // 4 kinds split across two chunks (`DIRECTORY_MAX_FILTERS_PER_REQ == 3`):
+        // chunk 0 (kinds 1, 2, 3) times out; chunk 1 (kind 4) must still run and return records.
+        let request = author_request(
+            vec![endpoint.clone()],
+            &keys.public_key().to_hex(),
+            &[1, 2, 3, 4],
+            4,
+        );
+        let outcome = timeout(
+            Duration::from_secs(10),
+            NostrSdkDirectoryRelayFetcher::standalone()
+                .fetch_directory_events_with_completion(request),
+        )
+        .await
+        .expect("strict fetch finishes both chunks")
+        .unwrap();
+
+        server.abort();
+        let _ = server.await;
+
+        assert!(!outcome.complete);
+        assert!(outcome.complete_endpoints.is_empty());
+        assert_eq!(outcome.stalled_endpoints.len(), 1);
+        assert!(crate::same_relay(
+            outcome.stalled_endpoints[0].as_str(),
+            endpoint.as_str(),
+        ));
+        let [record] = outcome.records.as_slice() else {
+            panic!(
+                "expected second-chunk record after first-chunk timeout: {:?}",
+                outcome.records
+            );
+        };
+        assert_eq!(record.event.id, later_note.id.to_hex());
     }
 
     // A public read names every relay that sent each event, so a caller can
