@@ -307,6 +307,8 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
     let mut fx = Fixture::new().await;
     let group_hex = fx.group_hex();
     finish_post_join_fetch(&fx.bob, &fx.group);
+    let start = notifications::unix_now_ms();
+    fx.bob.client.test_push_now_ms = Some(start);
     fx.bob.client.push_announce_timing.join_window = Duration::from_millis(200);
     fx.bob.client.push_announce_timing.catch_up_settle = Duration::ZERO;
     fx.bob.client.test_push_device_can_fetch = Some(false);
@@ -315,7 +317,7 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
 
     // Offline for longer than T.
     let from = gossip_sent(&fx.bob);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.bob.client.test_push_now_ms = Some(start + 300);
     assert!(!retry(&mut fx.bob).await);
     assert_eq!(gossip_state(&fx.bob, &group_hex).join_window_counted_ms, 0);
     assert!(sent_updates(&fx.bob, from).is_empty());
@@ -325,7 +327,7 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
     fx.bob.client.advance_push_join_windows().await;
     assert!(!retry(&mut fx.bob).await);
     assert!(sent_updates(&fx.bob, from).is_empty());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.bob.client.test_push_now_ms = Some(start + 600);
     assert!(!retry(&mut fx.bob).await);
     let announced = sent_updates(&fx.bob, from);
     assert_eq!(announced.len(), 1);
@@ -372,8 +374,11 @@ async fn token_change_after_the_window_is_shared_then_announced() {
     assert_eq!(have(&reshared[0]), None, "a re-share is no announce");
     let replaced = held(&fx.bob, &group_hex);
 
-    tokio::time::sleep(Duration::from_millis(2)).await;
-    let changed_at = notifications::unix_now_ms();
+    let changed_at = gossip_state(&fx.bob, &group_hex)
+        .last_announced_at_ms
+        .unwrap()
+        + 10;
+    fx.bob.client.test_push_now_ms = Some(changed_at);
     let from = share_changed_token(&mut fx).await;
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 2);
@@ -410,7 +415,11 @@ async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
     let group_hex = fx.group_hex();
     announce_after_join(&mut fx).await;
 
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    let changed_at = gossip_state(&fx.bob, &group_hex)
+        .last_announced_at_ms
+        .unwrap()
+        + 10;
+    fx.bob.client.test_push_now_ms = Some(changed_at);
     fx.bob.register("bob-token-2", &fx.server);
     let from = gossip_sent(&fx.bob);
     relay.zero_ack_next_publish();
@@ -420,6 +429,7 @@ async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
 
     // The announce carried the record Bob already had projected; the retried
     // share is the change's first published record, so it owes another.
+    fx.bob.client.test_push_now_ms = Some(changed_at + 10);
     assert_eq!(fx.bob.share().await.succeeded_groups, 1);
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 4);
@@ -449,7 +459,7 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_it() {
     // The relays go away; the client's next catch-up has not run.
     fx.bob.client.test_push_device_can_fetch = Some(false);
     fx.bob.client.advance_push_join_windows().await;
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    fx.bob.client.test_push_now_ms = Some(announced + 10);
     let from = share_changed_token(&mut fx).await;
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 1);
@@ -884,7 +894,11 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_a_restart() {
     let group_hex = fx.group_hex();
     fx.alice.client.test_push_device_can_fetch = Some(false);
     fx.alice.client.advance_push_join_windows().await;
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    let changed_at = gossip_state(&fx.alice, &group_hex)
+        .last_announced_at_ms
+        .unwrap()
+        + 10;
+    fx.alice.client.test_push_now_ms = Some(changed_at);
     fx.alice.register("alice-token-2", &fx.server);
     let from = gossip_sent(&fx.alice);
     assert_eq!(fx.alice.share().await.succeeded_groups, 1);
@@ -921,7 +935,7 @@ async fn a_change_whose_announce_debt_cannot_be_recorded_waits_for_its_retry() {
     let mut fx = Fixture::new().await;
     let group_hex = fx.group_hex();
     let before = gossip_state(&fx.alice, &group_hex);
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    fx.alice.client.test_push_now_ms = Some(before.last_announced_at_ms.unwrap() + 10);
     fx.alice.register("alice-token-2", &fx.server);
     fx.alice.client.test_fail_push_announce_owed_write = true;
     let from = gossip_sent(&fx.alice);

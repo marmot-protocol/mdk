@@ -291,7 +291,7 @@
       "sleep": 2
     },
     "crates/marmot-app/src/tests/push_announce.rs": {
-      "sleep": 9
+      "sleep": 2
     },
     "crates/marmot-app/src/tests/push_snapshot.rs": {
       "sleep": 1
