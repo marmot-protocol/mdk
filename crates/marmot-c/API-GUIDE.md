@@ -3490,6 +3490,12 @@ borrowed attachment references in display order with their upload epoch
 identities. Free the local receipt with `marmot_local_send_acceptance_free`.
 See [local sends](README.md#local-sends).
 
+### `marmot_submit_tagged_poll`
+
+Admit a poll with the inputs of `marmot_create_tagged_poll` plus a client token.
+`has_ends_at == 0` omits the deadline. Free the local receipt with
+`marmot_local_send_acceptance_free`. See [local sends](README.md#local-sends).
+
 ### `marmot_submit_tagged_reply`
 
 Admit a kind-9 inline reply with application tags. MDK supplies its `e` and

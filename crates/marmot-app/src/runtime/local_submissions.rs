@@ -951,6 +951,45 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Durably admit a poll under [`Self::create_tagged_poll`]'s poll and tag
+    /// rules, with [`Self::submit_text`]'s token correlation and retry identity.
+    /// The deadline is checked against admission time, so an accepted poll
+    /// replays by token even after it closes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per poll field"
+    )]
+    pub async fn submit_tagged_poll(
+        &self,
+        account: &str,
+        group: &GroupId,
+        question: String,
+        options: Vec<String>,
+        poll_type: cgka_traits::PollType,
+        ends_at: Option<u64>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<crate::LocalSendAcceptance, AppError> {
+        self.submit_local_message(
+            account,
+            group,
+            client_token,
+            LocalMessageRequest {
+                content: question,
+                tags,
+                typed: Some(LocalTypedSend::Poll {
+                    options,
+                    poll_type,
+                    ends_at,
+                }),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Durably admit an app-defined event under [`Self::send_custom_event`]'s
     /// rules (MDK-owned kinds are refused), with the same token correlation,
     /// retry identity and [`Self::local_send_status`] reporting as

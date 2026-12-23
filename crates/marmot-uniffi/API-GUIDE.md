@@ -3289,6 +3289,13 @@ tags, such as NIP-30 custom emoji and inline reply references. Preserve upload
 epoch identities and attachment order. Reuse the original token and payload
 to recover the same local send identity. See [retry and delivery status](LOCAL-SENDS.md).
 
+### `Marmot::submit_tagged_poll`
+
+Durably admit a poll with the fields and context tags of `create_tagged_poll`.
+Invalid fields or tags are refused before the token is used. See
+[Polls](POLLS.md) for the limits and
+[retry and delivery status](LOCAL-SENDS.md).
+
 ### `Marmot::submit_tagged_reply`
 
 Durably admit a kind-9 inline reply with application tags. MDK supplies the

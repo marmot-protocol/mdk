@@ -17,6 +17,10 @@ messages. Context must not contain `imeta`, `option`, `polltype`, `endsAt`, or `
 `option` and `polltype` tags, optional `endsAt`, and supplied context must total at most 32 tags. `createPoll`
 keeps its existing signature and supplies no context.
 
+Both return after the send attempt. To close the poll editor as soon as MDK stores the poll, use `submitTaggedPoll`
+with the same inputs plus a client token. It returns the token and poll event id before relay publication, and the token
+recovers that id after a lost response or restart. See [local sends](LOCAL-SENDS.md).
+
 Use `castPollVote` with the poll event id and the complete selected option-id list. It is a replacement, not a delta:
 send one id for single choice and one through ten unique ids for multiple choice. To clear the last selection in either
 poll type, call `withdrawPollVote` with the poll event id. The account can vote again while the poll is open.
@@ -72,5 +76,6 @@ Polls are coordination tools, not anonymous or election-grade voting. Every grou
 identity with each response, and distributed clients/relays do not provide a global sequencer at the closing boundary.
 Hosts must not describe the feature as anonymous or use the result for high-stakes elections.
 
-The C surface mirrors this contract with `marmot_create_poll`, `marmot_create_tagged_poll`, `marmot_cast_poll_vote`,
-`marmot_withdraw_poll_vote`, `marmot_poll_votes`, and the nullable `MarmotTimelineMessageRecord.poll`.
+The C surface mirrors this contract with `marmot_create_poll`, `marmot_create_tagged_poll`, `marmot_submit_tagged_poll`,
+`marmot_cast_poll_vote`, `marmot_withdraw_poll_vote`, `marmot_poll_votes`, and the nullable
+`MarmotTimelineMessageRecord.poll`.
