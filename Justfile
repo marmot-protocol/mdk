@@ -585,8 +585,9 @@ c-header:
 c-abi-write: c-header
     python3 scripts/classify_release_impact.py --c-abi write
 
-# Build marmot-c and compile+run the C smoke test (valgrind when available).
+# Build marmot-c, compile the RC upgrade driver, and compile+run the C smoke test (valgrind when available).
 c-smoke: c-header
+    python3 scripts/rc-upgrade/test_rc_upgrade.py
     APP_PERFORMANCE_TELEMETRY=1 ./crates/marmot-c/c-smoke.sh
 
 # Generate host bindings and run chat-screen DTO round trips (swift or kotlin).

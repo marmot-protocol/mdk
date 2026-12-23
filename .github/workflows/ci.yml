@@ -823,6 +823,10 @@ jobs:
           python3 scripts/check_binding_docs.py --with-c
           python3 scripts/classify_release_impact.py --c-abi check
 
+      # The RC upgrade gate compiles this driver against each release's header.
+      - name: Compile the RC upgrade driver against the header
+        run: python3 scripts/rc-upgrade/test_rc_upgrade.py
+
       - name: Upload binding references and C header
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

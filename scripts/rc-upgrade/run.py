@@ -73,17 +73,19 @@ def detect_header_capabilities(header_text: str) -> dict[str, bool]:
             "bool reinitialized;" in header_text
             and "char *successor_group_id_hex;" in header_text
         ),
+        "selected_relays_only": "uint8_t selected_relays_only," in header_text,
     }
+
+
+def driver_defines(capabilities: dict[str, bool]) -> list[str]:
+    return [f"-DMARMOT_DRIVER_HAS_{name.upper()}={int(present)}" for name, present in capabilities.items()]
 
 
 def compile_driver_from_dir(include_dir: Path, lib_dir: Path, directory: Path, identity: dict) -> Bundle:
     directory.mkdir(mode=0o700, exist_ok=True)
     header_text = (include_dir / "marmot.h").read_text(encoding="utf-8")
     capabilities = detect_header_capabilities(header_text)
-    defines = [
-        f"-DMARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS={int(capabilities['device_security_status'])}",
-        f"-DMARMOT_DRIVER_HAS_REINIT_FIELDS={int(capabilities['reinit_fields'])}",
-    ]
+    defines = driver_defines(capabilities)
     driver = directory / "driver"
     command = [
         "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", *defines,

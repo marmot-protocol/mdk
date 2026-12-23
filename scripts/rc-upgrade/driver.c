@@ -21,6 +21,16 @@
 #ifndef MARMOT_DRIVER_HAS_REINIT_FIELDS
 #define MARMOT_DRIVER_HAS_REINIT_FIELDS 1
 #endif
+#ifndef MARMOT_DRIVER_HAS_SELECTED_RELAYS_ONLY
+#define MARMOT_DRIVER_HAS_SELECTED_RELAYS_ONLY 1
+#endif
+
+/* The same relay for all three roles. 0 leaves the public indexers in use, as before the flag existed. */
+#if MARMOT_DRIVER_HAS_SELECTED_RELAYS_ONLY
+#define SETUP_RELAYS(relays) (relays), 1, (relays), 1, (relays), 1, 0
+#else
+#define SETUP_RELAYS(relays) (relays), 1, (relays), 1, (relays), 1
+#endif
 
 enum { KEY_HEX_SIZE = 65, CHAT_KIND = 9 };
 static const char vault_name[] = ".rc-upgrade-vault";
@@ -346,7 +356,7 @@ static MarmotStatus create_external(MarmotClient *client, const char *uri, const
         marmot_string_free(peer);
     }
     if (status == MARMOT_STATUS_OK)
-        status = marmot_nip46_login(client, session, relays, 1, relays, 1, relays, 1, out);
+        status = marmot_nip46_login(client, session, SETUP_RELAYS(relays), out);
     marmot_nip46_free(session);
     return status;
 }
@@ -373,9 +383,9 @@ static void account_lookup(MarmotClient *client, char *account, enum account_mod
                 if (mode == ACCOUNT_LOGIN_EXTERNAL)
                     status = create_external(client, credential, relays, &created);
                 else if (mode == ACCOUNT_LOGIN_NSEC)
-                    status = marmot_login(client, credential, relays, 1, relays, 1, relays, 1, &created);
+                    status = marmot_login(client, credential, SETUP_RELAYS(relays), &created);
                 else
-                    status = marmot_create_identity(client, relays, 1, relays, 1, relays, 1, &created);
+                    status = marmot_create_identity(client, SETUP_RELAYS(relays), &created);
                 if (status == MARMOT_STATUS_OK)
                     id = created->account_id_hex;
             }
