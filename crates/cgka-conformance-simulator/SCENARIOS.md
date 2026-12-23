@@ -1323,6 +1323,10 @@ is excluded from required CI. The deterministic engine recovery regression remai
 The manual self-update journey runs with zeroed maintenance windows when built with `test-policy-overrides`
 (`just simulator-fast-maintenance`) and is ignored in ordinary builds, where the protocol's quiet window and jitter
 run on real time.
+The simultaneous self-update journey (`large_group_self_updates`, same recipe) releases four members' post-join rotations
+at one instant, again and again until all four have rotated, in a 20-member group whose other maintenance is held. The
+group must end exactly four epochs later while the relay admitted more than four commits: some rotations lost a race,
+and each still landed once. Chat and a profile change then reach every member.
 The automatic post-quantum upgrade journey (`app_reinit_auto_upgrade`, mdk#3976) moves a direct message and a
 three-member group from `0x0001` to `0x0020` once every device has the gate on, with both co-admins running their passes together
 in the group (the session suite owns the deterministic two-commit race); it checks one successor per chat, unchanged chat lists and unread counts, no kind 462/463 in any
@@ -1408,6 +1412,12 @@ sender order, select the offline cohort, removal target and second administrator
 Each case includes one message from every member, a 20% offline cohort, admin/profile changes,
 removal and re-invitation of another member, traffic during exclusion, full cohort history repair,
 two orderly database reopens and fresh traffic from the founder, recovered and re-invited members.
+
+At 10 and 20 participants, post-join self-updates run on their production deadlines alongside the script. At 50 the
+harness holds them (`AppRuntimeHarness::new_for_scenario`), so the script's own steps are the only commits. When several
+come due together the group forks, and each participant replays every branch; 50 participants doing that on one machine
+measures the machine, and a scripted catch-up ran past its limit on slower runners. The forks have their own journey,
+`large_group_self_updates` (`just simulator-fast-maintenance`).
 
 Every member must agree on the exact public roster, administrators and profile, with a common epoch
 at or above the logical mutation floor. Every participant's exact visible payload multiset is checked,

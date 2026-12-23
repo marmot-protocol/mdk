@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgka_traits::engine::{SupersededIntentKind, SupersededIntentOutcome};
-use cgka_traits::{GroupId, TransportEndpoint};
+use cgka_traits::{GroupId, StorageError, TransportEndpoint};
 use marmot_app::MaintenanceTiming;
 use marmot_app::{
     AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp, MarmotAppConfig,
@@ -47,10 +47,10 @@ use crate::relay_control::{
 };
 use crate::{
     ClientEventCounts, ClientObservation, ConvergenceSubject, ScenarioAdminPolicyObservation,
-    ScenarioInputLedgerEntry, SubjectCapability, SubjectCreateGroup, SubjectDescriptor,
-    SubjectError, SubjectFailureCategory, SubjectInviteMembers, SubjectOutboundArtifact,
-    SubjectOutboundOutcome, SubjectRemoveMembers, SubjectSelfUpdate, SubjectSendApplication,
-    SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
+    ScenarioInputLedgerEntry, ScenarioSpec, SubjectCapability, SubjectCreateGroup,
+    SubjectDescriptor, SubjectError, SubjectFailureCategory, SubjectInviteMembers,
+    SubjectOutboundArtifact, SubjectOutboundOutcome, SubjectRemoveMembers, SubjectSelfUpdate,
+    SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
 };
 use nostr::prelude::{Keys as NostrKeys, ToBech32 as _};
 
@@ -950,6 +950,8 @@ pub struct AppRuntimeHarness {
     attributed_relay_publications: BTreeSet<String>,
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
+    /// Participants whose maintenance stays paused; see [`Self::hold_maintenance`].
+    maintenance_held: BTreeSet<String>,
     catch_up_parallelism: usize,
 }
 
@@ -962,9 +964,28 @@ enum GroupAction<'a> {
     Leave,
 }
 
+/// The most participants whose post-join self-updates run on their own
+/// real-time deadlines during a generated scenario. Self-updates that come due
+/// together fork the group, and every participant then replays each branch. Real
+/// devices do that side by side; here one machine does all of it, so in a
+/// 50-member scenario the outcome depended on how fast that machine was.
+/// `large_group_self_updates` covers the forks themselves.
+const MAX_SELF_UPDATING_PARTICIPANTS: usize = 20;
+
 impl AppRuntimeHarness {
     pub async fn new(clients: &[String]) -> Result<Self, SubjectError> {
         Self::new_with_execution(clients, false, Execution::default()).await
+    }
+
+    /// The harness for one generated scenario. Above
+    /// [`MAX_SELF_UPDATING_PARTICIPANTS`] it holds maintenance: the scenario's
+    /// own steps are then the only source of commits.
+    pub async fn new_for_scenario(scenario: &ScenarioSpec) -> Result<Self, SubjectError> {
+        let mut harness = Self::new(&scenario.clients).await?;
+        if scenario.clients.len() > MAX_SELF_UPDATING_PARTICIPANTS {
+            harness.hold_maintenance().await?;
+        }
+        Ok(harness)
     }
 
     /// Build the retained-history regression harness with the protocol-pinned
@@ -1191,6 +1212,7 @@ impl AppRuntimeHarness {
             attributed_relay_publications: BTreeSet::new(),
             settlement_quiescence_ms,
             maintenance_timing,
+            maintenance_held: BTreeSet::new(),
             catch_up_parallelism,
         })
     }
@@ -1404,11 +1426,35 @@ impl AppRuntimeHarness {
             .count())
     }
 
+    /// Pause every participant's maintenance until [`Self::release_maintenance`]
+    /// names it, reopens included.
+    pub async fn hold_maintenance(&mut self) -> Result<(), SubjectError> {
+        self.set_all_maintenance_paused(true).await?;
+        self.maintenance_held = self.participants.keys().cloned().collect();
+        Ok(())
+    }
+
+    /// Let held participants run their maintenance again.
+    pub async fn release_maintenance(&mut self, clients: &[String]) -> Result<(), SubjectError> {
+        for client in clients {
+            let participant = self.participant(client)?;
+            let resumed = participant
+                .runtime()?
+                .resume_maintenance(&participant.account_id);
+            resumed.await.map_err(app_error)?;
+            self.maintenance_held.remove(client);
+        }
+        Ok(())
+    }
+
     async fn set_all_maintenance_paused(&self, paused: bool) -> Result<(), SubjectError> {
         let online = self
             .participants
-            .values()
-            .filter(|p| p.online && p.runtime.is_some());
+            .iter()
+            .filter(|(label, p)| {
+                p.online && p.runtime.is_some() && !self.maintenance_held.contains(*label)
+            })
+            .map(|(_, participant)| participant);
         let mut changed = Vec::new();
         let mut first_resume_error = None;
         for participant in online {
@@ -2054,6 +2100,13 @@ impl AppRuntimeHarness {
         participant.online = true;
         participant.reopen_count = participant.reopen_count.saturating_add(1);
         participant.offline_observation = None;
+        if self.maintenance_held.contains(client) {
+            let participant = self.participant(client)?;
+            let paused = participant
+                .runtime()?
+                .pause_maintenance(&participant.account_id);
+            paused.await.map_err(app_error)?;
+        }
         Ok(())
     }
 
@@ -3775,9 +3828,9 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::StaleRelayRepairProposal => "stale_relay_repair_proposal",
         AppError::TransportClosed => "transport_closed",
         AppError::Publish(_) => "publish",
-        AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
-            "storage"
-        }
+        AppError::Storage(error) => storage_error_kind(error),
+        AppError::Sqlite(_) => "storage_sqlite",
+        AppError::SqlcipherKeyDerivation(_) => "storage_key_derivation",
         AppError::UnknownGroup(_) => "unknown_group",
         AppError::GroupRemoved(_) => "group_removed",
         AppError::GroupDisbanding(_) => "group_disbanding",
@@ -3813,6 +3866,20 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         _ => "app_runtime_operation",
     };
     std::borrow::Cow::Borrowed(label)
+}
+
+/// Which storage failure it was decides where to look: a lock wait that ran out
+/// is a scheduling problem, a corrupt or full database is not.
+fn storage_error_kind(error: &StorageError) -> &'static str {
+    match error {
+        StorageError::Busy(_) => "storage_busy",
+        StorageError::Corruption(_) => "storage_corruption",
+        StorageError::Capacity(_) => "storage_capacity",
+        StorageError::Closed(_) => "storage_closed",
+        StorageError::NotFound => "storage_not_found",
+        StorageError::Backend(_) => "storage_backend",
+        _ => "storage",
+    }
 }
 
 fn record_failure(participant: &mut Participant, error: &AppError) {
@@ -4590,6 +4657,16 @@ mod tests {
                 AppError::EmojiSetInstallCancelled,
                 "emoji_set_install_cancelled",
                 SubjectFailureCategory::ExpectedRefusal,
+            ),
+            (
+                AppError::Storage(StorageError::Busy(marker.into())),
+                "storage_busy",
+                SubjectFailureCategory::Environment,
+            ),
+            (
+                AppError::Storage(StorageError::Corruption(marker.into())),
+                "storage_corruption",
+                SubjectFailureCategory::Environment,
             ),
         ] {
             assert_eq!(app_error_kind(&failure), kind);

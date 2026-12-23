@@ -228,7 +228,7 @@ async fn large_group_app_canary() {
         &serde_json::to_vec_pretty(&GeneratedScenarioInputV1::new(case.clone())).unwrap(),
     )
     .unwrap();
-    let mut subject = AppRuntimeHarness::new(&case.scenario.clients)
+    let mut subject = AppRuntimeHarness::new_for_scenario(&case.scenario)
         .await
         .unwrap();
     let result = tokio::time::timeout(

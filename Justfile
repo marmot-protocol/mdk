@@ -299,9 +299,9 @@ simulator-full:
 # Deliberately test-filtered: `test-policy-overrides` also switches the
 # harness's default constructor to marmot-app's instant-settlement test
 # default, so the crate must not run wholesale under this feature.
-# Public app self-update journey with the maintenance quiet window and jitter zeroed.
+# Public app self-update journeys with the maintenance quiet window and jitter zeroed.
 simulator-fast-maintenance:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --no-tests fail --no-fail-fast --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member) | test(=large_group_self_updates::public_app_simultaneous_self_updates_each_land_once_in_a_large_group)'
 
 # Post-quantum auto-upgrade and fast-maintenance journeys through the public app
 # runtime and distributed process campaign (mdk#3976, multi-device ReInit & Push v2).
