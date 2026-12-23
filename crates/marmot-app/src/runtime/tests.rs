@@ -10643,14 +10643,38 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     let route = storage_sqlite::TransportReconciliationRoute::Group(nostr_group_id);
     drop(client);
 
+    // Save a recent cursor, so every live REQ from here on asks only for the
+    // last few minutes. Without one it asks for everything, and a relay that
+    // answers the reopened REQ before the first paused survey pays the debt
+    // uncovered below, which then owes nothing to report.
+    let started = crate::unix_now_seconds();
+    let mut state = app.load_state("alice").unwrap();
+    state.last_transport_timestamp = Some(started.saturating_sub(60));
+    app.save_state(&state).unwrap();
+    // Leave a hole older than that for startup recovery to fetch, so the wait
+    // below cannot end before the recovery has run.
+    let ledger = app.account_storage("alice").unwrap().app_storage();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            started.saturating_sub(600),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     // Let the initial startup recovery pass drain before pausing so no
     // pre-pause sweep races with the paused reconnect request count.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            let recovered = ledger
+                .recovery_unit_debt(&route, &relay_url, started.saturating_sub(10))
+                .unwrap()
+                .is_empty();
             let status = runtime.account_recovery_status("alice").await.unwrap();
-            if status.catching_up_group_ids_hex.is_empty() {
+            if recovered && status.catching_up_group_ids_hex.is_empty() && !status.inbox_catching_up
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -10659,7 +10683,15 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     .await
     .expect("initial recovery settles before pause");
 
+    // Count requests only once the paused runner is idle with no lane left,
+    // so none it had already begun lands in the paused reconnect's count.
+    let mut paused_idle = app.inner.recovery_runner_paused_idle.subscribe();
+    let _ = paused_idle.borrow_and_update();
     runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), paused_idle.changed())
+        .await
+        .expect("paused runner must go idle before reconnect")
+        .expect("paused_idle watch stays open");
     assert!(
         runtime
             .maintenance_status("alice", &group)
@@ -10672,11 +10704,10 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     // Give the quiet group history debt while paused before reconnecting so the
     // reopened worker spawns a fresh paused runner with no prior status
     // watermark.
+    let idle_before_paused_reconnect = *paused_idle.borrow_and_update();
     let history_before_paused_reconnect = history_requests.count.load(Ordering::SeqCst);
     let now = crate::unix_now_seconds();
-    app.account_storage("alice")
-        .unwrap()
-        .app_storage()
+    ledger
         .uncover_recovery_coverage(
             std::slice::from_ref(&route),
             now.saturating_sub(3600),
@@ -10707,6 +10738,18 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     })
     .await
     .expect("owing quiet chat must appear in account_recovery_status after paused reconnect");
+    // The status is published before the runner picks what to fetch, so count
+    // only once it has gone idle again.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *paused_idle.borrow_and_update() <= idle_before_paused_reconnect {
+            paused_idle
+                .changed()
+                .await
+                .expect("paused_idle watch stays open");
+        }
+    })
+    .await
+    .expect("paused runner must go idle again after the reconnect");
     assert_eq!(
         history_requests.count.load(Ordering::SeqCst),
         history_before_paused_reconnect,
@@ -10750,11 +10793,10 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
         history_requests.count.load(Ordering::SeqCst) > history_before_paused_reconnect,
         "resuming maintenance must actually fetch history from the relay instead of parking the unit"
     );
-    let remaining_debt = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .recovery_unit_debt(&route, &relay_url, now)
+    // A live REQ keeps the second it opened in, and the reopened one can have
+    // opened within `now`, so history owes only the seconds before that.
+    let remaining_debt = ledger
+        .recovery_unit_debt(&route, &relay_url, now.saturating_sub(1))
         .unwrap();
     assert!(
         remaining_debt.is_empty(),
@@ -11499,6 +11541,7 @@ async fn startup_welcome_consuming_secondary_key_package_waits_for_jitter_deadli
 /// watchdog ticks and worker reconnects without tripping watchdog missed-wake
 /// alerts, and `resume_maintenance` wakes them and promotes remaining pending
 /// legacy rows (`mdk#4625`).
+// Needs one thread: Tokio pauses its clock only on a current-thread runtime.
 #[tokio::test]
 async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -11672,6 +11715,7 @@ async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
 /// keeps the user-selected "Keep media" retention sweep running on its hourly
 /// deadline so attachments that age past the window while paused still leave
 /// `Ready` for `CleanedBySetting` (`mdk#4625`).
+// Needs one thread: Tokio pauses its clock only on a current-thread runtime.
 #[tokio::test]
 async fn pause_maintenance_keeps_hourly_keep_media_expiry_running() {
     let dir = tempfile::tempdir().unwrap();

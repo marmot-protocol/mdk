@@ -9229,6 +9229,7 @@ async fn paused_maintenance_persists_future_capture_fence_on_idle_timer_without_
 /// paused runner holding a capture that ends later still sleeps until the
 /// first second it will owe, rather than waking every second on the way there
 /// (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_future_capture_sleeps_until_the_first_second_it_will_owe() {
     // Seconds from now: covered through, the capture, and when it first owes.
@@ -9287,6 +9288,7 @@ async fn paused_future_capture_sleeps_until_the_first_second_it_will_owe() {
 /// relay of the group that owes nothing is looked at again when it next owes,
 /// not every second while its coverage already reaches past now, and sooner
 /// if it loses that coverage (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_blocked_staging_sleeps_until_a_covered_relay_next_owes() {
     let (account, clock, t0) = timed_account();
@@ -9335,6 +9337,7 @@ async fn paused_blocked_staging_sleeps_until_a_covered_relay_next_owes() {
 /// nothing, so what the group may release can change once it owes again. The
 /// cached fences last until that second, past what the relay already covers
 /// (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
     let (account, clock, t0) = timed_account();
@@ -9367,6 +9370,7 @@ async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
 /// first survey still says nothing is catching up, instead of leaving the
 /// status at "never surveyed"; later surveys that looked at nothing stay
 /// silent (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_start_without_routes_publishes_its_first_survey_once() {
     let (account, clock, _) = timed_account();
@@ -9393,6 +9397,7 @@ async fn paused_start_without_routes_publishes_its_first_survey_once() {
 /// routes: a paused survey merges status updates only for the routes it
 /// actually surveyed, preserving quiet routes until a full unpaused survey
 /// refreshes them (`mdk#4625`).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_maintenance_preserves_catching_up_status_for_unsurveyed_quiet_routes() {
     let (account, clock, t0) = timed_account();

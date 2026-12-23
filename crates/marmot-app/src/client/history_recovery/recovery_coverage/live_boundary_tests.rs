@@ -866,6 +866,7 @@ fn sibling_storage(
 /// a second it released is owed at once, and one it deleted no longer holds
 /// the tail back. Its commit wakes nobody here, so the next observation could
 /// be a long way off (mdk#4625).
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
 #[tokio::test]
 async fn a_commit_between_the_scan_and_the_bound_read_moves_the_same_tail() {
     use cgka_traits::storage::MessageStorage;
@@ -908,6 +909,7 @@ async fn a_commit_between_the_scan_and_the_bound_read_moves_the_same_tail() {
 /// An observation whose ledger moves during every one of its bound reads
 /// keeps no tail, so nothing it could not check is left out of replay. The
 /// next one reads a ledger that stands still and has its tail back.
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
 #[tokio::test]
 async fn an_observation_whose_ledger_never_stands_still_keeps_no_tail() {
     let fixture = fixture().await;
@@ -1405,6 +1407,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
 /// uncover-log scan during `live_tails`, `LiveCoverage`'s released-receipt
 /// cache must NOT miss `route_a` or suppress recovery of its released second
 /// (`mdk#4625`).
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
 #[tokio::test]
 async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_mid_read() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};

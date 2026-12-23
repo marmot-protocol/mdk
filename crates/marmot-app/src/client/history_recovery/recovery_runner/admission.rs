@@ -926,8 +926,8 @@ impl<'t> Admission<'t> {
     /// first, from groups not `held`. Rows that no longer decode are
     /// discarded instead, and nothing is released that turn. Also returns the
     /// evaluated groups whose staged rows were all blocked behind their
-    /// frontiers (paired with each group's `clock_expires_at`) so paused wakes
-    /// can skip re-reading unchanged quiet staged backlogs.
+    /// frontiers (paired with each group's `frontier_clock_expires_at`) so
+    /// paused wakes can skip re-reading unchanged quiet staged backlogs.
     fn releasable(
         &mut self,
         per_turn: usize,
