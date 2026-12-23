@@ -294,7 +294,7 @@ fn expect_commit_dropped(
     assert_eq!(required_component_set(engine, gid), before_required);
 }
 
-fn rebuild_kp_with_extensions(
+pub(crate) fn rebuild_kp_with_extensions(
     storage: &SqliteAccountStorage,
     member: &MemberId,
     template: &cgka_traits::engine::KeyPackage,
@@ -3184,6 +3184,66 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         true,
     );
     deliver_commit(&mut bob, &gid, add);
+
+    // Activation verifies the proofs it starts to require, so Charlie's
+    // signature blocks it however it arrives. Charlie's is the only bad leaf
+    // so far: D1b's lacks its entry, which a structural check refuses too.
+    assert_eq!(
+        bob.app_component_support_blockers(&gid, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            .unwrap(),
+        vec![charlie.self_id()]
+    );
+    let mut with_v3 = required_component_set(&bob, &gid);
+    with_v3.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    let activation = raw_commit(
+        &alice_storage,
+        &alice_id,
+        &gid,
+        vec![],
+        vec![AppDataUpdateProposal::update(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&with_v3),
+        )],
+        None,
+        false,
+    );
+    expect_commit_dropped(&mut bob, &gid, activation);
+    let standalone = {
+        let crypto = new_crypto();
+        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &crypto,
+            alice_storage.mls_storage(),
+        );
+        let mut mls = load_mls_group(&alice_storage, &gid);
+        let signer = signer_for(&alice_storage, &alice_id, mls.ciphersuite());
+        let mut extensions = mls.extensions().clone();
+        let mut dict = extensions
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary()
+            .clone();
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&with_v3),
+        );
+        extensions
+            .add_or_replace(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dict),
+            ))
+            .unwrap();
+        let (proposal, _) = mls
+            .propose_group_context_extensions(&provider, extensions, &signer)
+            .unwrap();
+        mls.clear_pending_proposals(provider.storage()).unwrap();
+        proposal.tls_serialize_detached().unwrap()
+    };
+    assert!(matches!(
+        bob.ingest(wrap_raw_mls(&gid, standalone)).unwrap(),
+        IngestOutcome::Rejected {
+            category: ProposalRejectionCategory::InvalidEncoding,
+            ..
+        }
+    ));
 
     // D1b: so does an UpdatePath that advertises 0x8011 without its entry.
     let alice_leaf_exts = load_mls_group(&alice_storage, &gid)

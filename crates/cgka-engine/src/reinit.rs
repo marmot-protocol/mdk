@@ -4229,6 +4229,26 @@ pub(crate) fn validate_outbound_reinit_app_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_identity_proof::MlDsa44ProofKeyPair;
+    use crate::engine::test_support::{
+        PassthroughPeeler, SeedProofSigner, SeedV3ProofSigner, signing_key,
+    };
+    use crate::feature_registry::FeatureRegistry;
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, GROUP_ADMIN_POLICY_COMPONENT_ID, decode_components_list,
+        default_group_components,
+    };
+    use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+    use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest, SendIntent};
+    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
+    use openmls::prelude::{
+        BasicCredential, Capabilities, CredentialType, CredentialWithKey, LeafNodeParameters,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use storage_sqlite::SqliteAccountStorage;
+
+    const PQ_SUITE: Ciphersuite =
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
     #[test]
     fn base64_standard_roundtrip_and_strict_rejection() {
@@ -4318,6 +4338,53 @@ mod tests {
     }
 
     #[test]
+    fn kind_463_offer_bounds_its_key_package_and_length() {
+        let offer = |len: usize| ReInitKeyPackageOfferV1 {
+            target_ciphersuite: u16::from(PQ_SUITE),
+            sender_leaf_index: 0,
+            sending_epoch: 1,
+            key_package: vec![0xab; len],
+        };
+        // The wire layout around a KeyPackage of any length.
+        let wire = |len: usize| {
+            let mut bytes = vec![REINIT_KEY_PACKAGE_OFFER_VERSION];
+            bytes.extend(u16::from(PQ_SUITE).to_be_bytes());
+            bytes.extend(0u32.to_be_bytes());
+            bytes.extend(1u64.to_be_bytes());
+            encode_quic_varint(len as u64, &mut bytes).unwrap();
+            bytes.extend(vec![0xab; len]);
+            let padding = 2048 - (bytes.len() + 2) % 2048;
+            bytes.extend(u16::try_from(padding).unwrap().to_be_bytes());
+            bytes.resize(bytes.len() + padding, 0);
+            bytes
+        };
+
+        let longest = offer(65_535).encode_binary().unwrap();
+        assert_eq!(longest, wire(65_535));
+        assert_eq!(
+            ReInitKeyPackageOfferV1::decode_binary(&longest).unwrap(),
+            offer(65_535)
+        );
+        let refusal = |bytes: &[u8]| {
+            ReInitKeyPackageOfferV1::decode_binary(bytes)
+                .unwrap_err()
+                .to_string()
+        };
+        for len in [0, 65_536] {
+            offer(len).encode_binary().unwrap_err();
+            assert!(refusal(&wire(len)).contains("key_package length out of bounds"));
+        }
+
+        // One padding byte fewer, with a `padding_len` that agrees.
+        let mut short = offer(32).encode_binary().unwrap();
+        let padding_len = 15 + 1 + 32;
+        let padding = u16::from_be_bytes([short[padding_len], short[padding_len + 1]]) - 1;
+        short[padding_len..padding_len + 2].copy_from_slice(&padding.to_be_bytes());
+        short.pop();
+        assert!(refusal(&short).contains("not a positive multiple of 2048"));
+    }
+
+    #[test]
     fn ciphersuite_upgrade_ordering_prevents_downgrade() {
         let cs0001 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
         let cs0020 =
@@ -4332,21 +4399,373 @@ mod tests {
         assert!(!is_allowed_reinit_upgrade(cs0020, cs0002));
     }
 
-    #[test]
-    fn reinit_tombstone_extracts_authenticated_encrypted_media_v2_blossom_endpoints() {
-        use cgka_traits::app_components::{
-            BlobStoreEndpointV2, ENCRYPTED_MEDIA_FORMAT_V2, EncryptedMediaPolicyV2,
-            encode_encrypted_media_policy_v2,
-        };
-        use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
+    const REQUIRES_V2_PROOF: Feature = Feature("test-v2-proof");
+    const REQUIRES_APP_EPHEMERAL: Feature = Feature("test-app-ephemeral");
 
-        let make_tombstone = |new_extensions_tls: Vec<u8>| ReInitTombstone {
+    fn reinit_components() -> BTreeSet<u16> {
+        let mut components = default_group_components();
+        components.extend([GROUP_REINIT_COMPONENT_ID, ACCOUNT_DEVICES_COMPONENT_ID]);
+        components
+    }
+
+    /// A client whose leaves carry both account proofs.
+    fn client(
+        seed: &[u8],
+        components: BTreeSet<u16>,
+        suites: &[Ciphersuite],
+    ) -> Engine<SqliteAccountStorage> {
+        let key = signing_key(seed);
+        let mut registry = FeatureRegistry::new();
+        for (feature, requires) in [
+            (
+                REQUIRES_V2_PROOF,
+                Capability::AppComponent(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+            ),
+            (
+                REQUIRES_APP_EPHEMERAL,
+                Capability::Proposal(u16::from(ProposalType::AppEphemeral)),
+            ),
+        ] {
+            registry.register(
+                feature,
+                CapabilityRequirement {
+                    requires,
+                    level: RequirementLevel::Optional,
+                    description: "a group requirement the test asks for",
+                },
+            );
+        }
+        crate::EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(registry)
+            .supported_app_components(components)
+            .supported_ciphersuites(suites.iter().copied())
+            .account_identity_proof_v3_signer(std::sync::Arc::new(SeedV3ProofSigner(
+                key.clone(),
+                MlDsa44ProofKeyPair::from_seed(Sha256::digest(seed).into()),
+            )))
+            .account_identity_proof_signer(std::sync::Arc::new(SeedProofSigner(key)))
+            .peeler(Box::new(PassthroughPeeler))
+            .build()
+            .unwrap()
+    }
+
+    /// Alice's group with `members`, requiring `features`.
+    fn found_group(
+        members: &mut [Engine<SqliteAccountStorage>],
+        features: Vec<Feature>,
+    ) -> (Engine<SqliteAccountStorage>, GroupId) {
+        let mut alice = client(
+            b"alice",
+            reinit_components(),
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+        );
+        let request = CreateGroupRequest {
+            name: "Before ReInit".into(),
+            description: String::new(),
+            members: members
+                .iter_mut()
+                .map(|member| member.fresh_key_package().unwrap())
+                .collect(),
+            required_features: features,
+            app_components: vec![],
+            initial_admins: vec![],
+        };
+        let (gid, _) = alice.create_group(request).unwrap();
+        (alice, gid)
+    }
+
+    /// A member able to follow Alice's groups through a ReInit to `PQ_SUITE`.
+    fn ready_member() -> Engine<SqliteAccountStorage> {
+        client(
+            b"bob",
+            reinit_components(),
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+        )
+    }
+
+    /// The parts of the ReInit a correct client sends to move `parent` to
+    /// `PQ_SUITE`, for a test to change one at a time.
+    struct Draft {
+        group_id: Vec<u8>,
+        version: ProtocolVersion,
+        dictionary: AppDataDictionary,
+        extensions: Vec<ExtensionType>,
+        proposals: Vec<ProposalType>,
+        credentials: Vec<CredentialType>,
+    }
+
+    impl Draft {
+        fn new(parent: &MlsGroup, creator_key: &[u8]) -> Self {
+            let required = parent.extensions().required_capabilities().unwrap();
+            let mut draft = Self {
+                group_id: vec![0x51; 16],
+                version: ProtocolVersion::Mls10,
+                dictionary: parent
+                    .extensions()
+                    .app_data_dictionary()
+                    .unwrap()
+                    .dictionary()
+                    .clone(),
+                extensions: required.extension_types().to_vec(),
+                proposals: required.proposal_types().to_vec(),
+                credentials: required.credential_types().to_vec(),
+            };
+            let origin = encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+                old_group_id: parent.group_id().as_slice().to_vec(),
+                old_group_epoch: parent.epoch().as_u64() + 1,
+                primary_creator_signature_key: creator_key.to_vec(),
+            })
+            .unwrap();
+            draft.dictionary.insert(GROUP_REINIT_COMPONENT_ID, origin);
+            draft.edit_required(|ids| ids.insert(GROUP_REINIT_COMPONENT_ID));
+            draft
+        }
+
+        /// Change the required component list; `edit` reports whether it did.
+        fn edit_required(&mut self, edit: impl FnOnce(&mut BTreeSet<u16>) -> bool) {
+            let list = self.dictionary.get(&APP_COMPONENTS_COMPONENT_ID).unwrap();
+            let mut ids = decode_components_list(list).unwrap();
+            assert!(edit(&mut ids));
+            self.dictionary
+                .insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&ids));
+        }
+
+        fn into_proposal(self) -> ReInitProposal {
+            ReInitProposal::new(
+                openmls::group::GroupId::from_slice(&self.group_id),
+                self.version,
+                PQ_SUITE,
+                Extensions::from_vec(vec![
+                    Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                        &self.extensions,
+                        &self.proposals,
+                        &self.credentials,
+                    )),
+                    Extension::AppDataDictionary(AppDataDictionaryExtension::new(self.dictionary)),
+                ])
+                .unwrap(),
+            )
+        }
+    }
+
+    /// Every rule a ReInit must meet to be followed, each broken on its own in
+    /// a proposal that is otherwise the one a correct client sends.
+    #[test]
+    fn a_reinit_that_breaks_one_rule_is_refused() {
+        let creator = SignatureKeyPair::generate(
+            &crate::provider::new_crypto(),
+            PQ_SUITE.signature_algorithm(),
+        )
+        .unwrap();
+        let judge = |parent: &MlsGroup, edit: &dyn Fn(&mut Draft)| {
+            let mut draft = Draft::new(parent, creator.public());
+            edit(&mut draft);
+            validate_reinit_proposal_against_parent(parent, &draft.into_proposal())
+        };
+        let accepted = |label: &str, parent: &MlsGroup, edit: &dyn Fn(&mut Draft)| {
+            if let Err(error) = judge(parent, edit) {
+                panic!("{label}: {error}");
+            }
+        };
+        let refused = |label: &str, parent: &MlsGroup, edit: &dyn Fn(&mut Draft), reason: &str| {
+            let error = judge(parent, edit).expect_err(label).to_string();
+            assert!(error.contains(reason), "{label}: {error}");
+        };
+
+        let (alice, gid) = found_group(
+            &mut [ready_member()],
+            vec![REQUIRES_V2_PROOF, REQUIRES_APP_EPHEMERAL],
+        );
+        let mut parent = alice.load_mls_group(&gid).unwrap();
+        accepted("unchanged", &parent, &|_| {});
+
+        accepted("longest group id", &parent, &|draft| {
+            draft.group_id = vec![0x51; 255]
+        });
+        for (label, len) in [("empty group id", 0), ("oversized group id", 256)] {
+            refused(
+                label,
+                &parent,
+                &|draft| draft.group_id = vec![0x51; len],
+                "ReInit.group_id must be 1..=255 bytes",
+            );
+        }
+        refused(
+            "unsupported version",
+            &parent,
+            &|draft| draft.version = ProtocolVersion::Other(2),
+            "reinit_version_downgrade_or_unsupported",
+        );
+        refused(
+            "dropped component",
+            &parent,
+            &|draft| draft.edit_required(|ids| ids.remove(&ACCOUNT_DEVICES_COMPONENT_ID)),
+            "reinit_drops_carried_required_component",
+        );
+        refused(
+            "changed admin list",
+            &parent,
+            &|draft| {
+                let admins = crate::app_components::encode_admin_policy(&[[0x07; 32]]).unwrap();
+                draft
+                    .dictionary
+                    .insert(GROUP_ADMIN_POLICY_COMPONENT_ID, admins);
+            },
+            "reinit_must_preserve_carried_components",
+        );
+        refused(
+            "dropped capability",
+            &parent,
+            &|draft| {
+                draft
+                    .proposals
+                    .retain(|kind| *kind != ProposalType::AppEphemeral)
+            },
+            "reinit_extensions_drop_required_capabilities",
+        );
+        refused(
+            "credential type no member has",
+            &parent,
+            &|draft| draft.credentials.push(CredentialType::X509),
+            "reinit_leaf_missing_required_capabilities",
+        );
+
+        // Requiring the v3 account proof is an upgrade a ReInit may make, but
+        // only when every leaf proves it.
+        let require_v3 = |draft: &mut Draft| {
+            draft.edit_required(|ids| ids.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
+        };
+        accepted("newly required v3 proof", &parent, &require_v3);
+        corrupt_own_v3_proof(&alice, &mut parent);
+        accepted("a proof the successor does not need", &parent, &|_| {});
+        refused(
+            "newly required v3 proof that a leaf fails",
+            &parent,
+            &require_v3,
+            "reinit_leaf_missing_required_account_proof",
+        );
+
+        let (alice, gid) = found_group(&mut [ready_member()], vec![]);
+        let v3_parent = alice.load_mls_group(&gid).unwrap();
+        accepted("v3 group", &v3_parent, &|_| {});
+        refused(
+            "dropped component in a v3 group",
+            &v3_parent,
+            &|draft| draft.edit_required(|ids| ids.remove(&ACCOUNT_DEVICES_COMPONENT_ID)),
+            "reinit_drops_carried_required_component",
+        );
+
+        for (label, mut lagging) in [
+            (
+                "member without ReInit support",
+                client(
+                    b"bob",
+                    &reinit_components() - &BTreeSet::from([GROUP_REINIT_COMPONENT_ID]),
+                    &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                ),
+            ),
+            (
+                "member without the new suite",
+                client(b"bob", reinit_components(), &[DEFAULT_CIPHERSUITE]),
+            ),
+        ] {
+            let (alice, gid) = found_group(std::slice::from_mut(&mut lagging), vec![]);
+            refused(
+                label,
+                &alice.load_mls_group(&gid).unwrap(),
+                &|_| {},
+                "reinit_leaf_missing_required_capabilities",
+            );
+        }
+
+        let (alice, gid) = group_not_requiring_account_devices();
+        let undemanding = alice.load_mls_group(&gid).unwrap();
+        accepted("group without account devices", &undemanding, &|_| {});
+        refused(
+            "newly required component",
+            &undemanding,
+            &|draft| draft.edit_required(|ids| ids.insert(ACCOUNT_DEVICES_COMPONENT_ID)),
+            "reinit_cannot_require_new_unrelated_components",
+        );
+    }
+
+    /// Alice's group, at epoch 2, whose members all advertise `0x800d` while
+    /// the group does not require it: a founder without it has left.
+    fn group_not_requiring_account_devices() -> (Engine<SqliteAccountStorage>, GroupId) {
+        let outsider = client(
+            b"outsider",
+            &reinit_components() - &BTreeSet::from([ACCOUNT_DEVICES_COMPONENT_ID]),
+            &[DEFAULT_CIPHERSUITE],
+        );
+        let outsider_id = outsider.self_id();
+        let (mut alice, gid) = found_group(&mut [ready_member(), outsider], vec![]);
+        let SendResult::GroupEvolution { pending, .. } = alice
+            .send(SendIntent::RemoveMembers {
+                group_id: gid.clone(),
+                members: vec![outsider_id],
+            })
+            .unwrap()
+        else {
+            panic!("expected a Commit");
+        };
+        alice.confirm_published(pending).unwrap();
+        (alice, gid)
+    }
+
+    /// Advance `parent`, Alice's raw group state, by a Commit whose UpdatePath
+    /// leaf still advertises the v3 account proof but carries a broken one.
+    fn corrupt_own_v3_proof(alice: &Engine<SqliteAccountStorage>, parent: &mut MlsGroup) {
+        let mut extensions = parent.own_leaf_node().unwrap().extensions().clone();
+        let mut dictionary = extensions
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary()
+            .clone();
+        let mut proof = dictionary
+            .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            .unwrap()
+            .to_vec();
+        *proof.last_mut().unwrap() ^= 1;
+        dictionary.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, proof);
+        extensions
+            .add_or_replace(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dictionary),
+            ))
+            .unwrap();
+        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &alice.crypto,
+            alice.storage.mls_storage(),
+        );
+        let signer = alice
+            .signer_key_pair_for_ciphersuite(parent.ciphersuite())
+            .unwrap();
+        parent
+            .commit_builder()
+            .leaf_node_parameters(
+                LeafNodeParameters::builder()
+                    .with_extensions(extensions)
+                    .build(),
+            )
+            .force_self_update(true)
+            .load_psks(provider.storage())
+            .unwrap()
+            .build(provider.crypto(), signer, |_| true)
+            .unwrap()
+            .stage_commit(&provider)
+            .unwrap();
+        parent.merge_pending_commit(&provider).unwrap();
+    }
+
+    fn tombstone() -> ReInitTombstone {
+        ReInitTombstone {
             old_group_epoch: EpochId(3),
             old_ciphersuite: 0x0001,
             new_group_id: GroupId::new(vec![0x22; 16]),
             new_version: 1,
             new_ciphersuite: 0x0020,
-            new_extensions_tls,
+            new_extensions_tls: Vec::new(),
             primary_creator: MemberId::new(vec![0xaa; 32]),
             old_creator_leaf_index: 0,
             primary_creator_signature_key: vec![0xbb; 32],
@@ -4363,6 +4782,246 @@ mod tests {
             dismissed: false,
             announced: false,
             accepted_reinit_welcomes: Vec::new(),
+        }
+    }
+
+    /// A member's offer stands for the leaf that sent it: it counts from the
+    /// epoch that leaf joined up to the current one, and only while enough of
+    /// its lifetime is left to finish the ReInit.
+    #[test]
+    fn an_offer_outside_its_leaf_or_lifetime_is_refused() {
+        let (mut alice, gid) = group_not_requiring_account_devices();
+        let alice_id = alice.self_id();
+        let request = ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "a".repeat(64)).unwrap();
+        let event = MarmotAppEvent::new(
+            hex::encode(alice_id.as_slice()),
+            alice.wall_clock.now().0,
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            vec![],
+            request.encode().unwrap(),
+        );
+        let (plan, issued) = alice
+            .prepare_reinit_request_offer(&gid, 0, &alice_id, &event, true)
+            .unwrap()
+            .unwrap();
+        let offer = ReInitKeyPackageOfferV1::decode_base64(&plan.offer_content_base64).unwrap();
+        let group = alice.load_mls_group(&gid).unwrap();
+        assert_eq!(group.epoch().as_u64(), 2);
+        let record = alice.live_group_record(&gid).unwrap();
+        let last_useful = issued.not_after - REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS;
+
+        let judge = |leaf_since: u64, sending_epoch: u64, now_secs: u64| {
+            let mut record = record.clone();
+            record.leaf_incarnations.insert(0, EpochId(leaf_since));
+            validate_reinit_offer_key_package(
+                &alice.crypto,
+                &group,
+                &record,
+                &ReInitKeyPackageOfferV1 {
+                    sending_epoch,
+                    ..offer.clone()
+                },
+                ReInitOfferValidationContext {
+                    sender_leaf_index: 0,
+                    sender_id: &alice_id,
+                    now_secs,
+                    require_min_remaining_lifetime: true,
+                    target_required_components: None,
+                },
+            )
+        };
+        for (leaf_since, sending_epoch) in [(0, 0), (0, 2), (1, 1), (2, 2)] {
+            judge(leaf_since, sending_epoch, last_useful).unwrap_or_else(|error| {
+                panic!("leaf since {leaf_since}, offer from {sending_epoch}: {error}")
+            });
+        }
+        for (leaf_since, sending_epoch) in [(1, 0), (2, 1), (0, 3)] {
+            let result = judge(leaf_since, sending_epoch, last_useful);
+            assert!(
+                matches!(
+                    result,
+                    Err(ReInitAuthorizationFailed(
+                        "reinit_offer_outside_leaf_incarnation"
+                    ))
+                ),
+                "leaf since {leaf_since}, offer from {sending_epoch}: {result:?}"
+            );
+        }
+        assert!(matches!(
+            judge(0, 2, last_useful + 1),
+            Err(EngineError::ReInitOfferLapsed)
+        ));
+    }
+
+    /// ReInit requests and offers are ordinary app messages on the wire, so
+    /// the generic send path refuses one its receivers would reject.
+    #[test]
+    fn sending_a_malformed_reinit_event_is_refused() {
+        let (mut alice, gid) = found_group(&mut [ready_member()], vec![]);
+        let request = ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "a".repeat(64))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let author = hex::encode(alice.self_id().as_slice());
+        let mut send = |kind: u64, content: &str| {
+            alice.send(SendIntent::AppMessage {
+                group_id: gid.clone(),
+                payload: MarmotAppEvent::new(author.as_str(), 1, kind, vec![], content)
+                    .encode()
+                    .unwrap(),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+        };
+        for kind in [
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            KIND_REINIT_KEY_PACKAGE_OFFER,
+        ] {
+            let result = send(kind, "malformed");
+            assert!(
+                matches!(result, Err(EngineError::Serialize(_))),
+                "kind {kind}: {result:?}"
+            );
+        }
+        send(KIND_REINIT_KEY_PACKAGE_REQUEST, &request).unwrap();
+    }
+
+    /// The successor group admits its creator, named by the ReInit, and one
+    /// proven leaf per other member. Someone else in the creator's place, as
+    /// Welcome sender or as a leaf, is refused.
+    #[test]
+    fn a_successor_group_with_an_impostor_creator_is_refused() {
+        let crypto = crate::provider::new_crypto();
+        let old_gid = GroupId::new(vec![0x11; 16]);
+        let scheme = DEFAULT_CIPHERSUITE.signature_algorithm();
+        let [creator, other, bob, old_creator, old_bob] =
+            std::array::from_fn(|_| SignatureKeyPair::new(scheme).unwrap());
+        let id = |seed: &[u8]| signing_key(seed).verifying_key().to_bytes().to_vec();
+        let (alice_id, bob_id) = (id(b"alice"), id(b"bob"));
+
+        let proof = |new_key: &SignatureKeyPair| {
+            let content = reinit_leaf_proof_sign_content(&ReInitLeafProofContentV1 {
+                old_group_id: old_gid.as_slice().to_vec(),
+                old_leaf_index: 1,
+                old_leaf_signature_key: old_bob.public().to_vec(),
+                new_leaf_signature_key: new_key.public().to_vec(),
+            })
+            .unwrap();
+            encode_reinit_leaf_proof_v1(&ReInitLeafProofV1 {
+                old_leaf_index: 1,
+                predecessor_signature: old_bob.sign(&content).unwrap().as_slice().to_vec(),
+            })
+            .unwrap()
+        };
+        let leaf = |identity: &[u8], key: &SignatureKeyPair, proof: Option<Vec<u8>>| {
+            let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+            let provider =
+                EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+            let mut dictionary = AppDataDictionary::new();
+            if let Some(proof) = proof {
+                dictionary.insert(GROUP_REINIT_COMPONENT_ID, proof);
+            }
+            MlsKeyPackage::builder()
+                .leaf_node_capabilities(Capabilities::new(
+                    None,
+                    Some(&[DEFAULT_CIPHERSUITE]),
+                    Some(&[ExtensionType::AppDataDictionary]),
+                    None,
+                    Some(&[CredentialType::Basic]),
+                ))
+                .leaf_node_extensions(
+                    Extensions::single(Extension::AppDataDictionary(
+                        AppDataDictionaryExtension::new(dictionary),
+                    ))
+                    .unwrap(),
+                )
+                .build(
+                    DEFAULT_CIPHERSUITE,
+                    &provider,
+                    key,
+                    CredentialWithKey {
+                        credential: BasicCredential::new(identity.to_vec()).into(),
+                        signature_key: key.public().into(),
+                    },
+                )
+                .unwrap()
+                .key_package()
+                .leaf_node()
+                .clone()
+        };
+
+        let old_leaf = |old_leaf_index, identity: &[u8], key: &SignatureKeyPair| ReInitOldLeafKey {
+            old_leaf_index,
+            account_identity: MemberId::new(identity.to_vec()),
+            old_leaf_signature_key: key.public().to_vec(),
+        };
+        let tombstone = ReInitTombstone {
+            primary_creator: MemberId::new(alice_id.clone()),
+            primary_creator_signature_key: creator.public().to_vec(),
+            old_leaf_keys: vec![
+                old_leaf(0, &alice_id, &old_creator),
+                old_leaf(1, &bob_id, &old_bob),
+            ],
+            ..tombstone()
+        };
+        let judge = |tombstone: &ReInitTombstone, sender: &LeafNode, creator_leaf: &LeafNode| {
+            let bob_leaf = leaf(&bob_id, &bob, Some(proof(&bob)));
+            verify_staged_reinit_welcome_tree(
+                &crypto,
+                &old_gid,
+                tombstone,
+                sender,
+                [
+                    (LeafNodeIndex::new(0), creator_leaf),
+                    (LeafNodeIndex::new(1), &bob_leaf),
+                ],
+            )
+        };
+
+        let genuine = leaf(&alice_id, &creator, None);
+        judge(&tombstone, &genuine, &genuine).unwrap();
+        // A tombstone written before the predecessor's suite was recorded.
+        let unrecorded_suite = ReInitTombstone {
+            old_ciphersuite: 0,
+            ..tombstone.clone()
+        };
+        judge(&unrecorded_suite, &genuine, &genuine).unwrap();
+
+        for (label, impostor) in [
+            ("another key", leaf(&alice_id, &other, None)),
+            ("another account", leaf(&bob_id, &creator, None)),
+            (
+                "a member's leaf proof",
+                leaf(&alice_id, &creator, Some(proof(&creator))),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    judge(&tombstone, &impostor, &genuine),
+                    Err(EngineError::ReInitPredecessorMismatch)
+                ),
+                "sender with {label}"
+            );
+            assert!(
+                matches!(
+                    judge(&tombstone, &genuine, &impostor),
+                    Err(EngineError::ReInitLeafMismatch)
+                ),
+                "creator leaf with {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn reinit_tombstone_extracts_authenticated_encrypted_media_v2_blossom_endpoints() {
+        use cgka_traits::app_components::{
+            BlobStoreEndpointV2, ENCRYPTED_MEDIA_FORMAT_V2, EncryptedMediaPolicyV2,
+            encode_encrypted_media_policy_v2,
+        };
+
+        let make_tombstone = |new_extensions_tls: Vec<u8>| ReInitTombstone {
+            new_extensions_tls,
+            ..tombstone()
         };
 
         assert!(

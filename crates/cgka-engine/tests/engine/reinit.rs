@@ -960,9 +960,46 @@ fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
         migrated_proposal.clone(),
     );
 
+    // The same ReInit committed by reference is refused, even from its admin:
+    // a ReInit must be inline.
+    let mut alice_mut = load_mls_group(&alice_storage, &gid);
+    alice_mut
+        .propose_reinit(&alice_provider, migrated_proposal.clone(), &alice_signer)
+        .unwrap();
+    alice_mut
+        .commit_builder()
+        .force_self_update(false)
+        .load_psks(alice_provider.storage())
+        .unwrap()
+        .build(alice_provider.crypto(), &alice_signer, |_| true)
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap();
+    let by_reference = authorize_staged_commit(
+        &alice_mut,
+        &gid,
+        Some(alice_mut.own_leaf_index()),
+        Some(&alice.self_id()),
+        alice_mut.pending_commit().unwrap(),
+    );
+    assert!(
+        matches!(
+            by_reference,
+            Err(CommitAuthorityError::Proposal(
+                ProposalRejectionCategory::AuthorizationFailed
+            ))
+        ),
+        "{by_reference:?}"
+    );
+    alice_mut
+        .clear_pending_commit(alice_provider.storage())
+        .unwrap();
+    alice_mut
+        .clear_pending_proposals(alice_provider.storage())
+        .unwrap();
+
     // Active admin Alice migrating relays on ReInit with a rotated nostr_group_id
     // is authorized and converges cleanly on Bob.
-    let mut alice_mut = load_mls_group(&alice_storage, &gid);
     let alice_bundle = alice_mut
         .commit_builder()
         .consume_proposal_store(false)
@@ -1195,13 +1232,83 @@ fn reinit_carrier_hygiene_rejects_safe_aad_group_info_ordinary_kp_and_app_epheme
     assert_eq!(readiness.offer_ready_leaves, 0);
     assert!(!readiness.all_offers_ready);
 
-    let (mut carol, _) = build_client_with_registry(
+    // 6. An Add carrying `0x8010`, in its KeyPackage or in its leaf, is invalid: only a
+    //    `kind 463` offer may carry a leaf proof.
+    let (mut carol, carol_storage) = build_client_with_registry(
         b"reinit-carol",
         reinit_components(),
         app_ephemeral_registry(),
         FixedClock::at(now_secs),
     );
-    let carol_kp = super::parse_mls_key_package(&carol.fresh_key_package().unwrap());
+    let carol_wire = carol.fresh_key_package().unwrap();
+    let carol_kp = super::parse_mls_key_package(&carol_wire);
+    let leaf_proof = encode_reinit_leaf_proof_v1(&ReInitLeafProofV1 {
+        old_leaf_index: 1,
+        predecessor_signature: vec![0xab; 64],
+    })
+    .unwrap();
+    let clean_leaf = carol_kp.leaf_node().extensions().clone();
+    let mut leaf_dict = clean_leaf
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .clone();
+    leaf_dict.insert(GROUP_REINIT_COMPONENT_ID, leaf_proof.clone());
+    let mut marked_leaf = clean_leaf.clone();
+    marked_leaf
+        .add_or_replace(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(leaf_dict),
+        ))
+        .unwrap();
+    let mut kp_dict = AppDataDictionary::new();
+    kp_dict.insert(GROUP_REINIT_COMPONENT_ID, leaf_proof);
+    let marked_kp = Extensions::from_vec(vec![Extension::AppDataDictionary(
+        AppDataDictionaryExtension::new(kp_dict),
+    )])
+    .unwrap();
+    for (label, leaf_extensions, kp_extensions, valid) in [
+        ("leaf", marked_leaf, None, false),
+        ("KeyPackage", clean_leaf.clone(), Some(marked_kp), false),
+        ("nothing", clean_leaf, None, true),
+    ] {
+        let kp = crate::account_identity_proof_v3::rebuild_kp_with_extensions(
+            &carol_storage,
+            &carol.self_id(),
+            &carol_wire,
+            leaf_extensions,
+            kp_extensions,
+        );
+        let (add, _) = raw_alice
+            .propose_add_member(
+                &alice_provider,
+                &alice_signer,
+                &super::parse_mls_key_package(&kp),
+            )
+            .unwrap();
+        raw_alice
+            .clear_pending_proposals(alice_provider.storage())
+            .unwrap();
+        let outcome = bob
+            .ingest(wrap_raw_mls(
+                &raw_alice,
+                add.tls_serialize_detached().unwrap(),
+            ))
+            .unwrap();
+        let expected = if valid {
+            matches!(outcome, IngestOutcome::Processed)
+        } else {
+            matches!(
+                outcome,
+                IngestOutcome::Rejected {
+                    category: ProposalRejectionCategory::InvalidEncoding,
+                    ..
+                }
+            )
+        };
+        assert!(expected, "0x8010 in {label}: {outcome:?}");
+    }
+
+    // 7. A Welcome whose GroupInfo carries `0x8010` is refused.
     for forbidden in [true, false] {
         let mut dictionary = AppDataDictionary::new();
         if forbidden {
