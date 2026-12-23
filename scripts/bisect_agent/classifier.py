@@ -183,6 +183,8 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     "Validate convergence execution-lane policy": ("just", "convergence-lane-policy"),
     "Run focused convergence regressions": ("just", "focused-convergence-regressions"),
     "Run simulator doctests": ("cargo", "test", "-p", "cgka-conformance-simulator", "--doc", "--locked"),
+    "Run fast-maintenance app journeys": ("just", "simulator-fast-maintenance"),
+    "Run post-quantum upgrade journeys": ("just", "simulator-pq-auto-upgrade"),
     # Tamarin proofs (pure-Python verifier tests only; Tamarin/Maude proof steps omitted)
     "Check Tamarin prover runner tests": (
         "python3",
