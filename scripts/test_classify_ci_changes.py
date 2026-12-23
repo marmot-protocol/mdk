@@ -52,6 +52,7 @@ class ClassifyCiChangesTests(unittest.TestCase):
             (["--c-precheck"], "scripts/check_binding_docs.py", True),
             (["--c-precheck"], "scripts/agent_rules/g6_bindings_cli.py", True),
             (["--c-precheck"], "scripts/test_generated_c_records.py", True),
+            (["--c-precheck"], "scripts/rc-upgrade/driver.c", True),
         ):
             with self.subTest(flags=flags, path=path):
                 result = subprocess.run(

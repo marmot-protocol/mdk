@@ -180,10 +180,12 @@ class BundleAndHeaderTest(unittest.TestCase):
             bool disbanded;
             char *welcomer_account_id_hex;
         } MarmotAppGroupRecord;
+        MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity,
+            struct MarmotAccountSummary **out);
         """
         self.assertEqual(
             rc_run.detect_header_capabilities(old_header),
-            {"device_security_status": False, "reinit_fields": False},
+            {"device_security_status": False, "reinit_fields": False, "selected_relays_only": False},
         )
         new_header = """
         typedef struct MarmotAppGroupRecord {
@@ -196,10 +198,12 @@ class BundleAndHeaderTest(unittest.TestCase):
         } MarmotDeviceSecurityStatus;
         MarmotStatus marmot_device_security_status(const struct MarmotClient *client,
             const char *account_ref, struct MarmotDeviceSecurityStatus **out);
+        MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity,
+            uint8_t selected_relays_only, struct MarmotAccountSummary **out);
         """
         self.assertEqual(
             rc_run.detect_header_capabilities(new_header),
-            {"device_security_status": True, "reinit_fields": True},
+            {"device_security_status": True, "reinit_fields": True, "selected_relays_only": True},
         )
 
     def test_extract_driver_inputs_validates_bundle_contract(self) -> None:
@@ -231,11 +235,14 @@ class BundleAndHeaderTest(unittest.TestCase):
         if not (include_dir / "marmot.h").is_file():
             self.skipTest("crates/marmot-c/include/marmot.h not generated; run `just c-header`")
         driver_c = RC_UPGRADE_DIR / "driver.c"
+        capabilities = rc_run.detect_header_capabilities((include_dir / "marmot.h").read_text(encoding="utf-8"))
+        self.assertTrue(all(capabilities.values()), f"the driver would skip part of the current API: {capabilities}")
+        without_pq = {**capabilities, "device_security_status": False, "reinit_fields": False}
         with tempfile.TemporaryDirectory() as tmp:
             for idx, defines in enumerate([
                 [],
-                ["-DMARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS=1", "-DMARMOT_DRIVER_HAS_REINIT_FIELDS=1"],
-                ["-DMARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS=0", "-DMARMOT_DRIVER_HAS_REINIT_FIELDS=0"],
+                rc_run.driver_defines(capabilities),
+                rc_run.driver_defines(without_pq),
             ]):
                 obj = Path(tmp) / f"driver_{idx}.o"
                 subprocess.run(

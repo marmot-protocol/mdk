@@ -564,6 +564,16 @@ class MergeGatePolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(run.returncode == 0, expected)
 
+    def test_c_job_always_compiles_the_rc_upgrade_driver(self):
+        # A setup signature change once went unnoticed until the RC tried to compile the driver.
+        jobs = re.split(r"\n  ([\w-]+):\n", (ROOT / ".github/workflows/ci.yml").read_text())
+        job = jobs[jobs.index("c-smoke") + 1]
+        before, step = job.split("      - name: Compile the RC upgrade driver against the header\n", 1)
+        self.assertIn("bash crates/marmot-c/c-header.sh", before)
+        step = step.split("\n      - name:", 1)[0]
+        self.assertIn("run: python3 scripts/rc-upgrade/test_rc_upgrade.py", step)
+        self.assertNotIn("if:", step)
+
     def test_read_tree_state_blocks_red_or_malformed_and_defaults_green_when_absent(self):
         script = workflow_step("ci.yml", "Read tree state")
         labels_script = workflow_step("ci.yml", "Check CI opt-in labels")

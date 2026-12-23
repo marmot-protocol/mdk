@@ -265,6 +265,7 @@ def main() -> int:
     if args.c_precheck and not args.force_all:
         result["run_c"] = any(
             path in C_PRECHECK_PATHS
+            or path.startswith("scripts/rc-upgrade/")
             or (_touches_crates(path, C_PRECHECK_CRATES) and not _is_documentation(path))
             for path in paths
         )

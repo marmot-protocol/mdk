@@ -139,7 +139,7 @@ across the boundary. That deserves its own focused design + tests rather than a 
 
 ```sh
 cargo test --locked -p marmot-c --features alloc-audit
-just c-smoke   # compiles and runs examples/smoke.c (valgrind when available)
+just c-smoke   # compiles scripts/rc-upgrade/driver.c, then compiles and runs examples/smoke.c (valgrind when available)
 just c-parity-gate
 just binding-docs-gate
 ```
