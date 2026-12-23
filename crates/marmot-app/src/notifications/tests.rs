@@ -3070,6 +3070,70 @@ fn an_answer_a_control_or_a_remark_never_notifies_and_an_item_respects_mute() {
     );
 }
 
+/// A message from any account signed in on this device is this device's own,
+/// so hosts stay silent for every account that receives it (mdk#4866). One
+/// long-lived resolver follows a sign-out and a sign-in.
+#[test]
+fn a_message_from_any_account_signed_in_here_is_from_self() {
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_REACTION};
+
+    let mut chat = AgentNotifications::new();
+    let home = chat.app.account_home();
+    let receiver = chat.account_id_hex.clone();
+    let stranger = chat.agent.clone();
+    let sibling = home.create_account("sibling").unwrap().account_id_hex;
+    // Followed on this device without its key, so its messages come from
+    // someone else.
+    let tracked = nostr::prelude::Keys::generate().public_key().to_hex();
+    home.add_public_account(&tracked).unwrap();
+
+    let mut index = 0u8;
+    let mut receive = |sender: &str, kind, tags, content: &str| {
+        index += 1;
+        chat.agent = sender.to_owned();
+        let id = format!("{index:02x}").repeat(32);
+        let update = chat
+            .receive(&id, kind, tags, content, 10)
+            .expect("every message here reaches the receiver");
+        (id, update)
+    };
+
+    // The receiver's own message, sent from a linked device.
+    let (own, update) = receive(&receiver, MARMOT_APP_EVENT_KIND_CHAT, vec![], "mine");
+    assert!(update.is_from_self);
+
+    let tag = |name: &str, value: &str| vec![vec![name.to_owned(), value.to_owned()]];
+    for (name, kind, tags, content) in [
+        ("message", MARMOT_APP_EVENT_KIND_CHAT, vec![], "hi"),
+        ("reply", MARMOT_APP_EVENT_KIND_CHAT, tag("q", &own), "yes"),
+        (
+            "mention",
+            MARMOT_APP_EVENT_KIND_CHAT,
+            tag("p", &receiver),
+            "you",
+        ),
+        (
+            "reaction",
+            MARMOT_APP_EVENT_KIND_REACTION,
+            tag("e", &own),
+            "👍",
+        ),
+        ("poll", MARMOT_APP_EVENT_KIND_POLL, vec![], "Lunch?"),
+    ] {
+        for (sender, from_self) in [(&sibling, true), (&stranger, false), (&tracked, false)] {
+            let (_, update) = receive(sender, kind, tags.clone(), content);
+            assert_eq!(update.is_from_self, from_self, "{name} from {sender}");
+            assert_eq!(update.is_mention, name == "mention", "{name} from {sender}");
+        }
+    }
+
+    for signed_out in [true, false] {
+        home.set_account_signed_out("sibling", signed_out).unwrap();
+        let (_, update) = receive(&sibling, MARMOT_APP_EVENT_KIND_CHAT, vec![], "hi");
+        assert_eq!(update.is_from_self, !signed_out);
+    }
+}
+
 /// An unmuted `DirectMentionsOnly` chat only notifies for direct mentions.
 /// One long-lived resolver follows changes to both the mode and mute (mdk#4318).
 #[test]
