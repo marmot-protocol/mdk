@@ -203,7 +203,7 @@ async fn setup(subject: &mut AppRuntimeHarness, clients: &[String]) -> TestResul
             pending: &action,
         };
         subject.create_group(create).await?;
-        subject.tick(&pair).await?;
+        subject.await_invites_accepted(&pair, SETTLEMENT).await?;
         subject
             .await_observable_settlement(&pair, SETTLEMENT)
             .await?;

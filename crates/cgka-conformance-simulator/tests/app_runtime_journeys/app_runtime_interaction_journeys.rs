@@ -820,7 +820,7 @@ async fn removed_while_offline(subject: &mut AppRuntimeHarness, out: &Path) -> T
             pending: "reinvite-carol",
         })
         .await?;
-    subject.tick(&clients).await?;
+    subject.await_invites_accepted(&clients, SETTLEMENT).await?;
     expected.insert("carol".into(), carol_history);
     expect_timeline(subject, "main", &expected, out, "rejoined.json").await?;
     // The exact per-recipient histories continue to exclude every message

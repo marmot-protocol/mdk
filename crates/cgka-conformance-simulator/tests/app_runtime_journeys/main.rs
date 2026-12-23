@@ -167,7 +167,7 @@ async fn create_group(
             pending: group,
         })
         .await?;
-    subject.tick(members).await?;
+    subject.await_invites_accepted(members, SETTLEMENT).await?;
     subject
         .await_observable_settlement(members, SETTLEMENT)
         .await?;
@@ -271,7 +271,7 @@ async fn exercise(
             pending: "create",
         })
         .await?;
-    subject.tick(founders).await?;
+    subject.await_invites_accepted(founders, SETTLEMENT).await?;
     subject
         .await_observable_settlement(founders, SETTLEMENT)
         .await?;
@@ -326,7 +326,7 @@ async fn exercise(
                     pending: "invite",
                 })
                 .await?;
-            subject.tick(clients).await?;
+            subject.await_invites_accepted(clients, SETTLEMENT).await?;
             subject
                 .await_observable_settlement(clients, SETTLEMENT)
                 .await?;

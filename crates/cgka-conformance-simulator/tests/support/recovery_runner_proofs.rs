@@ -132,7 +132,7 @@ async fn create(
         pending: &action,
     };
     subject.create_group(create).await?;
-    subject.tick(members).await?;
+    subject.await_invites_accepted(members, SETTLEMENT).await?;
     subject
         .await_observable_settlement(members, SETTLEMENT)
         .await?;

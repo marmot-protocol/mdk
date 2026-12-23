@@ -318,6 +318,42 @@ async fn observations_keep_pending_invites_until_an_explicit_tick() {
     subject.shutdown().await.expect("app shutdown");
 }
 
+/// Alice invites Bob only after the wait's first tick has finished, so that
+/// tick cannot find the invite and accepting it takes at least one more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn awaiting_invites_accepts_one_published_after_the_wait_starts() {
+    let bob = vec!["bob".to_owned()];
+    let mut subject = AppRuntimeHarness::new(&["alice".into(), "bob".into()])
+        .await
+        .unwrap();
+    let alice = subject.probe("alice").unwrap();
+    let invitees = [subject.account_identity("bob").unwrap().to_owned()];
+    let group = alice.create_group("late invite", &[]).await.unwrap();
+    subject.register_scenario_group("main", group.clone());
+
+    let mut ticks = subject.finished_ticks();
+    tokio::try_join!(
+        subject.await_invites_accepted(&bob, super::SETTLEMENT),
+        async {
+            ticks.changed().await.expect("the harness is still running");
+            alice.invite_members(&group, &invitees).await
+        },
+    )
+    .unwrap();
+
+    let joined = subject.observations(&bob).await.unwrap();
+    assert_eq!(joined[0].protocol.member_identities, ["alice", "bob"]);
+    assert!(!joined[0].application.pending_confirmation);
+    // Bob's cached roster still lists him, but nothing can reach him now.
+    subject.set_online("bob", false).await.unwrap();
+    let offline = subject
+        .await_invites_accepted(&bob, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(offline.code, "app_runtime_invite_timeout");
+    subject.shutdown().await.expect("app shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_relay_control_resolves_immediate_app_publication_action_ids() {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
@@ -352,7 +388,10 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         .unwrap();
     subject.set_online("bob", true).await.unwrap();
     subject.repair_full_history(&bob).await.unwrap();
-    subject.tick(&bob).await.unwrap();
+    subject
+        .await_invites_accepted(&bob, super::SETTLEMENT)
+        .await
+        .unwrap();
     let joined = subject.observations(&bob).await.unwrap();
     assert_eq!(joined[0].protocol.group_name, "relay action ids");
 
@@ -499,7 +538,10 @@ async fn cold_reopen_recovers_quiet_offline_history_without_a_live_trigger() {
         .await
         .unwrap();
     create_pair(&mut subject, "before offline").await;
-    subject.tick(&clients).await.unwrap();
+    subject
+        .await_invites_accepted(&clients, super::SETTLEMENT)
+        .await
+        .unwrap();
 
     let original_pid = subject.process_layout()["participants"]["bob"].clone();
     let original_root = subject.participant_roots()["bob"].clone();
@@ -757,7 +799,10 @@ async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_fro
     );
 
     let founders = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-    subject.tick(&founders).await.unwrap();
+    subject
+        .await_invites_accepted(&founders, super::SETTLEMENT)
+        .await
+        .unwrap();
     subject
         .await_observable_settlement(&founders, Duration::from_secs(60))
         .await

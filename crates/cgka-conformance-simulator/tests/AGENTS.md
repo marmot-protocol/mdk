@@ -228,6 +228,9 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
   invariant.
 - Keep harness tests at the `HarnessClient`/`TransportBus` level. Extend the harness API instead of reaching into engine
   internals.
+- When an app journey needs an invitee to have joined, wait with `AppRuntimeHarness::await_invites_accepted`. One `tick`
+  can run before the Welcome reaches its recipient, and `await_observable_settlement` never accepts an invite. A journey
+  that checks the pending invite itself keeps its explicit `tick`.
 - Keep default property-test counts fast. Use `conformance-slow` for the wider pass, with case counts chosen by test
   cost.
 - A generated-family test must not rely only on successful execution. Pin deterministic replay/prefix behavior and
