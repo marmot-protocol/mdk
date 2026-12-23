@@ -875,7 +875,7 @@ is reset/rejoin with fresh state. Tamarin's scope is unchanged.
 - [x] Mutate cutoff admission and frozen-member persistence.
 - [x] Mutate scheduler deadlines and re-arm classification.
 - [x] Mutate publication acknowledgement.
-- [ ] Direct source-level mutation gate for output invalidation, retained-history/expiration boundaries, and pass orchestration (synthetic sentinels retired; relies on regression suites and standalone `.github/workflows/sanitizers-nightly.yml` until verified green).
+- [ ] Direct source-level mutation gate for output invalidation, retained-history/expiration boundaries, and pass orchestration (synthetic sentinels retired; relies on regression suites; the nightly `cargo-mutants` jobs in `.github/workflows/sanitizers-nightly.yml` mutate branch selection and recovery coverage, not output invalidation or pass orchestration).
 - [x] Maintain a matrix showing which verification layer kills each mutation.
 
 The macro-generated `SemanticMutation::ALL` catalog contains seven surviving single-rule semantic sentinels with minimal
