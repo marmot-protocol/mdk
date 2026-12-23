@@ -20,7 +20,7 @@ use marmot_app::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 mod process_backend;
 mod process_io;
@@ -953,6 +953,7 @@ pub struct AppRuntimeHarness {
     /// Participants whose maintenance stays paused; see [`Self::hold_maintenance`].
     maintenance_held: BTreeSet<String>,
     catch_up_parallelism: usize,
+    finished_ticks: watch::Sender<u64>,
 }
 
 enum GroupAction<'a> {
@@ -1214,6 +1215,7 @@ impl AppRuntimeHarness {
             maintenance_timing,
             maintenance_held: BTreeSet::new(),
             catch_up_parallelism,
+            finished_ticks: watch::Sender::new(0),
         })
     }
 
@@ -2121,6 +2123,13 @@ impl AppRuntimeHarness {
             .collect()
     }
 
+    /// Counts the ticks that finished without an error. A running wait borrows
+    /// the harness, so a journey takes this first when it has to act between
+    /// two of the wait's ticks.
+    pub fn finished_ticks(&self) -> watch::Receiver<u64> {
+        self.finished_ticks.subscribe()
+    }
+
     /// Tick until every named participant is a member of the active group with
     /// no invite left to accept. The relay holding a Welcome does not mean its
     /// recipient has processed it, so a single [`ConvergenceSubject::tick`]
@@ -2868,7 +2877,9 @@ impl ConvergenceSubject for AppRuntimeHarness {
     async fn tick(&mut self, clients: &[String]) -> Result<(), SubjectError> {
         self.catch_up(clients).await?;
         self.accept_pending_invites(clients).await?;
-        self.refresh_cached_members(clients, false).await
+        self.refresh_cached_members(clients, false).await?;
+        self.finished_ticks.send_modify(|ticks| *ticks += 1);
+        Ok(())
     }
 
     fn observe(&mut self, clients: &[String]) -> Result<Vec<ClientObservation>, SubjectError> {

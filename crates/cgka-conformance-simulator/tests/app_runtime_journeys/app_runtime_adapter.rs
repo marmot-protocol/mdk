@@ -318,8 +318,8 @@ async fn observations_keep_pending_invites_until_an_explicit_tick() {
     subject.shutdown().await.expect("app shutdown");
 }
 
-/// One tick finds nothing when the Welcome has not arrived. The wait has to
-/// keep ticking until it can accept an invite published after it started.
+/// Alice invites Bob only after the wait's first tick has finished, so that
+/// tick cannot find the invite and accepting it takes at least one more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn awaiting_invites_accepts_one_published_after_the_wait_starts() {
     let bob = vec!["bob".to_owned()];
@@ -330,16 +330,16 @@ async fn awaiting_invites_accepts_one_published_after_the_wait_starts() {
     let invitees = [subject.account_identity("bob").unwrap().to_owned()];
     let group = alice.create_group("late invite", &[]).await.unwrap();
     subject.register_scenario_group("main", group.clone());
-    subject.tick(&bob).await.unwrap();
-    let not_invited = subject.observations(&bob).await.unwrap_err();
-    assert_eq!(not_invited.code, "unknown_group");
 
-    let (accepted, invited) = tokio::join!(
+    let mut ticks = subject.finished_ticks();
+    tokio::try_join!(
         subject.await_invites_accepted(&bob, super::SETTLEMENT),
-        alice.invite_members(&group, &invitees),
-    );
-    invited.unwrap();
-    accepted.unwrap();
+        async {
+            ticks.changed().await.expect("the harness is still running");
+            alice.invite_members(&group, &invitees).await
+        },
+    )
+    .unwrap();
 
     let joined = subject.observations(&bob).await.unwrap();
     assert_eq!(joined[0].protocol.member_identities, ["alice", "bob"]);
