@@ -5,10 +5,8 @@
     "crates/cgka-engine": 37,
     "crates/cli": 2,
     "crates/marmot-app": 5,
-    "crates/marmot-observability": 1,
     "crates/marmot-uniffi/bindgen": 1,
     "crates/media-store": 1,
-    "crates/nostr-directory": 1,
     "crates/transport-nostr-adapter": 1,
     "fuzz": 3
   }

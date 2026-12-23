@@ -11555,7 +11555,7 @@ async fn commit_respects_late_delete() {
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
-            http_builder: Ok,
+            http_builder: crate::network_proxy::http_builder,
             test_clock: None,
         },
         app.inner.relay_plane.clone(),

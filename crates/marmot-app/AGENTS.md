@@ -1440,8 +1440,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   must send the validated IP rather than delegate HTTP DNS to the proxy. Build every relay client with
   `network_proxy::nostr_builder()` (in `transport-nostr`, its own `nostr_builder()`, which calls the same adapter
   builder; that crate's `clippy.toml` holds the same ban) and every HTTP client through `network_proxy::http_builder()`; `clippy.toml` rejects
-  direct `nostr_sdk`/`reqwest` constructors. Allow that lint only where a fresh reqwest builder goes straight into
-  `http_builder()` or in local test fixtures. Only exact `localhost` or a
+  direct `nostr_sdk`/`reqwest` constructors. Only `network_proxy::http_builder()` (the sole production `reqwest::Client::builder()`
+  chokepoint) and local test fixtures may expect that lint. Only exact `localhost` or a
   loopback IP literal is a local-test endpoint, and all its addresses must be loopback. The default build includes this
   helper so the audit OTLP sender shares it; do not feature-gate the module or introduce a second uploader. Relay
   NIP-11 fetches (`relay_caps.rs`) pin through its `pin_with` too, after the relay gate (`RelaySafetyPolicy`). See

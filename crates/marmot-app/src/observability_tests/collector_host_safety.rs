@@ -66,10 +66,6 @@ fn clear_proxy_environment() {
 // Run the environment-sensitive consumer in a subprocess so parallel tests
 // never observe changes to their process-wide network policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test builds raw relay clients to probe the proxy policy"
-)]
 async fn socks5_pins_dns_fail_closed() {
     use cgka_traits::TransportEndpoint;
     use futures::{SinkExt, StreamExt};
@@ -133,11 +129,9 @@ async fn socks5_pins_dns_fail_closed() {
             return;
         }
         let client = pin
-            .build_client_from_for_test(
-                reqwest::Client::builder().dns_resolver(Arc::new(ForbiddenDns(calls.clone()))),
-                CONNECT_TIMEOUT,
-                REQUEST_TIMEOUT,
-            )
+            .build_client_with_for_test(CONNECT_TIMEOUT, REQUEST_TIMEOUT, |builder| {
+                builder.dns_resolver(Arc::new(ForbiddenDns(calls.clone())))
+            })
             .unwrap();
         let response = client.post(pin.url().clone()).send().await;
         if mode == "rejected" {
@@ -401,33 +395,43 @@ async fn socks5_pins_dns_fail_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test builds a raw reqwest client to probe pinning and proxies"
-)]
 async fn reqwest_uses_only_pinned_addresses_and_ignores_proxies() {
-    hand_in_http_builder(crate::network_proxy::http_builder);
+    const CHILD_PORT: &str = "MDK_COLLECTOR_IGNORE_PROXY_ORIGIN_PORT";
+    if let Ok(port) = std::env::var(CHILD_PORT) {
+        hand_in_http_builder(crate::network_proxy::http_builder);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pin = resolve(
+            &format!("http://localhost:{port}/metrics?exact=one%2Ftwo"),
+            &["127.0.0.1"],
+        )
+        .await
+        .unwrap();
+        let client = pin
+            .build_client_with_for_test(CONNECT_TIMEOUT, REQUEST_TIMEOUT, |builder| {
+                builder.dns_resolver(Arc::new(ForbiddenDns(calls.clone())))
+            })
+            .unwrap();
+        assert!(
+            client
+                .post(pin.url().clone())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "reqwest must not resolve again"
+        );
+        return;
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let pin = resolve(
-        &format!("http://localhost:{}/metrics?exact=one%2Ftwo", addr.port()),
-        &["127.0.0.1"],
-    )
-    .await
-    .unwrap();
-    let client = pin
-        .build_client_from_for_test(
-            reqwest::Client::builder()
-                .dns_resolver(Arc::new(ForbiddenDns(calls.clone())))
-                .proxy(
-                    reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
-                ),
-            CONNECT_TIMEOUT,
-            REQUEST_TIMEOUT,
-        )
-        .unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -448,21 +452,32 @@ async fn reqwest_uses_only_pinned_addresses_and_ignores_proxies() {
             .await
             .unwrap();
     });
-    assert!(
-        client
-            .post(pin.url().clone())
-            .send()
-            .await
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "observability_tests::collector_host_safety::reqwest_uses_only_pinned_addresses_and_ignores_proxies",
+                "--nocapture",
+            ])
+            .env(CHILD_PORT, addr.port().to_string())
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env_remove("WN_SOCKS5_PROXY")
+            .env_remove("WN_SOCKS5_USERNAME")
+            .env_remove("WN_SOCKS5_PASSWORD")
+            .output()
             .unwrap()
-            .status()
-            .is_success()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     server.await.unwrap();
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "reqwest must not resolve again"
-    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), proxy.accept())
             .await

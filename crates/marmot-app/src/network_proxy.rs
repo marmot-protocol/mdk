@@ -18,13 +18,15 @@ pub(crate) fn nostr_builder() -> ClientBuilder {
     process_proxy::nostr_builder(process_proxy::socks5_proxy())
 }
 
-pub(crate) fn http_builder(
-    builder: reqwest::ClientBuilder,
-) -> Result<reqwest::ClientBuilder, &'static str> {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sole production reqwest::Client::builder() chokepoint applying process proxy and PQ TLS policy"
+)]
+pub(crate) fn http_builder() -> Result<reqwest::ClientBuilder, &'static str> {
     // Remove explicit and environment proxies first: NO_PROXY must not bypass
     // the chosen proxy, and ALL_PROXY must not replace it. Also install the
     // explicit PQ-capable HTTP/1.1 rustls ClientConfig (`X25519MLKEM768` first).
-    let builder = builder
+    let builder = reqwest::Client::builder()
         .no_proxy()
         .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
     match process_proxy::socks5_proxy()? {

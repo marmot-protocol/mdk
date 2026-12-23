@@ -1890,7 +1890,7 @@ async fn clock_correction_hides_future_cached_relay_lists_and_allows_eligible_re
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
-            http_builder: Ok,
+            http_builder: || Err("test HTTP builder unused"),
             test_clock: Some(test_clock.clone()),
         },
         plane.clone(),

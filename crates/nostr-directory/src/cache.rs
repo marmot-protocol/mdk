@@ -1592,7 +1592,7 @@ pub(crate) mod fixture {
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
-            http_builder: Ok,
+            http_builder: || Err("test HTTP builder unused"),
             test_clock: None,
         };
         Directory::new(

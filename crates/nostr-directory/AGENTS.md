@@ -58,11 +58,10 @@ The directory of other people's public Nostr data (step 3 of the 2026-10 archite
   entering, preserve component recency and equality rules, and notify the host only after leaving. A later
   account-cache error still reports a committed shared-row change; the lane does not make separate databases
   one atomic transaction.
-- Reach relays only through `transport-nostr`, and build every HTTP client by passing a fresh reqwest builder straight
-  into `DirectoryConfig::http_builder`, the host's proxy-aware builder; `clippy.toml` rejects direct `nostr_sdk` and
-  `reqwest` client constructors. Allow that lint only at that hand-off (today, Open Ranking's client). Clippy cannot
-  target the `Client::default()` and `ClientBuilder::default()` trait impls, so review rejects those. See
-  `docs/marmot-architecture/overview/dial-safety.md`.
+- Reach relays only through `transport-nostr`, and build every HTTP client through `DirectoryConfig::http_builder`,
+  the host's proxy-aware builder; `clippy.toml` rejects direct `nostr_sdk` and `reqwest` client constructors (only
+  test fixtures may expect that lint). Clippy cannot target the `Client::default()` and `ClientBuilder::default()`
+  trait impls, so review rejects those. See `docs/marmot-architecture/overview/dial-safety.md`.
 - Do not change cache SQL, migration ids, file names, TTLs, timeouts or bounds as part of a move. `cache/v1.sql`
   through `cache/v7.sql` are frozen; schema changes add a numbered migration.
 - The public surface is what `src/lib.rs` re-exports, plus the `config` and `error` modules; every other module is

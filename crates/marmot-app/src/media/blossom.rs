@@ -2808,17 +2808,12 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS"
-)]
 fn build_shared_media_http_client(
     resolver: VettedMediaResolver,
     read_timeout: Option<Duration>,
     pooling: MediaPooling,
 ) -> Result<reqwest::Client, AppError> {
-    let mut builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
-        .dns_resolver(Arc::new(resolver));
+    let mut builder = media_http_builder(read_timeout)?.dns_resolver(Arc::new(resolver));
     if pooling == MediaPooling::Unpooled {
         builder = builder
             .pool_max_idle_per_host(0)
@@ -2832,11 +2827,8 @@ fn build_shared_media_http_client(
 /// Every media client's policy: the process proxy, no redirects (each hop
 /// is validated and dialed by the caller), connect and total timeouts, the
 /// read timeout of its profile, and no transparent decompression.
-fn media_http_builder(
-    builder: reqwest::ClientBuilder,
-    read_timeout: Option<Duration>,
-) -> Result<reqwest::ClientBuilder, AppError> {
-    let mut builder = crate::network_proxy::http_builder(builder)
+fn media_http_builder(read_timeout: Option<Duration>) -> Result<reqwest::ClientBuilder, AppError> {
+    let mut builder = crate::network_proxy::http_builder()
         .map_err(crate::network_proxy::config_error)?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(MEDIA_HTTP_CONNECT_TIMEOUT)
@@ -2852,16 +2844,9 @@ fn media_http_builder(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test client that sets an explicit proxy instead of the process policy"
-)]
-pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
+pub(super) fn build_pinned_media_http_client_for_test(
     pin: Option<(String, Vec<SocketAddr>)>,
-    proxy_url: &str,
 ) -> Result<reqwest::Client, AppError> {
-    let proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|_| AppError::BlobStore("failed to configure test HTTP proxy".into()))?;
     let mut pins_map = HashMap::new();
     if let Some((domain, addrs)) = pin {
         pins_map.insert(
@@ -2882,13 +2867,11 @@ pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
             })
         }),
     };
-    media_http_builder(
-        reqwest::Client::builder().proxy(proxy),
+    build_shared_media_http_client(
+        resolver,
         Some(MEDIA_HTTP_READ_TIMEOUT),
-    )?
-    .dns_resolver(Arc::new(resolver))
-    .build()
-    .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
+        MediaPooling::Transport,
+    )
 }
 
 async fn resolve_media_host_with(
