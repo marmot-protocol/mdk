@@ -28,6 +28,7 @@ use transport_nostr_adapter::{
 
 pub(crate) const DIRECTORY_SYNC_USER_BATCH_SIZE: usize = 200;
 const DIRECTORY_INGEST_BATCH_SIZE: usize = 64;
+const MAX_BLOCK_ADOPTIONS: usize = 32;
 const DIRECTORY_RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const DIRECTORY_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const DIRECTORY_RECOVERY_HEALTHY_WINDOW: Duration = Duration::from_secs(30);
@@ -607,7 +608,6 @@ pub async fn run_directory_sync_worker<
     let mut block_task: Option<BlockListReconcileTask> = None;
     // JoinSet aborts all remaining adoption tasks when the worker is dropped.
     let mut block_adoptions = JoinSet::new();
-    const MAX_BLOCK_ADOPTIONS: usize = 32;
     loop {
         let recovery_deadline = sync_scheduler.recovery_deadline();
         tokio::select! {
@@ -682,7 +682,6 @@ pub async fn run_directory_sync_worker<
                         &mut block_rebuilds,
                         &mut block_task,
                         &mut block_adoptions,
-                        MAX_BLOCK_ADOPTIONS,
                         &mut batch,
                         &mut need_recovery,
                     ) {
@@ -711,24 +710,19 @@ pub async fn run_directory_sync_worker<
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the event loop's mutable state is borrowed field by field"
-)]
 fn handle_directory_plane_event<R: DirectoryResources + DirectoryObserver + BlockListSink>(
     event: Result<DirectoryRelayPlaneEvent, tokio::sync::broadcast::error::RecvError>,
     directory: &Directory<R>,
     block_rebuilds: &mut DirectoryRecoveryRebuildQueue,
     block_task: &mut Option<BlockListReconcileTask>,
     block_adoptions: &mut JoinSet<Result<(), DirectoryError>>,
-    max_block_adoptions: usize,
     batch: &mut Vec<VerifiedDirectoryRelayEventRecord>,
     need_recovery: &mut bool,
 ) -> bool {
     match event {
         Ok(DirectoryRelayPlaneEvent::Record(record)) => {
             if record.event().kind == MUTE_LIST_KIND {
-                if block_adoptions.len() < max_block_adoptions {
+                if block_adoptions.len() < MAX_BLOCK_ADOPTIONS {
                     block_adoptions.spawn(
                         directory
                             .resources

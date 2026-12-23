@@ -1111,6 +1111,26 @@ impl PartialCutOffs {
     }
 }
 
+/// Time budget and partial-resolution cut-offs derived once from a
+/// [`MemberResolutionPolicy`] for a member KeyPackage lookup.
+#[derive(Clone, Copy)]
+struct MemberResolutionBudget {
+    deadline: tokio::time::Instant,
+    cut_offs: Option<PartialCutOffs>,
+    policy: MemberResolutionPolicy,
+}
+
+impl MemberResolutionBudget {
+    fn new(started: tokio::time::Instant, policy: MemberResolutionPolicy) -> Self {
+        Self {
+            deadline: started + MEMBER_RESOLUTION_DEADLINE,
+            cut_offs: (policy == MemberResolutionPolicy::Partial)
+                .then(|| PartialCutOffs::after(started)),
+            policy,
+        }
+    }
+}
+
 /// The stream's next item, or `None` once it ends or `cut_off` passes. An
 /// item already waiting at the cut-off is still taken: its read had started
 /// before the cut-off, and no read starts after it ([`started_before`]).
@@ -1222,15 +1242,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             });
         }
 
-        self.with_member_resolution(policy, |deadline, cut_offs| {
+        self.with_member_resolution(policy, |budget| {
             self.resolve_founding_member_key_packages_inner(
                 &member_refs,
                 purpose,
                 requirements,
                 &preferred,
-                deadline,
-                cut_offs,
-                policy,
+                budget,
             )
         })
         .await
@@ -1289,15 +1307,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
         policy: MemberResolutionPolicy,
     ) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
-        self.with_member_resolution(policy, |deadline, cut_offs| {
-            self.resolve_member_key_packages_inner(
-                &member_refs,
-                purpose,
-                requirements,
-                deadline,
-                cut_offs,
-                policy,
-            )
+        self.with_member_resolution(policy, |budget| {
+            self.resolve_member_key_packages_inner(&member_refs, purpose, requirements, budget)
         })
         .await
     }
@@ -1305,7 +1316,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     async fn with_member_resolution<T, F>(
         &self,
         policy: MemberResolutionPolicy,
-        lookup: impl FnOnce(tokio::time::Instant, Option<PartialCutOffs>) -> F,
+        lookup: impl FnOnce(MemberResolutionBudget) -> F,
     ) -> Result<T, DirectoryError>
     where
         F: Future<Output = Result<T, DirectoryError>>,
@@ -1313,14 +1324,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let observation =
             self.resources
                 .begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Action);
-        let started = tokio::time::Instant::now();
-        let deadline = started + MEMBER_RESOLUTION_DEADLINE;
-        let cut_offs =
-            (policy == MemberResolutionPolicy::Partial).then(|| PartialCutOffs::after(started));
-        let result = self
-            .relay_plane
-            .with_member_lookup(lookup(deadline, cut_offs))
-            .await;
+        let budget = MemberResolutionBudget::new(tokio::time::Instant::now(), policy);
+        let result = self.relay_plane.with_member_lookup(lookup(budget)).await;
         if let Some(observation) = observation {
             observation.finish(match &result {
                 Ok(_) => "usable",
@@ -1342,7 +1347,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .map(DirectoryObservation::counts_only)
     }
 
-    /// Both network stages share `deadline`. A member whose lookup had not
+    /// Both network stages share `budget.deadline`. A member whose lookup had not
     /// finished when it passed reports `DirectoryLookupIncomplete`; members
     /// already decided keep their outcome. Under Partial, each step that
     /// waits for the whole set also stops at its cut-off, and the members it
@@ -1352,9 +1357,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         member_refs: &[String],
         purpose: MemberResolutionPurpose,
         requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
-        deadline: tokio::time::Instant,
-        cut_offs: Option<PartialCutOffs>,
-        policy: MemberResolutionPolicy,
+        budget: MemberResolutionBudget,
     ) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
         let directory_observation = self.directory_lookup_observation();
         let (mut targets, relay_list_unresolved) =
@@ -1365,8 +1368,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 &relay_list_unresolved,
                 LookupMode::Standard { requirements },
                 purpose,
-                deadline,
-                cut_offs,
+                budget,
             )
             .await?;
         let mut outcomes: Vec<Option<Result<MemberSelection, DirectoryError>>> = lookup_outcomes
@@ -1407,22 +1409,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.update_prewarm_cache_from_outcomes(&targets, &outcomes);
         }
 
-        finalize_resolved_outcomes(targets, outcomes, member_refs.len(), policy)
+        finalize_resolved_outcomes(targets, outcomes, member_refs.len(), budget.policy)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors resolve_member_key_packages_inner network budget and policy inputs"
-    )]
     async fn resolve_founding_member_key_packages_inner(
         &self,
         member_refs: &[String],
         purpose: MemberResolutionPurpose,
         requirements: &KeyPackageRequirements,
         preferred: &[u16],
-        deadline: tokio::time::Instant,
-        cut_offs: Option<PartialCutOffs>,
-        policy: MemberResolutionPolicy,
+        budget: MemberResolutionBudget,
     ) -> Result<ResolvedFoundingMemberKeyPackages, DirectoryError> {
         let directory_observation = self.directory_lookup_observation();
         let (mut targets, relay_list_unresolved) =
@@ -1436,8 +1432,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     allowed_ciphersuites: preferred,
                 },
                 purpose,
-                deadline,
-                cut_offs,
+                budget,
             )
             .await?;
 
@@ -1532,7 +1527,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.update_prewarm_cache_from_outcomes(&targets, &outcomes);
         }
 
-        let resolved = finalize_resolved_outcomes(targets, outcomes, member_refs.len(), policy)?;
+        let resolved =
+            finalize_resolved_outcomes(targets, outcomes, member_refs.len(), budget.policy)?;
         Ok(ResolvedFoundingMemberKeyPackages {
             ciphersuite: selected_ciphersuite,
             key_packages: resolved.key_packages,
@@ -1626,8 +1622,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         relay_list_unresolved: &[usize],
         mode: LookupMode<'_>,
         purpose: MemberResolutionPurpose,
-        deadline: tokio::time::Instant,
-        cut_offs: Option<PartialCutOffs>,
+        budget: MemberResolutionBudget,
     ) -> Result<
         (
             Vec<Option<Result<LookupSelection, DirectoryError>>>,
@@ -1635,6 +1630,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         ),
         DirectoryError,
     > {
+        let MemberResolutionBudget {
+            deadline, cut_offs, ..
+        } = budget;
         let mut outcomes: Vec<Option<Result<LookupSelection, DirectoryError>>> =
             (0..targets.len()).map(|_| None).collect();
         let (relay_lists_unfinished, finished) = match tokio::time::timeout_at(
