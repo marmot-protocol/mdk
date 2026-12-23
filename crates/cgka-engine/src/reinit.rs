@@ -670,7 +670,15 @@ pub(crate) fn delete_local_reinit_offers_for_group<S: StorageProvider>(
     Ok(())
 }
 
-fn reject_reinit_device_group(group: &MlsGroup) -> Result<(), EngineError> {
+/// Refuse the groups `ReInit` does not cover: an account's device group, and a
+/// legacy-profile group. The new group is always current-profile, and the protocol
+/// defines no conversion, so upgrading a legacy group would end it with no successor.
+fn require_reinit_eligible_group(group: &MlsGroup) -> Result<(), EngineError> {
+    if crate::account_identity_proof::protocol_profile_of_group(group)? == ProtocolProfile::Legacy {
+        return Err(ReInitAuthorizationFailed(
+            "reinit_disallowed_on_legacy_group",
+        ));
+    }
     if group_requires_device_roster(group)? {
         return Err(ReInitAuthorizationFailed(
             "reinit_disallowed_on_device_group",
@@ -762,7 +770,7 @@ fn leaf_meets_reinit_capabilities(
 /// Validate an inbound or staged sole `ReInitProposal` against `parent` (`G_old`).
 ///
 /// Enforces (`protocol-core/reinit.md`):
-/// - `0x800e` device groups forbidden (`ReInitAuthorizationFailed`).
+/// - `0x800e` device groups and legacy-profile groups forbidden (`ReInitAuthorizationFailed`).
 /// - Registered strictly-higher `target_ciphersuite` (`0x0020 -> 0x0001` rejected) and `version >= G_old.version`.
 /// - `new_group_id` `1..=255` bytes distinct from `G_old.group_id`.
 /// - Preserved carried group components & admin policy (`0x8003`), fresh rotated `0x8004` `nostr_group_id`
@@ -774,7 +782,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     parent: &MlsGroup,
     reinit: &ReInitProposal,
 ) -> Result<GroupReInitOriginV1, EngineError> {
-    reject_reinit_device_group(parent)?;
+    require_reinit_eligible_group(parent)?;
     let new_gid_bytes = reinit.group_id().as_slice();
     if new_gid_bytes.is_empty() || new_gid_bytes.len() > 255 {
         return Err(EngineError::Serialize(
@@ -797,23 +805,16 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     require_reinit_upgrade(parent, reinit.ciphersuite())?;
 
     let new_exts = reinit.extensions();
-    let (parent_profile, old_proofs) =
+    let (_, old_proofs) =
         crate::account_identity_proof::required_account_proofs_of_group_extensions(
             parent.extensions(),
         )?;
-    if parent_profile == ProtocolProfile::Current {
-        validate_current_profile_group_context(new_exts, "reinit proposal")?;
-    }
-    let (new_profile, new_proofs) =
+    validate_current_profile_group_context(new_exts, "reinit proposal")?;
+    let (_, new_proofs) =
         crate::account_identity_proof::required_account_proofs_of_group_extensions(new_exts)?;
-    if parent_profile == ProtocolProfile::Current && old_proofs.v3 && !new_proofs.v3 {
+    if old_proofs.v3 && !new_proofs.v3 {
         return Err(ReInitAuthorizationFailed(
             "reinit_cannot_drop_account_identity_proof_v3",
-        ));
-    }
-    if new_profile != parent_profile {
-        return Err(ReInitAuthorizationFailed(
-            "reinit_cannot_change_protocol_profile",
         ));
     }
     let new_required = optional_required_app_components_of_extensions(new_exts, "reinit proposal")?;
@@ -832,10 +833,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     }
     for component in &old_required.ids {
         if !new_required.contains(*component) {
-            if parent_profile == ProtocolProfile::Current
-                && *component == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID
-                && new_proofs.v3
-            {
+            if *component == ACCOUNT_IDENTITY_PROOF_COMPONENT_ID && new_proofs.v3 {
                 continue;
             }
             return Err(ReInitAuthorizationFailed(
@@ -907,8 +905,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
 
     for id in &new_required.ids {
         if *id != GROUP_REINIT_COMPONENT_ID
-            && !(parent_profile == ProtocolProfile::Current
-                && *id == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            && *id != ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID
             && !old_required.contains(*id)
         {
             return Err(ReInitAuthorizationFailed(
@@ -974,16 +971,15 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 "reinit_leaf_missing_required_capabilities",
             ));
         }
-        if parent_profile == ProtocolProfile::Current
-            && crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
-                leaf,
-                parent.ciphersuite(),
-                parent_profile,
-                new_proofs,
-                crate::account_identity_proof::ProofScope::Shared,
-                "ReInit parent leaf",
-            )
-            .is_err()
+        if crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+            leaf,
+            parent.ciphersuite(),
+            ProtocolProfile::Current,
+            new_proofs,
+            crate::account_identity_proof::ProofScope::Shared,
+            "ReInit parent leaf",
+        )
+        .is_err()
         {
             return Err(ReInitAuthorizationFailed(
                 "reinit_leaf_missing_required_account_proof",
@@ -1201,7 +1197,7 @@ fn validate_reinit_offer_key_package(
         target_required_components,
     } = ctx;
     let old_group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
-    reject_reinit_device_group(mls_group)?;
+    require_reinit_eligible_group(mls_group)?;
     let target_suite = Ciphersuite::try_from(offer.target_ciphersuite)
         .map_err(|_| ReInitAuthorizationFailed("reinit_offer_unknown_ciphersuite"))?;
     if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_suite) {
@@ -1542,7 +1538,7 @@ pub(crate) fn validate_inbound_reinit_request_event(
     sender_id: &MemberId,
     event: &MarmotAppEvent,
 ) -> Result<ReInitKeyPackageRequestV1, EngineError> {
-    reject_reinit_device_group(mls_group)?;
+    require_reinit_eligible_group(mls_group)?;
     let Some(sender_member) = mls_group.member_at(LeafNodeIndex::new(sender_leaf_index)) else {
         return Err(ReInitAuthorizationFailed("reinit_request_sender_blank"));
     };
@@ -1830,7 +1826,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<ReInitReadiness, EngineError> {
         let group = self.reinit_source_group(group_id)?;
         let mls_group = self.load_mls_group(group_id)?;
-        reject_reinit_device_group(&mls_group)?;
+        require_reinit_eligible_group(&mls_group)?;
         require_reinit_upgrade(&mls_group, target_ciphersuite)?;
         let own_leaf_index = mls_group.own_leaf_index().u32();
         let (req_extensions, req_proposals) = expected_required_capabilities_sets(&mls_group);
@@ -1904,7 +1900,7 @@ impl<S: StorageProvider> Engine<S> {
         self.require_reinit_idle(&group_id, "ReInitRequest")?;
         self.require_stable_epoch(&group_id, "ReInitRequest", "reinit request requires Stable")?;
         let mls_group = self.load_mls_group(&group_id)?;
-        reject_reinit_device_group(&mls_group)?;
+        require_reinit_eligible_group(&mls_group)?;
         if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
             .is_err()
         {
@@ -2284,7 +2280,7 @@ impl<S: StorageProvider> Engine<S> {
         let group_id = group_id.clone();
         let group = self.reinit_source_group(&group_id)?;
         let mls_group = self.load_mls_group(&group_id)?;
-        reject_reinit_device_group(&mls_group)?;
+        require_reinit_eligible_group(&mls_group)?;
         // Validate offer syntax + self binding before encrypting.
         let offer = ReInitKeyPackageOfferV1::decode_base64(&offer_content_base64)?;
         let now_secs = self.wall_clock.now().0;
@@ -2595,7 +2591,7 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "group is not active",
             }));
         }
-        reject_reinit_device_group(&mls_group)?;
+        require_reinit_eligible_group(&mls_group)?;
         if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
             .is_err()
         {
@@ -4220,7 +4216,7 @@ pub(crate) fn validate_outbound_reinit_app_event(
         .map(|_| ());
     }
     if app_event.kind == KIND_REINIT_KEY_PACKAGE_OFFER {
-        reject_reinit_device_group(mls_group)?;
+        require_reinit_eligible_group(mls_group)?;
         ReInitKeyPackageOfferV1::decode_base64(&app_event.content)?;
     }
     Ok(())
