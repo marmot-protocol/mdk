@@ -5590,7 +5590,8 @@ mod tests {
     }
 
     /// `0x8010` is one origin in the GroupContext of a group that requires it,
-    /// plus one leaf proof per member there, and nothing on a device group.
+    /// plus at most one leaf proof per member there, and nothing on a device
+    /// group.
     #[test]
     fn group_state_rejects_misplaced_or_malformed_reinit_data() {
         use openmls::prelude::KeyPackage;

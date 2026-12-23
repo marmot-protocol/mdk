@@ -593,6 +593,73 @@ mod post_quantum {
         assert_eq!(phone.client.account_pq_seed.next_due(), Some(repeat_due));
     }
 
+    /// The phone sends the seed neither while maintenance is paused nor while
+    /// the device group is held at an epoch gap, and sends it once neither
+    /// stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_seed_goes_out_while_maintenance_is_paused_or_the_group_is_held() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let published = || relay.published_events.lock().unwrap().len();
+        let before = published();
+
+        phone.client.runtime.pause_maintenance();
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        phone.client.runtime.resume_maintenance();
+        assert_eq!(published(), before, "paused");
+        boxed(|| {
+            phone
+                .client
+                .account_pq_seed_upkeep(std::slice::from_ref(&group))
+        })
+        .await;
+        assert_eq!(published(), before, "held");
+
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(published(), before + 1);
+    }
+
+    /// Once the laptop's leaf carries the account's key, the phone stops
+    /// repeating the seed and the laptop passes it on: a tablet the laptop
+    /// links takes the account's key from it, and the phone sends the tablet
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linked_device_holding_the_account_key_passes_it_on() {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        assert!(phone.client.account_pq_seed.next_due().is_some());
+        laptop.self_update(&group).await;
+        passes(&relay, &mut [&mut phone], 1).await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            None,
+            "the laptop carries the key"
+        );
+
+        let alice = phone.account_id();
+        let secret = AccountHome::open(phone._dir.path())
+            .load_signing_keys("alice")
+            .unwrap()
+            .secret_key()
+            .to_secret_hex();
+        let mut tablet = open_alice_device(&relay, import_alice(&secret), &alice, BOTH).await;
+        link(&relay, &mut laptop, &mut tablet, "Tablet").await;
+        phone.step(&relay).await;
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            None,
+            "the tablet is the laptop's to share with"
+        );
+        assert_ne!(own_pq_key(&tablet, PQ_SUITE), account_key);
+        passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
+        assert_eq!(own_pq_key(&tablet, PQ_SUITE), account_key);
+    }
+
     /// A linked device refuses a seed for any key but its linker's leaf key,
     /// and a malformed one; the founder refuses any seed. Each keeps its key
     /// until its linker's own seed arrives.

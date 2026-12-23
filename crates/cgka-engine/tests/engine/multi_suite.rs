@@ -3373,6 +3373,8 @@ mod pq {
         let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"e2e-alice", &clock);
         let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"e2e-bob", &clock);
         let (mut carol, carol_storage) = open_reinit_client(Some(&carol_db), b"e2e-carol", &clock);
+        alice.hydrate_all_stored_groups().unwrap();
+        bob.hydrate_all_stored_groups().unwrap();
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
@@ -3425,8 +3427,14 @@ mod pq {
             } if group_id == &old_gid && *new_ciphersuite == u16::from(PQ_SUITE)
         )));
 
+        assert_eq!(
+            alice.reinit_phase2_owed_group_ids().unwrap(),
+            std::slice::from_ref(&old_gid)
+        );
+
         // Phase 2: Alice builds Epoch-1 `G_new` (`0x0020`), atomically erases `resumption_psk_secret`.
         let phase2 = complete_reinit_phase2(&mut alice, &old_gid, inline_ratchet_tree);
+        assert_eq!(alice.reinit_phase2_owed_group_ids().unwrap(), []);
         assert_eq!(phase2.new_ciphersuite, PQ_SUITE);
         assert_eq!(phase2.external_ratchet_tree.is_none(), inline_ratchet_tree);
         assert_eq!(phase2.welcomes.len(), 2);
@@ -3434,6 +3442,7 @@ mod pq {
         assert_ne!(new_gid, old_gid);
 
         let alice_tomb = alice.reinit_tombstone(&old_gid).unwrap().unwrap();
+        assert_eq!(alice_tomb.new_version, 1);
         assert!(alice_tomb.resumption_psk_erased);
         assert!(alice_tomb.openmls_reinit_info.is_none());
         assert!(stored_private_packages(&alice_storage).is_empty());
@@ -3499,6 +3508,7 @@ mod pq {
 
         // Bob settles Phase-1 first, then joins `Welcome`, then replays duplicate `Welcome`.
         deliver_and_settle_commit(&mut bob, &old_gid, phase1_commit_msg.clone());
+        assert_eq!(bob.reinit_phase2_owed_group_ids().unwrap(), []);
         assert_eq!(
             deliver_reinit_welcome(&mut bob, bob_wire.clone(), bob_peeled.clone(), ext_tree),
             IngestOutcome::Processed
@@ -4040,6 +4050,368 @@ mod pq {
             ),
             "got {commit:?}"
         );
+    }
+
+    #[test]
+    fn reinit_that_loses_its_epoch_leaves_the_group_working_and_upgradable() {
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedClock::at(now_secs);
+        // Among Commits of one epoch and priority, the lower committer id wins.
+        let mut admins = [
+            open_reinit_client(None, b"race-alice", &clock).0,
+            open_reinit_client(None, b"race-bob", &clock).0,
+        ];
+        admins.sort_by_key(|admin| admin.self_id().as_slice().to_vec());
+        let [mut renamer, mut upgrader] = admins;
+        let gid = found_and_join(
+            &mut renamer,
+            CreateGroupRequest {
+                initial_admins: vec![upgrader.self_id()],
+                ..group_request("Before", vec![upgrader.fresh_key_package().unwrap()])
+            },
+            [&mut upgrader],
+        );
+        exchange_kind_462_463(&mut upgrader, &gid, None, &mut [&mut renamer]);
+
+        let (reinit_msg, reinit_pending) = prepare_phase1(&mut upgrader, &gid, None);
+        let SendResult::GroupEvolution {
+            msg: rename_msg,
+            pending: rename_pending,
+            ..
+        } = renamer
+            .send(SendIntent::UpdateGroupData {
+                group_id: gid.clone(),
+                name: Some("After".into()),
+                description: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution renaming the group");
+        };
+        upgrader.confirm_published(reinit_pending).unwrap();
+        renamer.confirm_published(rename_pending).unwrap();
+        assert!(upgrader.reinitializing_in_progress(&gid).unwrap());
+        let request_while_upgrading =
+            upgrader.send_reinit_key_package_request(&gid, PQ_SUITE, None);
+        assert!(
+            matches!(
+                request_while_upgrading,
+                Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Reinitializing",
+                        ..
+                    }
+                ))
+            ),
+            "got {request_while_upgrading:?}"
+        );
+
+        deliver_and_settle_commit(&mut renamer, &gid, reinit_msg);
+        deliver_and_settle_commit(&mut upgrader, &gid, rename_msg);
+        for admin in [&mut renamer, &mut upgrader] {
+            assert_eq!(admin.reinit_tombstone(&gid).unwrap(), None);
+            assert!(!admin.reinitializing_in_progress(&gid).unwrap());
+            assert_eq!(admin.group_record(&gid).unwrap().name, "After");
+            admin.drain_events();
+        }
+        exchange_message_and_self_update(
+            &mut upgrader,
+            &mut renamer,
+            &mut [],
+            &gid,
+            "still here",
+            now_secs,
+        );
+
+        exchange_kind_462_463(&mut upgrader, &gid, None, &mut [&mut renamer]);
+        let retry_msg = settle_phase1(&mut upgrader, &gid, None);
+        deliver_and_settle_commit(&mut renamer, &gid, retry_msg);
+        for admin in [&renamer, &upgrader] {
+            assert!(admin.reinit_tombstone(&gid).unwrap().is_some());
+        }
+    }
+
+    /// Relays deliver out of order. An offer too close to its expiry must not
+    /// replace the fresh one that arrived first, or the group stops being
+    /// ready to upgrade.
+    #[test]
+    fn a_reinit_offer_delivered_late_does_not_replace_a_newer_one() {
+        let clock = FixedClock::at(SystemWallClock.now().0);
+        let (mut alice, _) = open_reinit_client(None, b"late-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(None, b"late-bob", &clock);
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Late Offer", vec![bob.fresh_key_package().unwrap()]),
+            [&mut bob],
+        );
+        let mut offer = |request_id: &str| {
+            let request = send_kind_462(&mut alice, &gid, Some(request_id.repeat(64)));
+            bob.ingest(request).unwrap();
+            let (sender, sender_leaf, event) = extract_latest_reinit_request(&mut bob, &gid);
+            let Some(SendResult::ApplicationMessage { msg, .. }) = bob
+                .respond_to_reinit_request(&gid, sender_leaf, &sender, &event)
+                .unwrap()
+            else {
+                panic!("expected a kind 463 offer");
+            };
+            msg
+        };
+        let older = offer("1");
+        let expiry = stored_private_packages(&bob_storage)[0].not_after;
+        clock.set(expiry - REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS + 1);
+        let newer = offer("2");
+
+        for msg in [newer, older] {
+            assert_eq!(alice.ingest(msg).unwrap(), IngestOutcome::Processed);
+        }
+        assert!(
+            alice
+                .reinit_readiness(&gid, PQ_SUITE)
+                .unwrap()
+                .all_offers_ready
+        );
+    }
+
+    /// The wall clock can move back below a retained offer's `not_before`;
+    /// the admin would refuse that offer.
+    #[test]
+    fn a_reinit_offer_not_valid_yet_is_not_sent_again() {
+        let clock = FixedClock::at(SystemWallClock.now().0);
+        let (mut alice, _) = open_reinit_client(None, b"early-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(None, b"early-bob", &clock);
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Early Offer", vec![bob.fresh_key_package().unwrap()]),
+            [&mut bob],
+        );
+        exchange_kind_462_463(&mut alice, &gid, Some("1".repeat(64)), &mut [&mut bob]);
+        let valid_from = stored_private_packages(&bob_storage)[0].not_before;
+
+        clock.set(valid_from);
+        exchange_kind_462_463(&mut alice, &gid, Some("2".repeat(64)), &mut [&mut bob]);
+        assert_eq!(stored_private_packages(&bob_storage).len(), 1);
+
+        clock.set(valid_from - 1);
+        exchange_kind_462_463(&mut alice, &gid, Some("3".repeat(64)), &mut [&mut bob]);
+        assert_eq!(stored_private_packages(&bob_storage).len(), 2);
+    }
+
+    #[test]
+    fn a_settled_reinit_keeps_what_other_groups_still_have_to_send_or_join() {
+        use cgka_traits::maintenance::DurableTransportFanout;
+        use cgka_traits::transport_adapter::TransportPublishTarget;
+        use cgka_traits::welcome::PendingWelcome;
+
+        let now_secs = SystemWallClock.now().0;
+        let clock = FixedClock::at(now_secs);
+        let (mut alice, alice_storage) = open_reinit_client(None, b"other-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"other-bob", &clock);
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Upgrading", vec![bob.fresh_key_package().unwrap()]),
+            [&mut bob],
+        );
+        let (other_gid, _) = alice.create_group(group_request("Other", vec![])).unwrap();
+        let maintenance = alice_storage.maintenance_storage().unwrap();
+        for (tag, group_id) in [(1, &gid), (2, &other_gid)] {
+            let message_id = MessageId::new(vec![tag; 32]);
+            alice_storage
+                .put_welcome(&PendingWelcome {
+                    message_id: message_id.clone(),
+                    group_id: group_id.clone(),
+                    welcome_bytes: vec![1],
+                    rejoin: None,
+                    reinit_deferred: None,
+                })
+                .unwrap();
+            maintenance
+                .put_transport_fanout(&DurableTransportFanout {
+                    id: message_id.clone(),
+                    group_id: Some(group_id.clone()),
+                    evolution_id: None,
+                    exact_message: TransportMessage {
+                        id: message_id,
+                        payload: vec![1],
+                        timestamp: Timestamp(now_secs),
+                        causal_deps: vec![],
+                        source: TransportSource("mock".into()),
+                        envelope: TransportEnvelope::GroupMessage {
+                            transport_group_id: vec![tag; 32],
+                        },
+                    },
+                    pow_message: None,
+                    target: TransportPublishTarget::Group {
+                        group_id: group_id.clone(),
+                        transport_group_id: vec![tag; 32],
+                        endpoints: vec![],
+                    },
+                    targets: vec![],
+                    required_acks: 1,
+                    evolution_confirmed: true,
+                    possible_exposure: false,
+                    created_at: Timestamp(now_secs),
+                    bounded_until: None,
+                })
+                .unwrap();
+        }
+
+        exchange_kind_462_463(&mut alice, &gid, None, &mut [&mut bob]);
+        settle_phase1(&mut alice, &gid, None);
+
+        let welcomes = alice_storage.list_welcomes().unwrap();
+        let welcome_groups: Vec<_> = welcomes.iter().map(|welcome| &welcome.group_id).collect();
+        assert_eq!(welcome_groups, [&other_gid]);
+        let fanouts = maintenance.list_transport_fanouts().unwrap();
+        let fanout_groups: Vec<_> = fanouts.iter().map(|fanout| &fanout.group_id).collect();
+        assert_eq!(fanout_groups, [&Some(other_gid)]);
+    }
+
+    /// The user can dismiss the upgrade while its ratchet tree uploads.
+    #[test]
+    fn a_reinit_dismissed_during_its_tree_upload_creates_no_successor() {
+        let clock = FixedClock::at(SystemWallClock.now().0);
+        let (mut alice, _) = open_reinit_client(None, b"upload-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"upload-bob", &clock);
+        let old_gid = found_and_join(
+            &mut alice,
+            group_request("Dismissed", vec![bob.fresh_key_package().unwrap()]),
+            [&mut bob],
+        );
+        exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
+        settle_phase1(&mut alice, &old_gid, None);
+        let new_gid = alice
+            .reinit_tombstone(&old_gid)
+            .unwrap()
+            .unwrap()
+            .new_group_id;
+
+        let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+        let blob_sha256 = *prepared.blob_sha256();
+        alice
+            .attach_staged_ratchet_tree_locators(
+                &blob_sha256,
+                &[
+                    cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                        "https://blossom.test",
+                        &blob_sha256,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        alice.dismiss_reinit_predecessor(&old_gid).unwrap();
+
+        assert!(matches!(
+            alice.commit_prepared_reinit_phase2(prepared, None),
+            Err(EngineError::Other(_))
+        ));
+        assert!(matches!(
+            alice.group_context(&new_gid),
+            Err(EngineError::UnknownGroup(_))
+        ));
+    }
+
+    /// An automatic upgrade commits only if the Welcomes it measures first can
+    /// be delivered, so what it measures must be what Phase 2 sends.
+    #[test]
+    fn reinit_welcomes_measured_before_the_commit_are_what_phase2_sends() {
+        use cgka_traits::ratchet_tree_reference::{
+            RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RATCHET_TREE_MAX_UPLOAD_ENDPOINTS,
+            RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
+        };
+        let clock = FixedClock::at(SystemWallClock.now().0);
+        let client = |seed: &[u8], takes_references: bool| {
+            let mut registry = cgka_engine::feature_registry::FeatureRegistry::new();
+            if takes_references {
+                registry.register(
+                    RATCHET_TREE_REFERENCE_FEATURE,
+                    cgka_traits::capabilities::CapabilityRequirement {
+                        requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+                        level: cgka_traits::capabilities::RequirementLevel::Optional,
+                        description: "ratchet tree by reference",
+                    },
+                );
+            }
+            reinit_builder(None, seed, &clock, &[])
+                .0
+                .feature_registry(registry)
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .build()
+                .unwrap()
+        };
+        let sizes = |welcomes: &[cgka_traits::OutboundWelcome]| -> Vec<_> {
+            welcomes
+                .iter()
+                .map(|welcome| (welcome.recipient.clone(), welcome.payload.ciphertext.len()))
+                .collect()
+        };
+        for (carol_takes_references, ask_by_reference) in
+            [(true, true), (true, false), (false, true)]
+        {
+            let mut alice = client(b"measure-alice", true);
+            let mut bob = client(b"measure-bob", true);
+            let mut carol = client(b"measure-carol", carol_takes_references);
+            let key_packages = vec![
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
+            ];
+            let old_gid = found_and_join(
+                &mut alice,
+                group_request("Measured", key_packages),
+                [&mut bob, &mut carol],
+            );
+            exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
+
+            let measured = alice
+                .measure_reinit_phase2_before_commit(
+                    &old_gid,
+                    PQ_SUITE,
+                    cgka_engine::reinit::ReInitAccountProofTransition::Preserve,
+                    ask_by_reference,
+                )
+                .unwrap();
+            assert_eq!(
+                measured.inline.all_support_ratchet_tree_ref,
+                carol_takes_references
+            );
+            settle_phase1(&mut alice, &old_gid, None);
+
+            if carol_takes_references && ask_by_reference {
+                let by_reference = measured.by_reference.unwrap();
+                let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+                assert_eq!(sizes(&by_reference), sizes(prepared.welcomes()));
+                for welcome in &by_reference {
+                    let metadata = welcome.metadata.as_ref().unwrap();
+                    let reference = metadata.ratchet_tree_reference.as_ref().unwrap();
+                    reference.validate().unwrap();
+                    // Room for the longest reference an upload can return.
+                    let locator_lens: Vec<_> = reference
+                        .locators
+                        .iter()
+                        .map(|locator| locator.value.len())
+                        .collect();
+                    assert_eq!(
+                        locator_lens,
+                        [RATCHET_TREE_MAX_LOCATOR_VALUE_LEN; RATCHET_TREE_MAX_UPLOAD_ENDPOINTS]
+                    );
+                }
+            } else {
+                assert_eq!(measured.by_reference, None);
+            }
+            let inline = alice
+                .measure_reinit_phase2_inline_welcomes(&old_gid)
+                .unwrap()
+                .expect("Phase 2 is still owed");
+            assert_eq!(sizes(&measured.inline.welcomes), sizes(&inline.welcomes));
+            let sent = alice.complete_reinit_phase2(&old_gid).unwrap();
+            assert_eq!(sizes(&inline.welcomes), sizes(&sent.welcomes));
+            assert!(
+                alice
+                    .measure_reinit_phase2_inline_welcomes(&old_gid)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -5001,6 +5373,8 @@ mod pq {
 
     #[test]
     fn pq_reinit_phase2_external_ratchet_tree_crash_recovery_and_deferred_bucket_isolation() {
+        use cgka_traits::RatchetTreeCustodyStorage as _;
+
         let dir = tempfile::tempdir().unwrap();
         let alice_db = dir.path().join("tree-rec-alice.sqlite");
         let bob_db = dir.path().join("tree-rec-bob.sqlite");
@@ -5043,7 +5417,8 @@ mod pq {
         ));
         std::mem::forget(crashed);
         drop(alice);
-        let (mut alice, _) = open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
+        let (mut alice, alice_storage) =
+            open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
         alice.hydrate_all_stored_groups().unwrap();
         assert!(
             !alice
@@ -5055,6 +5430,13 @@ mod pq {
 
         // Phase 2 by reference, then the caller crashes before publishing.
         let p2_initial = complete_reinit_phase2(&mut alice, &old_gid, false);
+        let invites: Vec<_> = alice_storage
+            .list_ratchet_tree_invite_custody(Some(&p2_initial.new_group_id), None)
+            .unwrap()
+            .into_iter()
+            .map(|invite| (invite.invitee_identity, invite.is_own_device))
+            .collect();
+        assert_eq!(invites, [(bob.self_id().as_slice().to_vec(), false)]);
         assert_eq!(
             alice
                 .outbound_ratchet_tree_blob(&crashed_blob)
@@ -7840,6 +8222,8 @@ mod pq {
                         alice.complete_reinit_phase2(&old_gid),
                         Err(EngineError::ReInitOfferLapsed)
                     ));
+                    let lapsed = alice.reinit_tombstone(&old_gid).unwrap().unwrap();
+                    assert!(lapsed.resumption_psk_erased);
                     assert!(!bob.sweep_expired_reinit_predecessors().unwrap().is_empty());
                 }
                 "dismiss" => {
