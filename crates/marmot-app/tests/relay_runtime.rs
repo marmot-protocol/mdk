@@ -8167,6 +8167,8 @@ async fn self_removal_suppresses_account_unread_while_peer_removal_advances_it()
     let carol_account = home.create_account("carol").unwrap();
 
     let (_relay, app, _url) = mock_app(&dir).await;
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut carol = app.client("carol").await.unwrap();
@@ -8196,7 +8198,7 @@ async fn self_removal_suppresses_account_unread_while_peer_removal_advances_it()
     app.initialize_chat_read_state("carol", &group_id_hex)
         .unwrap();
 
-    sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     alice.send(&group_id, b"unread one").await.unwrap();
 
     let unread_for = |account_id_hex: &str| {
@@ -8237,9 +8239,11 @@ async fn self_removal_suppresses_account_unread_while_peer_removal_advances_it()
         bob.sync().await.unwrap();
         carol.sync().await.unwrap();
         if unread_for(&bob_account.account_id_hex) != 2 {
+            clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
             bob.retry_group_convergence(&group_id).await.unwrap();
         }
         if unread_for(&carol_account.account_id_hex) != 0 {
+            clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
             carol.retry_group_convergence(&group_id).await.unwrap();
         }
         // Carol's self-removal must zero her summary. Bob remains a member, so
@@ -8281,6 +8285,8 @@ async fn local_leave_suppresses_account_unread_total() {
     let bob_account = home.create_account("bob").unwrap();
 
     let (_relay, app, _url) = mock_app(&dir).await;
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -8301,7 +8307,7 @@ async fn local_leave_suppresses_account_unread_total() {
     app.initialize_chat_read_state("bob", &group_id_hex)
         .unwrap();
 
-    sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     alice.send(&group_id, b"unread one").await.unwrap();
 
     let unread_for = |account_id_hex: &str| {
@@ -8468,6 +8474,8 @@ async fn open_backfill_preserves_unread_for_still_member_account() {
     let bob_account = home.create_account("bob").unwrap();
 
     let (_relay, app, _url) = mock_app(&dir).await;
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -8485,7 +8493,7 @@ async fn open_backfill_preserves_unread_for_still_member_account() {
     bob.sync().await.unwrap();
     app.initialize_chat_read_state("bob", &group_id_hex)
         .unwrap();
-    sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     alice.send(&group_id, b"unread one").await.unwrap();
 
     let unread_for = |account_id_hex: &str| {
@@ -8546,6 +8554,8 @@ async fn unresolved_send_keeps_local_message_read_marker_and_inbound_unread() {
     let bob_account = home.create_account("bob").unwrap();
 
     let (relay, app, _url) = mock_app(&dir).await;
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -8581,7 +8591,7 @@ async fn unresolved_send_keeps_local_message_read_marker_and_inbound_unread() {
     // `timeline_at` is second-granular and the unread window is strictly after
     // the marker tuple, so each subsequent message must land in a strictly
     // later second to register past the previous watermark.
-    sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     let read_baseline_id = alice
         .send(&group_id, b"baseline")
         .await
@@ -8609,7 +8619,7 @@ async fn unresolved_send_keeps_local_message_read_marker_and_inbound_unread() {
     );
     assert_eq!(row.unread_count, 0);
 
-    sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     let inbound_unread_id = alice
         .send(&group_id, b"inbound unread")
         .await
@@ -8695,6 +8705,8 @@ async fn relay_app_runtime_publishes_member_leave() {
     home.create_account("bob").unwrap();
 
     let (_relay, app, url) = mock_app(&dir).await;
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -8720,7 +8732,7 @@ async fn relay_app_runtime_publishes_member_leave() {
         "sync should observe the SelfRemove proposal and schedule convergence, not publish immediately"
     );
 
-    sleep(Duration::from_millis(2_100)).await;
+    clock.advance_ms(2_100);
     let convergence = alice.retry_group_convergence(&group_id).await.unwrap();
     assert_eq!(convergence.published, 1);
     assert_eq!(alice.members(&group_id).unwrap().len(), 1);

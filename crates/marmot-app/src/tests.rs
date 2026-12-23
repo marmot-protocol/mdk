@@ -20041,7 +20041,9 @@ fn a_legacy_retained_route_is_stamped_at_first_load_and_keeps_that_stamp() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://account.example");
+    let clock = crate::ManualSessionClock::from_system_now();
+    let app = MarmotApp::with_relay(dir.path(), "wss://account.example")
+        .with_session_clock_for_test(clock.clone());
     let mut group = AppGroupRecord::new(
         "aa".repeat(16),
         AppGroupNostrRoutingComponent::new(
@@ -20071,7 +20073,7 @@ fn a_legacy_retained_route_is_stamped_at_first_load_and_keeps_that_stamp() {
         app.load_state("alice").unwrap().groups[0].prior_nostr_routes[0].replaced_at
     };
 
-    let before = crate::unix_now_seconds();
+    let before = clock.wall_secs();
     let stamp = replaced_at(&app).expect("the first load stamps the legacy route");
     assert!(stamp >= before);
     assert_eq!(
@@ -20086,10 +20088,11 @@ fn a_legacy_retained_route_is_stamped_at_first_load_and_keeps_that_stamp() {
         "the stamp is persisted by the load that made it"
     );
 
-    std::thread::sleep(Duration::from_millis(1_100));
+    clock.advance_secs(2);
     assert_eq!(replaced_at(&app), Some(stamp), "a later load keeps it");
     drop(app);
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://account.example");
+    let reopened = MarmotApp::with_relay(dir.path(), "wss://account.example")
+        .with_session_clock_for_test(clock);
     assert_eq!(replaced_at(&reopened), Some(stamp), "so does a restart");
     let routes = reopened
         .routing_for(&reopened.load_state("alice").unwrap())
@@ -26574,8 +26577,10 @@ async fn assert_peer_leave_behind_fanout(remove_observer: bool) {
     home.create_account("carol").unwrap();
     let bob = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = crate::ManualSessionClock::from_system_now();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_session_clock_for_test(clock.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     remember_test_member_inbox(&app, &alice_account.account_id_hex, "wss://relay.example");
     let plane = MarmotRelayPlane::new(None, relay.clone());
@@ -26663,7 +26668,7 @@ async fn assert_peer_leave_behind_fanout(remove_observer: bool) {
         .scheduled_self_remove_auto_commit_delay_ms(&group_id)
         .unwrap()
         .expect("the peer leave is processed before inspecting its scheduling barrier");
-    tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+    clock.advance_ms(delay + 1);
     assert_eq!(
         alice
             .runtime
@@ -26695,14 +26700,20 @@ async fn assert_peer_leave_behind_fanout(remove_observer: bool) {
             .unwrap();
         relay.fail_publishes_as_unavailable();
         alice.sync().await.unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !alice.runtime.group_record(&group_id).unwrap().removed {
-            // The durable fanout blocks outbound work, so only convergence
-            // inputs run. They must still be allowed to realize our eviction.
-            alice.retry_group_convergence(&group_id).await.unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(cutoff_delay) = alice
+            .runtime
+            .prepare_convergence_cutoff_delay_ms(&group_id)
+            .unwrap()
+        {
+            clock.advance_ms(cutoff_delay + 1);
         }
+        // The durable fanout blocks outbound work, so only convergence
+        // inputs run. They must still be allowed to realize our eviction.
+        alice.retry_group_convergence(&group_id).await.unwrap();
+        assert!(
+            alice.runtime.group_record(&group_id).unwrap().removed,
+            "input-only convergence must realize our eviction once the pass cutoff elapses"
+        );
         assert_eq!(
             alice
                 .runtime
@@ -26921,12 +26932,14 @@ async fn due_peer_leave_does_not_shorten_a_collecting_convergence_pass() {
     let bob = home.create_account("bob").unwrap();
     let carol = home.create_account("carol").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = crate::ManualSessionClock::from_system_now();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
         MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(10_000),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone());
     for member in [&bob, &carol] {
         remember_test_member_inbox(&app, &member.account_id_hex, "wss://relay.example");
     }
@@ -26977,7 +26990,7 @@ async fn due_peer_leave_does_not_shorten_a_collecting_convergence_pass() {
         .scheduled_self_remove_auto_commit_delay_ms(&group_id)
         .unwrap()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+    clock.advance_ms(delay + 1);
     carol_client
         .runtime
         .send(cgka_traits::SendIntent::SelfUpdate {
@@ -28504,7 +28517,9 @@ async fn forget_group_local_stops_work_and_survives_reopen() {
 async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitation() {
     for initially_joined in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        let clock = crate::ManualSessionClock::from_system_now();
         let (home, bob, relay, app) = alice_and_bob(&dir);
+        let app = app.with_session_clock_for_test(clock.clone());
         let plane = MarmotRelayPlane::new(None, relay.clone());
         // The scripted relay has no socket forwarder to finish native stored input.
         let (mut alice, mut bob_client) = clients_for_invite(&app, &plane).await;
@@ -28611,8 +28626,8 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .remove_members(&group, &[bob.account_id_hex.as_str()])
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(unix_now_seconds() > cutoff.0);
+        clock.advance_secs(2);
+        assert!(clock.wall_secs() > cutoff.0);
         reopened.rotate_key_package().await.unwrap();
         alice
             .invite_members(&group, &[bob.account_id_hex.as_str()])

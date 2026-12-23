@@ -61,6 +61,10 @@ pub use session::{
 // The session and the types only its own API hands out, for tests that drive
 // it directly. Production reaches the session only through the runtime.
 #[cfg(feature = "test-support")]
+pub use cgka_engine::convergence_clock::{
+    ConvergenceClock, ConvergenceTime, ManualConvergenceClock,
+};
+#[cfg(feature = "test-support")]
 pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).

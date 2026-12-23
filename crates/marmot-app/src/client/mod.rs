@@ -6742,7 +6742,7 @@ impl AppClient {
                 })?;
                 (event, payload)
             } else {
-                let created_at = unix_now_seconds();
+                let created_at = self.runtime.wall_clock_now().0;
                 if let AppMessageIntent::PollResponse {
                     poll_event_id,
                     option_ids,

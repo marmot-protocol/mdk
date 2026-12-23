@@ -219,7 +219,7 @@
       "sleep": 1
     },
     "crates/marmot-app/src/tests.rs": {
-      "sleep": 47,
+      "sleep": 36,
       "short_timeout": 5
     },
     "crates/marmot-app/src/tests/canonical_membership.rs": {
@@ -333,7 +333,7 @@
       "sleep": 1
     },
     "crates/marmot-app/tests/relay_runtime.rs": {
-      "sleep": 72,
+      "sleep": 65,
       "short_timeout": 5
     },
     "crates/marmot-app/tests/relay_runtime/attachment_retention.rs": {

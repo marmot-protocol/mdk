@@ -8072,3 +8072,36 @@ async fn paused_prepared_only_publish_and_maintenance_defer_when_clock_hits_not_
         "resumed maintenance staged and published a fresh KeyPackage"
     );
 }
+
+#[test]
+fn open_inherits_session_config_maintenance_sources() {
+    let dir = relaxed_storage_dir().unwrap();
+    let wall = Arc::new(TestWallClock::new(1_900_000_123));
+    let entropy = Arc::new(marmot_session::OsEntropy);
+    let key = raw_test_key("open inherits maintenance sources");
+    let config = mock_session_config(
+        dir.path().join("session.sqlite"),
+        &key,
+        b"alice",
+        Arc::new(MockSealer),
+    )
+    .legacy_compatibility_profile()
+    .maintenance_sources(wall.clone(), entropy);
+
+    let runtime: AccountDeviceRuntime<
+        RecordingAdapter,
+        StaticTransportRouting,
+        NoopKeyPackagePublisher,
+    > = AccountDeviceRuntime::open(config, || {
+        Ok::<_, marmot_session::SessionError>((
+            RecordingAdapter::default(),
+            StaticTransportRouting::new(vec![]),
+            NoopKeyPackagePublisher,
+        ))
+    })
+    .unwrap();
+
+    assert_eq!(runtime.wall_clock_now(), Timestamp(1_900_000_123));
+    wall.set(1_900_000_165);
+    assert_eq!(runtime.wall_clock_now(), Timestamp(1_900_000_165));
+}
