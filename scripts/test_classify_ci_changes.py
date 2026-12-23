@@ -225,12 +225,13 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 self.assertFalse(result["run_formal"])
 
     def test_sanitizers_nightly_workflow_skips_specialist_lanes(self) -> None:
-        for workflow in (
+        for path in (
             ".github/workflows/sanitizers-nightly.yml",
             ".github/workflows/scale-tier-weekly.yml",
+            "scripts/tsan_dup_shim.c",
         ):
-            with self.subTest(workflow=workflow):
-                result = classify([workflow])
+            with self.subTest(path=path):
+                result = classify([path])
                 self.assertEqual(
                     {lane for lane, run in result.items() if run},
                     {"run_full"},

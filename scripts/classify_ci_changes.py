@@ -138,6 +138,7 @@ SPECIALIST_EXACT_PATHS = {
     "scripts/check_c_binding_parity.py",
     "scripts/check_campaign_toolchain.sh",
     "scripts/tests/test_campaign_toolchain.sh",
+    "scripts/tsan_dup_shim.c",
 }
 
 
