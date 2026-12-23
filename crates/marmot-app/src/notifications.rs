@@ -401,6 +401,10 @@ pub struct NotificationUpdate {
     /// this notification DTO does not carry the target's structured system event.
     pub reacted_to_preview: Option<String>,
     pub timestamp_ms: i64,
+    /// True when the user did this, so hosts should not alert. A message counts
+    /// when any account signed in on this device sent it, so one of the user's
+    /// accounts never alerts another. An invite or group-state notice counts
+    /// only when the receiving account caused it.
     pub is_from_self: bool,
     /// What a notification subscription delivers once: `notification_key`,
     /// except for an agent item. Its versions share its key, so the latest
@@ -2326,8 +2330,8 @@ fn notification_update_from_message(
     if muted {
         return Ok(None);
     }
-    let is_from_self = event.message.sender == event.account_id_hex;
-    let is_mention = notification_is_mention(&event.message, &event.account_id_hex, is_from_self);
+    let from_receiver = event.message.sender == event.account_id_hex;
+    let is_mention = notification_is_mention(&event.message, &event.account_id_hex, from_receiver);
     if mentions_only && !is_mention {
         return Ok(None);
     }
@@ -2421,7 +2425,7 @@ fn notification_update_from_message(
         reaction_emoji,
         reacted_to_preview,
         timestamp_ms: unix_now_ms(),
-        is_from_self,
+        is_from_self: from_receiver || is_signed_in_here(app, &event.message.sender),
     }))
 }
 
@@ -2558,9 +2562,19 @@ fn preview_text_for_message(message: &ReceivedMessage) -> Option<String> {
 fn notification_is_mention(
     message: &ReceivedMessage,
     account_id_hex: &str,
-    is_from_self: bool,
+    from_receiver: bool,
 ) -> bool {
-    !is_from_self && message_mentions_account(message, account_id_hex)
+    !from_receiver && message_mentions_account(message, account_id_hex)
+}
+
+/// Whether `account_id_hex` is signed in on this device. If the accounts cannot
+/// be read, the answer is no, so a message alerts rather than going unnoticed.
+fn is_signed_in_here(app: &MarmotApp, account_id_hex: &str) -> bool {
+    app.account_home().accounts().is_ok_and(|accounts| {
+        accounts
+            .iter()
+            .any(|account| account.account_id_hex == account_id_hex && account.is_active_signing())
+    })
 }
 
 fn message_mentions_account(message: &ReceivedMessage, account_id_hex: &str) -> bool {
