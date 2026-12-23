@@ -432,19 +432,13 @@ pub(crate) fn generate_telemetry_install_id() -> String {
 /// Captures the grant; clones cannot become valid again after revocation.
 #[derive(Clone)]
 pub struct DiagnosticsPermit {
-    #[cfg_attr(
-        not(feature = "otlp-export"),
-        expect(dead_code, reason = "only the OTLP exporter reads the controller")
-    )]
+    #[cfg(feature = "otlp-export")]
     controller: Arc<Mutex<State>>,
     generation: u64,
     current: Arc<AtomicU64>,
     cancel: CancellationToken,
     pub(crate) diagnostic_id: String,
-    #[cfg_attr(
-        not(feature = "otlp-export"),
-        expect(dead_code, reason = "only the OTLP exporter flags rejected telemetry")
-    )]
+    #[cfg(feature = "otlp-export")]
     pub(crate) telemetry_rejected: Arc<AtomicBool>,
 }
 impl DiagnosticsPermit {
@@ -471,10 +465,7 @@ pub struct ProductAnalytics {
     clock: Arc<dyn AnalyticsClock>,
     generation: Arc<AtomicU64>,
     telemetry_rejected: Arc<AtomicBool>,
-    #[cfg_attr(
-        not(feature = "product-analytics-export"),
-        expect(dead_code, reason = "only the analytics exporter serializes sends")
-    )]
+    #[cfg(feature = "product-analytics-export")]
     send_lock: Arc<tokio::sync::Mutex<()>>,
     consent_lock: Arc<Mutex<()>>,
 }
@@ -504,10 +495,7 @@ struct State {
 }
 #[derive(Clone)]
 struct QueuedEvent {
-    #[cfg_attr(
-        not(feature = "product-analytics-export"),
-        expect(dead_code, reason = "only the analytics exporter sends the payload")
-    )]
+    #[cfg(feature = "product-analytics-export")]
     payload: serde_json::Value,
     bytes: usize,
     created: Duration,
@@ -541,6 +529,7 @@ impl Default for ProductAnalytics {
             clock: Arc::new(SystemClock(Instant::now())),
             generation: Arc::new(AtomicU64::new(0)),
             telemetry_rejected: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "product-analytics-export")]
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
             consent_lock: Arc::new(Mutex::new(())),
         }
@@ -586,11 +575,13 @@ impl ProductAnalytics {
     }
     fn make_permit(&self, s: &State) -> DiagnosticsPermit {
         DiagnosticsPermit {
+            #[cfg(feature = "otlp-export")]
             controller: self.inner.clone(),
             generation: self.generation.load(Ordering::Acquire),
             current: self.generation.clone(),
             cancel: s.cancel.clone(),
             diagnostic_id: s.diagnostic_id.clone(),
+            #[cfg(feature = "otlp-export")]
             telemetry_rejected: self.telemetry_rejected.clone(),
         }
     }
@@ -801,6 +792,7 @@ impl ProductAnalytics {
         }
         s.queue_bytes += bytes;
         s.queue.push_back(QueuedEvent {
+            #[cfg(feature = "product-analytics-export")]
             payload,
             bytes,
             created: self.clock.monotonic(),
