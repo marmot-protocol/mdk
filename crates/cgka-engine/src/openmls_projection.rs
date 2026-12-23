@@ -4929,6 +4929,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             let before_leaves = tracked_reinit_state
                 .as_ref()
                 .map(|_| crate::reinit::snapshot_leaf_keys(&mls_group));
+            let roster_before = if retain_replayed_anchors.is_some() {
+                crate::device_roster_departures::capture(&mls_group)
+                    .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?
+            } else {
+                None
+            };
             match storage.restore_group_state_checkpoint(group_id, checkpoint_id) {
                 Ok(()) => {}
                 Err(StorageError::SnapshotMissing(_)) => {
@@ -4957,6 +4963,10 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     &mls_group,
                     EpochId(resulting_epoch),
                 );
+            }
+            if let Some(g) = tracked_reinit_state.as_mut() {
+                crate::device_roster_departures::apply(g, roster_before, &mls_group, &message.id)
+                    .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?;
             }
             epoch_authenticators.insert(mls_group.epoch().as_u64(), actual_authenticator);
             epoch_retention_seconds.insert(
