@@ -2121,6 +2121,36 @@ impl AppRuntimeHarness {
             .collect()
     }
 
+    /// Tick until every named participant is a member of the active group with
+    /// no invite left to accept. The relay holding a Welcome does not mean its
+    /// recipient has processed it, so a single [`ConvergenceSubject::tick`]
+    /// can run before there is an invite to accept.
+    pub async fn await_invites_accepted(
+        &mut self,
+        clients: &[String],
+        max_wait: Duration,
+    ) -> Result<(), SubjectError> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            self.tick(clients).await?;
+            let accepted = clients
+                .iter()
+                .map(|client| self.invite_accepted(client))
+                .collect::<Result<Vec<_>, _>>()?;
+            if accepted.into_iter().all(|accepted| accepted) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::Resource,
+                    "app_runtime_invite_timeout",
+                    "a participant did not join the active group before the deadline",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Drive public catch-up/timer work until all named participants expose
     /// one shared protocol commitment and no pending projection throughout
     /// the configured settlement window. This observes public stability, not
@@ -2498,6 +2528,27 @@ impl AppRuntimeHarness {
             }
         }
         Ok(())
+    }
+
+    /// Reads the roster the last tick cached. The projection alone is not
+    /// enough: a removed member keeps one, with nothing pending, until its next
+    /// Welcome arrives. An offline participant cannot process an invite, and
+    /// its roster is left over from before it closed.
+    fn invite_accepted(&self, client: &str) -> Result<bool, SubjectError> {
+        let group_id_hex = hex::encode(self.active_group()?.as_slice());
+        let participant = self.participant(client)?;
+        let is_member = self
+            .active_scenario_group
+            .as_ref()
+            .and_then(|group_label| participant.cached_members.get(group_label))
+            .is_some_and(|members| members.contains(&participant.account_id));
+        Ok(participant.online
+            && is_member
+            && participant
+                .app
+                .group(&participant.account_id, &group_id_hex)
+                .map_err(app_error)?
+                .is_some_and(|group| !group.pending_confirmation))
     }
 
     fn layered_observation(
