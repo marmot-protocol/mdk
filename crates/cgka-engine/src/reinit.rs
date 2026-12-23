@@ -3888,7 +3888,11 @@ impl<S: StorageProvider> Engine<S> {
             new_mls_group,
             plan.enrolled_at,
         )?;
-        self.retain_current_epoch_snapshot_on_storage(storage, new_group_id)?;
+        self.retain_current_epoch_snapshot_on_storage(
+            storage,
+            new_group_id,
+            EpochId(new_mls_group.epoch().as_u64()),
+        )?;
 
         for (outbound, offer) in welcomes.iter().zip(&plan.staged_offers) {
             let payload = StoredMessagePayload::UnsealedWelcome {

@@ -74,22 +74,8 @@ pub(crate) fn check_own_leaf_of_group(mls_group: &MlsGroup) -> Result<(), Engine
 }
 
 /// Check that every validated invitee KeyPackage carries a proof of the
-/// persisted group's profile. Called from create_group / invite paths after
+/// group's profile. Called from create_group / invite / link paths after
 /// the capability check passes.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads only the protocol profile, fixed at create or join, for callers already holding the group"
-)]
-pub(crate) fn check_key_package_profiles<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
-    kps: &[KeyPackage],
-) -> Result<(), EngineError> {
-    check_key_packages_carry_profile(storage.get_group(group_id)?.protocol_profile, kps)
-}
-
-/// [`check_key_package_profiles`] against `group_profile`, for a group whose
-/// record is not written yet.
 pub(crate) fn check_key_packages_carry_profile(
     group_profile: ProtocolProfile,
     kps: &[KeyPackage],
@@ -109,17 +95,11 @@ pub(crate) fn check_key_packages_carry_profile(
 }
 
 /// Check that every leaf a staged commit adds carries a proof of the
-/// persisted group's profile, before `merge_staged_commit` consumes it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads only the protocol profile, fixed at create or join, for callers already holding the group"
-)]
-pub(crate) fn check_added_leaf_profiles<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
+/// group's profile, before `merge_staged_commit` consumes it.
+pub(crate) fn check_added_leaf_profiles(
+    group_profile: ProtocolProfile,
     staged: &StagedCommit,
 ) -> Result<(), EngineError> {
-    let group_profile = storage.get_group(group_id)?.protocol_profile;
     // Inbound replay runs this too, so it is a shared-validity check.
     let (_, resulting_proofs) =
         crate::account_identity_proof::required_account_proofs_of_group_extensions(

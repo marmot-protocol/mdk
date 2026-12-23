@@ -2,7 +2,9 @@
 
 use super::*;
 use cgka_engine::{ConvergenceClock, openmls_projection::OpenMlsProjectionError};
+use cgka_traits::app_components::DeviceStatusV1;
 use cgka_traits::convergence_pass::{ConvergencePassPhase, ConvergencePassStep};
+use cgka_traits::group::DeviceRosterDepartureCause;
 use cgka_traits::{ConvergencePassStorage, EpochId, MessageState};
 use rusqlite::{Connection, types::Value};
 use std::collections::BTreeMap;
@@ -113,17 +115,13 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
     let failed = laptop
         .engine
         .converge_stored_openmls_messages_at(&gid, clock.now().monotonic_ms);
-    // The old wrapper has no operation prefix; this serialization error can
-    // occur only after our exact target merge poisons the record. Probe-only
-    // native loads and profile reads preceded it; probes skip this writer.
+    // The trigger poisons `cgka_groups` only after our exact target merge
+    // writes `GroupContext`. Roster departures are persisted through
+    // `update_group_record_from_replay` (no separate departure read); probe-only
+    // native loads and profile reads preceded it, and probes skip that writer.
     assert!(
-        matches!(&failed,Err(OpenMlsProjectionError::Replay(reason)) if reason.starts_with("serialization failure:"))
-            || matches!(&failed,Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("record replayed device-roster departures:")),
-        "fault must reach the apply-only roster record lookup"
-    );
-    assert!(
-        matches!(&failed,Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("record replayed device-roster departures:")),
-        "roster backend read must remain infrastructure"
+        matches!(&failed, Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("load post-replay record:")),
+        "post-merge record read fault must remain infrastructure, got {failed:?}"
     );
     assert!(
         protocol_rows(&sql) == before,
@@ -187,4 +185,200 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
     storage.close().unwrap();
     drop(phone);
     phone_storage.close().unwrap();
+}
+
+#[test]
+fn own_commit_checkpoint_replay_preserves_device_roster_departures() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone_path = dir.path().join("phone-own-checkpoint.sqlite");
+    let laptop_path = dir.path().join("laptop-own-checkpoint.sqlite");
+    let tablet_path = dir.path().join("tablet-own-checkpoint.sqlite");
+    let phone_key = SqlCipherKey::raw([0x77; 32]);
+    let laptop_key = SqlCipherKey::raw([0x78; 32]);
+    let tablet_key = SqlCipherKey::raw([0x79; 32]);
+    let phone_storage = SqliteAccountStorage::open_encrypted(&phone_path, &phone_key).unwrap();
+    let laptop_storage = SqliteAccountStorage::open_encrypted(&laptop_path, &laptop_key).unwrap();
+    let tablet_storage = SqliteAccountStorage::open_encrypted(&tablet_path, &tablet_key).unwrap();
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let account = b"roster-own-checkpoint";
+    let mut phone = build_roster_device(
+        phone_storage.clone(),
+        account,
+        Some(&clock),
+        Box::new(PEELER),
+        None,
+    );
+    let mut laptop = build_roster_device(
+        laptop_storage.clone(),
+        account,
+        Some(&clock),
+        Box::new(PEELER),
+        None,
+    );
+    let mut tablet = build_roster_device(
+        tablet_storage.clone(),
+        account,
+        Some(&clock),
+        Box::new(PEELER),
+        None,
+    );
+    let gid = found_device_group(
+        &mut phone,
+        &roster(&[(1, "Phone"), (2, "Watch"), (3, "Laptop"), (4, "Tablet")]),
+        &mut [&mut laptop, &mut tablet],
+    );
+    clock.advance_ms(2_000_000);
+
+    // Laptop builds a 3-commit rival branch at the fork epoch so phone first
+    // reorgs onto laptop's branch (clearing phone's live departure record).
+    let mut laptop_rivals = Vec::new();
+    for idx in 1..=3 {
+        let mut entry = roster_of(&laptop, &gid)
+            .devices
+            .get(&slot(3))
+            .unwrap()
+            .clone();
+        entry.label = format!("Laptop Rival {idx}");
+        laptop_rivals.push(send_commit(
+            &mut laptop,
+            roster_update(
+                &gid,
+                vec![DeviceRosterOperationV1::SetDevice(slot(3), entry)],
+            ),
+            &gid,
+        ));
+    }
+    // Phone marks Watch Moved and removes it in two own commits, producing
+    // checkpoints for both commits and recording a Moved departure.
+    let mut watch_moved = roster_of(&phone, &gid)
+        .devices
+        .get(&slot(2))
+        .unwrap()
+        .clone();
+    watch_moved.status = DeviceStatusV1::Moved;
+    let moved = send_commit(
+        &mut phone,
+        roster_update(
+            &gid,
+            vec![DeviceRosterOperationV1::SetDevice(slot(2), watch_moved)],
+        ),
+        &gid,
+    );
+    let cleanup = send_commit(
+        &mut phone,
+        roster_update(&gid, vec![DeviceRosterOperationV1::RemoveDevice(slot(2))]),
+        &gid,
+    );
+    let cleanup_id = sha256_id(&cleanup.payload);
+
+    // Before replay, phone's confirmed own commit recorded the Moved departure.
+    let before_cause = phone
+        .engine
+        .group_record(&gid)
+        .unwrap()
+        .device_roster_departures
+        .into_iter()
+        .find(|d| d.slot == slot(2))
+        .expect("own cleanup commit must record Moved departure");
+    assert_eq!(before_cause.cause, DeviceRosterDepartureCause::Moved);
+    assert_eq!(before_cause.commit_id, cleanup_id);
+
+    // Phone adopts laptop's longer 3-commit branch, clearing its live departure.
+    for rival in &laptop_rivals {
+        phone.engine.ingest(rival.clone()).unwrap();
+    }
+    clock.advance_ms(10_000);
+    phone
+        .engine
+        .converge_stored_openmls_messages_at(&gid, clock.now().monotonic_ms)
+        .unwrap();
+    assert!(
+        phone
+            .engine
+            .group_record(&gid)
+            .unwrap()
+            .device_roster_departures
+            .is_empty(),
+        "reorg onto laptop's branch clears phone's departure"
+    );
+
+    // Tablet adopts phone's two commits and extends them by two more commits
+    // (total length 4 > 3), forcing phone to rewind back to the fork anchor
+    // and replay through its own checkpoints.
+    for commit in [&moved, &cleanup] {
+        tablet.engine.ingest(commit.clone()).unwrap();
+    }
+    clock.advance_ms(10_000);
+    tablet
+        .engine
+        .converge_stored_openmls_messages_at(&gid, clock.now().monotonic_ms)
+        .unwrap();
+    let mut tablet_extensions = Vec::new();
+    for idx in 1..=2 {
+        let mut entry = roster_of(&tablet, &gid)
+            .devices
+            .get(&slot(4))
+            .unwrap()
+            .clone();
+        entry.label = format!("Tablet Ext {idx}");
+        tablet_extensions.push(send_commit(
+            &mut tablet,
+            roster_update(
+                &gid,
+                vec![DeviceRosterOperationV1::SetDevice(slot(4), entry)],
+            ),
+            &gid,
+        ));
+    }
+    let final_epoch = tablet.engine.epoch(&gid).unwrap();
+
+    for ext in &tablet_extensions {
+        phone.engine.ingest(ext.clone()).unwrap();
+    }
+    clock.advance_ms(10_000);
+    let applied = phone
+        .engine
+        .converge_stored_openmls_messages_at(&gid, clock.now().monotonic_ms)
+        .unwrap();
+    assert_eq!(
+        applied.accepted_commits,
+        vec![
+            hex::encode(sha256_id(&moved.payload).as_slice()),
+            hex::encode(cleanup_id.as_slice()),
+            hex::encode(sha256_id(&tablet_extensions[0].payload).as_slice()),
+            hex::encode(sha256_id(&tablet_extensions[1].payload).as_slice()),
+        ],
+        "phone must rewind to the fork anchor and replay its own commits through checkpoints"
+    );
+    assert_eq!(phone.engine.epoch(&gid).unwrap(), final_epoch);
+
+    let after_cause = phone
+        .engine
+        .group_record(&gid)
+        .unwrap()
+        .device_roster_departures
+        .into_iter()
+        .find(|d| d.slot == slot(2))
+        .expect("own-commit checkpoint replay must preserve Moved departure");
+    assert_eq!(after_cause, before_cause);
+
+    // The retained anchor at the resulting epoch must preserve the departure too.
+    phone_storage
+        .rollback_group_to_snapshot(&gid, &format!("openmls-retained-anchor-{}", final_epoch.0))
+        .unwrap();
+    let anchored_cause = phone_storage
+        .get_group(&gid)
+        .unwrap()
+        .device_roster_departures
+        .into_iter()
+        .find(|d| d.slot == slot(2))
+        .expect("retained anchor after own-commit checkpoint replay must preserve Moved departure");
+    assert_eq!(anchored_cause, before_cause);
+
+    drop(phone);
+    phone_storage.close().unwrap();
+    drop(laptop);
+    laptop_storage.close().unwrap();
+    drop(tablet);
+    tablet_storage.close().unwrap();
 }

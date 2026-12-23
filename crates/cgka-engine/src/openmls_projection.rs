@@ -384,12 +384,26 @@ struct OpenMlsReplayOutput {
     /// record in the apply's transaction (mdk#2761). Empty for a candidate
     /// probe.
     roster_tag_keys: Vec<RosterTagSighting>,
-    /// Durable `ReInit` `(leaf_incarnations, reinit_offers)` state tracked during
+    /// Durable `ReInit` and device-roster departure state tracked during
     /// canonical replay; `None` for candidate probes.
-    final_reinit_state: Option<(
-        BTreeMap<u32, EpochId>,
-        Vec<cgka_traits::group::ReceivedReInitOffer>,
-    )>,
+    final_group_state: Option<ReplayedGroupRecordState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayedGroupRecordState {
+    leaf_incarnations: BTreeMap<u32, EpochId>,
+    reinit_offers: Vec<cgka_traits::group::ReceivedReInitOffer>,
+    device_roster_departures: Vec<cgka_traits::group::DeviceRosterDeparture>,
+}
+
+impl ReplayedGroupRecordState {
+    fn from_group(group: &cgka_traits::group::Group) -> Self {
+        Self {
+            leaf_incarnations: group.leaf_incarnations.clone(),
+            reinit_offers: group.reinit_offers.clone(),
+            device_roster_departures: group.device_roster_departures.clone(),
+        }
+    }
 }
 
 /// Presentation output stays private; public replay observations retain their API.
@@ -4037,25 +4051,7 @@ pub(crate) fn recover_interrupted_apply_snapshot<S: StorageProvider>(
     rollback_and_release_group_snapshot(storage, group_id, snapshot)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on a canonical advance inside a gated pass or confirm, or on a rewind window's rewound state"
-)]
 pub(crate) fn retain_current_group_epoch_snapshot<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
-    max_retained_anchor_rewind: u64,
-) -> Result<(), StorageError> {
-    let epoch = storage.get_group(group_id)?.epoch.0;
-    retain_current_group_epoch_snapshot_at_epoch(
-        storage,
-        group_id,
-        epoch,
-        max_retained_anchor_rewind,
-    )
-}
-
-fn retain_current_group_epoch_snapshot_at_epoch<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
     epoch: u64,
@@ -4281,7 +4277,9 @@ fn update_group_record_from_replay<S: StorageProvider>(
     final_context: Option<&crate::membership_effects::SiblingSelfRemovalContext>,
     replayed: ReplayedRecord,
 ) -> Result<(), OpenMlsProjectionError> {
-    let mut group = storage.get_group(group_id)?;
+    let mut group = storage.get_group(group_id).map_err(|error| {
+        OpenMlsProjectionError::Storage(format!("load post-replay record: {error:?}"))
+    })?;
     // A restored anchor or checkpoint cannot revive current-membership
     // knowledge that a later selected return already ended.
     group
@@ -4289,9 +4287,12 @@ fn update_group_record_from_replay<S: StorageProvider>(
         .clone_from(current_departures);
     group.epoch = EpochId(output.final_epoch);
     group.members = output.final_members.clone();
-    if let Some((incarnations, offers)) = output.final_reinit_state.as_ref() {
-        group.leaf_incarnations.clone_from(incarnations);
-        group.reinit_offers.clone_from(offers);
+    if let Some(state) = output.final_group_state.as_ref() {
+        group.leaf_incarnations.clone_from(&state.leaf_incarnations);
+        group.reinit_offers.clone_from(&state.reinit_offers);
+        group
+            .device_roster_departures
+            .clone_from(&state.device_roster_departures);
     }
 
     // The replay just merged any GCE/AppData commits on the canonical path, so
@@ -4749,12 +4750,17 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let retention = accepted.and_then(|accepted| accepted.retain_anchors);
     let retain_replayed_anchors = retention.map(|retention| retention.max_rewind);
     let sibling_context = accepted.and_then(|accepted| accepted.sibling_context);
-    let reject_legacy_group_additions = profile_policy.reject_legacy_group_additions
-        && storage
+    let mut cached_group_profile = None;
+    let reject_legacy_group_additions = if profile_policy.reject_legacy_group_additions {
+        let profile = storage
             .get_group(group_id)
             .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
-            .protocol_profile
-            == ProtocolProfile::Legacy;
+            .protocol_profile;
+        cached_group_profile = Some(profile);
+        profile == ProtocolProfile::Legacy
+    } else {
+        false
+    };
     let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -4773,7 +4779,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let mut disband_former_members = None;
     let mut epoch_record_dirty = false;
     let mut tracked_reinit_state = if retain_replayed_anchors.is_some() {
-        Some(storage.get_group(group_id)?)
+        let group = storage.get_group(group_id)?;
+        cached_group_profile = Some(group.protocol_profile);
+        Some(group)
     } else {
         None
     };
@@ -4921,6 +4929,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             let before_leaves = tracked_reinit_state
                 .as_ref()
                 .map(|_| crate::reinit::snapshot_leaf_keys(&mls_group));
+            let roster_before = if retain_replayed_anchors.is_some() {
+                crate::device_roster_departures::capture(&mls_group)
+                    .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?
+            } else {
+                None
+            };
             match storage.restore_group_state_checkpoint(group_id, checkpoint_id) {
                 Ok(()) => {}
                 Err(StorageError::SnapshotMissing(_)) => {
@@ -4949,6 +4963,10 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     &mls_group,
                     EpochId(resulting_epoch),
                 );
+            }
+            if let Some(g) = tracked_reinit_state.as_mut() {
+                crate::device_roster_departures::apply(g, roster_before, &mls_group, &message.id)
+                    .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?;
             }
             epoch_authenticators.insert(mls_group.epoch().as_u64(), actual_authenticator);
             epoch_retention_seconds.insert(
@@ -5347,14 +5365,26 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 consumed_proposal_refs.sort();
                 // Mirror direct ingest: check each added leaf's proof profile
                 // before the merge consumes the staged commit.
-                crate::capability_manager::check_added_leaf_profiles(storage, group_id, &staged)
-                    .map_err(|error| match error {
-                        EngineError::Storage(error) => OpenMlsProjectionError::Storage(format!(
-                            "check replayed Add leaves: {error:?}"
-                        )),
-                        other => OpenMlsProjectionError::Replay(format!(
+                let group_profile = match cached_group_profile {
+                    Some(profile) => profile,
+                    None => {
+                        let profile = storage
+                            .get_group(group_id)
+                            .map_err(|error| {
+                                OpenMlsProjectionError::Storage(format!(
+                                    "check replayed Add leaves: {error:?}"
+                                ))
+                            })?
+                            .protocol_profile;
+                        cached_group_profile = Some(profile);
+                        profile
+                    }
+                };
+                crate::capability_manager::check_added_leaf_profiles(group_profile, &staged)
+                    .map_err(|other| {
+                        OpenMlsProjectionError::Replay(format!(
                             "check replayed Add leaves: {other}"
-                        )),
+                        ))
                     })?;
                 let roster_before = if retain_replayed_anchors.is_some() {
                     crate::device_roster_departures::capture(&mls_group)
@@ -5418,19 +5448,15 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                             EpochId(resulting_epoch),
                         );
                     }
-                    crate::device_roster_departures::record(
-                        storage,
-                        group_id,
-                        roster_before,
-                        &mls_group,
-                        &message.id,
-                    )
-                    .map_err(|error| match error {
-                        EngineError::Storage(error) => OpenMlsProjectionError::Storage(format!(
-                            "record replayed device-roster departures: {error:?}"
-                        )),
-                        other => OpenMlsProjectionError::Replay(other.to_string()),
-                    })?;
+                    if let Some(g) = tracked_reinit_state.as_mut() {
+                        crate::device_roster_departures::apply(
+                            g,
+                            roster_before,
+                            &mls_group,
+                            &message.id,
+                        )
+                        .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?;
+                    }
                     crate::ratchet_tree_custody::on_canonical_commit_applied(
                         storage,
                         group_id,
@@ -5630,9 +5656,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
         disband_former_members,
         epoch_authenticators,
         roster_tag_keys,
-        final_reinit_state: tracked_reinit_state
+        final_group_state: tracked_reinit_state
             .as_ref()
-            .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
+            .map(ReplayedGroupRecordState::from_group),
     };
     if let Some(max_rewind) = retain_replayed_anchors {
         update_group_record_from_replay(
@@ -5643,12 +5669,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             sibling_context,
             ReplayedRecord::Final,
         )?;
-        retain_current_group_epoch_snapshot_at_epoch(
-            storage,
-            group_id,
-            output.final_epoch,
-            max_rewind,
-        )?;
+        retain_current_group_epoch_snapshot(storage, group_id, output.final_epoch, max_rewind)?;
     }
     Ok(output)
 }
@@ -5672,8 +5693,7 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
             disband_former_members: None,
             epoch_authenticators: BTreeMap::new(),
             roster_tag_keys: Vec::new(),
-            final_reinit_state: tracked_reinit_state
-                .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
+            final_group_state: tracked_reinit_state.map(ReplayedGroupRecordState::from_group),
         };
         update_group_record_from_replay(
             storage,
@@ -5685,7 +5705,7 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
         )?;
         *epoch_record_dirty = false;
     }
-    retain_current_group_epoch_snapshot_at_epoch(storage, group_id, pre_epoch, max_rewind)?;
+    retain_current_group_epoch_snapshot(storage, group_id, pre_epoch, max_rewind)?;
     Ok(())
 }
 

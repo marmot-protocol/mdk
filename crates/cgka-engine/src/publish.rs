@@ -291,8 +291,10 @@ impl<S: StorageProvider> Engine<S> {
                 let mut own_commit_stamp = None;
                 let mut sibling_slots = Vec::new();
                 let mut leaf_snapshot_before = None;
+                let mut roster_before = None;
                 let mut removed_leaf_indices = std::collections::BTreeSet::new();
                 if has_pending_commit {
+                    let mut pre_record = self.live_group_record_in(storage, &group_id)?;
                     // `staged` borrows `mls_group`; scope it so the subsequent
                     // `merge_pending_commit` can take `&mut mls_group`.
                     let self_removed = {
@@ -303,7 +305,8 @@ impl<S: StorageProvider> Engine<S> {
                         removed_leaf_indices = crate::reinit::staged_removed_leaf_indices(staged);
                         let self_removed = staged.self_removed();
                         crate::capability_manager::check_added_leaf_profiles(
-                            storage, &group_id, staged,
+                            pre_record.protocol_profile,
+                            staged,
                         )?;
                         if kind == crate::epoch_manager::PendingKind::GroupEvolution {
                             sibling_slots = self.sibling_slots_added(storage, &group_id, staged);
@@ -369,16 +372,19 @@ impl<S: StorageProvider> Engine<S> {
                     // anchor, while refreshing immediately whenever ratchets,
                     // pending proposals, or ReInit offers changed during
                     // `source_epoch`.
-                    let mut pre_record = self.live_group_record_in(storage, &group_id)?;
                     if pre_record.epoch != source_epoch {
                         pre_record.epoch = source_epoch;
                         pre_record.members = crate::group_lifecycle::marmot_members(&mls_group);
                         storage.put_group_keeping_roster(&pre_record)?;
                     }
-                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
+                    self.retain_current_epoch_snapshot_on_storage(
+                        storage,
+                        &group_id,
+                        source_epoch,
+                    )?;
                     let tx_provider =
                         EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                    let roster_before = crate::device_roster_departures::capture(&mls_group)?;
+                    roster_before = crate::device_roster_departures::capture(&mls_group)?;
                     mls_group
                         .merge_pending_commit(&tx_provider)
                         .map_err(|e| EngineError::Backend(format!("merge_pending: {e:?}")))?;
@@ -392,15 +398,6 @@ impl<S: StorageProvider> Engine<S> {
                         &mls_group,
                         self.wall_clock.now().0,
                     )?;
-                    if let Some(commit_id) = origin_commit_id.as_ref() {
-                        crate::device_roster_departures::record(
-                            storage,
-                            &group_id,
-                            roster_before,
-                            &mls_group,
-                            commit_id,
-                        )?;
-                    }
                     crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
                     crate::roster_tag_keys::record_roster_tag_keys(
                         storage,
@@ -438,6 +435,14 @@ impl<S: StorageProvider> Engine<S> {
                 // error must roll back the whole transaction and stay retryable,
                 // never commit the merge + `Processed` write with a stale record.
                 let mut g = self.live_group_record_in(storage, &group_id)?;
+                if let Some(commit_id) = origin_commit_id.as_ref() {
+                    crate::device_roster_departures::apply(
+                        &mut g,
+                        roster_before,
+                        &mls_group,
+                        commit_id,
+                    )?;
+                }
                 g.self_removed_sibling_slots
                     .extend(self_removed_slots.iter().copied());
                 if !g.self_removed_sibling_slots.is_empty()
@@ -543,7 +548,7 @@ impl<S: StorageProvider> Engine<S> {
                 // Anchor retention and native membership work can fail too.
                 // Keep them in the merge transaction so retry still sees the
                 // original source tree and attached staged commit.
-                self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
+                self.retain_current_epoch_snapshot_on_storage(storage, &group_id, g.epoch)?;
                 if !matches!(
                     kind,
                     crate::epoch_manager::PendingKind::Disband

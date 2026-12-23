@@ -364,9 +364,8 @@ impl<S: StorageProvider> Engine<S> {
                     &account,
                 )
                 .and_then(|parsed| {
-                    crate::capability_manager::check_key_package_profiles(
-                        self.storage.as_ref(),
-                        group_id,
+                    crate::capability_manager::check_key_packages_carry_profile(
+                        existing.protocol_profile,
                         &parsed,
                     )
                 });
@@ -526,9 +525,8 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
         )?;
         self.validate_own_commit_profile(&mls_group, staged_commit)?;
-        crate::capability_manager::check_key_package_profiles(
-            self.storage.as_ref(),
-            &group_id,
+        crate::capability_manager::check_key_packages_carry_profile(
+            existing.protocol_profile,
             &parsed_kps,
         )?;
         let commit_bytes = commit_out
