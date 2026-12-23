@@ -281,11 +281,11 @@ async fn failed_installed_list_refresh_blocks_stale_publication_until_rebase() {
 mod sticker_pack;
 use sticker_pack::pack_tags;
 
+const STICKER_PACK_KIND: u16 = 30031;
+
 fn pack_naddr(author: &Keys, identifier: &str, hint: &str) -> String {
-    let mut coordinate = nostr::nips::nip01::Coordinate::new(
-        Kind::Custom(sonar_stickers::STICKER_PACK_KIND),
-        author.public_key(),
-    );
+    let mut coordinate =
+        nostr::nips::nip01::Coordinate::new(Kind::Custom(STICKER_PACK_KIND), author.public_key());
     coordinate.identifier = identifier.to_owned();
     nostr::nips::nip19::Nip19Coordinate::new(coordinate, [RelayUrl::parse(hint).unwrap()])
         .to_bech32()
@@ -315,7 +315,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         publish_signed(&account_url, &keys, kind, vec![tag], now - 60).await;
     }
     let author = Keys::generate();
-    let pack_kind = sonar_stickers::STICKER_PACK_KIND;
+    let pack_kind = STICKER_PACK_KIND;
     // The hint relay only knows an older version of `cats`; the account relay
     // has the current one. `birds` is the other way round. A third pack
     // exists only behind the hint.
@@ -470,7 +470,7 @@ async fn sync_refreshes_installed_packs() {
         publish_signed(&url, &keys, kind, vec![tag], now - 400).await;
     }
     let author = Keys::generate();
-    let pack_kind = sonar_stickers::STICKER_PACK_KIND;
+    let pack_kind = STICKER_PACK_KIND;
     let coordinate = format!("{pack_kind}:{}:installed", author.public_key().to_hex());
     publish_signed(
         &url,
@@ -680,7 +680,7 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
     let configured_url = configured_relay.url().await.to_string();
 
     let author = Keys::generate();
-    let pack_kind = sonar_stickers::STICKER_PACK_KIND;
+    let pack_kind = STICKER_PACK_KIND;
     let now = unix_now();
     for identifier in ["default", "browse"] {
         publish_signed(
@@ -763,7 +763,7 @@ async fn newest_pack_version_wins_across_account_and_configured_relays() {
     let configured_url = configured_relay.url().await.to_string();
 
     let author = Keys::generate();
-    let pack_kind = sonar_stickers::STICKER_PACK_KIND;
+    let pack_kind = STICKER_PACK_KIND;
     let now = unix_now();
     // Each source holds the newer version of one pack and the older of the other.
     for (identifier, newer_url, older_url) in [
