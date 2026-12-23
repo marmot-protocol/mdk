@@ -3983,6 +3983,65 @@ mod pq {
         assert_eq!(received_texts(&mut carol, &new_gid), vec!["race-winner-pq"]);
     }
 
+    /// A legacy group is outside the current profile, and `G_new` is always
+    /// inside it. Upgrading one would end it with no successor.
+    #[test]
+    fn a_legacy_group_is_not_upgraded_by_reinit() {
+        let clock = FixedClock::at(SystemWallClock.now().0);
+        let (builder, storage) = reinit_builder(None, b"legacy-alice", &clock, &[]);
+        let mut old_build = builder
+            .legacy_compatibility_profile()
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+            .build()
+            .unwrap();
+        let (gid, pending, _) =
+            crate::group_creation::stage_legacy_group(&mut old_build, group_request("Old", vec![]));
+        old_build.confirm_published(pending).unwrap();
+        drop(old_build);
+
+        let (proof_signer, _) = RecordingProofSigner::new(b"legacy-alice");
+        let mut alice = EngineBuilder::new(storage)
+            .identity(pad32(b"legacy-alice"))
+            .account_identity_proof_signer(proof_signer)
+            .supported_app_components(reinit_components())
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .peeler(Box::new(PEELER))
+            .build()
+            .unwrap();
+        alice.hydrate_all_stored_groups().unwrap();
+        // Her refreshed leaf advertises everything an upgrade needs.
+        let SendResult::GroupEvolution { pending, .. } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        alice.confirm_published(pending).unwrap();
+
+        let readiness = alice.reinit_readiness(&gid, PQ_SUITE);
+        assert!(
+            matches!(
+                readiness,
+                Err(EngineError::ReInitAuthorizationFailed(
+                    "reinit_disallowed_on_legacy_group"
+                ))
+            ),
+            "got {readiness:?}"
+        );
+        let commit = alice.prepare_reinit_commit(&gid, PQ_SUITE, None);
+        assert!(
+            matches!(
+                commit,
+                Err(EngineError::ReInitAuthorizationFailed(
+                    "reinit_disallowed_on_legacy_group"
+                ))
+            ),
+            "got {commit:?}"
+        );
+    }
+
     #[test]
     fn reinit_phase2_lapse_forged_signer_external_guard_and_sibling_welcome_settlement() {
         use cgka_traits::GroupStorage as _;
