@@ -8314,7 +8314,7 @@ fn acknowledge_from_published(
     }
 }
 
-fn serve_conversation_capture(
+pub(super) fn serve_conversation_capture(
     client: &mut AppClient,
     queued: Option<Box<Observation>>,
     group_id: &GroupId,
@@ -8330,7 +8330,12 @@ fn serve_conversation_capture(
             TelemetryOutcome::Success
         });
     }
-    if respond.is_closed() {
+    let window = observer.as_ref().and_then(std::sync::Weak::upgrade);
+    if respond.is_closed()
+        && !window
+            .as_ref()
+            .is_some_and(|window| window.needs_late_answer(&query))
+    {
         return;
     }
     client.register_conversation_capture(observer);
@@ -8338,11 +8343,15 @@ fn serve_conversation_capture(
         .runtime_telemetry
         .as_ref()
         .map(|t| t.observe(RuntimeOp::ConversationCapture));
-    let result = capture_conversation(client, group_id, query, store_epoch);
+    let result = capture_conversation(client, group_id, query.clone(), store_epoch);
     if let Some(capture) = capture {
         capture.finish(super::conversation_window::telemetry_outcome(&result));
     }
-    let _ = reply(respond, result, client);
+    if let Err(Ok(late)) = reply(respond, result, client)
+        && let Some(window) = window
+    {
+        window.offer_late_answer(&query, late);
+    }
 }
 
 fn resolve_and_hydrate_group(

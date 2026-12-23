@@ -210,6 +210,9 @@ struct SendCaptureState {
     generation: u64,
     pending: Option<CapturedConversation>,
     latest: Option<(ConversationWindowQuery, CapturedConversation)>,
+    /// No live capture has reached the window yet, so it shows only what is
+    /// stored.
+    awaits_authority: bool,
 }
 impl SendCapture {
     fn new(group: GroupId, epoch: Vec<u8>, query: ConversationWindowQuery) -> Self {
@@ -221,6 +224,7 @@ impl SendCapture {
                 generation: 0,
                 pending: None,
                 latest: None,
+                awaits_authority: true,
             }),
             changed: watch::channel(()).0,
         }
@@ -240,6 +244,33 @@ impl SendCapture {
                 (captured_query == *query).then_some(capture)
             });
         }
+    }
+    /// Whether the window still needs the answer to a request for `query` that
+    /// it stopped waiting for: it waits only [`AUTHORITY_WAIT`] before it shows
+    /// what is stored, and a busy worker takes the request up later than that.
+    pub(super) fn needs_late_answer(&self, query: &ConversationWindowQuery) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.awaits_authority && state.pending.is_none() && state.query == *query
+    }
+    /// Hand over the answer to a request the window stopped waiting for, as a
+    /// send's checkpoint.
+    pub(super) fn offer_late_answer(
+        &self,
+        query: &ConversationWindowQuery,
+        captured: CapturedConversation,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.awaits_authority && state.query == *query {
+            state.generation += 1;
+            state.pending = Some(captured);
+            self.changed.send_replace(());
+        }
+    }
+    fn set_awaits_authority(&self, awaits: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awaits_authority = awaits;
     }
     // Keep the source checkpoint until presentation completes. Cancellation
     // drops only this bounded descriptor/row copy, so navigation can retry it.
@@ -1457,6 +1488,7 @@ async fn run(
                     let _ = command.reply.send(Ok(current.clone()));
                 }
                 authority_pending = current.presentation.header.epoch.is_none();
+                reader.send_capture.set_awaits_authority(authority_pending);
                 // A checkpoint predates sources.drain(), so it may not include
                 // invalidations discarded there. Follow it with a fresh capture
                 // even when no further event or send completion arrives. This

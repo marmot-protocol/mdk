@@ -1,5 +1,7 @@
 use super::*;
-use crate::runtime::account_worker::{ManagedAccountWorker, ReadReply, WorkerCommands};
+use crate::runtime::account_worker::{
+    ManagedAccountWorker, ReadReply, WorkerCommands, serve_conversation_capture,
+};
 use marmot_account::AccountHome;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_sqlite::{SqliteAccountStorage, StoredAppEvent};
@@ -94,8 +96,21 @@ impl Fixture {
                         Some(AccountWorkerCommand::CaptureConversation { group_id, query, store_epoch, observer, respond, queued }) => {
                             n.fetch_add(1, Ordering::SeqCst);
                             seen.notify_waiters();
-                            client.register_conversation_capture(observer);
                             let mode = m.load(Ordering::SeqCst);
+                            if mode == 6 {
+                                // A busy worker: it takes the request up only
+                                // once nobody waits for the reply.
+                                while !respond.is_closed() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut stop => return,
+                                        _ = tokio::task::yield_now() => {},
+                                    }
+                                }
+                                serve_conversation_capture(&mut client, queued, &group_id, *query, &store_epoch, observer, respond);
+                                continue;
+                            }
+                            client.register_conversation_capture(observer);
                             if mode == 5 {
                                 reached.notify_one();
                                 tokio::select! { _ = resume.notified() => {}, _ = &mut stop => return }
@@ -1673,6 +1688,29 @@ async fn cold_open_returns_stored_history_while_authority_is_not_ready() {
     assert_eq!(sample(RuntimeOp::ConversationAuthorityReady).in_flight, 0);
     assert_eq!(sample(RuntimeOp::ConversationSendReady).successes, 1);
     assert!(sample(RuntimeOp::ConversationAuthorityAttempt).not_ready > 0);
+    f.close().await;
+}
+
+/// An opening window waits only briefly for the worker before it shows what is
+/// stored. A worker too busy to answer any request in that time still gives
+/// the window its live state, so sending does not stay disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_reaches_every_request_late_still_enables_sending() {
+    let f = Fixture::new(3).await;
+    f.mode.store(6, Ordering::SeqCst);
+    let mut sub = f
+        .runtime
+        .open_conversation_window("alice", &f.group, Default::default())
+        .await
+        .unwrap();
+    assert!(!sub.snapshot.presentation.header.capabilities.can_send);
+    let ready = next_where(&mut sub, |snapshot| {
+        snapshot.presentation.header.epoch.is_some()
+    })
+    .await;
+    assert!(ready.presentation.header.capabilities.can_send);
+    assert_eq!(ids(&ready), ids(&sub.snapshot));
+    drop(sub);
     f.close().await;
 }
 
