@@ -395,22 +395,23 @@ where
             else {
                 continue;
             };
-            let Some(schedule) = next.clone().filter(|next| next.due_at <= now) else {
+            let Some(mut schedule) = next.clone().filter(|next| next.due_at <= now) else {
                 self.store_reinit_auto_upgrade(&group_id, next)?;
                 continue;
             };
             sent += 1;
             let result = match schedule.step {
                 ReInitAutoUpgradeStep::RequestOffers => {
-                    boxed(|| self.send_reinit_auto_upgrade_request(&group_id, schedule, now)).await
+                    boxed(|| self.send_reinit_auto_upgrade_request(&group_id, &mut schedule, now))
+                        .await
                 }
                 ReInitAutoUpgradeStep::Commit => {
-                    boxed(|| self.commit_reinit_auto_upgrade(&group_id, schedule, now)).await
+                    boxed(|| self.commit_reinit_auto_upgrade(&group_id, &mut schedule, now)).await
                 }
             };
             match result {
                 Ok(effects) => output.absorb_account_effects(effects),
-                Err((error, mut schedule)) => {
+                Err(error) => {
                     tracing::warn!(
                         target: TRACE_TARGET,
                         method = "send_due_reinit_auto_upgrades",
@@ -436,41 +437,29 @@ where
     /// after a new delay, its schedule recording why. The `ReInit` requires
     /// `{0x8011}` when every leaf can carry it, and keeps the group's account
     /// proof otherwise (mdk#4235).
-    #[expect(
-        clippy::result_large_err,
-        reason = "return the owned schedule for retry without allocating a box on failure"
-    )]
     async fn commit_reinit_auto_upgrade(
         &mut self,
         group_id: &GroupId,
-        mut schedule: ReInitAutoUpgrade,
+        schedule: &mut ReInitAutoUpgrade,
         now: Timestamp,
-    ) -> Result<AccountDeviceEffects, (AccountError, ReInitAutoUpgrade)> {
+    ) -> AccountResult<AccountDeviceEffects> {
         let target = schedule.target_ciphersuite;
-        let transition = match self
+        let transition = self
             .session
-            .reinit_upgrade_account_proof_transition(group_id, target)
+            .reinit_upgrade_account_proof_transition(group_id, target)?;
+        if let Some(reason) =
+            boxed(|| self.reinit_phase2_undeliverable(group_id, target, transition)).await?
         {
-            Ok(transition) => transition,
-            Err(error) => return Err((error.into(), schedule)),
-        };
-        match boxed(|| self.reinit_phase2_undeliverable(group_id, target, transition)).await {
-            Ok(None) => {}
-            Ok(Some(reason)) => {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "commit_reinit_auto_upgrade",
-                    reason = reason.as_str(),
-                    "automatic ReInit held: its Phase 2 could not reach every member"
-                );
-                schedule.due_at = self.reinit_auto_upgrade_retry_at(now);
-                schedule.undeliverable = Some(reason);
-                return match self.store_reinit_auto_upgrade(group_id, Some(schedule.clone())) {
-                    Ok(()) => Ok(AccountDeviceEffects::default()),
-                    Err(error) => Err((error, schedule)),
-                };
-            }
-            Err(error) => return Err((error, schedule)),
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "commit_reinit_auto_upgrade",
+                reason = reason.as_str(),
+                "automatic ReInit held: its Phase 2 could not reach every member"
+            );
+            schedule.due_at = self.reinit_auto_upgrade_retry_at(now);
+            schedule.undeliverable = Some(reason);
+            self.store_reinit_auto_upgrade(group_id, Some(schedule.clone()))?;
+            return Ok(AccountDeviceEffects::default());
         }
         boxed(|| async {
             // The engine's staged `ReInit` request is the record from here
@@ -500,7 +489,6 @@ where
             Ok(effects)
         })
         .await
-        .map_err(|error| (error, schedule))
     }
 
     /// Why Phase 2 of a `ReInit` of `group_id` to `target` committed now
@@ -572,20 +560,13 @@ where
     /// Record the request under its id, then send it. A request recorded by
     /// a pass that stopped before the send returned goes out again under the
     /// same id.
-    #[expect(
-        clippy::result_large_err,
-        reason = "return the owned schedule for retry without allocating a box on failure"
-    )]
     async fn send_reinit_auto_upgrade_request(
         &mut self,
         group_id: &GroupId,
-        mut schedule: ReInitAutoUpgrade,
+        schedule: &mut ReInitAutoUpgrade,
         now: Timestamp,
-    ) -> Result<AccountDeviceEffects, (AccountError, ReInitAutoUpgrade)> {
-        let epoch = match self.session.epoch(group_id) {
-            Ok(epoch) => epoch,
-            Err(error) => return Err((error.into(), schedule)),
-        };
+    ) -> AccountResult<AccountDeviceEffects> {
+        let epoch = self.session.epoch(group_id)?;
         let request_id = match schedule.request.as_ref() {
             Some(request) if request.sent_at.is_none() => request.request_id.clone(),
             _ => {
@@ -599,39 +580,29 @@ where
             epoch,
             sent_at: None,
         });
+        self.store_reinit_auto_upgrade(group_id, Some(schedule.clone()))?;
+        let effects = self
+            .session
+            .send_reinit_key_package_request(group_id, schedule.target_ciphersuite, request_id)
+            .await?;
+        let effects = self.publish_session_effects(effects).await?;
+        if let Some(request) = schedule.request.as_mut() {
+            request.sent_at = Some(now);
+        }
+        schedule.due_at = Timestamp(now.0.saturating_add(REINIT_OFFER_REREQUEST_SECS));
+        // The request went out: a failed write only costs a resend
+        // under the same id.
         if let Err(error) = self.store_reinit_auto_upgrade(group_id, Some(schedule.clone())) {
-            return Err((error, schedule));
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "send_reinit_auto_upgrade_request",
+                error_kind = error
+                    .as_engine_error()
+                    .map_or("other", EngineError::privacy_safe_kind),
+                "sent ReInit request was not recorded; it is sent again"
+            );
         }
-        let sent = async {
-            let effects = self
-                .session
-                .send_reinit_key_package_request(group_id, schedule.target_ciphersuite, request_id)
-                .await?;
-            self.publish_session_effects(effects).await
-        }
-        .await;
-        match sent {
-            Ok(effects) => {
-                if let Some(request) = schedule.request.as_mut() {
-                    request.sent_at = Some(now);
-                }
-                schedule.due_at = Timestamp(now.0.saturating_add(REINIT_OFFER_REREQUEST_SECS));
-                // The request went out: a failed write only costs a resend
-                // under the same id.
-                if let Err(error) = self.store_reinit_auto_upgrade(group_id, Some(schedule)) {
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "send_reinit_auto_upgrade_request",
-                        error_kind = error
-                            .as_engine_error()
-                            .map_or("other", EngineError::privacy_safe_kind),
-                        "sent ReInit request was not recorded; it is sent again"
-                    );
-                }
-                Ok(effects)
-            }
-            Err(error) => Err((error, schedule)),
-        }
+        Ok(effects)
     }
 
     /// Note what the published `events` owe this module: a received
