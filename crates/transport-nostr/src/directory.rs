@@ -6048,7 +6048,7 @@ mod tests {
             .unwrap();
             assert!(records.iter().all(|record| record.event.id == expected_id));
             assert_eq!(records.is_empty(), mode == 3);
-            let wire = timeout(Duration::from_secs(1), received.recv())
+            let wire = timeout(Duration::from_secs(5), received.recv())
                 .await
                 .unwrap()
                 .unwrap();

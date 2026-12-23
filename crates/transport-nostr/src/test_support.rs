@@ -293,6 +293,7 @@ pub struct ScriptedRelayMessages {
     flushes: AtomicUsize,
     /// The flush EOSEs a plane has dispatched.
     flushed: StdMutex<HashSet<String>>,
+    flushed_notify: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -414,8 +415,11 @@ impl ScriptedRelayMessages {
             }
         };
         tokio::time::timeout(Duration::from_secs(10), async {
-            for spin in 0usize.. {
-                let done = {
+            loop {
+                let notified = self.flushed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let next_sender = {
                     let flushed = self
                         .flushed
                         .lock()
@@ -423,17 +427,15 @@ impl ScriptedRelayMessages {
                     // A plane that shut down meanwhile handles nothing more.
                     pending
                         .iter()
-                        .all(|(id, sender)| flushed.contains(id) || sender.is_closed())
+                        .find(|(id, sender)| !flushed.contains(id) && !sender.is_closed())
+                        .map(|(_, sender)| sender)
                 };
-                if done {
+                let Some(sender) = next_sender else {
                     return;
-                }
-                // Yield first: a paused clock must not move while the plane
-                // catches up.
-                if spin < 10_000 {
-                    tokio::task::yield_now().await;
-                } else {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                };
+                tokio::select! {
+                    () = notified => {}
+                    () = sender.closed() => {}
                 }
             }
         })
@@ -449,6 +451,7 @@ impl ScriptedRelayMessages {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(subscription_id.to_owned());
+            self.flushed_notify.notify_waiters();
         }
         false
     }
