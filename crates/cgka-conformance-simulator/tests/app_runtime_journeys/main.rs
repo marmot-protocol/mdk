@@ -31,6 +31,7 @@ mod app_reinit_auto_upgrade;
 mod app_runtime_adapter;
 mod app_runtime_interaction_journeys;
 mod large_account_send;
+mod large_group_self_updates;
 mod pq_multi_device_journeys;
 mod public_app_families;
 

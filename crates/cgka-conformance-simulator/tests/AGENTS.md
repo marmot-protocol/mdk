@@ -66,6 +66,11 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     unread counts and timelines free of kinds 462/463 and messaging afterwards. Ignored without
     `test-policy-overrides` (`just simulator-pq-auto-upgrade`).
 
+- **File:** `app_runtime_journeys/large_group_self_updates.rs`
+  - **Owns:** Post-join self-updates that several members of a 20-member group publish against one epoch: forks happen,
+    every rotation still lands exactly once, and chat and commits work afterwards. Ignored without
+    `test-policy-overrides` (`just simulator-fast-maintenance`).
+
 - **File:** `app_runtime_journeys/pq_multi_device_journeys.rs`
   - **Owns:** Five post-quantum multi-device public-app acceptance journeys on loopback relay + loopback Blossom:
     PQ device pairing (`0x0020` device group + `0x800e`/`0x8011`/`0x800d` + `kind 478` seed sync across offline/restart +

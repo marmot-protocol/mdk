@@ -875,7 +875,7 @@ pub(crate) async fn run_generated_case_report_with_capture_on_subject_before_min
                         .into(),
                 });
             }
-            let mut subject = AppRuntimeHarness::new(&case.scenario.clients)
+            let mut subject = AppRuntimeHarness::new_for_scenario(&case.scenario)
                 .await
                 .map_err(subject_setup_error)?;
             let result = run_scenario_report_with_subject(
@@ -1273,7 +1273,7 @@ async fn run_generated_scenario(
             .await
         }
         GeneratedSubjectKind::AppRuntime => {
-            let mut app = AppRuntimeHarness::new(&scenario.clients)
+            let mut app = AppRuntimeHarness::new_for_scenario(scenario)
                 .await
                 .map_err(subject_setup_error)?;
             let result = run_scenario_report_with_subject(

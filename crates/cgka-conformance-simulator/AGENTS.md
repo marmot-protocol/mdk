@@ -331,7 +331,9 @@ Keep these aligned with [`README.md`](README.md), [`SCENARIOS.md`](SCENARIOS.md)
 - **`HarnessClient` exposes only what tests need.** Needing the inner `Engine<S>` is a smell — extend the harness API
   instead and keep tests at one abstraction level.
 - **App-runtime maintenance runs on real time unless the build says otherwise.** Own-leaf rotations wait out a
-  60-second quiet window plus up to 30 seconds of jitter. `AppRuntimeHarness::new_with_immediate_maintenance` zeroes
+  60-second quiet window plus jitter: up to 30 seconds, or 3 seconds per member above ten members. Generated scenarios
+  above 20 participants hold it (`AppRuntimeHarness::new_for_scenario`), so members' rotations cannot fork the group while
+  one machine runs them all. `AppRuntimeHarness::new_with_immediate_maintenance` zeroes
   those windows through `MarmotAppConfig::with_dev_maintenance_timing`, honored only when this crate is built with
   `test-policy-overrides` (which also enables `marmot-app/test-policy-overrides`). Gate any journey that depends on it
   with `cfg_attr(not(feature = "test-policy-overrides"), ignore)` and check
