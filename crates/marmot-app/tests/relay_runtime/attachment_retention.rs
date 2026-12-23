@@ -136,13 +136,15 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
         // The account worker promotes the staged uploads once the send is
         // confirmed.
         timeout(Duration::from_secs(30), async {
-            while runtime
-                .attachment_local_assets("alice", &group, targets.clone())
-                .await
-                .unwrap()
-                .iter()
-                .any(Option::is_none)
-            {
+            loop {
+                let assets = runtime
+                    .attachment_local_assets("alice", &group, targets.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(assets.len(), bodies.len());
+                if assets.iter().all(Option::is_some) {
+                    break;
+                }
                 sleep(Duration::from_millis(10)).await;
             }
         })
@@ -250,12 +252,19 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
             result.status.success(),
             "fresh native process retained-byte probe failed"
         );
+        let witness = format!("retained {} attachments", bodies.len());
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|line| line == witness),
+            "child did not complete the retained-byte probe"
+        );
         assert_eq!(blossom.ledger.gets.load(Ordering::SeqCst), 0);
         assert_eq!(blossom.ledger.heads.load(Ordering::SeqCst), 0);
     }
 }
 
-/// Read both original source slots in bounded chunks and verify foreign-account isolation.
+/// Read every original source slot in bounded chunks and verify foreign-account isolation.
 async fn check_local_bytes(
     runtime: &MarmotAppRuntime,
     group: &GroupId,
@@ -266,8 +275,10 @@ async fn check_local_bytes(
         .attachment_local_assets("alice", group, targets.to_vec())
         .await
         .unwrap();
+    assert_eq!(assets.len(), bodies.len());
     for (asset, expected) in assets.into_iter().zip(bodies) {
         let asset = asset.expect("genuine outgoing source must be retained");
+        assert_eq!(asset.byte_count, expected.len() as u64);
         let mut received = Vec::new();
         for offset in (0..expected.len()).step_by(64 * 1024) {
             let chunk = runtime
@@ -319,6 +330,7 @@ fn outgoing_retained_subprocess_probe() {
         check_local_bytes(&runtime, &group, &targets, &bodies).await;
         runtime.shutdown_and_close().await.unwrap();
     });
+    println!("\nretained {} attachments", bodies.len());
 }
 
 /// Exercise small documents and a generated eight-MiB payload within shipped limits.

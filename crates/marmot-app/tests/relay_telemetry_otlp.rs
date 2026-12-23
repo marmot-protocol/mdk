@@ -405,26 +405,36 @@ async fn relay_telemetry_host_safety_stalled_push_keeps_export_window_deadline()
         std::future::pending::<()>().await;
         drop(stream);
     });
+    let window = Duration::from_millis(250);
     let exporter = marmot_app::RelayTelemetryExporter::new(
         &MarmotRelayPlane::full_history(),
         RelayTelemetryExportConfig::enabled(endpoint.clone())
-            .with_interval(Duration::from_millis(250))
+            .with_interval(window)
             .with_runtime_config(runtime_config(Some(endpoint))),
         consent_permit(),
     )
     .unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        exporter.export_once_with_retries(None),
-    )
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let (received, result) = tokio::join!(
+            captured_metrics(rx),
+            exporter.export_once_with_retries(None)
+        );
+        assert_eq!(received.authorization.as_deref(), Some("Bearer test-token"));
+        received.assert_protobuf();
+        result
+    })
     .await;
+    let elapsed = started.elapsed();
     server.abort();
     assert!(matches!(
         result.unwrap(),
         Err(marmot_app::RelayExportError::Request)
     ));
-    let received = rx.await.unwrap();
-    assert_eq!(received.authorization.as_deref(), Some("Bearer test-token"));
+    assert!(
+        (window..window * 3).contains(&elapsed),
+        "stalled export took {elapsed:?} for a {window:?} window"
+    );
 }
 
 fn consent_permit() -> marmot_app::DiagnosticsPermit {
