@@ -339,16 +339,18 @@ impl CandidateSearch {
     }
 }
 
-/// Exact inputs plus canonical replay-state content when the backend can
-/// fingerprint it, otherwise strict mutation-generation equality. New arrivals
-/// outside a frozen selection batch do not alter that batch. Backends without
-/// generation tracking use the synchronous evaluator.
+/// Exact inputs plus proof that the state replay reads still holds: an unchanged
+/// generation, or else equal content when the backend can fingerprint it. The
+/// generation is one counter; the fingerprint reads the live group and every
+/// retained snapshot. New arrivals outside a frozen selection batch do not alter
+/// that batch. Backends without a generation that covers snapshots use the
+/// synchronous evaluator.
 #[derive(Eq)]
 struct ReplaySource {
     graph: StoredOpenMlsGraphInputs,
     group: cgka_traits::group::Group,
     snapshots: Vec<String>,
-    write_generation: Option<u64>,
+    generation: Option<u64>,
     replay_fingerprint: Option<[u8; 32]>,
 }
 
@@ -357,11 +359,9 @@ impl PartialEq for ReplaySource {
         self.graph == other.graph
             && self.group == other.group
             && self.snapshots == other.snapshots
-            && match (self.replay_fingerprint, other.replay_fingerprint) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => self.write_generation == other.write_generation,
-                _ => false,
-            }
+            && ((self.generation.is_some() && self.generation == other.generation)
+                || (self.replay_fingerprint.is_some()
+                    && self.replay_fingerprint == other.replay_fingerprint))
     }
 }
 
@@ -381,7 +381,7 @@ impl ReplaySource {
             graph: seed_stored_openmls_graph_inputs(storage, rewinds, group, anchor, admitted)?,
             group: storage.get_group(group)?,
             snapshots: storage.list_group_snapshots(group)?,
-            write_generation: storage.mls_write_generation(),
+            generation: storage.past_peel_context_generation(),
             replay_fingerprint: None,
         })
     }
@@ -394,6 +394,24 @@ impl ReplaySource {
         #[cfg(test)]
         REPLAY_FINGERPRINT_READS.with(|reads| reads.set(reads.get() + 1));
         self.replay_fingerprint = storage.group_replay_state_fingerprint(group)?;
+        Ok(())
+    }
+
+    /// Prepare to compare against the next slice's source. Only a retained
+    /// continuation needs the content identity, so it is read here once. Without
+    /// one the generation decides alone, and the slice's own rewinds may have
+    /// moved it.
+    fn retain<S: StorageProvider>(
+        &mut self,
+        storage: &S,
+        group: &GroupId,
+    ) -> Result<(), OpenMlsProjectionError> {
+        if self.replay_fingerprint.is_none() {
+            self.capture_fingerprint(storage, group)?;
+        }
+        if self.replay_fingerprint.is_none() {
+            self.generation = storage.past_peel_context_generation();
+        }
         Ok(())
     }
 }
@@ -528,7 +546,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     slot: &mut Option<CanonicalReplay>,
     slice: &mut ReplaySlice<'_>,
 ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
-    if storage.mls_write_generation().is_none() {
+    if storage.past_peel_context_generation().is_none() {
         *slot = None;
         return canonicalize_stored_openmls_messages_with_profile_policy(
             storage,
@@ -550,7 +568,9 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
         options.admitted_message_ids,
     )?;
     if let Some(previous) = slot.as_ref() {
-        source.capture_fingerprint(storage, group)?;
+        if previous.source.generation != source.generation {
+            source.capture_fingerprint(storage, group)?;
+        }
         tracing::debug!(
             target: "cgka_engine::replay_slice",
             method = "canonicalize_stored_slice",
@@ -558,8 +578,9 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
             graph_changed = previous.source.graph != source.graph,
             group_changed = previous.source.group != source.group,
             snapshots_changed = previous.source.snapshots != source.snapshots,
-            generation_changed = previous.source.write_generation != source.write_generation,
-            fingerprint_changed = previous.source.replay_fingerprint != source.replay_fingerprint,
+            generation_changed = previous.source.generation != source.generation,
+            fingerprint_changed = source.replay_fingerprint.is_some()
+                && previous.source.replay_fingerprint != source.replay_fingerprint,
             pass_changed = previous.pass_generation != pass_generation,
             policy_changed = previous.policy != policy,
             "candidate continuation validation"
@@ -574,7 +595,10 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
             && w.admit_app_witnesses == options.admit_app_witnesses
             && w.budget_override == options.replay_probe_budget_override
     }) {
-        Some(work) => work,
+        Some(mut work) => {
+            work.source.generation = source.generation;
+            work
+        }
         None => CanonicalReplay {
             pass_generation,
             policy: policy.clone(),
@@ -669,12 +693,8 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     );
     match result {
         Ok(Some(false)) => {
-            // with_anchor has restored live state. Only a retained continuation
-            // needs this expensive content identity for the next slice.
-            if work.source.replay_fingerprint.is_none() {
-                work.source.capture_fingerprint(storage, group)?;
-            }
-            work.source.write_generation = storage.mls_write_generation();
+            // with_anchor has restored live state.
+            work.source.retain(storage, group)?;
             *slot = Some(work);
             crate::test_crash_hooks::pause_if_requested("canonical-replay-slice-restored");
             Ok(None)
@@ -760,7 +780,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     slice: &mut ReplaySlice<'_>,
 ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
-    if storage.mls_write_generation().is_none() {
+    if storage.past_peel_context_generation().is_none() {
         *slot = None;
         return candidate_branch_peel(
             storage,
@@ -779,7 +799,9 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
         return Ok(Some(CandidateBranchPeel::UNCONTESTED));
     }
     if let Some(previous) = slot.as_ref() {
-        source.capture_fingerprint(storage, group).map_err(fail)?;
+        if previous.source.generation != source.generation {
+            source.capture_fingerprint(storage, group).map_err(fail)?;
+        }
         tracing::debug!(
             target: "cgka_engine::replay_slice",
             method = "candidate_peel_slice",
@@ -787,8 +809,9 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
             graph_changed = previous.source.graph != source.graph,
             group_changed = previous.source.group != source.group,
             snapshots_changed = previous.source.snapshots != source.snapshots,
-            generation_changed = previous.source.write_generation != source.write_generation,
-            fingerprint_changed = previous.source.replay_fingerprint != source.replay_fingerprint,
+            generation_changed = previous.source.generation != source.generation,
+            fingerprint_changed = source.replay_fingerprint.is_some()
+                && previous.source.replay_fingerprint != source.replay_fingerprint,
             "candidate continuation validation"
         );
     }
@@ -799,7 +822,10 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
             && w.profile_policy.reject_legacy_group_additions
                 == profile_policy.reject_legacy_group_additions
     }) {
-        Some(work) => work,
+        Some(mut work) => {
+            work.source.generation = source.generation;
+            work
+        }
         None => PeelReplay {
             search: Some(
                 CandidateSearch::new(
@@ -878,12 +904,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     );
     match result {
         Ok(Some(false)) => {
-            if work.source.replay_fingerprint.is_none() {
-                work.source
-                    .capture_fingerprint(storage, group)
-                    .map_err(fail)?;
-            }
-            work.source.write_generation = storage.mls_write_generation();
+            work.source.retain(storage, group).map_err(fail)?;
             *slot = Some(work);
             crate::test_crash_hooks::pause_if_requested("candidate-peel-slice-restored");
             Ok(None)

@@ -964,9 +964,9 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
             );
         } else {
             assert!(slices > 1);
-            assert!(
-                reads > 0,
-                "retained progress must validate its source state"
+            assert_eq!(
+                reads, 1,
+                "one baseline read; nothing wrote between slices, so none re-reads it"
             );
         }
     }
@@ -1223,6 +1223,64 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
             .contains(&super::CanonicalizationError::MissingRetainedAnchor)
     );
     assert!(unavailable.selected_branch_id.is_none());
+}
+
+/// A snapshot replaced under its own name leaves the commits, the group record
+/// and the snapshot list as they were: only the content check can see it.
+#[test]
+fn resumable_progress_is_discarded_when_a_retained_snapshot_is_replaced() {
+    let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2);
+    let sibling = SqliteAccountStorage::open_encrypted(
+        root.path().join("observer.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x73; 32]),
+    )
+    .unwrap();
+    admit_messages(&storage, &group_id, &messages);
+    let group = storage.get_group(&group_id).unwrap();
+    let anchor = super::retained_anchor_snapshot_name(1);
+    storage
+        .create_group_state_snapshot(&group_id, &anchor)
+        .unwrap();
+    for (writer, name) in [(&storage, "own"), (&sibling, "sibling")] {
+        let mut slot = None;
+        let mut advance = || {
+            super::canonicalize_stored_slice(
+                &storage,
+                &crate::snapshot_guard::Rewinds::default(),
+                &group_id,
+                reconstruction_state(1),
+                vec![],
+                super::CanonicalizationPolicy::default(),
+                100_000,
+                Default::default(),
+                1,
+                &mut slot,
+                &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+            )
+            .unwrap();
+            slot.as_ref().unwrap().completed_probes()
+        };
+        assert_eq!([advance(), advance()], [1, 2]);
+        let renamed = cgka_traits::group::Group {
+            name: name.into(),
+            ..group.clone()
+        };
+        writer.put_group(&renamed).unwrap();
+        writer
+            .create_group_state_snapshot(&group_id, &anchor)
+            .unwrap();
+        writer.put_group(&group).unwrap();
+        assert_eq!(
+            advance(),
+            1,
+            "{name}: replaced state must restart the search"
+        );
+        assert_eq!(
+            advance(),
+            2,
+            "{name}: the restarted search keeps its progress"
+        );
+    }
 }
 
 #[test]
