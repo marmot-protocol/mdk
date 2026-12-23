@@ -679,6 +679,7 @@ mod tests {
                     records: vec![record.clone()],
                     complete: false,
                     complete_endpoints: Vec::new(),
+                    stalled_endpoints: Vec::new(),
                 },
                 &mut deletions,
             )

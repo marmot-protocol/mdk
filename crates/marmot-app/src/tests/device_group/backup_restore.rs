@@ -64,6 +64,7 @@ impl transport_nostr::DirectoryRelayFetcher for PartialPointerView {
             records,
             complete,
             complete_endpoints,
+            stalled_endpoints: Vec::new(),
         })
     }
 }

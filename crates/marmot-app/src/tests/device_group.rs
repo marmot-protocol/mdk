@@ -3426,6 +3426,7 @@ impl LimitAndCompletionDirectoryFetcher {
             } else {
                 Vec::new()
             },
+            stalled_endpoints: Vec::new(),
         }
     }
 }
