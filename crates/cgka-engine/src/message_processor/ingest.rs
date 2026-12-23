@@ -2627,7 +2627,7 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
             }
             crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)?;
-            super::prepare_local_group_termination(storage, group_id)
+            super::prepare_local_group_termination(storage, group)
         })?;
         if account_departed {
             self.push_group_state_change(group_id, epoch, actor, change, None);

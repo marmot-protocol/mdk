@@ -124,21 +124,17 @@ pub(crate) struct LocalGroupTermination {
 
 /// Persist the entire terminal transition inside the caller's transaction.
 /// No engine events, caches, or capacity counters change before commit.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs inside a termination its caller reached through a gated read"
-)]
 pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
     storage: &S,
-    group_id: &GroupId,
+    mut record: cgka_traits::group::Group,
 ) -> Result<LocalGroupTermination, EngineError> {
-    let voluntary = storage.leave_request(group_id)?.is_some();
-    let mut record = storage.get_group(group_id)?;
+    let voluntary = storage.leave_request(&record.id)?.is_some();
     let newly_removed = !record.removed;
     if record.disbanded.is_none() {
         record.removed = true;
         storage.put_group_keeping_roster(&record)?;
     }
+    let group_id = &record.id;
     storage.delete_deferred_peel_generation(group_id)?;
     let queued = storage.list_queued_outbound_intents(group_id)?;
     for intent in &queued {
@@ -4402,9 +4398,10 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         announce_transition: bool,
     ) -> Result<usize, EngineError> {
-        let prepared = self
-            .storage
-            .with_transaction(|storage| prepare_local_group_termination(storage, group_id))?;
+        let prepared = self.storage.with_transaction(|storage| {
+            let record = self.live_group_record_in(storage, group_id)?;
+            prepare_local_group_termination(storage, record)
+        })?;
         Ok(self.finish_local_group_termination(group_id, prepared, announce_transition))
     }
 
