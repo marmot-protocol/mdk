@@ -148,11 +148,52 @@ terminal on exact-hop inspection), and retiring a predecessor preserves `NoFroze
 
 ## Rust mirror
 
-The Rust/Stateright mirror is
+The Rust mirror is
 [`crates/cgka-conformance-simulator/src/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/src/lifecycle_model.rs),
 tested by
 [`crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs).
 It mirrors the core pre-parking base subset (`self_updates_remaining: 3`, `collecting`/`frozen`/`settled`, crash/restart, resource failure, pending admin, and losing-joiner repair) as a trace/action-identity bridge into canonical Scenario IR — not the authority for infinite-run liveness or the extended bounds above (`SelfUpdate` cycling, pass parking/retry/reopen, backwards clock discontinuity, slice yields, 2x `OwnCommitIntent` reissue, `SelfRemove` wake, `Group.removed`), which `ConvergenceLifecycle.tla` owns. Stable ids such as `model-step-0:self_update` project into canonical Scenario IR, and a test checks that `counterexamples/admin-starvation.scenario.json` (projected from that core base subset under `StopUnfairly`) compiles to the same action sequence.
+
+### Bounded checker comparison (#4726)
+
+The simulator uses a depth-first search over full `LifecycleState` values. It rejects a path that ends before
+`admin_applied` and a path that returns to an active ancestor without applying the change. A second path to a
+completed subtree is neither. The search checks that application never regresses on an edge, so an unapplied
+state cannot have an applied prefix. It follows every successful `next_state` transition, including exits from
+cycles. Each failure records the action sequence and, for a cycle, the index where repetition starts.
+
+At `b6a3ecb6a488cdd4511eff4574c9625bce61c405` a one-time comparison instrumented Stateright 0.31.0's
+`spawn_bfs` adapter and the new traversal. Both started at `LifecycleState::default()` with unequal histories,
+three self-updates, one crash and one resource failure. Both used `LifecycleModel::actions` and `next_state`.
+The comparison checked set equality on full states and `(source, action, destination)` triples, then replayed
+both checkers' discoveries against the corresponding transition rule. Counts below describe those sets.
+
+| Single change | States | Edges | Result |
+| --- | ---: | ---: | --- |
+| Fair after closure | 416 | 704 | Both invariants hold, administration applies, and both stranding and fresh rejoin have witnesses. |
+| Change one history on settlement | 448 | 736 | Settled histories differ. |
+| Omit staging at freeze | 368 | 656 | Frozen partition fails, administration stalls, neither joiner witness remains. |
+| Skip application at settlement | 416 | 704 | An unapplied terminal remains. |
+| Suppress stranding | 384 | 688 | Both joiner witnesses disappear. |
+| Suppress fresh repair | 400 | 688 | Stranding remains but fresh rejoin disappears. |
+| Refund the crash budget at restart | 236 | 408 | Only the new checker reports the repeatable `Crash, Restart` cycle. |
+| Let self-update return its source | 68 | 108 | Only the new checker reports the `SelfUpdate` loop. |
+
+Fair closure forces settlement after freeze, so **no frozen crash** occurs in that graph. A separate safety
+run without forced scheduling reached 16 crashed frozen states (644 states, 1,192 edges). Both checkers caught
+loss of the durable revision (668 states, 1,216 edges) and retention of the staged copy (608 states, 1,160 edges).
+`StopUnfairly` has no successor. The separate starvation trace records that stop explicitly.
+
+The cycle results match the [documented limitation of Stateright's `eventually`](https://docs.rs/stateright/0.31.0/stateright/struct.Property.html#method.eventually).
+The Rust checker adds 77 lines to the lifecycle test file including replay and negative controls. It relies on
+shallow recursion at these bounds. Removing Stateright leaves the simulator's normal dependencies unchanged.
+Its Linux test graph (normal, build, and dev dependencies) shrank
+from 411 to 396 packages and the workspace lockfile from 632 to 622 packages (Rust 1.100.1, x86_64 Linux).
+The extra cycle coverage and smaller dependency graph justify maintaining the traversal. TLC still owns
+fairness. These are model mutations, not defects observed in the engine.
+
+Run the retained checks with `cargo test --locked -p cgka-conformance-simulator --test convergence_verification lifecycle_model::`.
+To compare package counts across revisions, run `cargo tree --locked -p cgka-conformance-simulator -e normal,build,dev --prefix none | sed 's/ (\*)//g' | grep -v '^\[' | sort -u | wc -l`.
 
 ## Run
 

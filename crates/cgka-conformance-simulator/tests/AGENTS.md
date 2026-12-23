@@ -124,7 +124,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     selector inputs, authentication/authorization, dependency closure, proposal expiry, and witness-free comparison.
 
 - **File:** `convergence_verification/lifecycle_model.rs`
-  - **Owns:** Stateright lifecycle mirror, fair bounded progress, crash/resource recovery, stranded-joiner repair, and
+  - **Owns:** bounded Rust lifecycle mirror, fair bounded progress, crash/resource recovery, stranded-joiner repair, and
     stable-action-id counterexample-to-Scenario-IR validation.
 
 - **File:** `simulator/large_group_family.rs`

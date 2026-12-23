@@ -1,7 +1,7 @@
 ---
 title: "Convergence Reliability And Simulation Plan"
 created: 2026-07-30
-updated: 2026-12-04
+updated: 2026-12-22
 tags: [marmot, cgka, convergence, simulation, verification, reliability]
 status: working-plan
 ---
@@ -90,7 +90,7 @@ The baseline is now a functioning reliability lab, but it does not yet justify t
 - scenario seeds do not reproduce randomized MLS bytes;
 - the independent selector/canonicalization model covers bounded authenticated input, dependency, witness, selection,
   and disposition behavior, while production persistence remains exercised by engine and retained-relay subjects;
-- TLA+/TLC and Stateright cover a bounded lifecycle/fairness state space, and production-shaped app/process lifecycle
+- TLA+/TLC and the bounded Rust checker cover a bounded lifecycle/fairness state space, and production-shaped app/process lifecycle
   tests exist; systematic container/VM scheduling and host-failure evidence remains open;
 - Tamarin remains focused on symbolic safety/security and executable bounded policy cases rather than wall-clock or
   process scheduling.
@@ -846,21 +846,21 @@ The witness-free variant is an explicit model dimension, not a locally modified 
 
 ### 4.2 Liveness and lifecycle model
 
-- [x] Prototype the self-update/admin-progress case in TLA+/TLC and Stateright, then record the tool decision.
+- [x] Prototype the self-update/admin-progress case in TLA+/TLC and the bounded Rust checker, then record the tool decision.
 - [x] Model unequal histories, eventual input closure, pass freeze/settle, crash/restart, fairness, and resource failure.
 - [x] Model joiner/invite/device-add state that becomes stranded on a losing branch and its permitted repair transitions.
 - [x] Emit model traces that preserve enough action identity to compile into Scenario IR regression cases.
 - [x] Produce minimal counterexample traces consumable by Scenario IR where practical.
 - [x] Keep Tamarin focused on symbolic safety/security and executable bounded policy cases.
 
-TLA+/TLC is the temporal-liveness authority; Stateright is retained as the executable Rust trace bridge. The fair TLC
+TLA+/TLC is the temporal-liveness authority. The Rust mirror produces executable traces. The fair TLC
 model exhausts 720 distinct states (1,821 generated) and checks settlement after closure, administrative progress,
 stranded-joiner repair, frozen-revision durability, and settled-history equality. Its assumptions are explicit:
 input closure plus strong fairness for delivery, restart, resource recovery, freeze, settle, and permitted repair.
 Crash and resource failure are temporary bounded events in the finite model. The unfair configuration is an
 expected-failure gate and produces a temporal counterexample when those scheduling assumptions are absent.
 
-The Stateright mirror checks the same bounded lifecycle, including the durable/volatile frozen-revision split, while
+The bounded Rust mirror checks the core lifecycle, including the durable/volatile frozen-revision split, while
 carrying stable identities such as `model-step-0:self_update`. Its minimized two-action starvation witness names
 `eventual_input_closure_or_fair_admin_scheduling` as the violated assumption. The committed canonical Scenario IR
 counterexample compiles to stable action ids; a drift test derives its self-update/barrier action kinds from the model
@@ -882,7 +882,7 @@ The macro-generated `SemanticMutation::ALL` catalog contains seven surviving sin
 deterministic witnesses. None uses a production compile feature. The four selector sentinels call real
 `cgka_engine::convergence::{select_canonical_branch, is_branch_eligible}` against reference-differential expectations
 for raw-depth-first selection, non-deduplicated witnesses, witness removal, and exclusive rewind cutoffs; frozen-state and
-scheduler sentinels execute alternate transitions through the shared Stateright `LifecycleModel`; and the publication
+scheduler sentinels execute alternate transitions through the shared `LifecycleModel`; and the publication
 sentinel drives a real `EngineHarnessSubject` to compare structural pending work before and after acknowledgement.
 Four previously synthetic sentinels (`output_invalidation`, `retained_history_expiration_boundary`,
 `group_profile_projection`, and `provisional_winner_terminalization`) were retired because they inspected hardcoded

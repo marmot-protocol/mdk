@@ -176,9 +176,9 @@ command matrix beside durable evidence.
 
 - **`src/reference_convergence.rs`** — Production-independent selector/canonicalizer oracle; no production engine
   imports.
-- **`src/lifecycle_model.rs`** — Stateright mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
+- **`src/lifecycle_model.rs`** — bounded Rust mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
 - **`src/mutation_adequacy.rs`** — Surviving single-rule semantic sentinels calling real `cgka_engine::convergence`,
-  `EngineHarnessSubject`, or Stateright `LifecycleModel`. Production code is never compiled with a mutation feature.
+  `EngineHarnessSubject`, or `LifecycleModel`. Production code is never compiled with a mutation feature.
   `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`. (A standalone scheduled
   sanitizers/`cargo-mutants` workflow is defined in `.github/workflows/sanitizers-nightly.yml` and not yet cited as
   active assurance evidence.)

@@ -674,7 +674,7 @@ The main public types, for writing tests against the crate:
   authorization, and disposition types and no production engine imports. Bounded corpus and proptest adapters compare
   it to the production selector/canonicalizer; the Scenario IR lifecycle comparison reaches the full OpenMLS engine
   subject. `WitnessMode::Disabled` measures the app-witness rule's marginal effect without rewriting policy constants.
-- `lifecycle_model` — the bounded Rust/Stateright mirror of the authoritative TLA+ lifecycle specification. It keeps
+- `lifecycle_model` — the bounded Rust mirror of the authoritative TLA+ lifecycle specification. It keeps
   model action identities, separates durable frozen revision from crash-lost volatile staged revision, exercises unequal
   histories, freeze/settle, crash/restart, temporary resource failure, administrative progress, and losing-branch joiner
   repair, and emits a minimal assumption-labeled starvation trace whose action kinds are drift-checked against committed
@@ -683,7 +683,7 @@ The main public types, for writing tests against the crate:
   selector order, witness dedup/admission, cutoff boundary, frozen state, scheduler re-arm, and publication
   acknowledgement, without compiling mutation switches into production. The selector sentinels run directly against
   `cgka_engine::convergence::{select_canonical_branch, is_branch_eligible}` paired with reference-model checks;
-  lifecycle sentinels run through the executable Stateright `LifecycleModel`; and publication acknowledgement runs
+  lifecycle sentinels run through the executable `LifecycleModel`; and publication acknowledgement runs
   through `EngineHarnessSubject` against real SQLite-backed clients. A standalone scheduled `cargo-mutants`
   workflow is defined in `.github/workflows/sanitizers-nightly.yml` (not yet cited as active assurance evidence until
   verified green).
