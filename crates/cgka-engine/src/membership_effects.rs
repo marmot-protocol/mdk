@@ -241,7 +241,7 @@ impl<S: StorageProvider> Engine<S> {
         if record.disbanded.is_none() {
             if !after.local_active {
                 termination = Some(crate::message_processor::prepare_local_group_termination(
-                    storage, group_id,
+                    storage, record,
                 )?);
             } else {
                 // Historical selection can restore an old removed marker even

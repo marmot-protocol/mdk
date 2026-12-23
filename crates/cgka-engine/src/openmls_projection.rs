@@ -1224,10 +1224,8 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
             ));
         }
         budget.consume()?;
-        // Test-only probe measurement (see clippy.toml).
         #[cfg(test)]
-        #[expect(clippy::disallowed_methods, reason = "test-only probe measurement")]
-        let probe_started = std::time::Instant::now();
+        let probe_started = crate::engine::SystemMonotonicClock::default();
         let replay = replay_openmls_messages_prevalidated_output_inner(
             storage,
             rewinds,
@@ -1239,9 +1237,10 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
             late_enrichment,
         );
         #[cfg(test)]
-        budget
-            .probe_measurements
-            .push((path.messages.len(), probe_started.elapsed().as_micros()));
+        budget.probe_measurements.push((
+            path.messages.len(),
+            cgka_traits::MonotonicClock::elapsed(&probe_started).as_micros(),
+        ));
         let replay = replay?;
         let observations = replay.observations;
         let mut fork_epoch: Option<u64> = None;
