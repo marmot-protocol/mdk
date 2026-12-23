@@ -624,7 +624,11 @@ impl MessageStorage for SqliteAccountStorage {
         // row between state sets (e.g. `Created` -> `Processed` or
         // `PeelDeferred` -> `Created`) cannot hide or duplicate it, and return
         // all matched rows in global `insert_order` arrival sequence.
-        cgka_traits::storage::StorageProvider::with_read_snapshot(self, |_| {
+        //
+        // Not `with_read_snapshot`: its `query_only` write guard expires every
+        // compiled statement on the connection, and startup runs this once per
+        // group (mdk#4849). Both queries here are fixed reads.
+        self.connection.with_transaction_mode(true, || {
             let (sql, filter_epochs) = hydration_messages_sql(scan_floor, ceiling);
             let mut bound = vec![
                 rusqlite::types::Value::Blob(group_id.as_slice().to_vec()),

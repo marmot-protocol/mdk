@@ -482,7 +482,7 @@ fn load_group_hydration_messages_uses_filtered_queries_and_tracks_deferred_peels
     // directly (with NO outer snapshot) and have `writer` commit state
     // transitions (`Created` -> `Processed` on the proposal, `PeelDeferred` ->
     // `Created` on the deferred peel) as soon as the first statement executes.
-    // Because `load_group_hydration_messages` holds its own `with_read_snapshot`,
+    // Because `load_group_hydration_messages` holds its own read transaction,
     // the second `PeelDeferred` probe stays pinned to the same pre-transition
     // snapshot so neither the proposal nor the deferred peel is dropped or
     // duplicated across `records` and `has_deferred_peels`.
@@ -591,6 +591,36 @@ fn load_group_hydration_messages_uses_filtered_queries_and_tracks_deferred_peels
             .unwrap()
             .state,
         MessageState::Processed
+    );
+}
+
+/// Startup loads every group on one connection. Setting a flag pragma such as
+/// `query_only` expires all of its compiled statements, so a load that did so
+/// would recompile every cached query once per group (mdk#4849).
+#[test]
+fn load_group_hydration_messages_keeps_cached_statements_compiled() {
+    use rusqlite::StatementStatus::{RePrepare, Run};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let run_cached_query = || {
+        let conn = store.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached("SELECT count(*) FROM cgka_messages")
+            .unwrap();
+        stmt.query_row([], |row| row.get::<_, i64>(0)).unwrap();
+        (stmt.get_status(Run), stmt.get_status(RePrepare))
+    };
+    assert_eq!(run_cached_query(), (1, 0));
+    for group in 1..=3 {
+        store
+            .load_group_hydration_messages(&gid(group), EpochId(2), EpochId(3))
+            .unwrap();
+        run_cached_query();
+    }
+    assert_eq!(
+        run_cached_query(),
+        (5, 0),
+        "(runs, recompiles) of one cached statement across three group loads"
     );
 }
 
