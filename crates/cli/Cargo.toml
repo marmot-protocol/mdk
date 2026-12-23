@@ -26,7 +26,8 @@ test = false
 
 [dependencies]
 cgka-traits.workspace = true
-clap.workspace = true
+# Both binaries render clap errors and help as plain strings.
+clap = { workspace = true, features = ["std", "help", "usage", "error-context", "suggestions"] }
 fs-private.workspace = true
 hex.workspace = true
 libc.workspace = true
@@ -37,7 +38,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "signal"] }
-unicode-properties.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
