@@ -1959,6 +1959,15 @@ jobs:
       - name: Run simulator doctests
         run: cargo test -p cgka-conformance-simulator --doc --locked
 
+      # A second build of the crate: `test-policy-overrides` zeroes the
+      # maintenance windows these journeys would otherwise wait out. Without
+      # these steps they first ran in a release candidate build.
+      - name: Run fast-maintenance app journeys
+        run: just simulator-fast-maintenance
+
+      - name: Run post-quantum upgrade journeys
+        run: just simulator-pq-auto-upgrade
+
       - name: Upload runner diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

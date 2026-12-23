@@ -928,6 +928,11 @@ class RcReleasePolicyTests(unittest.TestCase):
             "mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor",
         ):
             self.assertIn(expected, pq_recipe)
+        # Canary runs both recipes too, so a break shows up after the merge that
+        # caused it and not first in a release candidate build.
+        canary_job = _workflow_job_blocks(".github/workflows/ci.yml")["conformance-extras"]
+        for recipe in ("simulator-fast-maintenance", "simulator-pq-auto-upgrade"):
+            self.assertIn(f"        run: just {recipe}\n", canary_job)
         sim_doc = _load_workflow_yaml(".github/workflows/simulator-nightly.yml")
         sim_blocks = _workflow_job_blocks(".github/workflows/simulator-nightly.yml")
         main_job_block = sim_blocks["simulator-nightly"]
