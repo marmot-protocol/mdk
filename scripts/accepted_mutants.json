@@ -1,0 +1,294 @@
+{
+  "crates/cgka-engine/src/app_components.rs": [
+    {
+      "reason": "No KeyPackage is made with a leaf instance (the push_v2 tests check that), so this refresh check has nothing to find.",
+      "mutants": [
+        "replace leaf_has_leaf_instance -> bool with false: «leaf.extensions()»"
+      ]
+    },
+    {
+      "reason": "A key of the wrong length also fails the signature check just below.",
+      "mutants": [
+        "replace || with && in validate_signature_public_key_for_ciphersuite: if pk.is_empty() «||» pk.len() > cgka_traits::app_components::GROUP_REINIT_KEY_OR_SIG_MAX_LEN {",
+        "replace > with == in validate_signature_public_key_for_ciphersuite: if pk.is_empty() || pk.len() «>» cgka_traits::app_components::GROUP_REINIT_KEY_OR_SIG_MAX_LEN {",
+        "replace > with >= in validate_signature_public_key_for_ciphersuite: if pk.is_empty() || pk.len() «>» cgka_traits::app_components::GROUP_REINIT_KEY_OR_SIG_MAX_LEN {"
+      ]
+    },
+    {
+      "reason": "No ciphersuite this engine operates signs with these schemes.",
+      "mutants": [
+        "delete match arm SignatureScheme::ECDSA_SECP256R1_SHA256 | SignatureScheme::ECDSA_SECP384R1_SHA384 in validate_signature_public_key_for_ciphersuite: «SignatureScheme::ECDSA_SECP256R1_SHA256 | SignatureScheme::ECDSA_SECP384R1_SHA384 => {»",
+        "delete match arm SignatureScheme::MLDSA65 in validate_signature_public_key_for_ciphersuite: «SignatureScheme::MLDSA65 => vec![0u8; 3309],»",
+        "delete match arm SignatureScheme::MLDSA87 in validate_signature_public_key_for_ciphersuite: «SignatureScheme::MLDSA87 => vec![0u8; 4627],»"
+      ]
+    },
+    {
+      "reason": "authorize_proposal already refuses every proposal that changes the ReInit origin or its requirement.",
+      "mutants": [
+        "replace || with && in validate_current_profile_invariants_for_staged_commit: «||» required_app_components_of_group(group)?.contains(GROUP_REINIT_COMPONENT_ID)"
+      ]
+    },
+    {
+      "reason": "These only check the proofs more often than needed.",
+      "mutants": [
+        "replace && with || in validate_current_profile_invariants_for_staged_commit: if (resulting_proofs.v3 «&&» !parent_proofs.v3) || (resulting_proofs.v2 && !parent_proofs.v2)",
+        "replace && with || in validate_current_profile_invariants_for_staged_commit: if (resulting_proofs.v3 && !parent_proofs.v3) || (resulting_proofs.v2 «&&» !parent_proofs.v2)"
+      ]
+    },
+    {
+      "reason": "Every 0x8009 proof is verified when its leaf enters the group, so requiring the component later needs only the presence check.",
+      "mutants": [
+        "delete ! in validate_current_profile_invariants_for_staged_commit: if (resulting_proofs.v3 && !parent_proofs.v3) || (resulting_proofs.v2 && «!»parent_proofs.v2)"
+      ]
+    },
+    {
+      "reason": "A ReInit Commit carries no other proposal, so the lifecycle check has nothing to refuse.",
+      "mutants": [
+        "replace == with != in validate_current_profile_invariants_for_staged_commit: if profile «==» ProtocolProfile::Legacy { #2"
+      ]
+    },
+    {
+      "reason": "The check just below refuses a requirement without data and data without a requirement.",
+      "mutants": [
+        "replace || with && in validate_reinit_group_state: «||» dict.is_some_and(|d| d.contains(&GROUP_REINIT_COMPONENT_ID)))"
+      ]
+    }
+  ],
+  "crates/cgka-engine/src/push_v2.rs": [
+    {
+      "reason": "A signature of a supported scheme is always 64 or 2,420 bytes, and one of any other length fails verification.",
+      "mutants": [
+        "replace || with && in sign_push_record_v2: if signature.is_empty() «||» signature.len() > PUSH_RECORD_V2_MAX_SIG_LEN {",
+        "replace > with == in sign_push_record_v2: if signature.is_empty() || signature.len() «>» PUSH_RECORD_V2_MAX_SIG_LEN {",
+        "replace > with >= in sign_push_record_v2: if signature.is_empty() || signature.len() «>» PUSH_RECORD_V2_MAX_SIG_LEN {",
+        "replace > with == in verify_push_record_v2: || signature.len() «>» PUSH_RECORD_V2_MAX_SIG_LEN",
+        "replace > with >= in verify_push_record_v2: || signature.len() «>» PUSH_RECORD_V2_MAX_SIG_LEN",
+        "replace || with && in verify_push_record_v2: «||» signature.len() > PUSH_RECORD_V2_MAX_SIG_LEN"
+      ]
+    },
+    {
+      "reason": "The engine's key for the ciphersuite is the key on its own leaf, so both arms load the same stored pair.",
+      "mutants": [
+        "replace match guard kp.public() == own_sig_key with false in Engine<S>::sign_push_record_v2: Ok(kp) if «kp.public() == own_sig_key» => {",
+        "replace match guard kp.public() == own_sig_key with true in Engine<S>::sign_push_record_v2: Ok(kp) if «kp.public() == own_sig_key» => {",
+        "replace == with != in Engine<S>::sign_push_record_v2: Ok(kp) if kp.public() «==» own_sig_key => {"
+      ]
+    }
+  ],
+  "crates/cgka-engine/src/reinit.rs": [
+    {
+      "reason": "Each ciphersuite has its own rank, and equal ciphersuites are refused before the ranks are compared.",
+      "mutants": [
+        "replace > with >= in is_allowed_reinit_upgrade: (Some(old_rank), Some(new_rank)) => new_rank «>» old_rank,"
+      ]
+    },
+    {
+      "reason": "The check just above leaves only non-empty multiples of 2,048 bytes.",
+      "mutants": [
+        "replace < with <= in ReInitKeyPackageOfferV1::decode_binary: if bytes.len() «<» 18 {",
+        "replace < with == in ReInitKeyPackageOfferV1::decode_binary: if bytes.len() «<» 18 {"
+      ]
+    },
+    {
+      "reason": "Only one protocol version, MLS 1.0, exists.",
+      "mutants": [
+        "replace protocol_version_u16 -> u16 with 1: «version»",
+        "replace < with > in validate_reinit_proposal_against_parent: «<» protocol_version_u16(parent.public_group().group_context().protocol_version())"
+      ]
+    },
+    {
+      "reason": "A member's retained offers are dropped when its leaf key changes, and there is only one ciphersuite to upgrade to.",
+      "mutants": [
+        "replace && with || in select_and_validate_reinit_offer: «&&» offer.target_ciphersuite == target_u16",
+        "replace && with || in select_and_validate_reinit_offer: «&&» offer.old_leaf_signature_key.as_slice() == leaf_pk"
+      ]
+    },
+    {
+      "reason": "A stored offer was validated when it arrived.",
+      "mutants": [
+        "replace && with || in select_and_validate_reinit_offer: ) «&&» validate(chosen, None).is_ok();"
+      ]
+    },
+    {
+      "reason": "The three counts imply each other.",
+      "mutants": [
+        "replace || with && in verify_staged_reinit_welcome_tree: «||» non_blank_count != tombstone.old_leaf_keys.len()",
+        "replace || with && in verify_staged_reinit_welcome_tree: «||» seen_old_indices.len() != tombstone.old_leaf_keys.len().saturating_sub(1)"
+      ]
+    },
+    {
+      "reason": "A request is always written and cleared together with its candidate.",
+      "mutants": [
+        "replace Engine<S>::reinit_request_pending -> Result<bool, EngineError> with Ok(false): «let Some(maintenance) = self.storage.maintenance_storage() else {»",
+        "replace || with && in Engine<S>::settle_reinit_after_convergence: «||» group.reinitialized.is_some()",
+        "replace || with && in Engine<S>::settle_reinit_after_convergence: «||» active_request",
+        "replace > with < in Engine<S>::settle_reinit_after_convergence: .is_some_and(|ep| group.epoch «>» ep))",
+        "replace > with == in Engine<S>::settle_reinit_after_convergence: .is_some_and(|ep| group.epoch «>» ep))",
+        "replace > with >= in Engine<S>::settle_reinit_after_convergence: .is_some_and(|ep| group.epoch «>» ep))"
+      ]
+    },
+    {
+      "reason": "An offer's wrap key, its advertisement and its KeyPackage extension are minted together.",
+      "mutants": [
+        "replace && with || in Engine<S>::prepare_reinit_request_offer: «&&» w.kem_id == target.kem_id",
+        "replace && with || in Engine<S>::prepare_reinit_request_offer: «&&» w.wrap_pk == target.wrap_pk",
+        "replace || with && in Engine<S>::prepare_reinit_request_offer: } else if leaf_advertises_0x8014 «||» !matches!(kp_target, Ok(None)) {"
+      ]
+    },
+    {
+      "reason": "The idle check above refuses to prepare a second candidate.",
+      "mutants": [
+        "replace == with != in Engine<S>::prepare_reinit_commit_with_account_proof_transition: .any(|existing| existing.commit_id «==» candidate.commit_id)"
+      ]
+    },
+    {
+      "reason": "The live and idle checks above already refuse a disbanded group.",
+      "mutants": [
+        "replace || with && in Engine<S>::plan_reinit_commit: «||» crate::app_components::lifecycle_of_group(&mls_group)?"
+      ]
+    },
+    {
+      "reason": "These need two random ids to collide.",
+      "mutants": [
+        "replace && with || in Engine<S>::plan_reinit_commit: «&&» self.ensure_chosen_group_id_is_free(&candidate).is_ok()",
+        "replace == with != in Engine<S>::plan_reinit_commit: if new_route «==» old_routing.nostr_group_id {",
+        "replace ^= with &= in Engine<S>::plan_reinit_commit: new_route[0] «^=» 0xff;",
+        "replace ^= with |= in Engine<S>::plan_reinit_commit: new_route[0] «^=» 0xff;"
+      ]
+    },
+    {
+      "reason": "Without the early exit the group is still active, so no candidate wins and the same state is cleared.",
+      "mutants": [
+        "replace || with && in Engine<S>::settle_reinit_after_convergence: && (group.reinitialized.is_some() «||» group.disbanded.is_some())"
+      ]
+    },
+    {
+      "reason": "A candidate that lost its epoch is not in the accepted list either.",
+      "mutants": [
+        "replace || with && in Engine<S>::settle_reinit_after_convergence: if !mls_inactive «||» selected_epoch != expected_epoch {"
+      ]
+    },
+    {
+      "reason": "The mock relay in these tests gives a Commit the same id under both names. marmot-session's upgrade tests, which this job does not run for this file, catch it.",
+      "mutants": [
+        "replace || with && in Engine<S>::settle_reinit_after_convergence: «||» accepted_hex.contains(content_hex.as_str())"
+      ]
+    },
+    {
+      "reason": "A group has at most one staged request, and it belongs to the local candidate.",
+      "mutants": [
+        "replace && with || in Engine<S>::settle_reinit_after_convergence: «&&» req.new_group_id == winner.new_group_id",
+        "replace && with || in Engine<S>::settle_reinit_after_convergence: «&&» req.primary_creator_signature_key == winner.primary_creator_signature_key)"
+      ]
+    },
+    {
+      "reason": "At that exact second MLS already treats the KeyPackage as expired.",
+      "mutants": [
+        "replace > with >= in Engine<S>::commit_prepared_reinit_phase2: .any(|offer| now_secs «>» offer.not_after)",
+        "replace > with >= in Engine<S>::plan_reinit_phase2: if staged_offers.iter().any(|offer| now_secs «>» offer.not_after) {"
+      ]
+    },
+    {
+      "reason": "The new group's own guard condemns the blob too; only the recorded reason differs.",
+      "mutants": [
+        "replace Engine<S>::abort_prepared_reinit_phase2 -> Result<(), EngineError> with Ok(()): «if let Some(blob) = self»",
+        "replace != with == in Engine<S>::abort_prepared_reinit_phase2: && blob.state «!=» OutboundRatchetTreeBlobState::Condemned"
+      ]
+    },
+    {
+      "reason": "Both fields are set and cleared together.",
+      "mutants": [
+        "replace || with && in Engine<S>::plan_reinit_phase2: if tombstone.resumption_psk_erased «||» tombstone.openmls_reinit_info.is_none() {"
+      ]
+    },
+    {
+      "reason": "Only the founding Welcomes decode in the step that follows.",
+      "mutants": [
+        "replace || with && in Engine<S>::plan_reinit_phase2: if record.epoch != EpochId(1) «||» record.state != MessageState::Sent {"
+      ]
+    },
+    {
+      "reason": "This backs up the checks made when the plan was built and when its tree was uploaded.",
+      "mutants": [
+        "replace && with || in Engine<S>::persist_reinit_phase2: !tomb.resumption_psk_erased «&&» !tomb.dismissed && tomb.openmls_reinit_info.is_some()",
+        "replace && with || in Engine<S>::persist_reinit_phase2: !tomb.resumption_psk_erased && !tomb.dismissed «&&» tomb.openmls_reinit_info.is_some()"
+      ]
+    },
+    {
+      "reason": "No other invalid transition is reported here.",
+      "mutants": [
+        "replace match guard t.from == \"ActiveMember\" && t.to == \"JoinWelcome\" with true in Engine<S>::reevaluate_one_deferred_reinit_welcome: if «t.from == \"ActiveMember\" && t.to == \"JoinWelcome\"» =>",
+        "replace && with || in Engine<S>::reevaluate_one_deferred_reinit_welcome: if t.from == \"ActiveMember\" «&&» t.to == \"JoinWelcome\" =>"
+      ]
+    },
+    {
+      "reason": "A redelivered Welcome is already dropped as a duplicate by its content marker, and a tombstone accepts one Welcome.",
+      "mutants": [
+        "replace == with != in Engine<S>::record_reinit_accepted_welcome_in: entry.welcome_digest «==» welcome_digest && &entry.new_group_id == new_group_id",
+        "replace && with || in Engine<S>::record_reinit_accepted_welcome_in: entry.welcome_digest == welcome_digest «&&» &entry.new_group_id == new_group_id",
+        "replace == with != in Engine<S>::record_reinit_accepted_welcome_in: entry.welcome_digest == welcome_digest && &entry.new_group_id «==» new_group_id"
+      ]
+    }
+  ],
+  "crates/marmot-app/src/client/account_pq_seed.rs": [
+    {
+      "reason": "How long to wait is a setting; a test would only repeat the number.",
+      "mutants": [
+        "replace * with +: const MAX_REPEAT_SECS: u64 = 24 «*» 60 * 60;",
+        "replace * with /: const MAX_REPEAT_SECS: u64 = 24 «*» 60 * 60;",
+        "replace * with +: const MAX_REPEAT_SECS: u64 = 24 * 60 «*» 60;",
+        "replace * with /: const MAX_REPEAT_SECS: u64 = 24 * 60 «*» 60;",
+        "replace * with +: pub(crate) const SEED_HOLD_SECS: u64 = 60 «*» 60;",
+        "replace * with /: pub(crate) const SEED_HOLD_SECS: u64 = 60 «*» 60;"
+      ]
+    }
+  ],
+  "crates/marmot-session/src/runtime/reinit_auto_upgrade.rs": [
+    {
+      "reason": "With both tiers off, no group size is included, so nothing is scheduled anyway.",
+      "mutants": [
+        "replace ReInitAutoUpgradeTiers::any -> bool with true: «self.direct_messages || self.multi_member_groups»"
+      ]
+    },
+    {
+      "reason": "marmot-app's reinit_auto_upgrade tests cover this getter; this job does not run them.",
+      "mutants": [
+        "replace AccountDeviceRuntime<A, R, K>::reinit_auto_upgrade_tiers -> ReInitAutoUpgradeTiers with Default::default(): «self.reinit_auto_upgrade_tiers»"
+      ]
+    },
+    {
+      "reason": "The engine refuses an account's device group too, and a removed group is not live. The two checks back each other up.",
+      "mutants": [
+        "replace || with && in AccountDeviceRuntime<A, R, K>::reinit_auto_upgrade_read: «||» group",
+        "replace match guard matches!( error.as_engine_error(), EngineError::ReInitAuthorizationFailed(_) ) with false in AccountDeviceRuntime<A, R, K>::reinit_auto_upgrade_read: if «matches!(»"
+      ]
+    },
+    {
+      "reason": "Only a storage fault reaches the other arm.",
+      "mutants": [
+        "replace match guard matches!( error.as_engine_error(), EngineError::ReInitAuthorizationFailed(_) ) with true in AccountDeviceRuntime<A, R, K>::reinit_auto_upgrade_read: if «matches!(»"
+      ]
+    },
+    {
+      "reason": "The write that follows changes nothing when there was no schedule.",
+      "mutants": [
+        "replace match guard next.is_some() with true in AccountDeviceRuntime<A, R, K>::store_reinit_auto_upgrade: None if «next.is_some()» => GroupMaintenanceState {"
+      ]
+    },
+    {
+      "reason": "The caller skips the pass when maintenance is paused or nothing is due.",
+      "mutants": [
+        "replace || with && in AccountDeviceRuntime<A, R, K>::send_due_reinit_auto_upgrades: if !self.reinit_auto_upgrade_tiers.any() «||» self.maintenance_is_paused() {",
+        "replace || with && in AccountDeviceRuntime<A, R, K>::answer_owed_reinit_requests: if self.maintenance_is_paused() «||» self.reinit_offers_owed.is_empty() {"
+      ]
+    },
+    {
+      "reason": "The Welcome that names its tree by reference is never the only one that does not fit, so the other size check gives the same answer.",
+      "mutants": [
+        "replace > with < in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());",
+        "replace > with == in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());",
+        "replace > with >= in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());"
+      ]
+    }
+  ]
+}

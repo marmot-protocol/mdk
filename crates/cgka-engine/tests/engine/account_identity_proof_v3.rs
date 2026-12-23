@@ -806,6 +806,13 @@ fn enable_v3_transitions_and_replacement_leaves() {
             .unwrap()
             .is_empty()
     );
+    // Bob's leaf still supports 0x8011 now that it carries no 0x8009 proof.
+    assert!(
+        alice
+            .app_component_support_blockers(&gid1, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+            .unwrap()
+            .is_empty()
+    );
 
     // Direct transition on gid2: {0x8009} -> {0x8011} in a single commit.
     let SendResult::GroupEvolution { msg, pending, .. } =

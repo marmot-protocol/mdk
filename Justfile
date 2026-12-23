@@ -253,6 +253,7 @@ workspace-hack-gate:
 ci-path-classifier-gate:
     python3 scripts/test_classify_ci_changes.py
     python3 scripts/test_ci_workflow_policy.py
+    python3 scripts/test_check_mutants.py
     python3 scripts/test_dependents_nextest.py
     python3 scripts/test_scale_tier.py
     python3 scripts/test_with_verify_lock.py
