@@ -4,7 +4,7 @@ use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
 use url::Url;
 
 use super::blossom::{
-    build_pinned_media_http_client_with_proxy_for_test, read_limited_blossom_body,
+    build_pinned_media_http_client_for_test, read_limited_blossom_body,
     validate_profile_image_redirect_with_origins, vet_profile_fetch_resolved_addresses,
 };
 use super::host_safety::{parse_profile_image_fetch_url, validate_profile_image_fetch_url};
@@ -214,6 +214,27 @@ async fn download_profile_image_follows_redirect_to_local_listener() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_media_client_ignores_configured_proxy() {
+    const CHILD_ORIGIN_ADDR: &str = "MDK_MEDIA_IGNORE_PROXY_ORIGIN_ADDR";
+    if let Ok(origin_addr) = std::env::var(CHILD_ORIGIN_ADDR) {
+        let origin_addr: std::net::SocketAddr = origin_addr.parse().unwrap();
+        let client =
+            build_pinned_media_http_client_for_test(Some(("localhost".into(), vec![origin_addr])))
+                .expect("build pinned media client under ambient proxy environment");
+
+        let response = client
+            .get(format!(
+                "http://localhost:{}/avatar.png",
+                origin_addr.port()
+            ))
+            .send()
+            .await
+            .expect("pinned client must dial the vetted origin directly");
+        let body = response.bytes().await.expect("read origin response");
+
+        assert_eq!(body.as_ref(), b"direct-origin");
+        return;
+    }
+
     let origin_url = spawn_http_response(http_ok_response(b"direct-origin"));
     let origin = Url::parse(&origin_url).expect("origin listener URL");
     let origin_addr = std::net::SocketAddr::new(
@@ -221,23 +242,31 @@ async fn pinned_media_client_ignores_configured_proxy() {
         origin.port().unwrap(),
     );
     let proxy_url = spawn_http_response(http_ok_response(b"proxy-used"));
-    let client = build_pinned_media_http_client_with_proxy_for_test(
-        Some(("localhost".into(), vec![origin_addr])),
-        &proxy_url,
-    )
-    .expect("build pinned client with a configured proxy");
-
-    let response = client
-        .get(format!(
-            "http://localhost:{}/avatar.png",
-            origin_addr.port()
-        ))
-        .send()
-        .await
-        .expect("pinned client must dial the vetted origin directly");
-    let body = response.bytes().await.expect("read origin response");
-
-    assert_eq!(body.as_ref(), b"direct-origin");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::tests_profile_image::pinned_media_client_ignores_configured_proxy",
+                "--nocapture",
+            ])
+            .env(CHILD_ORIGIN_ADDR, origin_addr.to_string())
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env_remove("WN_SOCKS5_PROXY")
+            .env_remove("WN_SOCKS5_USERNAME")
+            .env_remove("WN_SOCKS5_PASSWORD")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

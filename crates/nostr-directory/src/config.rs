@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use cgka_traits::TransportEndpoint;
 
-/// Builds an HTTP client that honours the host's network proxy.
-pub type HttpClientBuilder =
-    fn(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, &'static str>;
+/// Builds an HTTP client builder that honours the host's network proxy.
+pub type HttpClientBuilder = fn() -> Result<reqwest::ClientBuilder, &'static str>;
 
 /// The directory's settings, as the app configured them.
 #[derive(Clone, Debug)]

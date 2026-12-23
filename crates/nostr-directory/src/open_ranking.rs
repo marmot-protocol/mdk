@@ -179,14 +179,9 @@ async fn open_ranking_http_client(
     {
         return Err("Open Ranking provider URL is unsafe".to_owned());
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the builder is handed straight to http_builder, which applies the proxy policy"
-    )]
-    let builder = reqwest::Client::builder()
-        .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
-    let mut builder = http_builder(builder)
+    let mut builder = http_builder()
         .map_err(str::to_owned)?
+        .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(OPEN_RANKING_TIMEOUT)
         .read_timeout(OPEN_RANKING_TIMEOUT)
@@ -369,13 +364,15 @@ mod tests {
 
         static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
 
-        fn test_proxy_http_builder(
-            builder: reqwest::ClientBuilder,
-        ) -> Result<reqwest::ClientBuilder, &'static str> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test HTTP client routed through local mock proxy"
+        )]
+        fn test_proxy_http_builder() -> Result<reqwest::ClientBuilder, &'static str> {
             let port = PROXY_PORT.load(Ordering::SeqCst);
             let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
                 .map_err(|_| "invalid test proxy")?;
-            Ok(builder.no_proxy().proxy(proxy))
+            Ok(reqwest::Client::builder().no_proxy().proxy(proxy))
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

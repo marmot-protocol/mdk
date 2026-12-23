@@ -334,13 +334,13 @@ async fn clients_fail_closed_until_the_first_builder_policy_is_installed() {
             .unwrap();
         assert!(pin.build_client().is_err());
 
-        hand_in_http_builder(|_| Err("sensitive proxy configuration"));
+        hand_in_http_builder(|| Err("sensitive proxy configuration"));
         let error = pin.build_client().unwrap_err();
         assert_eq!(error.to_string(), "collector request failed");
         assert_eq!(format!("{error:?}"), "CollectorRequestError");
 
         // A later permissive registration cannot replace the original policy.
-        hand_in_http_builder(|builder| Ok(builder.no_proxy()));
+        hand_in_direct_http_builder();
         assert!(pin.build_client().is_err());
         return;
     }

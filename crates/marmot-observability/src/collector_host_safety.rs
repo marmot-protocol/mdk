@@ -18,9 +18,8 @@ use crate::export_config::{endpoint_host_is_loopback, parse_relay_telemetry_endp
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Applies the process network proxy policy to an HTTP client builder.
-pub type HttpClientBuilder =
-    fn(reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, &'static str>;
+/// Builds an HTTP client builder with the process network proxy policy applied.
+pub type HttpClientBuilder = fn() -> Result<reqwest::ClientBuilder, &'static str>;
 
 /// The process SOCKS5 policy every collector client is built through. `marmot-app` hands in
 /// its one builder when it builds a `MarmotApp`. Until then no collector client is built, so
@@ -40,8 +39,12 @@ fn http_builder() -> Option<HttpClientBuilder> {
 /// only drops environment proxies, as the process policy does with no SOCKS5 proxy configured.
 /// The tests of the policy itself live in `marmot-app` and hand in its builder.
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only direct builder for loopback collector tests"
+)]
 pub(crate) fn hand_in_direct_http_builder() {
-    hand_in_http_builder(|builder| Ok(builder.no_proxy()));
+    hand_in_http_builder(|| Ok(reqwest::Client::builder().no_proxy()));
 }
 
 /// Context-free failure from collector resolution or client construction.
@@ -78,40 +81,35 @@ impl PinnedCollector {
     }
 
     /// [`Self::build_client`] with its own connect and whole-request limits.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`build_client_from` applies the process proxy policy"
-    )]
     pub fn build_client_with_timeouts(
         &self,
         connect: Duration,
         request: Duration,
     ) -> Result<reqwest::Client, CollectorRequestError> {
-        self.build_client_from(reqwest::Client::builder(), connect, request)
+        self.build_client_with(connect, request, |builder| builder)
     }
 
-    fn build_client_from(
+    fn build_client_with(
         &self,
-        builder: reqwest::ClientBuilder,
         connect: Duration,
         request: Duration,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, CollectorRequestError> {
         let http_builder = http_builder().ok_or(CollectorRequestError)?;
-        http_builder(
-            builder.use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config()),
-        )
-        .map_err(|_| CollectorRequestError)?
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect)
-        .timeout(request)
-        .resolve_to_addrs(
-            self.url.host_str().ok_or(CollectorRequestError)?,
-            &self.addrs,
-        )
-        // Keep the original URL for TLS trust/SNI and the HTTP Host header.
-        // Literal IP URLs dial that already-validated IP without DNS.
-        .build()
-        .map_err(|_| CollectorRequestError)
+        let builder = http_builder().map_err(|_| CollectorRequestError)?;
+        configure(builder)
+            .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect)
+            .timeout(request)
+            .resolve_to_addrs(
+                self.url.host_str().ok_or(CollectorRequestError)?,
+                &self.addrs,
+            )
+            // Keep the original URL for TLS trust/SNI and the HTTP Host header.
+            // Literal IP URLs dial that already-validated IP without DNS.
+            .build()
+            .map_err(|_| CollectorRequestError)
     }
 }
 
@@ -203,13 +201,13 @@ impl PinnedCollector {
         self.build_client()
     }
 
-    pub fn build_client_from_for_test(
+    pub fn build_client_with_for_test(
         &self,
-        builder: reqwest::ClientBuilder,
         connect: Duration,
         request: Duration,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, CollectorRequestError> {
-        self.build_client_from(builder, connect, request)
+        self.build_client_with(connect, request, configure)
     }
 }
 

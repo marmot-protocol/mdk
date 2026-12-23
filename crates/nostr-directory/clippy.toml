@@ -1,14 +1,14 @@
 # Every relay and HTTP client must follow the process SOCKS5 policy.
-# Reach relays through `transport-nostr` and wrap HTTP clients with
+# Reach relays through `transport-nostr` and build HTTP clients through
 # `DirectoryConfig::http_builder` instead.
 disallowed-methods = [
     { path = "nostr_sdk::client::Client::builder", reason = "reach relays through transport-nostr" },
     { path = "nostr_sdk::client::Client::new", reason = "reach relays through transport-nostr" },
     { path = "nostr_sdk::client::ClientBuilder::new", reason = "reach relays through transport-nostr" },
-    { path = "reqwest::Client::builder", reason = "wrap with DirectoryConfig::http_builder" },
-    { path = "reqwest::Client::new", reason = "wrap with DirectoryConfig::http_builder" },
-    { path = "reqwest::ClientBuilder::new", reason = "wrap with DirectoryConfig::http_builder" },
-    { path = "reqwest::get", reason = "wrap with DirectoryConfig::http_builder" },
+    { path = "reqwest::Client::builder", reason = "use DirectoryConfig::http_builder" },
+    { path = "reqwest::Client::new", reason = "use DirectoryConfig::http_builder" },
+    { path = "reqwest::ClientBuilder::new", reason = "use DirectoryConfig::http_builder" },
+    { path = "reqwest::get", reason = "use DirectoryConfig::http_builder" },
     # Workspace-wide fs-private bans (see the root clippy.toml).
     { path = "std::fs::File::create", reason = "create files through fs-private (0600 at creation)" },
     { path = "std::fs::File::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
