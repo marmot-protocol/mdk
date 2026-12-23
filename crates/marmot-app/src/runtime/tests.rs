@@ -2575,7 +2575,6 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
                 ..AccountSetupRequest::default()
             },
             true,
-            false,
             None,
             &crate::nip46::Login::default(),
         )
@@ -2604,7 +2603,6 @@ async fn failed_import_relay_discovery_does_not_publish_default_lists() {
                 ..AccountSetupRequest::default()
             },
             true,
-            false,
             Some(missing),
             &crate::nip46::Login::default(),
         )

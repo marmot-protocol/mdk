@@ -255,44 +255,50 @@ async fn recovering_an_incomplete_setup_keeps_the_restriction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restricted_reactivation_keeps_published_relay_lists() {
-    // Signing back in by public key publishes the request's relays without
-    // looking first. A restricted account must look, and must not publish.
-    let dir = tempfile::tempdir().unwrap();
-    let network = Arc::new(Network::default());
-    let runtime = runtime(dir.path(), network.clone());
-    let created = runtime.create_identity(request(true)).await.unwrap();
-    let id = created.account.account_id_hex;
-    let home = runtime.accounts().app.account_home();
-    home.set_account_signed_out(&id, true).unwrap();
-    network.attempts.lock().clear();
-    network.published_endpoints.lock().clear();
+async fn reactivation_by_public_key_keeps_published_relay_lists() {
+    // Signing back in names relays to use when lists are missing. Existing
+    // lists win, whether or not the account is restricted (mdk#4867).
+    for restricted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let network = Arc::new(Network::default());
+        let runtime = runtime(dir.path(), network.clone());
+        let created = runtime.create_identity(request(restricted)).await.unwrap();
+        let id = created.account.account_id_hex;
+        let home = runtime.accounts().app.account_home();
+        home.set_account_signed_out(&id, true).unwrap();
+        drain_copies(&runtime).await;
+        network.attempts.lock().clear();
+        network.published_endpoints.lock().clear();
 
-    let result = runtime
-        .login(
-            id,
-            AccountSetupRequest {
-                default_relays: vec![TransportEndpoint("wss://other.example".into())],
-                bootstrap_relays: vec![TransportEndpoint("wss://default.example".into())],
-                publish_initial_key_package: false,
-                ..request(false)
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        result.relay_lists.nip65.relays,
-        vec!["wss://default.example"]
-    );
-    assert!(
-        network
-            .attempts
-            .lock()
-            .iter()
-            .all(|event| !matches!(event.kind, 10002 | 10050))
-    );
-    assert!(network.contacted_indexers().is_empty());
-    runtime.shutdown_and_close().await.unwrap();
+        let result = runtime
+            .login(
+                id,
+                AccountSetupRequest {
+                    default_relays: vec![TransportEndpoint("wss://other.example".into())],
+                    bootstrap_relays: vec![TransportEndpoint("wss://other.example".into())],
+                    publish_initial_key_package: false,
+                    ..request(false)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.relay_lists.nip65.relays,
+            vec!["wss://default.example"]
+        );
+        assert!(!result.account.signed_out);
+        assert!(
+            network
+                .attempts
+                .lock()
+                .iter()
+                .all(|event| !matches!(event.kind, 10002 | 10050))
+        );
+        if restricted {
+            assert!(network.contacted_indexers().is_empty());
+        }
+        runtime.shutdown_and_close().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
