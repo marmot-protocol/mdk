@@ -15231,6 +15231,99 @@ mod tests {
         assert!(job_owed_now(schedule::Job::Push, &client, &flags));
     }
 
+    /// With the 15-second fallback already armed on `Job::Push`, deciding a
+    /// repair reply on an idle worker pulls `Job::Push` forward to each draw's
+    /// distinct deadline instead of keeping the later fallback, while an
+    /// overdue repair reply waiting on retry backoff does not spin `Job::Push`
+    /// (`mdk#4462`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_worker_push_repair_pulls_fallback_to_each_draw_and_keeps_overdue_retries_on_backoff()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, account) = alice_app(&dir);
+        let mut client = app.client(&account.label).await.unwrap();
+        let group = client
+            .create_group("push repair pullback", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_hex = hex::encode(group.as_slice());
+
+        let base_ms = crate::notifications::unix_now_ms();
+        client.test_push_now_ms = Some(base_ms);
+        client.test_push_device_can_fetch = Some(true);
+        client.push_announce_timing.catch_up_settle = Duration::ZERO;
+        client.advance_push_join_windows().await;
+
+        let storage = app.account_storage(&account.label).unwrap();
+        let wall = crate::unix_now_seconds();
+        let fallback_wait = Duration::from_secs(15);
+
+        let mut wake_offsets = Vec::new();
+        for draw_secs in [2_i64, 6_i64] {
+            let ask = storage_sqlite::StoredPushRepairAsk {
+                group_id_hex: group_hex.clone(),
+                announcer_leaf_index: 1,
+                gossip_version: 1,
+                rank: 0,
+                source_epoch: 1,
+                have_prefixes: Vec::new(),
+                covered_json: "[]".to_owned(),
+                decided_due_at_ms: Some(base_ms + draw_secs * 1_000),
+                decided_lacking_json: Some("[]".to_owned()),
+                created_at_ms: base_ms,
+                claimed_at_ms: None,
+            };
+            storage.app_storage().upsert_push_repair_ask(&ask).unwrap();
+            *client.push_repairs = crate::client::push::PushRepairs::load(&storage.app_storage());
+
+            let mut sched = schedule::Schedule::opened();
+            let before = TokioInstant::now();
+            let fallback = before + fallback_wait;
+            sched.arm(schedule::Job::Push, Some(fallback));
+            refresh_push_job_schedule(&mut sched, &client, true);
+            let armed = sched
+                .next_for_job_at(schedule::Job::Push, before, wall)
+                .expect("Job::Push remains armed");
+            assert!(
+                armed < fallback,
+                "draw +{draw_secs}s must pull Job::Push earlier than the 15s fallback"
+            );
+            wake_offsets.push(armed.saturating_duration_since(before));
+        }
+        assert!(
+            wake_offsets[0] < wake_offsets[1],
+            "two distinct draws must wake Job::Push at their respective deadlines: {wake_offsets:?}"
+        );
+        assert!(
+            wake_offsets[0] >= Duration::from_secs(2) && wake_offsets[0] < Duration::from_secs(4),
+            "2s draw should wake near +2s, got {:?}",
+            wake_offsets[0]
+        );
+        assert!(
+            wake_offsets[1] >= Duration::from_secs(6) && wake_offsets[1] < Duration::from_secs(8),
+            "6s draw should wake near +6s, got {:?}",
+            wake_offsets[1]
+        );
+
+        // Once overdue (waiting on the push retry timer's backoff),
+        // `refresh_push_job_schedule` must keep the fallback rather than
+        // spinning `Job::Push` at `now`.
+        client.test_push_now_ms = Some(base_ms + 10_000);
+        assert!(client.has_due_push_repair());
+        let mut sched = schedule::Schedule::opened();
+        let now = TokioInstant::now();
+        let fallback = now + fallback_wait;
+        sched.arm(schedule::Job::Push, Some(fallback));
+        refresh_push_job_schedule(&mut sched, &client, true);
+        assert_eq!(
+            sched.next_for_job_at(schedule::Job::Push, now, wall),
+            Some(fallback),
+            "overdue repair reply must stay on retry backoff instead of pulling Job::Push to now"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receive_tail_schedules_pending_push_gossip_without_awaiting_publish() {
         let dir = tempfile::tempdir().unwrap();

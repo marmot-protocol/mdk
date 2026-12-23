@@ -2151,7 +2151,9 @@ impl AppClient {
     /// Open-time variant of [`Self::publish_missing_secondary_key_packages`]:
     /// while maintenance is paused, retries only already-prepared secondary
     /// replacements and defers fresh preparation until resume, returning
-    /// whether any secondary suite was deferred.
+    /// whether any secondary suite was deferred. Leaves a consumed secondary
+    /// KeyPackage to session maintenance's 5–25 second consumption-replacement
+    /// jitter unless a replacement is already due (mdk#4462).
     pub(crate) async fn publish_missing_secondary_key_packages_for_open(&mut self) -> bool {
         self.publish_secondary_key_packages(false, true).await
     }
@@ -2159,29 +2161,40 @@ impl AppClient {
     /// [`Self::publish_missing_secondary_key_packages`], and with
     /// `republish_published` also send each secondary KeyPackage already out
     /// again, unchanged, to the current publication targets. When
-    /// `defer_unprepared_when_paused` is true, fresh secondary preparation
-    /// waits for resume while already-prepared publication retries still run.
+    /// `open_maintenance` is true, fresh secondary preparation waits for
+    /// resume while paused (retrying already-prepared publications) and a
+    /// consumed secondary KeyPackage waits for its session jitter deadline
+    /// unless an urgent or due replacement is owed.
     async fn publish_secondary_key_packages(
         &mut self,
         republish_published: bool,
-        defer_unprepared_when_paused: bool,
+        open_maintenance: bool,
     ) -> bool {
         use cgka_traits::storage::MaintenanceStorage as _;
         let mut deferred = false;
         // A pending replacement is resumed as the primary's is, by a fresh
         // publish, which sends its exact bytes.
-        let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+        let has_published_current = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
             lifecycle.pending_replacement.is_none()
                 && lifecycle.authored_event_id.is_some()
                 && lifecycle.current_key_package_ref.is_some()
+        };
+        let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+            has_published_current(lifecycle)
                 && lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
+        };
+        let consumed_current = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+            has_published_current(lifecycle)
+                && lifecycle.current_key_package_ref == lifecycle.last_consumed_key_package_ref
         };
         for suite in self.runtime.supported_ciphersuite_ids() {
             if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
                 continue;
             }
-            // `None` while the primary is not out; otherwise whether this
-            // suite's KeyPackage is.
+            // `None` while the primary is not out, or while a consumed
+            // secondary KeyPackage is still waiting on its post-Welcome
+            // replacement jitter during open-time maintenance; otherwise
+            // whether this suite's KeyPackage is currently published.
             let state = self.account_storage().and_then(|storage| {
                 if !storage
                     .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
@@ -2189,11 +2202,16 @@ impl AppClient {
                 {
                     return Ok(None);
                 }
-                Ok(Some(
-                    storage
-                        .key_package_lifecycle(suite)?
-                        .is_some_and(|lifecycle| published(&lifecycle)),
-                ))
+                let lifecycle = storage.key_package_lifecycle(suite)?;
+                if open_maintenance
+                    && lifecycle.as_ref().is_some_and(consumed_current)
+                    && !self
+                        .runtime
+                        .key_package_network_maintenance_due_for(suite)?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(lifecycle.as_ref().is_some_and(published)))
             });
             let result = match state {
                 Ok(Some(false)) => {
@@ -2201,8 +2219,8 @@ impl AppClient {
                     // already-prepared, non-obsolete replacement while paused
                     // and defers fresh preparation until resume. Explicit
                     // callers such as device linking pass
-                    // `defer_unprepared_when_paused = false`.
-                    if defer_unprepared_when_paused && self.runtime.maintenance_is_paused() {
+                    // `open_maintenance = false`.
+                    if open_maintenance && self.runtime.maintenance_is_paused() {
                         match self.runtime.publish_prepared_key_package_for(suite).await {
                             Ok(Some(_)) => {
                                 self.key_package_lifecycle_changed = true;
