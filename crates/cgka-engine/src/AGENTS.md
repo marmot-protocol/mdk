@@ -9,8 +9,8 @@ Source-local rules. The full module map, invariants, and design notes are in [`.
 - `message_processor/` is the traffic junction; keep helper behavior factored across `mod.rs`, `ingest.rs`, `send.rs`,
   `store.rs`, and `application_replay.rs` as it grows (roles in the parent module map).
 - `openmls_projection/resumable.rs`: restore live storage before yielding; cumulative probe limits and final selection
-  semantics span the entire search. Capture replay fingerprints only to validate or retain a continuation, after cheap
-  uncontested checks.
+  semantics span the entire search. Capture a replay fingerprint once when a continuation is first retained, and
+  again only when the write generation moved since; it reads the live group and every retained snapshot.
 - `openmls_projection/tests/candidate_replay.rs` keeps the `candidate_branch_peel_halt_tests` module name so existing
   test filters work. Its missing-own-checkpoint halt owner also preserves exact authenticated stale-commit drops below
   the retained anchor through both Syncing and Blocked sliced results. Encrypted-database process-kill checks stay in

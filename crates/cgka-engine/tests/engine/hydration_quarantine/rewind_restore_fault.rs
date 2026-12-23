@@ -36,9 +36,14 @@ struct Fork<S: StorageProvider = SqliteAccountStorage> {
 
 const CAROL: &[u8] = b"carol-rewind-fault";
 
+/// Carol's convergence clock stands still. The rival commits arrive at 1,000 and
+/// 1,100 ms, so on a real clock a slow run would settle them mid-test.
 fn carol_builder(storage: SqliteAccountStorage) -> EngineBuilder<SqliteAccountStorage> {
     EngineBuilder::new(storage)
         .legacy_compatibility_profile()
+        .convergence_clock(Arc::new(cgka_engine::ManualConvergenceClock::new(
+            1_100, 1_100,
+        )))
         .identity(pad32(CAROL))
         .account_identity_proof_signer(proof_signer(CAROL))
 }
