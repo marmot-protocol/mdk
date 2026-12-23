@@ -1210,23 +1210,46 @@ where
     where
         E: From<SessionError>,
     {
+        let maintenance_sources = config.maintenance_sources_pair();
         let session = AccountDeviceSession::open(config)?;
         let (adapter, routing, key_packages) = transport()?;
-        Ok(Self::with_session(session, adapter, routing, key_packages))
+        let (wall_clock, entropy) = maintenance_sources.unwrap_or_else(|| {
+            (
+                Arc::new(SystemWallClock) as Arc<dyn WallClock>,
+                Arc::new(OsEntropy) as Arc<dyn EntropySource>,
+            )
+        });
+        Ok(Self::with_session_and_sources(
+            session,
+            adapter,
+            routing,
+            key_packages,
+            wall_clock,
+            entropy,
+        ))
     }
 
     /// Drive a session the caller opened. Tests open the session themselves
     /// to set up scenarios.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(session: AccountDeviceSession, adapter: A, routing: R, key_packages: K) -> Self {
-        Self::with_session(session, adapter, routing, key_packages)
+        Self::with_session_and_sources(
+            session,
+            adapter,
+            routing,
+            key_packages,
+            Arc::new(SystemWallClock),
+            Arc::new(OsEntropy),
+        )
     }
 
-    fn with_session(
+    fn with_session_and_sources(
         session: AccountDeviceSession,
         adapter: A,
         routing: R,
         key_packages: K,
+        wall_clock: Arc<dyn WallClock>,
+        entropy: Arc<dyn EntropySource>,
     ) -> Self {
         // A restart leaves only the engine's tombstone to say a Phase 2 is
         // owed; an unreadable answer counts as owed so maintenance retries.
@@ -1239,9 +1262,9 @@ where
             adapter,
             routing,
             key_packages,
-            wall_clock: Arc::new(SystemWallClock),
+            wall_clock,
             monotonic_clock: Arc::new(SystemMonotonicClock::default()),
-            entropy: Arc::new(OsEntropy),
+            entropy,
             maintenance_timing: MaintenanceTiming::default(),
             maintenance_paused_watch: tokio::sync::watch::channel(false).0,
             sealing_commits: Vec::new(),

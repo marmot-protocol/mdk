@@ -163,8 +163,11 @@ pub use startup_diagnostics::{
     NativeStartupObservation, NativeStartupOutcome, NativeStartupSnapshot, NativeStartupStage,
 };
 mod stickers;
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(any(test, feature = "test-support", feature = "test-policy-overrides"))]
 mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_support::ManualSessionClock;
 mod thread_placement;
 mod unicode;
 /// Named account-worker fences for tests: the host crates' tests and this
@@ -884,6 +887,9 @@ pub(crate) struct MarmotAppInner {
     /// See [`MarmotApp::with_unvouched_relay_replies_for_test`].
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) unvouched_relay_replies: bool,
+    /// See [`MarmotApp::with_session_clock_for_test`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_session_clock: Option<crate::test_support::ManualSessionClock>,
     pub(crate) config: MarmotAppConfig,
     pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
     /// Per account, when an open of its database last applied a migration;
@@ -2493,6 +2499,8 @@ impl MarmotApp {
                 relay_caps,
                 #[cfg(any(test, feature = "test-support"))]
                 unvouched_relay_replies: false,
+                #[cfg(any(test, feature = "test-support"))]
+                test_session_clock: None,
                 config,
                 block_list_locks: Arc::default(),
                 relay_list_edit_locks: Arc::default(),
@@ -6790,7 +6798,13 @@ impl MarmotApp {
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         let nostr_signer = signer.as_nostr_signer();
         let entropy = Arc::new(cgka_traits::OsEntropy);
-        let clock = Arc::new(cgka_traits::SystemWallClock);
+        #[cfg(any(test, feature = "test-support"))]
+        let clock: Arc<dyn marmot_session::WallClock> = match &self.inner.test_session_clock {
+            Some(clock) => Arc::new(clock.clone()),
+            None => Arc::new(cgka_traits::SystemWallClock),
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let clock: Arc<dyn marmot_session::WallClock> = Arc::new(cgka_traits::SystemWallClock);
         let peeler: Box<dyn cgka_traits::peeler::TransportPeeler> =
             Box::new(NostrMlsPeeler::new(entropy.clone(), clock.clone()));
         #[cfg(test)]
@@ -6869,6 +6883,10 @@ impl MarmotApp {
         .maintenance_sources(clock, entropy)
         .feature_registry(app_feature_registry())
         .supported_app_components(self.supported_app_component_ids());
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.inner.test_session_clock {
+            session_config = session_config.convergence_clock_for_test(Arc::new(clock.clone()));
+        }
         if !self.inner.config.supported_ciphersuites.is_empty() {
             session_config = session_config
                 .supported_ciphersuites(self.inner.config.supported_ciphersuites.clone());
@@ -8226,6 +8244,14 @@ impl MarmotApp {
         }
     }
 
+    fn wall_now_seconds(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.inner.test_session_clock {
+            return clock.wall_secs();
+        }
+        unix_now_seconds()
+    }
+
     fn load_state(&self, label: &str) -> Result<AccountState, AppError> {
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?.app_storage();
@@ -8235,7 +8261,7 @@ impl MarmotApp {
         // fetched its older traffic, and the comparison covers the rest of the
         // retained window. A failed stamp leaves the route backfilled in full
         // and is retried on the next load.
-        if let Err(error) = storage.stamp_unrecorded_prior_route_switches(unix_now_seconds()) {
+        if let Err(error) = storage.stamp_unrecorded_prior_route_switches(self.wall_now_seconds()) {
             tracing::warn!(
                 target: "marmot_app",
                 method = "load_state",

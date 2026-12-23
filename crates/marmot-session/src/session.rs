@@ -407,6 +407,12 @@ impl SessionConfig {
         self
     }
 
+    pub(crate) fn maintenance_sources_pair(
+        &self,
+    ) -> Option<(Arc<dyn WallClock>, Arc<dyn EntropySource>)> {
+        self.maintenance_sources.clone()
+    }
+
     pub fn welcome_author_block_checker(
         mut self,
         checker: Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>,
