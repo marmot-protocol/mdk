@@ -4131,14 +4131,15 @@ async fn tagged_poll_sticker_peer() {
         .unwrap();
     assert_eq!(replay, sent);
     assert_eq!(submit_poll(&runtime).await, sent_poll);
+    // The peer may receive the backlog in any order.
+    let mut undelivered = vec![sticker_id, &sent_poll.message_id_hex];
     wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::MessageReceived(m)
-            if &m.account_id_hex == b && m.message.message_id_hex == *sticker_id)
-    })
-    .await;
-    wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::MessageReceived(m)
-            if &m.account_id_hex == b && m.message.message_id_hex == sent_poll.message_id_hex)
+        if let MarmotAppEvent::MessageReceived(m) = event
+            && &m.account_id_hex == b
+        {
+            undelivered.retain(|id| **id != m.message.message_id_hex);
+        }
+        undelivered.is_empty()
     })
     .await;
     let peer = runtime
