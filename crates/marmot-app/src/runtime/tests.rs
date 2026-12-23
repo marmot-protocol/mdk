@@ -10893,3 +10893,293 @@ async fn paused_maintenance_defers_open_secondary_prep_but_allows_explicit_devic
     drop(client);
     pq_runtime.shutdown_and_close().await.unwrap();
 }
+
+/// When a Welcome consumes the current `0x0020` KeyPackage during startup
+/// catch-up while the primary stays published and no urgent replacement is due,
+/// open-time maintenance must wait for `marmot-session`'s 5–25 second
+/// consumption-replacement jitter deadline rather than publishing immediately.
+/// Urgent replacements (expiry) and explicit publication still run immediately
+/// (`mdk#4462`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_welcome_consuming_secondary_key_package_waits_for_jitter_deadline() {
+    use cgka_traits::storage::MaintenanceStorage as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const PQ_SUITE: u16 = 0x0020;
+
+    struct ManualClock(Arc<AtomicU64>);
+    impl marmot_session::WallClock for ManualClock {
+        fn now(&self) -> cgka_traits::Timestamp {
+            cgka_traits::Timestamp(self.0.load(Ordering::SeqCst))
+        }
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst) * 1_000
+        }
+    }
+
+    struct FixedSampleEntropy(u64);
+    impl cgka_traits::EntropySource for FixedSampleEntropy {
+        fn fill_bytes(&self, dest: &mut [u8]) {
+            dest.fill(0x42);
+        }
+        fn sample_inclusive(&self, min: u64, max: u64) -> u64 {
+            self.0.clamp(min, max)
+        }
+    }
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_id = marmot_account::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap()
+        .account_id_hex;
+
+    let pq_config = || {
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE])
+    };
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", pq_config())
+            .with_test_relay_client(relay.clone());
+    let bob_app =
+        MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", pq_config())
+            .with_test_relay_client(relay.clone());
+
+    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    alice.publish_key_package().await.unwrap();
+    let mut bob_init = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    bob_init.publish_key_package().await.unwrap();
+    drop(bob_init);
+
+    let bob_storage = bob_app.account_storage("bob").unwrap();
+    let bob_kp_publishes = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == crate::KIND_MARMOT_KEY_PACKAGE && event.pubkey == bob_id)
+            .count()
+    };
+
+    async fn invite_bob_from_alice(
+        alice_app: &MarmotApp,
+        alice: &mut crate::AppClient,
+        bob_id: &str,
+        name: &str,
+    ) {
+        crate::tests::remember_test_member_inbox(alice_app, bob_id, "wss://relay.example");
+        alice
+            .create_group(name, &[bob_id])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture member");
+    }
+
+    // 1. Alice sends a PQ Welcome consuming Bob's current 0x0020 KeyPackage.
+    invite_bob_from_alice(&alice_app, &mut alice, &bob_id, "startup welcome 1").await;
+
+    // Reopen Bob locally (matching account_worker startup catch-up followed by
+    // `finish_client_open_network_maintenance`) with a controlled clock and
+    // fixed 12-second consumption-replacement draw.
+    let now_secs = crate::unix_now_seconds();
+    let clock_secs = Arc::new(AtomicU64::new(now_secs));
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let mut bob = open_runtime_local_test_client(&bob_app, &bob_runtime, "bob").await;
+    *bob.runtime = bob.runtime.with_maintenance_sources(
+        Arc::new(ManualClock(Arc::clone(&clock_secs))),
+        Arc::new(marmot_session::SystemMonotonicClock::default()),
+        Arc::new(FixedSampleEntropy(12)),
+    );
+    bob.prepare_transport().await.unwrap();
+    let mut cursor = 0usize;
+    let events = relay.published_events.lock().unwrap()[cursor..].to_vec();
+    cursor += events.len();
+    for event in events
+        .into_iter()
+        .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+    {
+        bob_app
+            .inner
+            .relay_plane
+            .handle_relay_event_for_test(transport_nostr_adapter::NostrRelayEvent {
+                endpoint: cgka_traits::TransportEndpoint("wss://relay.example".to_owned()),
+                subscription_id: Some("startup-catchup".to_owned()),
+                event,
+            })
+            .await
+            .unwrap();
+    }
+    bob.sync().await.unwrap();
+
+    let consumed = bob_storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("bob 0x0020 lifecycle after startup catch-up");
+    assert_eq!(
+        consumed.current_key_package_ref, consumed.last_consumed_key_package_ref,
+        "startup Welcome must consume Bob's 0x0020 KeyPackage"
+    );
+    assert!(consumed.pending_replacement.is_none());
+    let consumed_ref = consumed.current_key_package_ref.clone().unwrap();
+    let consumed_at = consumed.last_consumed_at.expect("last_consumed_at").0;
+    // Align Bob's manual maintenance clock with the engine's recorded
+    // consumption timestamp so wall-clock second boundaries cannot skew the
+    // sampled 12-second jitter deadline.
+    clock_secs.store(consumed_at, Ordering::SeqCst);
+    let sampled_deadline = consumed_at + 12;
+
+    let publishes_before_open = bob_kp_publishes();
+    bob_app
+        .finish_client_open_network_maintenance(&mut bob)
+        .await;
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_open,
+        "open-time maintenance must not bypass 5-25s consumption jitter on a consumed 0x0020 KeyPackage"
+    );
+    assert!(
+        !bob.runtime.key_package_network_maintenance_due().unwrap(),
+        "consumed 0x0020 KeyPackage waiting on jitter must not be due yet"
+    );
+    assert_eq!(
+        bob.runtime.maintenance_due(&[]).unwrap().at,
+        Some(cgka_traits::Timestamp(sampled_deadline)),
+        "session maintenance must schedule replacement at the sampled jitter deadline"
+    );
+
+    // Just before the sampled deadline: still no replacement published.
+    clock_secs.store(sampled_deadline - 1, Ordering::SeqCst);
+    bob_app
+        .finish_client_open_network_maintenance(&mut bob)
+        .await;
+    bob.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_open,
+        "automatic replacement must still wait one second before the sampled deadline"
+    );
+
+    // At the sampled deadline: automatic maintenance publishes the replacement.
+    clock_secs.store(sampled_deadline, Ordering::SeqCst);
+    bob.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_open + 1,
+        "automatic replacement must publish once the sampled deadline arrives"
+    );
+    let replaced = bob_storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("replaced lifecycle");
+    assert_ne!(
+        replaced.current_key_package_ref.as_deref(),
+        Some(consumed_ref.as_slice()),
+        "replacement must rotate the consumed 0x0020 KeyPackage ref"
+    );
+
+    // 2. Urgent replacement (expired consumed 0x0020 KeyPackage) still runs
+    // immediately on open without waiting for the consumption jitter window.
+    invite_bob_from_alice(&alice_app, &mut alice, &bob_id, "startup welcome 2").await;
+    let events = relay.published_events.lock().unwrap()[cursor..].to_vec();
+    cursor += events.len();
+    for event in events
+        .into_iter()
+        .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+    {
+        bob_app
+            .inner
+            .relay_plane
+            .handle_relay_event_for_test(transport_nostr_adapter::NostrRelayEvent {
+                endpoint: cgka_traits::TransportEndpoint("wss://relay.example".to_owned()),
+                subscription_id: Some("startup-catchup-2".to_owned()),
+                event,
+            })
+            .await
+            .unwrap();
+    }
+    bob.sync().await.unwrap();
+    let mut expired = bob_storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("consumed lifecycle 2");
+    assert_eq!(
+        expired.current_key_package_ref,
+        expired.last_consumed_key_package_ref
+    );
+    expired.current_not_after = Some(cgka_traits::Timestamp(sampled_deadline - 1));
+    bob_storage
+        .put_key_package_lifecycle(PQ_SUITE, &expired)
+        .unwrap();
+    let publishes_before_urgent = bob_kp_publishes();
+    bob_app
+        .finish_client_open_network_maintenance(&mut bob)
+        .await;
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_urgent + 1,
+        "expired consumed 0x0020 KeyPackage must replace immediately on open"
+    );
+
+    // 3. Explicit publication still replaces immediately even while waiting on
+    // the consumption jitter deadline.
+    invite_bob_from_alice(&alice_app, &mut alice, &bob_id, "startup welcome 3").await;
+    let events = relay.published_events.lock().unwrap()[cursor..].to_vec();
+    for event in events
+        .into_iter()
+        .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+    {
+        bob_app
+            .inner
+            .relay_plane
+            .handle_relay_event_for_test(transport_nostr_adapter::NostrRelayEvent {
+                endpoint: cgka_traits::TransportEndpoint("wss://relay.example".to_owned()),
+                subscription_id: Some("startup-catchup-3".to_owned()),
+                event,
+            })
+            .await
+            .unwrap();
+    }
+    bob.sync().await.unwrap();
+    let consumed_3 = bob_storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("consumed lifecycle 3");
+    assert_eq!(
+        consumed_3.current_key_package_ref,
+        consumed_3.last_consumed_key_package_ref
+    );
+    clock_secs.store(
+        consumed_3.last_consumed_at.expect("last_consumed_at 3").0,
+        Ordering::SeqCst,
+    );
+    let publishes_before_explicit = bob_kp_publishes();
+    bob_app
+        .finish_client_open_network_maintenance(&mut bob)
+        .await;
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_explicit,
+        "open-time maintenance still holds off before explicit publish"
+    );
+    bob.publish_missing_secondary_key_packages().await;
+    assert_eq!(
+        bob_kp_publishes(),
+        publishes_before_explicit + 1,
+        "explicit publication must replace a consumed 0x0020 KeyPackage immediately"
+    );
+
+    drop(bob);
+    drop(alice);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}

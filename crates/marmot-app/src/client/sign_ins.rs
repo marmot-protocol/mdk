@@ -118,11 +118,18 @@ const SIGN_IN_CHECK_RETRY: Duration = Duration::from_secs(10 * 60);
 const SIGN_IN_CHECK_RETRY_JITTER_MAX: Duration = Duration::from_secs(2 * 60);
 /// The least time between two checks a live KeyPackage asked for.
 const SIGN_IN_NUDGE_INTERVAL: Duration = Duration::from_secs(60);
-/// How soon a check runs again when some relay did not finish reading this
-/// device's own slot.
-const OWN_SLOT_READ_RETRY: Duration = Duration::from_secs(60 * 60);
-/// Randomized jitter added on top of [`OWN_SLOT_READ_RETRY`].
+/// Maximum delay before retrying when some relay did not finish reading this
+/// device's own slot (the check runs again within the hour).
+const OWN_SLOT_READ_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+/// Randomized jitter window within [`OWN_SLOT_READ_RETRY_MAX`].
 const OWN_SLOT_READ_RETRY_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+/// Base delay before retrying an incomplete own-slot read, leaving room for
+/// [`OWN_SLOT_READ_RETRY_JITTER_MAX`] so the retry always stays within one hour.
+const OWN_SLOT_READ_RETRY: Duration = Duration::from_secs(
+    OWN_SLOT_READ_RETRY_MAX
+        .as_secs()
+        .saturating_sub(OWN_SLOT_READ_RETRY_JITTER_MAX.as_secs()),
+);
 /// Randomized delay before the first sign-in / own-slot read after opening an
 /// account, breaking exact 0 ms startup beacons while staying under a minute.
 pub(crate) const SIGN_IN_STARTUP_JITTER_MIN: Duration = Duration::from_secs(5);
@@ -250,6 +257,10 @@ pub(crate) struct SignInSchedule {
     /// its trusted device group on startup, before session maintenance can
     /// expire them while the initial network slot read is jitter-deferred.
     removals_recorded: bool,
+    /// Test-only: force `jittered_sign_in_delay` to pick the upper bound of
+    /// its jitter window so maximum-jitter deadlines are asserted deterministically.
+    #[cfg(test)]
+    pub(crate) force_max_jitter: bool,
 }
 
 impl SignInSchedule {
@@ -1056,6 +1067,13 @@ impl AppClient {
             return base;
         }
         let max_ms = u64::try_from(max_jitter.as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let jitter_ms = if self.sign_in_schedule.force_max_jitter {
+            max_ms
+        } else {
+            cgka_traits::EntropySource::sample_inclusive(&cgka_traits::OsEntropy, 0, max_ms)
+        };
+        #[cfg(not(test))]
         let jitter_ms =
             cgka_traits::EntropySource::sample_inclusive(&cgka_traits::OsEntropy, 0, max_ms);
         base.saturating_add(Duration::from_millis(jitter_ms))
@@ -2311,12 +2329,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn missed_own_slot_retries_after_one_hour_plus_up_to_ten_minutes_jitter() {
+    async fn incomplete_own_slot_read_retries_within_one_hour_even_at_max_jitter() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _, _) = crate::client::fixture::app(&dir, "wss://sign-ins.example");
         let mut client = app.client("alice").await.unwrap();
         let started = Instant::now();
-        for (complete, base, jitter) in [(true, 21_600, 1_800), (false, 3_600, 600)] {
+
+        // At maximum jitter, both scheduled and host-initiated incomplete
+        // own-slot checks must schedule the next check within one hour.
+        let incomplete = SignInCheckReport {
+            own_slot_complete: false,
+            ..Default::default()
+        };
+        client.sign_in_schedule.force_max_jitter = true;
+        client.scheduled_sign_in_check_ended(started, Ok(&incomplete));
+        let scheduled_max_due = client
+            .sign_in_schedule
+            .next_due_unix(false, started, 100)
+            .unwrap();
+        assert_eq!(
+            scheduled_max_due,
+            100 + 3_600,
+            "scheduled incomplete check at max jitter must stay within one hour"
+        );
+        client
+            .host_sign_in_check_ended(started, Ok(incomplete.clone()))
+            .unwrap();
+        let host_max_due = client
+            .sign_in_schedule
+            .next_due_unix(false, started, 100)
+            .unwrap();
+        assert_eq!(
+            host_max_due,
+            100 + 3_600,
+            "host-initiated incomplete check at max jitter must stay within one hour"
+        );
+
+        client.sign_in_schedule.force_max_jitter = false;
+        for (complete, base, jitter) in [(true, 21_600, 1_800), (false, 3_000, 600)] {
             let report = SignInCheckReport {
                 own_slot_complete: complete,
                 ..Default::default()
