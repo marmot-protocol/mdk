@@ -2564,6 +2564,24 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         ):
             self.assertIn(clause, app_components_filter)
 
+    def test_mutants_step_passes_only_a_completed_run_with_accepted_misses(self) -> None:
+        # cargo-mutants exits 2 for missed mutants, which check_mutants.py
+        # judges, and otherwise nonzero for a timeout or a failed baseline.
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        [script] = [
+            step["run"] for step in doc["jobs"]["cargo-mutants"]["steps"] if "cargo mutants" in str(step.get("run"))
+        ]
+        for cargo_exit, check_exit, passes in [(0, 0, True), (2, 0, True), (2, 1, False), (3, 0, False), (4, 0, False)]:
+            with self.subTest(cargo=cargo_exit, check=check_exit), tempfile.TemporaryDirectory() as bin_dir:
+                for name, code in (("cargo", cargo_exit), ("python3", check_exit)):
+                    stub = Path(bin_dir, name)
+                    stub.write_text(f"#!/bin/sh\nexit {code}\n")
+                    stub.chmod(0o755)
+                env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "CARGO_ARGS": "--lib"}
+                env |= dict.fromkeys(("TARGET_CRATE", "TARGET_FILE", "NEXTEST_FILTER", "MUTANT_TIMEOUT"), "x")
+                result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
     def test_sanitizer_jobs_build_with_the_pinned_toolchain(self) -> None:
         # The floating nightly ran out of memory building marmot-app's tests.
         # The pinned compiler takes `-Zsanitizer` and `-Zbuild-std` with

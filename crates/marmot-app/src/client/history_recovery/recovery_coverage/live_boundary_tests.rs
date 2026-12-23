@@ -14,8 +14,8 @@ use super::scenario_tests::{
     owed, reactivate, receipt, relay, release_receipt, routes, scripted_app, set_recent_cursor,
 };
 use super::{
-    LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
-    retention_floor,
+    CachedReleasedBounds, LiveCountFact, LiveCoverage, fence_plan, live_boundary_since,
+    observe_live_counts, retention_floor,
 };
 use crate::client::AppClient;
 use crate::client::history_recovery::recovery_runner::LiveFence;
@@ -785,6 +785,32 @@ async fn a_released_second_another_process_deletes_returns_to_the_tail() {
     assert!(
         tails.owed_until(&group, &relay(), later) < sent,
         "a deleted released second must not keep holding the tail back"
+    );
+}
+
+/// A route that joins after the bounds were read brings its own released
+/// seconds along. Joining moves nothing in the ledger, so only its absence
+/// from the kept bounds says it has to be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_that_joins_after_the_bounds_were_read_brings_its_released_second() {
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let sent = unix_now_seconds();
+    release_receipt(&fixture, &app, &group, [0xf9; 32], sent);
+
+    let before_joining = CachedReleasedBounds::read(&app, None, &[INBOX].into())
+        .unwrap()
+        .expect("the ledger stands still");
+    assert_eq!(before_joining.bounds, [(INBOX, None)].into());
+
+    let joined = [INBOX, group.clone()].into();
+    let after_joining = CachedReleasedBounds::read(&app, Some(before_joining), &joined)
+        .unwrap()
+        .expect("the ledger stands still");
+    assert_eq!(
+        after_joining.bounds,
+        [(INBOX, None), (group, Some(sent))].into()
     );
 }
 

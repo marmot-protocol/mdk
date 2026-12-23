@@ -55,7 +55,10 @@ use openmls::group::MlsGroup;
 use openmls::messages::proposals::{
     AppDataUpdateOperation, AppEphemeralProposal, Proposal, ProposalType, ReInitProposal,
 };
-use openmls::prelude::{KeyPackage as MlsKeyPackage, LeafNode, Lifetime, ProtocolVersion};
+use openmls::prelude::{
+    KeyPackage as MlsKeyPackage, LeafNode, Lifetime, MlsMessageIn, ProcessedMessageContent,
+    ProtocolVersion,
+};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
@@ -1475,6 +1478,97 @@ fn leaf_incarnations_initialize_persist_across_update_and_clear_offers_on_remova
 
     let carol_wires = seal_and_bind(&mut alice, &carol_welcomes);
     assert_eq!(join_raw(&mut carol, carol_wires[0].clone()).unwrap(), gid);
+}
+
+/// One Commit can take a member's leave request and fill that member's slot
+/// again. The slot then holds a new leaf, whose incarnation starts at that
+/// Commit: peers that kept the old start would take the newcomer's key for a
+/// change to the departed member's leaf.
+#[test]
+fn a_leaf_added_where_a_member_left_starts_its_own_incarnation() {
+    let client = |seed: &[u8]| {
+        build_client_with_registry(
+            seed,
+            reinit_components(),
+            support::selfremove_registry(),
+            FixedClock::at(SystemWallClock.now().0),
+        )
+    };
+    let (mut alice, alice_storage) = client(b"reinit-alice");
+    let (mut bob, bob_storage) = client(b"reinit-bob");
+    let (mut carol, carol_storage) = client(b"reinit-carol");
+    let (mut dave, _) = client(b"reinit-dave");
+    let members = vec![
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
+    ];
+    let request = routed_group("Refilled slot", members, [0x32; 32], "wss://relay.one");
+    let gid = found_and_join(&mut alice, request, [&mut bob, &mut carol]);
+    let started_at = |storage: &SqliteAccountStorage| {
+        let incarnations = storage.get_group(&gid).unwrap().leaf_incarnations;
+        incarnations.into_values().collect::<Vec<_>>()
+    };
+    assert_eq!(started_at(&carol_storage), [EpochId(1); 3]);
+
+    let crypto = new_crypto();
+    let mut raw_bob = load_mls_group(&bob_storage, &gid);
+    let bob_leaf = raw_bob.own_leaf_index();
+    let leave = raw_bob
+        .leave_group_via_self_remove(
+            &EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob_storage.mls_storage()),
+            &signer_for(&bob_storage, &raw_bob, DEFAULT_CIPHERSUITE),
+        )
+        .unwrap()
+        .tls_serialize_detached()
+        .unwrap();
+    let outcome = carol.ingest(wrap_raw_mls(&raw_bob, leave.clone())).unwrap();
+    assert!(matches!(outcome, IngestOutcome::Processed), "{outcome:?}");
+
+    // The engine commits a leave request alone, so another client's Commit
+    // is built by hand.
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let mut raw_alice = load_mls_group(&alice_storage, &gid);
+    let signer = signer_for(&alice_storage, &raw_alice, DEFAULT_CIPHERSUITE);
+    let leave = MlsMessageIn::tls_deserialize_exact(leave.as_slice())
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    let ProcessedMessageContent::ProposalMessage(leave) = raw_alice
+        .process_message(&provider, leave)
+        .unwrap()
+        .into_content()
+    else {
+        panic!("expected a proposal");
+    };
+    raw_alice
+        .store_pending_proposal(provider.storage(), *leave)
+        .unwrap();
+    let dave_kp = super::parse_mls_key_package(&dave.fresh_key_package().unwrap());
+    let commit = raw_alice
+        .commit_builder()
+        .propose_adds([dave_kp])
+        .load_psks(provider.storage())
+        .unwrap()
+        .build(provider.crypto(), &signer, |_| true)
+        .unwrap()
+        .stage_commit(&provider)
+        .unwrap()
+        .into_commit()
+        .tls_serialize_detached()
+        .unwrap();
+    deliver_and_settle_commit(&mut carol, &gid, wrap_raw_mls(&raw_alice, commit));
+
+    let refilled = load_mls_group(&carol_storage, &gid);
+    let newcomer = refilled.member_at(bob_leaf).expect("the slot is filled");
+    assert_eq!(
+        newcomer.credential.serialized_content(),
+        dave.self_id().as_slice()
+    );
+    assert_eq!(
+        started_at(&carol_storage),
+        [EpochId(1), EpochId(2), EpochId(1)]
+    );
 }
 
 fn settled_tombstone(

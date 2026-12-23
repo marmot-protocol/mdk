@@ -3513,11 +3513,15 @@ mod pq {
             deliver_reinit_welcome(&mut bob, bob_wire.clone(), bob_peeled.clone(), ext_tree),
             IngestOutcome::Processed
         );
-        assert!(
-            bob.reinit_tombstone(&old_gid)
-                .unwrap()
-                .unwrap()
-                .resumption_psk_erased
+        let bob_tomb = bob.reinit_tombstone(&old_gid).unwrap().unwrap();
+        assert!(bob_tomb.resumption_psk_erased);
+        let joined = bob.group_record(&new_gid).unwrap().reinit_origin.unwrap();
+        assert_eq!(
+            bob_tomb.accepted_reinit_welcomes,
+            [cgka_traits::group::AcceptedReInitWelcome {
+                new_group_id: new_gid.clone(),
+                welcome_digest: joined.welcome_digest.unwrap(),
+            }]
         );
         assert!(
             stored_private_packages(&bob_storage).is_empty(),
