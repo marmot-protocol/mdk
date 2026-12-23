@@ -25,6 +25,10 @@ jobs:
     name: AddressSanitizer (core storage and C FFI crates)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # `-Zsanitizer` and `-Zbuild-std` on the pinned compiler: the floating
+      # nightly needed over 23 GB to build marmot-app's tests, on a 16 GB runner.
+      RUSTC_BOOTSTRAP: "1"
 
     steps:
       - name: Check out repository
@@ -32,12 +36,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install nightly Rust toolchain with rust-src
+      - name: Install pinned Rust toolchain with rust-src
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src,rustfmt
-          rustup +nightly --version
-          cargo +nightly --version
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal --component rust-src,rustfmt
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
@@ -45,31 +51,39 @@ jobs:
           tool: cargo-nextest@0.9.132
 
       - name: Run AddressSanitizer core crate suites
+        id: core
         timeout-minutes: 60
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=0
         run: |
-          cargo +nightly nextest run \
+          cargo nextest run \
             -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
             --locked \
+            --no-fail-fast \
             -p fs-private \
             -p media-store \
             -p marmot-account \
             -p storage-sqlite \
             -p marmot-c
 
+      # Two build jobs peak near 13 GB, four over 16 GB. These tests wait on real
+      # timers, which four slowed-down tests at once can miss.
       - name: Run AddressSanitizer marmot-app teardown suite
+        if: ${{ success() || steps.core.outcome == 'failure' }}
         timeout-minutes: 20
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=0
         run: |
-          cargo +nightly nextest run \
+          cargo nextest run \
             -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
             --locked \
+            --no-fail-fast \
+            --build-jobs 2 \
+            --test-threads 2 \
             -p marmot-app \
             --lib \
             -E 'test(/teardown|shutdown|terminal_close|storage_close/)'
@@ -78,6 +92,9 @@ jobs:
     name: ThreadSanitizer (core storage and C FFI crates)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # `-Zsanitizer` and `-Zbuild-std` on the pinned compiler, as in `asan`.
+      RUSTC_BOOTSTRAP: "1"
 
     steps:
       - name: Check out repository
@@ -85,42 +102,57 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install nightly Rust toolchain with rust-src
+      - name: Install pinned Rust toolchain with rust-src
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src,rustfmt
-          rustup +nightly --version
-          cargo +nightly --version
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal --component rust-src,rustfmt
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
         with:
           tool: cargo-nextest@0.9.132
 
+      - name: Let ThreadSanitizer follow duplicated descriptors
+        run: |
+          set -euo pipefail
+          shim="$RUNNER_TEMP/tsan_dup_shim.so"
+          cc -shared -fPIC -O1 -Wall -Werror -o "$shim" scripts/tsan_dup_shim.c
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=env LD_PRELOAD=$shim" >> "$GITHUB_ENV"
+
       - name: Run ThreadSanitizer core crate suites
+        id: core
         timeout-minutes: 60
         env:
           RUSTFLAGS: -Zsanitizer=thread
         run: |
-          cargo +nightly nextest run \
+          cargo nextest run \
             -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
             --locked \
+            --no-fail-fast \
             -p fs-private \
             -p media-store \
             -p marmot-account \
             -p storage-sqlite \
             -p marmot-c
 
+      # Two at a time for the same timers as in `asan`.
       - name: Run ThreadSanitizer marmot-app teardown suite
+        if: ${{ success() || steps.core.outcome == 'failure' }}
         timeout-minutes: 20
         env:
           RUSTFLAGS: -Zsanitizer=thread
         run: |
-          cargo +nightly nextest run \
+          cargo nextest run \
             -Zbuild-std \
             --target x86_64-unknown-linux-gnu \
             --locked \
+            --no-fail-fast \
+            --test-threads 2 \
             -p marmot-app \
             --lib \
             -E 'test(/teardown|shutdown|terminal_close|storage_close/)'

@@ -2554,26 +2554,31 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         ):
             self.assertIn(clause, app_components_filter)
 
-    def test_sanitizer_jobs_install_nightly_rust_src(self) -> None:
-        # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
-        # sanitizer job must install `rust-src` (for `-Zbuild-std`).
-        blocks = _workflow_job_blocks(".github/workflows/sanitizers-nightly.yml")
-        nightly_jobs = sorted(
-            name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
-        )
-        self.assertEqual(nightly_jobs, ["asan", "tsan"])
-        for job_name in nightly_jobs:
+    def test_sanitizer_jobs_build_with_the_pinned_toolchain(self) -> None:
+        # The floating nightly ran out of memory building marmot-app's tests.
+        # The pinned compiler takes `-Zsanitizer` and `-Zbuild-std` with
+        # RUSTC_BOOTSTRAP, and `-Zbuild-std` needs `rust-src`.
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        for job_name in ("asan", "tsan"):
             with self.subTest(job=job_name):
-                install_lines = [
-                    line.strip()
-                    for line in blocks[job_name].splitlines()
-                    if re.match(r"^rustup\s+toolchain\s+install\s+nightly\b", line.strip())
-                ]
-                self.assertEqual(len(install_lines), 1, f"expected one nightly install in {job_name}")
-                components: set[str] = set()
-                for match in re.finditer(r"(?:^|\s)(?:-c|--component)(?:=|\s+)(\S+)", install_lines[0]):
-                    components.update(match.group(1).split(","))
-                self.assertIn("rust-src", components)
+                job = doc["jobs"][job_name]
+                script = "\n".join(str(step.get("run", "")) for step in job["steps"])
+                self.assertNotIn("nightly", script)
+                self.assertIn("rust-toolchain.toml", script)
+                self.assertRegex(script, r"rustup toolchain install .*--component \S*\brust-src\b")
+                self.assertEqual(job["env"]["RUSTC_BOOTSTRAP"], "1")
+
+    def test_sanitizer_jobs_run_every_test_after_a_failure(self) -> None:
+        # ThreadSanitizer stopped at its first failure and ran 215 of 2,255 tests.
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        for job_name in ("asan", "tsan"):
+            with self.subTest(job=job_name):
+                suites = [step for step in doc["jobs"][job_name]["steps"] if "nextest run" in str(step.get("run"))]
+                self.assertEqual(len(suites), 2)
+                for step in suites:
+                    self.assertIn("--no-fail-fast", step["run"])
+                self.assertEqual(suites[0]["id"], "core")
+                self.assertIn("steps.core.outcome == 'failure'", suites[1]["if"])
 
 
 def _load_workflow_yaml(rel_path: str) -> dict:
