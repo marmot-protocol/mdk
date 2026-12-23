@@ -8255,9 +8255,7 @@ mod tests {
 
     #[test]
     fn enable_v3_rejects_stale_state_if_group_advances_before_staging() {
-        use crate::{
-            AccountIdentityProofV3Request, AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
-        };
+        use crate::MlDsa44ProofKeyPair;
         use cgka_traits::app_components::{
             APP_COMPONENTS_COMPONENT_ID, AppComponentData, NOSTR_ROUTING_COMPONENT_ID,
             NostrRoutingV1, default_group_components, encode_components_list,
@@ -8270,28 +8268,6 @@ mod tests {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let key = super::test_support::signing_key(b"v3-stale-epoch-guard");
         let pq = MlDsa44ProofKeyPair::from_seed(*b"v3-stale-epoch-guard-pq-32-bytes");
-        struct TestV3Signer(k256::schnorr::SigningKey, MlDsa44ProofKeyPair);
-        impl AccountIdentityProofV3Signer for TestV3Signer {
-            fn pq_public_key(&self) -> [u8; 1312] {
-                self.1.public_key()
-            }
-
-            fn sign_classical_v3_proof(
-                &self,
-                request: &AccountIdentityProofV3Request,
-            ) -> Result<[u8; 64], String> {
-                use k256::schnorr::signature::hazmat::PrehashSigner;
-                Ok(self
-                    .0
-                    .sign_prehash(&request.proof_event_id()?)
-                    .map_err(|e| e.to_string())?
-                    .to_bytes())
-            }
-
-            fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; 2420], String> {
-                self.1.sign_deterministic(tbs)
-            }
-        }
         let mut supported = default_group_components();
         supported.insert(NOSTR_ROUTING_COMPONENT_ID);
         let mut engine = EngineBuilder::new(storage.clone())
@@ -8301,7 +8277,9 @@ mod tests {
             .account_identity_proof_signer(Arc::new(super::test_support::SeedProofSigner(
                 key.clone(),
             )))
-            .account_identity_proof_v3_signer(Arc::new(TestV3Signer(key, pq)))
+            .account_identity_proof_v3_signer(Arc::new(super::test_support::SeedV3ProofSigner(
+                key, pq,
+            )))
             .peeler(Box::new(super::test_support::PassthroughPeeler))
             .build()
             .unwrap();

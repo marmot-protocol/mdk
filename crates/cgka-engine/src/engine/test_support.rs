@@ -1,7 +1,10 @@
 //! Shared unit-test identity and pass-through transport fixtures for engine tests.
 
 use crate::Engine;
-use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
+use crate::account_identity_proof::{
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
+};
 use cgka_traits::engine::{CgkaEngine, OutboundWelcome, SealedWelcome};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::{Group, ProtocolProfile};
@@ -66,6 +69,29 @@ impl AccountIdentityProofSigner for SeedProofSigner {
             .sign_prehash(&request.proof_event_id()?)
             .map_err(|e| e.to_string())?
             .to_bytes())
+    }
+}
+
+pub(crate) struct SeedV3ProofSigner(pub(crate) SigningKey, pub(crate) MlDsa44ProofKeyPair);
+
+impl AccountIdentityProofV3Signer for SeedV3ProofSigner {
+    fn pq_public_key(&self) -> [u8; 1312] {
+        self.1.public_key()
+    }
+
+    fn sign_classical_v3_proof(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        Ok(self
+            .0
+            .sign_prehash(&request.proof_event_id()?)
+            .map_err(|e| e.to_string())?
+            .to_bytes())
+    }
+
+    fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; 2420], String> {
+        self.1.sign_deterministic(tbs)
     }
 }
 

@@ -4173,6 +4173,15 @@ mod tests {
             "leaf-only account proof",
         );
         reject(
+            "v2 proof in the GroupContext of a v3-only group",
+            CurrentContext {
+                components: &[MANDATORY[0], ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
+                proof_state: true,
+                ..CURRENT
+            },
+            "leaf-only account proof",
+        );
+        reject(
             "unknown required component",
             CurrentContext {
                 components: &[MANDATORY[0], MANDATORY[1], 0xF301],
@@ -4747,6 +4756,7 @@ mod tests {
             GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
             GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
             GROUP_LIFECYCLE_COMPONENT_ID,
+            GROUP_REINIT_COMPONENT_ID,
         ] {
             let err = validate_app_component_update(&AppComponentData {
                 component_id,
@@ -5525,6 +5535,263 @@ mod tests {
             validate(&lc_bob, &unrelated_enable),
             Err(EngineError::Other(msg)) if msg == "commit is invalid: lifecycle enablement contains unrelated proposals"
         ));
+    }
+
+    /// The dictionary of a legacy-profile group that requires `0x8010` and
+    /// carries `origin` for it. The `0x8010` rules apply in both profiles, and
+    /// the legacy profile checks nothing else about these raw groups.
+    fn reinit_dictionary(origin: Vec<u8>) -> AppDataDictionary {
+        let mut dict =
+            admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID]);
+        dict.insert(GROUP_REINIT_COMPONENT_ID, origin);
+        dict
+    }
+
+    fn reinit_origin_bytes(old_group_epoch: u64, creator_key: &[u8]) -> Vec<u8> {
+        cgka_traits::app_components::encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+            old_group_id: vec![0x66; 16],
+            old_group_epoch,
+            primary_creator_signature_key: creator_key.to_vec(),
+        })
+        .unwrap()
+    }
+
+    /// A ReInit origin names the key that signs the successor group's Welcome,
+    /// so a key the successor's suite cannot verify with is refused.
+    #[test]
+    fn reinit_creator_signature_key_must_belong_to_the_group_suite() {
+        use openmls_basic_credential::SignatureKeyPair;
+
+        let crypto = crate::provider::new_crypto();
+        let suites = [
+            crate::engine::DEFAULT_CIPHERSUITE,
+            openmls::prelude::Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+        ];
+        let keys = suites.map(|suite| {
+            SignatureKeyPair::generate(&crypto, suite.signature_algorithm())
+                .unwrap()
+                .public()
+                .to_vec()
+        });
+        for (suite, own) in suites.iter().zip(&keys) {
+            for key in &keys {
+                let result = validate_signature_public_key_for_ciphersuite(&crypto, *suite, key);
+                if key == own {
+                    result.unwrap_or_else(|error| panic!("{suite:?} refused its own key: {error}"));
+                } else {
+                    assert!(
+                        matches!(result, Err(EngineError::Serialize(_))),
+                        "{suite:?} accepted a {}-byte key of another suite",
+                        key.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// `0x8010` is one origin in the GroupContext of a group that requires it,
+    /// plus one leaf proof per member there, and nothing on a device group.
+    #[test]
+    fn group_state_rejects_misplaced_or_malformed_reinit_data() {
+        use openmls::prelude::KeyPackage;
+
+        let (_, _, creator, _) = raw_keypair(0x55);
+        let origin = reinit_origin_bytes(4, creator.public());
+        let state = |dict| {
+            let (alice, _) = raw_two_member_group(dict, &[], &[]);
+            validate_current_profile_group_invariants(&alice.group)
+        };
+        state(reinit_dictionary(origin.clone())).expect("a well-formed origin is valid");
+
+        let mut unrequired = admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]);
+        unrequired.insert(GROUP_REINIT_COMPONENT_ID, origin.clone());
+        let mut device_group = admin_dictionary(&[
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            GROUP_REINIT_COMPONENT_ID,
+        ]);
+        device_group.insert(GROUP_REINIT_COMPONENT_ID, origin.clone());
+        let leaf_proof = cgka_traits::app_components::encode_reinit_leaf_proof_v1(
+            &cgka_traits::app_components::ReInitLeafProofV1 {
+                old_leaf_index: 1,
+                predecessor_signature: vec![0xab; 64],
+            },
+        )
+        .unwrap();
+        for (label, dict, expected) in [
+            (
+                "required without an origin",
+                admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID]),
+                "requirement and origin data mismatch",
+            ),
+            (
+                "origin without the requirement",
+                unrequired,
+                "requirement and origin data mismatch",
+            ),
+            (
+                "leaf proof in the GroupContext",
+                reinit_dictionary(leaf_proof.clone()),
+                "invalid GroupContext 0x8010",
+            ),
+            (
+                "creator key of another suite",
+                reinit_dictionary(reinit_origin_bytes(4, &[0x77; 1312])),
+                "is invalid for ciphersuite",
+            ),
+            (
+                "device group",
+                device_group,
+                "reinit_component_disallowed_on_device_group",
+            ),
+        ] {
+            let error = state(dict).expect_err(label);
+            assert!(error.to_string().contains(expected), "{label}: {error}");
+        }
+
+        let leaf_with = |proof: Vec<u8>| {
+            let (_, provider, signer, credential) = raw_keypair(0x33);
+            let mut dict = AppDataDictionary::new();
+            dict.insert(GROUP_REINIT_COMPONENT_ID, proof);
+            KeyPackage::builder()
+                .leaf_node_capabilities(raw_caps())
+                .leaf_node_extensions(
+                    Extensions::single(Extension::AppDataDictionary(
+                        AppDataDictionaryExtension::new(dict),
+                    ))
+                    .unwrap(),
+                )
+                .build(
+                    crate::engine::DEFAULT_CIPHERSUITE,
+                    &provider,
+                    &signer,
+                    credential,
+                )
+                .unwrap()
+                .key_package()
+                .leaf_node()
+                .clone()
+        };
+        let extensions = |dict| {
+            Extensions::single(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dict),
+            ))
+            .unwrap()
+        };
+        let reinit_group = extensions(reinit_dictionary(origin.clone()));
+        let ordinary_group = extensions(admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]));
+        let device_group = extensions(admin_dictionary(&[
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ]));
+        let with_leaf = |group: &Extensions<GroupContext>, proof: &[u8]| {
+            validate_reinit_group_state(
+                crate::engine::DEFAULT_CIPHERSUITE,
+                group,
+                [&leaf_with(proof.to_vec())],
+            )
+        };
+        with_leaf(&reinit_group, &leaf_proof).expect("a well-formed leaf proof is valid");
+        for (label, group, proof, expected) in [
+            (
+                "leaf proof outside a ReInit group",
+                &ordinary_group,
+                &leaf_proof,
+                "invalid in non-ReInit group",
+            ),
+            (
+                "leaf proof on a device group",
+                &device_group,
+                &leaf_proof,
+                "reinit_leaf_proof_disallowed_on_device_group",
+            ),
+            (
+                "origin in a LeafNode",
+                &reinit_group,
+                &origin,
+                "invalid LeafNode 0x8010 proof",
+            ),
+        ] {
+            let error = with_leaf(group, proof).expect_err(label);
+            assert!(error.to_string().contains(expected), "{label}: {error}");
+        }
+    }
+
+    /// The origin records which group this one replaced. A proposal that swaps
+    /// it for another well-formed origin changes no requirement and breaks no
+    /// other rule, so the immutability check is the only one that refuses it.
+    #[test]
+    fn a_standalone_proposal_cannot_replace_the_reinit_origin() {
+        let (_, _, creator, _) = raw_keypair(0x55);
+        let (mut alice, mut bob) = raw_two_member_group(
+            reinit_dictionary(reinit_origin_bytes(4, creator.public())),
+            &[],
+            &[],
+        );
+        for (old_group_epoch, expected) in [
+            (4, Ok(())),
+            (5, Err(ProposalRejectionCategory::AuthorizationFailed)),
+        ] {
+            let mut extensions = alice.group.extensions().clone();
+            extensions
+                .add_or_replace(Extension::AppDataDictionary(
+                    AppDataDictionaryExtension::new(reinit_dictionary(reinit_origin_bytes(
+                        old_group_epoch,
+                        creator.public(),
+                    ))),
+                ))
+                .unwrap();
+            let (message, _) = alice
+                .group
+                .propose_group_context_extensions(&alice.provider, extensions, &alice.signer)
+                .unwrap();
+            let proposal = process_proposal(&mut bob, message);
+            assert_eq!(
+                authorize_standalone_proposal(&bob.group, &proposal)
+                    .map_err(|rejection| rejection.category),
+                expected
+            );
+        }
+    }
+
+    /// Joining and reopening a group re-check that every member's leaf carries
+    /// the proof binding its device to its account.
+    #[test]
+    fn current_group_state_rejects_a_leaf_without_its_account_proof() {
+        let advertised = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        ];
+        let (alice, _) =
+            raw_two_member_group(admin_dictionary(&advertised), &advertised, &advertised);
+        let error = validate_current_profile_group_invariants(&alice.group).unwrap_err();
+        assert!(
+            matches!(&error, EngineError::InvalidAccountIdentityProof(reason)
+                if reason.contains("LeafNode carries neither")),
+            "{error:?}"
+        );
+    }
+
+    /// The admin list is canonical: sorted, each key once.
+    #[test]
+    fn admin_policy_rejects_a_repeated_or_unsorted_key() {
+        let encoded = |keys: [[u8; 32]; 2]| {
+            let mut bytes = Vec::new();
+            cgka_traits::app_components::encode_quic_varint(64, &mut bytes).unwrap();
+            bytes.extend(keys.concat());
+            bytes
+        };
+        assert_eq!(
+            decode_admin_policy(&encoded([[1; 32], [2; 32]])).unwrap(),
+            [[1; 32], [2; 32]]
+        );
+        for keys in [[[1; 32], [1; 32]], [[2; 32], [1; 32]]] {
+            assert!(matches!(
+                decode_admin_policy(&encoded(keys)),
+                Err(EngineError::Serialize(reason))
+                    if reason == "admin policy keys must be sorted and unique"
+            ));
+        }
     }
 
     #[test]
