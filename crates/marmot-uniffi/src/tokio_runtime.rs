@@ -150,7 +150,7 @@ async fn join<T>(task: impl Future<Output = Result<T, JoinError>>) -> T {
     }
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {

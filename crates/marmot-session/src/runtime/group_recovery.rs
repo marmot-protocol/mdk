@@ -214,7 +214,7 @@ where
         &self,
         held: &[(GroupId, Timestamp)],
     ) -> AccountResult<(Option<u64>, bool)> {
-        if self.maintenance_paused {
+        if self.maintenance_is_paused() {
             return Ok((None, false));
         }
         let now = self.wall_clock.now().0;
@@ -421,7 +421,7 @@ where
         held: &[GroupId],
     ) -> AccountResult<Vec<MemberId>> {
         self.recovery_turn.clear();
-        if self.maintenance_paused {
+        if self.maintenance_is_paused() {
             return Ok(Vec::new());
         }
         let now = self.wall_clock.now().0;
@@ -679,7 +679,7 @@ where
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
         let reserved = std::mem::take(&mut self.recovery_turn);
-        if self.maintenance_paused {
+        if self.maintenance_is_paused() {
             return Ok(());
         }
         let restored = self.session.drain();

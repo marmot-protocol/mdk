@@ -195,7 +195,7 @@ where
         let Some(group_id) = self.key_package_announcement_group.clone() else {
             return Ok(AccountDeviceEffects::default());
         };
-        if self.key_package_slot_withdrawn || self.maintenance_paused {
+        if self.key_package_slot_withdrawn || self.maintenance_is_paused() {
             return Ok(AccountDeviceEffects::default());
         }
         if self.session.ensure_group_hydrated(&group_id).is_err() {
@@ -242,7 +242,7 @@ where
     ) -> AccountResult<AccountDeviceEffects> {
         if self.key_package_announcement_group.is_none()
             || self.key_package_slot_withdrawn
-            || self.maintenance_paused
+            || self.maintenance_is_paused()
         {
             return Ok(AccountDeviceEffects::default());
         }

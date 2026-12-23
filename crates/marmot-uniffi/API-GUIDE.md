@@ -780,7 +780,7 @@ Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without 
 
 **Current.**
 
-Open first unread/latest or an explicit message. No implicit mark-read. Zero timeout uses 30 seconds; timeout/cancellation abandons the opening. Mode Message requires a message id; other modes reject one. None rows uses 50.
+Open first unread/latest or an explicit message. No implicit mark-read. Zero timeout uses 30 seconds; timeout/cancellation abandons the opening. Mode Message requires a message id; other modes reject one. None rows uses 50. Returns `ConversationWindowClosed` if the window or runtime closes while initial snapshot conversion is in flight; close always wins over a pending snapshot conversion.
 
 ### `Marmot::send_message_draft`
 
@@ -1597,13 +1597,13 @@ Set periodic maintenance policy.
 
 **Current.**
 
-Pause maintenance for an account.
+Pause background maintenance for an account, stopping periodic maintenance, quiet history-recovery sweeps and rechecks, content-report backfill, legacy message-row promotion, and periodic compaction. Live message delivery, held-frame fence unblocking, and explicit foreground repair passes stay active. Hosts should pause only while backgrounded and call [`resume_maintenance`](#marmotresume_maintenance) when returning to the foreground.
 
 ### `Marmot::resume_maintenance`
 
 **Current.**
 
-Resume maintenance for an account.
+Resume background maintenance paused by [`pause_maintenance`](#marmotpause_maintenance).
 
 ### `Marmot::run_due_maintenance`
 

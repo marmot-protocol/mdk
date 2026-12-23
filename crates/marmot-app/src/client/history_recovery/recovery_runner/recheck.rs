@@ -222,7 +222,6 @@ pub(super) fn survey(
             route_due_at,
             relay_unreachable_streak: health.unreachable_streak,
             relay_cooldown: health.cooldown,
-            relay_observed_cap: None,
             blocked: suspended(route) || held_back,
             recheck: true,
         });

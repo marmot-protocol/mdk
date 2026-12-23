@@ -1327,6 +1327,14 @@ struct TestHost {
     client: Option<Arc<AppClient>>,
     relays: BTreeMap<&'static str, Arc<ModelRelay>>,
     debt_turns: AtomicUsize,
+    /// Optional gate holding `run_debt_turn` right before executing its closure.
+    debt_turn_gate: Gate,
+    debt_turn_calls: AtomicUsize,
+    /// Optional gate holding `begin_turn` before invoking its worker closure.
+    begin_turn_gate: Gate,
+    begin_turn_calls: AtomicUsize,
+    /// Optional gate holding `run_debt_turn` right after executing its closure.
+    debt_turn_after_gate: Gate,
     /// Delay before a worker answers a debt turn, as competing commands cause.
     debt_turn_latency: Mutex<Duration>,
     largest_admission_batch: AtomicUsize,
@@ -1335,10 +1343,13 @@ struct TestHost {
     /// Optional gate holding NIP-11 `relay_caps` reads deterministically.
     caps_gate: Gate,
     caps_calls: AtomicUsize,
+    caps_relays: Mutex<Vec<String>>,
     /// Every NIP-11 read is unknown, as a relay that serves no document.
     caps_unknown: AtomicBool,
     /// Worker turns still to fail, against `closed`.
     failing_turns: AtomicUsize,
+    /// `begin_turn` calls still to fail, against `closed`.
+    failing_begin_turns: AtomicUsize,
     /// Debt turns to let through, then debt turns whose preparation fails
     /// against `closed` before their closure runs.
     failing_preparations: Mutex<(usize, usize)>,
@@ -1354,6 +1365,12 @@ struct TestHost {
     audited: Mutex<Vec<(Option<Vec<u8>>, AuditEventKind)>>,
     /// What the last survey found catching up.
     catching_up: Mutex<Option<BTreeSet<Route>>>,
+    /// When enabled, `run_debt_turn` maintains a `LiveFenceSnapshot` (matching
+    /// `AccountRunnerHost`'s scoped `clock_sensitive` refresh behavior) and
+    /// surfaces its earliest expiry through `next_fence_expiration()`.
+    track_live_fences: AtomicBool,
+    live_fence_snapshot: Mutex<Option<(u64, super::admission::LiveFenceSnapshot)>>,
+    pushed_fences: Mutex<Vec<LiveFence>>,
 }
 
 impl TestHost {
@@ -1429,13 +1446,20 @@ impl TestHost {
                 .map(|relay| (relay.url, Arc::clone(relay)))
                 .collect(),
             debt_turns: AtomicUsize::new(0),
+            debt_turn_gate: Gate::new(),
+            debt_turn_calls: AtomicUsize::new(0),
+            begin_turn_gate: Gate::new(),
+            begin_turn_calls: AtomicUsize::new(0),
+            debt_turn_after_gate: Gate::new(),
             debt_turn_latency: Mutex::new(Duration::ZERO),
             largest_admission_batch: AtomicUsize::new(0),
             caps_latency: Mutex::new(Duration::ZERO),
             caps_gate: Gate::new(),
             caps_calls: AtomicUsize::new(0),
+            caps_relays: Mutex::default(),
             caps_unknown: AtomicBool::new(false),
             failing_turns: AtomicUsize::new(0),
+            failing_begin_turns: AtomicUsize::new(0),
             failing_preparations: Mutex::default(),
             failing_fence: Mutex::default(),
             audits: AtomicBool::new(true),
@@ -1443,6 +1467,9 @@ impl TestHost {
             connections: watch::channel(BTreeMap::new()).0,
             audited: Mutex::default(),
             catching_up: Mutex::default(),
+            track_live_fences: AtomicBool::new(false),
+            live_fence_snapshot: Mutex::default(),
+            pushed_fences: Mutex::default(),
         })
     }
 
@@ -1469,7 +1496,7 @@ impl TestHost {
 
     /// Each fenced group's release point, as one debt turn reads it.
     async fn fences(&self) -> Vec<(Vec<Route>, u64)> {
-        self.debt_turn(|_, admission| admission.live_fences())
+        self.debt_turn(None, |_, admission| admission.live_fences())
             .await
             .unwrap()
             .unwrap()
@@ -1484,7 +1511,7 @@ impl TestHost {
     }
 
     async fn survey(&self, policy: RecoveryRunnerPolicy) -> Survey {
-        self.debt_turn(move |turn, admission| {
+        self.debt_turn(None, move |turn, admission| {
             let given_up = admission.given_up_groups()?;
             survey(
                 turn,
@@ -1530,6 +1557,17 @@ impl TestHost {
         self.failing_turns.store(turns, Ordering::SeqCst);
     }
 
+    /// The next `turns` `begin_turn` calls run on a closed database, so every
+    /// storage call in them fails.
+    fn fail_next_begin_turns(&self, turns: usize) {
+        self.closed.get_or_init(|| {
+            let closed = account();
+            closed._storage.close().unwrap();
+            closed
+        });
+        self.failing_begin_turns.store(turns, Ordering::SeqCst);
+    }
+
     /// After `skip` debt turns, the next `turns` fail in their preparation,
     /// as the account host's does when a write before the turn's closure
     /// fails.
@@ -1566,26 +1604,41 @@ impl TestHost {
                     }
                 }
             };
-            let app = if failing {
-                &self.closed.get().expect("a closed database").app
-            } else {
-                &self.app
-            };
-            if let Err(error) = app.arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES) {
-                return Some(Err(error));
+            if failing {
+                return Some(Err(self
+                    .closed
+                    .get()
+                    .expect("a closed database")
+                    .app
+                    .arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES)
+                    .expect_err("a closed database fails")));
             }
         }
         let tails: Box<dyn LiveTailRead> = match &self.client {
             Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
             None => Box::new(self.tails.read()),
         };
+        let turn_index = self.debt_turn_calls.fetch_add(1, Ordering::SeqCst);
+        self.debt_turn_gate.pass(turn_index).await;
         let answer = {
             let routes = self.routes.lock().unwrap().clone();
             let counts = self.counts.lock().unwrap().clone();
             let held_frames = self.held_frames.lock().unwrap().clone();
             let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
+            let fail_begin = !housekeeping
+                && self
+                    .failing_begin_turns
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |turns| {
+                        turns.checked_sub(1)
+                    })
+                    .is_ok();
+            let app = if fail_begin {
+                &self.closed.get().expect("a closed database").app
+            } else {
+                &self.app
+            };
             let debt = DebtTurn {
-                app: &self.app,
+                app,
                 routes: &routes,
                 now,
                 tails: &*tails,
@@ -1597,8 +1650,34 @@ impl TestHost {
                 repair_until: None,
             };
             let mut admission = Admission::new(&debt);
-            turn(&debt, &mut admission)
+            let res = turn(&debt, &mut admission);
+            if res.is_ok() && self.track_live_fences.load(Ordering::SeqCst) {
+                let current_rev = app.recovery_non_uncover_fence_revision();
+                let mut prev_guard = self.live_fence_snapshot.lock().unwrap();
+                let next_snapshot =
+                    match (admission.take_paused_refresh_scope(), prev_guard.as_ref()) {
+                        (Some(mut scope), Some((prev_rev, prev))) if *prev_rev == current_rev => {
+                            for (routes, expires_at) in &prev.clock_sensitive {
+                                if *expires_at <= now {
+                                    scope.extend(routes.iter().cloned());
+                                }
+                            }
+                            if scope.is_empty() {
+                                None
+                            } else {
+                                Some(admission.live_fences_snapshot_for_scope(prev, &scope))
+                            }
+                        }
+                        _ => Some(admission.live_fences_snapshot()),
+                    };
+                if let Some(Ok(snapshot)) = next_snapshot {
+                    *self.pushed_fences.lock().unwrap() = snapshot.fences.clone();
+                    *prev_guard = Some((current_rev, snapshot));
+                }
+            }
+            res
         };
+        self.debt_turn_after_gate.pass(turn_index).await;
         let fence_fails = {
             let mut failing = self.failing_fence.lock().unwrap();
             match &mut *failing {
@@ -1656,7 +1735,11 @@ impl RunnerHost for TestHost {
         }))
     }
 
-    async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    async fn debt_turn<T, F>(
+        &self,
+        _paused: Option<tokio::sync::watch::Receiver<bool>>,
+        turn: F,
+    ) -> Option<StorageResult<T>>
     where
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
@@ -1669,11 +1752,14 @@ impl RunnerHost for TestHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
+        let index = self.begin_turn_calls.fetch_add(1, Ordering::SeqCst);
+        self.begin_turn_gate.pass(index).await;
         self.run_debt_turn(false, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
         let index = self.caps_calls.fetch_add(1, Ordering::SeqCst);
+        self.caps_relays.lock().unwrap().push(relay.to_owned());
         self.caps_gate.pass(index).await;
         let latency = *self.caps_latency.lock().unwrap();
         if !latency.is_zero() {
@@ -1767,8 +1853,22 @@ impl RunnerHost for TestHost {
         Some(self.connections.subscribe())
     }
 
-    fn surveyed(&self, catching_up: BTreeSet<Route>) {
-        *self.catching_up.lock().unwrap() = Some(catching_up);
+    fn surveyed(&self, catching_up: Arc<BTreeSet<Route>>) {
+        *self.catching_up.lock().unwrap() = Some((*catching_up).clone());
+    }
+
+    fn next_fence_expiration(&self) -> Option<u64> {
+        self.live_fence_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, snapshot)| {
+                snapshot
+                    .clock_sensitive
+                    .iter()
+                    .map(|(_, expires_at)| *expires_at)
+                    .min()
+            })
     }
 }
 
@@ -3272,7 +3372,6 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
-        relay_observed_cap: None,
         blocked: false,
         recheck: false,
     };
@@ -3313,6 +3412,8 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         held_frames: BTreeSet::new(),
         window: BTreeSet::new(),
         catching_up: BTreeSet::new(),
+        held_catching_up: BTreeSet::new(),
+        surveyed_routes: None,
         probe_due: None,
         epoch_gap_groups: BTreeSet::new(),
     };
@@ -3979,6 +4080,59 @@ async fn capture_fence_waits_for_fetched_history_admission() {
     assert!(
         host.fences().await.is_empty(),
         "seen staging retires the capture fence"
+    );
+    assert!(
+        account.fences().is_empty(),
+        "unpaused admission must delete the completed durable capture fence"
+    );
+
+    // Repeat while maintenance is paused after losing live counts (restart):
+    // once the staged event is admitted, the carried settled route must clear
+    // BOTH the live fence and the durable row in `account_recovery_unit_fences`.
+    let capture_paused = group(3);
+    account.goal(&capture_paused, now - 100);
+    let host_paused = account.route_host(&clock, &[&capture_paused], &relay);
+    host_paused.tails.stand(&capture_paused, RELAY, now);
+    host_paused.set_counts(vec![LiveCount {
+        routes: vec![capture_paused.clone()],
+        relay: RELAY.into(),
+        since: now - 100,
+        oldest_seen: Some(now - 50),
+    }]);
+    let (mut paused_owner, paused_handle) = runner(&host_paused, test_policy());
+    paused_handle.set_paused(true);
+    paused_owner
+        .admit(None)
+        .await
+        .unwrap_or_else(|_| panic!("paused admission stopped"));
+    assert_eq!(
+        account.fences(),
+        vec![(
+            capture_paused.clone(),
+            RELAY.into(),
+            range(now - 100, now - 50)
+        )]
+    );
+    account.swept(
+        &capture_paused,
+        RELAY,
+        &[event([3; 32], now - 90)],
+        now - 100,
+        now - 1,
+    );
+    host_paused.set_counts(Vec::new());
+    paused_owner
+        .admit(None)
+        .await
+        .unwrap_or_else(|_| panic!("paused admission stopped"));
+    assert_eq!(account.admitted_events(), 3);
+    assert!(
+        host_paused.fences().await.is_empty(),
+        "paused admission must release the live capture fence"
+    );
+    assert!(
+        account.fences().is_empty(),
+        "paused admission must delete the completed durable capture fence from storage"
     );
 }
 
@@ -5050,13 +5204,12 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
         route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
-        relay_observed_cap: None,
         blocked: false,
         recheck: false,
     };
     let policy = test_policy();
     assert!(
-        host.debt_turn(move |turn, admission| {
+        host.debt_turn(None, move |turn, admission| {
             select::begin_batch(
                 turn,
                 admission,
@@ -5452,11 +5605,14 @@ async fn recovery_runner_shares_relay_observed_cap_across_sparse_routes() {
     let (account, clock, t0) = timed_account();
     let dense = group(1);
     let sparse = group(2);
+    let sparse_paused = group(3);
+    let quiet_unfetched = group(4);
     let floor = t0 - HOUR;
     let mut events = (0..12)
         .map(|i| event([1; 32], floor + i * 200))
         .collect::<Vec<_>>();
     events.push(event([2; 32], floor + 600));
+    events.push(event([3; 32], floor + 800));
     let relay = ModelRelay::new(
         RELAY,
         RelayCaps {
@@ -5466,14 +5622,22 @@ async fn recovery_runner_shares_relay_observed_cap_across_sparse_routes() {
     )
     .with_events(events)
     .build();
-    let host = account.route_host(&clock, &[&dense, &sparse], &relay);
+    let host = account.route_host(
+        &clock,
+        &[&dense, &sparse, &sparse_paused, &quiet_unfetched],
+        &relay,
+    );
     // Give `dense` smaller debt than `sparse` so `dense` runs first and learns
     // `observed_cap = 12` from real relay replies.
     account.goal(&dense, floor);
     account.goal(&sparse, floor - 10);
+    account.goal(&sparse_paused, floor - 20);
+    account.goal(&quiet_unfetched, floor - 30);
     host.tails.stand(&dense, RELAY, t0);
     host.tails.stand(&sparse, RELAY, t0);
-    let (mut runner, _handle) = runner(&host, test_policy());
+    host.tails.stand(&sparse_paused, RELAY, t0);
+    host.tails.stand(&quiet_unfetched, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
 
     let first = ran(runner.step().await);
     assert_eq!(first.key.route, dense);
@@ -5496,6 +5660,172 @@ async fn recovery_runner_shares_relay_observed_cap_across_sparse_routes() {
         RecoveryUnitState::Active
     );
     assert_eq!(account.covered_through(&sparse, RELAY), t0 - 1);
+
+    // Pause maintenance and hold ONLY `sparse_paused`: even though `dense` is
+    // now quiet and excluded from paused fetch selection, `sparse_paused` must
+    // still inherit the same-relay, same-kind `observed_cap` evidence and
+    // recover cleanly without `SaturatedSecond` or any request for `quiet_unfetched`.
+    handle.set_paused(true);
+    host.set_held_frames(BTreeSet::from([sparse_paused.clone()]));
+    let requests_before_paused = relay.requests();
+    let third = ran(runner.step().await);
+    assert_eq!(third.key.route, sparse_paused);
+    assert_eq!(third.outcome, Outcome::Advanced);
+    assert_eq!(
+        account.unit(&sparse_paused, RELAY).state,
+        RecoveryUnitState::Active
+    );
+    assert_eq!(account.covered_through(&sparse_paused, RELAY), t0 - 1);
+    assert_eq!(
+        idle(runner.step().await),
+        None,
+        "paused runner must not sweep quiet_unfetched after sparse_paused finishes"
+    );
+    assert!(
+        relay.requests() > requests_before_paused,
+        "sparse_paused must have fetched from relay"
+    );
+    assert!(
+        !account.debt(&quiet_unfetched, RELAY, t0 - 1).is_empty(),
+        "quiet_unfetched must remain untouched while paused"
+    );
+
+    // Retired-route guard: a removed route that previously recorded
+    // `observed_cap = 100` on `OTHER_RELAY` must NOT leak into paused (or
+    // unpaused) coverage decisions when `OTHER_RELAY` now clamps replies to 10
+    // without advertising a limit. Compare paused vs unpaused on identical
+    // 11-event single-second history: neither may certify incomplete coverage
+    // via `BelowObserved` from the retired route's stale cap.
+    for is_paused in [true, false] {
+        let (acct, clk, t_ret) = timed_account();
+        let retired = group(21);
+        let held = group(22);
+        let ret_floor = t_ret - HOUR;
+        acct.goal(&retired, ret_floor);
+        acct.app
+            .record_recovery_unit_slicing(&retired, OTHER_RELAY, 60, Some(100))
+            .unwrap();
+        // Retire `retired` by removing it from `host.routes` (its row in
+        // `account_recovery_units` keeps `observed_cap = 100`).
+        acct.goal(&held, ret_floor);
+        let clamped_events = (0..11)
+            .map(|_| event([22; 32], ret_floor))
+            .collect::<Vec<_>>();
+        let mut clamped_model = ModelRelay::new(
+            OTHER_RELAY,
+            RelayCaps {
+                max_limit: None,
+                negentropy: false,
+            },
+        )
+        .with_events(clamped_events);
+        clamped_model.cap = 10;
+        let clamped_relay = clamped_model.build();
+        let clamped_host = TestHost::new(
+            &acct,
+            &clk,
+            vec![required(&held, &[OTHER_RELAY])],
+            &[&clamped_relay],
+        );
+        clamped_host.tails.stand(&held, OTHER_RELAY, t_ret);
+        let (mut r, h) = self::runner(&clamped_host, test_policy());
+        if is_paused {
+            h.set_paused(true);
+            clamped_host.set_held_frames(BTreeSet::from([held.clone()]));
+        }
+        let outcome = ran(r.step().await);
+        assert_eq!(outcome.key.route, held);
+        assert_eq!(
+            outcome.outcome,
+            Outcome::NoProgress,
+            "is_paused={is_paused}: retired route's stale observed_cap=100 must not falsely certify 10/11 clamped events"
+        );
+        assert_eq!(
+            acct.unit(&held, OTHER_RELAY).saturated_second,
+            Some(ret_floor),
+            "is_paused={is_paused}: 10/11 clamped reply must mark ret_floor saturated"
+        );
+        assert!(
+            !acct.debt(&held, OTHER_RELAY, ret_floor).is_empty(),
+            "is_paused={is_paused}: saturated second with 11 events on a 10-clamped relay must stay uncovered"
+        );
+    }
+
+    // Mid-flight removal guard: if a quiet route supplying `observed_cap = 100`
+    // is present during the paused survey but removed before `begin_batch`,
+    // `begin_batch` must recompute shared evidence from current memberships so
+    // the stale survey cap cannot certify a 10/11 clamped response.
+    {
+        let (acct, clk, t_mid) = timed_account();
+        let contributing = group(25);
+        let held = group(26);
+        let mid_floor = t_mid - HOUR;
+        acct.goal(&contributing, mid_floor);
+        acct.app
+            .record_recovery_unit_slicing(&contributing, OTHER_RELAY, 60, Some(100))
+            .unwrap();
+        acct.goal(&held, mid_floor);
+        let clamped_events = (0..11)
+            .map(|_| event([26; 32], mid_floor))
+            .collect::<Vec<_>>();
+        let mut clamped_model = ModelRelay::new(
+            OTHER_RELAY,
+            RelayCaps {
+                max_limit: None,
+                negentropy: false,
+            },
+        )
+        .with_events(clamped_events);
+        clamped_model.cap = 10;
+        let clamped_relay = clamped_model.build();
+        let clamped_host = TestHost::new(
+            &acct,
+            &clk,
+            vec![
+                required(&contributing, &[OTHER_RELAY]),
+                required(&held, &[OTHER_RELAY]),
+            ],
+            &[&clamped_relay],
+        );
+        clamped_host.tails.stand(&contributing, OTHER_RELAY, t_mid);
+        clamped_host.tails.stand(&held, OTHER_RELAY, t_mid);
+        clamped_host.set_held_frames(BTreeSet::from([held.clone()]));
+        // Pause `begin_turn` (call 0 = `begin_batch`) after the paused survey
+        // has already captured `contributing`'s `observed_cap = 100`.
+        clamped_host.begin_turn_gate.hold_from(0);
+        let (mut r, h) = self::runner(&clamped_host, test_policy());
+        h.set_paused(true);
+
+        let step_task = tokio::spawn(async move { r.step().await });
+        wait_until("paused sweep parks at begin_turn", WAIT, || {
+            clamped_host.begin_turn_gate.waiting() > 0
+        })
+        .await;
+        // Remove the contributing route before `begin_batch` executes.
+        clamped_host
+            .routes
+            .lock()
+            .unwrap()
+            .retain(|route| route.route != contributing);
+        clamped_host.begin_turn_gate.open();
+
+        let outcome = ran(step_task.await.unwrap());
+        assert_eq!(outcome.key.route, held);
+        assert_eq!(
+            outcome.outcome,
+            Outcome::NoProgress,
+            "removing the contributing route between survey and begin_batch must not certify 10/11 clamped events"
+        );
+        assert_eq!(
+            acct.unit(&held, OTHER_RELAY).saturated_second,
+            Some(mid_floor),
+            "10/11 clamped reply must mark mid_floor saturated after contributing route disappears"
+        );
+        assert!(
+            !acct.debt(&held, OTHER_RELAY, mid_floor).is_empty(),
+            "saturated second must stay uncovered when contributing route disappears before begin_batch"
+        );
+    }
 }
 
 /// Within the same priority class, `select::pick` always chooses healthy relays
@@ -6584,7 +6914,11 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             self.queue(async move { inner.turn(turn).await }).await
         }
 
-        async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        async fn debt_turn<T, F>(
+            &self,
+            paused: Option<tokio::sync::watch::Receiver<bool>>,
+            turn: F,
+        ) -> Option<StorageResult<T>>
         where
             F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
                 + Send
@@ -6592,7 +6926,8 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             T: Send + 'static,
         {
             let inner = Arc::clone(&self.inner);
-            self.queue(async move { inner.debt_turn(turn).await }).await
+            self.queue(async move { inner.debt_turn(paused, turn).await })
+                .await
         }
 
         async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -6644,7 +6979,7 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             self.inner.now_seconds()
         }
 
-        fn surveyed(&self, catching_up: BTreeSet<TransportReconciliationRoute>) {
+        fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>) {
             self.inner.surveyed(catching_up);
         }
     }
@@ -7642,15 +7977,3774 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         "route_a on relay_2 must remain untouched by route_b loss"
     );
 
+    // 3b. Pausing maintenance across both a no-held wake and a held-route
+    //     paused wake, then resuming, must preserve `route_a`'s established
+    //     tail-less window instead of re-polling a fresh cutoff at `now`.
+    handle.set_paused(true);
+    clock.advance(60);
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    assert!(matches!(runner.step().await, Step::Idle { next_due: None }));
+
+    clock.advance(60);
+    handle.set_hints(PriorityHints {
+        held: BTreeSet::from([route_b.clone()]),
+        window: BTreeSet::from([route_b.clone()]),
+    });
+    drain(&mut runner, &clock, |ran| {
+        assert_eq!(
+            ran.key.route, route_b,
+            "paused maintenance may only run held route_b"
+        );
+    })
+    .await;
+
+    handle.set_hints(PriorityHints::default());
+    handle.set_paused(false);
+    clock.advance(60);
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    drain(&mut runner, &clock, |ran| {
+        assert!(
+            ran.key.route != route_a || ran.key.relay == "wss://dead.example",
+            "resuming maintenance must preserve quiet tail-less route_a's window"
+        );
+    })
+    .await;
+    assert_eq!(
+        relay_2.queries().len(),
+        1,
+        "route_a on relay_2 must not re-sweep after pause and resume"
+    );
+
+    // 3c. A receipt released for quiet tail-less `route_a` beyond its settled
+    //     cutoff while paused — followed by a held-route wake on `route_b`
+    //     that advances `windows_uncover_mark` — must NOT be dropped on resume.
+    handle.set_paused(true);
+    account.app.ensure_account_projection("alice").unwrap();
+    let released_group_id = cgka_traits::types::GroupId::new(vec![1; 16]);
+    account
+        ._storage
+        .put_group(&cgka_traits::group::Group {
+            id: released_group_id.clone(),
+            name: "route-a".into(),
+            description: String::new(),
+            epoch: cgka_traits::EpochId(1),
+            members: vec![],
+            required_capabilities: Default::default(),
+            protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: cgka_traits::EpochId(0),
+            local_copy_install_epoch: cgka_traits::EpochId(0),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        })
+        .unwrap();
+    let released_at = start + 10;
+    let released_event_id = [0xAB; 32];
+    account
+        .app
+        .record_reconciliation_items(std::iter::once((
+            &route_a,
+            &storage_sqlite::TransportReconciliationItem {
+                event_id: released_event_id,
+                created_at: released_at,
+            },
+        )))
+        .unwrap();
+    let released_record = cgka_traits::MessageRecord {
+        id: cgka_traits::types::MessageId::new(released_event_id.to_vec()),
+        group_id: released_group_id,
+        epoch: cgka_traits::types::EpochId(1),
+        state: cgka_traits::MessageState::Processed,
+        payload: Vec::new(),
+        deferred_peel: None,
+    };
+    cgka_traits::storage::MessageStorage::release_message_for_replay_without_stall_evidence(
+        &account._storage,
+        &released_record,
+    )
+    .unwrap();
+    assert_eq!(
+        account
+            .app
+            .recovery_coverage_newest_released([&route_a])
+            .unwrap()
+            .get(&route_a)
+            .copied(),
+        Some(released_at)
+    );
+    // Run a paused held-route survey for `route_b` so `windows_uncover_mark`
+    // advances while `route_a` is quiet and skipped.
+    handle.set_hints(PriorityHints {
+        held: BTreeSet::from([route_b.clone()]),
+        window: BTreeSet::from([route_b.clone()]),
+    });
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    drain(&mut runner, &clock, |ran| {
+        assert_eq!(
+            ran.key.route, route_b,
+            "paused maintenance must not run quiet route_a during held route_b wake"
+        );
+    })
+    .await;
+    assert_eq!(
+        relay_2.queries().len(),
+        1,
+        "quiet route_a on relay_2 must stay unqueried while paused"
+    );
+
+    // Resuming maintenance must recover `route_a`'s released receipt at
+    // `released_at` even though `windows_uncover_mark` already advanced.
+    handle.set_hints(PriorityHints::default());
+    handle.set_paused(false);
+    wake_tx.send_modify(|count| *count = count.wrapping_add(1));
+    drain(&mut runner, &clock, |_| {}).await;
+    let relay_2_after_release = relay_2.queries();
+    assert_eq!(
+        relay_2_after_release.len(),
+        2,
+        "resuming maintenance must recover quiet route_a's released receipt"
+    );
+    assert!(
+        relay_2_after_release[1].until >= released_at,
+        "resumed query must cover released_at={released_at}, got {:?}",
+        relay_2_after_release[1]
+    );
+
     // 4. Explicit `connectivity_restored` DOES renew all tail-less windows.
     clock.advance(60);
     handle.connectivity_restored();
     drain(&mut runner, &clock, |_| {}).await;
     assert_eq!(
         relay_2.queries().len(),
-        2,
+        3,
         "ConnectivityRestored must renew tail-less windows"
     );
+}
+
+/// Pausing maintenance (`RecoveryRunnerHandle::set_paused(true)`) suspends
+/// background debt sweeps, periodic NIP-77 re-checks, epoch-gap return visits,
+/// and timed probes on quiet groups while keeping live-frame fence unblocking
+/// and explicit foreground repair active; resuming immediately restores normal
+/// background recovery (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_maintenance_gates_background_recovery_while_serving_held_frames_and_repair() {
+    let account = epoch_account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let quiet_debt = group(1);
+    let quiet_recheck = group(2);
+    let held_group = group(3);
+    let resumed_group = group(4);
+    let since = t0 - HOUR;
+
+    account.goal(&quiet_debt, since);
+    account.goal(&quiet_recheck, since);
+    account.live_boundary(&quiet_recheck, RELAY, since, t0 - 1);
+    account.recheck_due(&quiet_recheck);
+    account.goal(&held_group, since);
+
+    let held_event = event([3; 32], t0 - 30);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![held_event])
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            epoch_route(&quiet_debt, &[RELAY], 0x0a),
+            required(&quiet_recheck, &[RELAY]),
+            required(&held_group, &[RELAY]),
+            required(&resumed_group, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&quiet_debt, &quiet_recheck, &held_group, &resumed_group] {
+        host.tails.stand(route, RELAY, t0);
+    }
+    record_caps(&account.app, RELAY, caps(500, true), t0);
+    account.arm_gap();
+
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    // 1. With no held live frames, paused maintenance runs ZERO background
+    //    sweeps, ZERO periodic NIP-77 re-checks, ZERO epoch-gap visits, and
+    //    schedules no background wake timer (`next_due == None`).
+    assert_eq!(idle(runner.step().await), None);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused maintenance must not run background debt sweeps or NIP-77 rechecks"
+    );
+    assert!(relay.comparisons().is_empty());
+    let gap_before = &account.app.recovery_epoch_gaps().unwrap()[0];
+    assert_eq!((gap_before.visits, gap_before.in_progress), (0, false));
+
+    // 2. When a group has an actual buffered live frame held behind a fence,
+    //    ONLY that held group recovers and admits while paused; quiet groups
+    //    (including armed epoch-gap visits during `admit()`) stay untouched.
+    host.set_held_frames(BTreeSet::from([held_group.clone()]));
+    let outcomes = run_until_idle(&mut runner, 10).await;
+    assert!(!outcomes.is_empty());
+    assert_eq!(
+        account.admitted_events(),
+        1,
+        "held live-frame group must admit its recovered event while paused"
+    );
+    assert!(
+        account.debt(&held_group, RELAY, t0 - 1).is_empty(),
+        "held live-frame group must still unblock while maintenance is paused"
+    );
+    assert!(
+        !account.debt(&quiet_debt, RELAY, t0 - 1).is_empty(),
+        "quiet debt group must remain untouched while maintenance is paused"
+    );
+    let gap_after_held_admit = &account.app.recovery_epoch_gaps().unwrap()[0];
+    assert_eq!(
+        (
+            gap_after_held_admit.visits,
+            gap_after_held_admit.in_progress
+        ),
+        (0, false),
+        "admitting a held frame while paused must not advance quiet epoch-gap visits"
+    );
+    assert!(
+        relay.comparisons().is_empty(),
+        "periodic NIP-77 recheck must remain paused"
+    );
+    host.set_held_frames(BTreeSet::new());
+
+    // 3. Explicit foreground repair still sweeps, advances epoch-gap visits,
+    //    and re-checks quiet groups even while background maintenance is paused.
+    let end = runner
+        .repair(&PassBound::within(Duration::from_secs(60)))
+        .await;
+    assert!(matches!(end, RepairEnd::Covered));
+    assert!(
+        account.debt(&quiet_debt, RELAY, t0 - 1).is_empty(),
+        "explicit repair must still recover quiet debt while paused"
+    );
+    assert!(
+        account.app.recovery_epoch_gaps().unwrap()[0].visits >= 1,
+        "explicit repair must still advance armed epoch-gap visits while paused"
+    );
+    assert!(
+        !relay.comparisons().is_empty(),
+        "explicit repair must still run re-checks while paused"
+    );
+
+    // 4. New background debt arriving while paused stays idle until resumed,
+    //    then drains as soon as `set_paused(false)` is called.
+    clock.advance(60);
+    let t1 = clock.now();
+    account.loss(&resumed_group, t1 - 30);
+    host.tails.stand(&resumed_group, RELAY, t1);
+    assert_eq!(idle(runner.step().await), None);
+    assert!(
+        !account.debt(&resumed_group, RELAY, t1 - 1).is_empty(),
+        "new background debt must wait while maintenance remains paused"
+    );
+
+    handle.set_paused(false);
+    let resumed = run_until_idle(&mut runner, 10).await;
+    assert!(!resumed.is_empty());
+    assert!(
+        account.debt(&resumed_group, RELAY, t1 - 1).is_empty(),
+        "resuming maintenance must immediately recover queued background debt"
+    );
+}
+
+/// While background maintenance is paused, a pool reconnect on a cooling relay
+/// needed by a live-fenced frame still arms its reconnect probe immediately,
+/// while reconnects on quiet cooling relays stay deferred until maintenance
+/// resumes (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn paused_maintenance_processes_reconnect_for_held_frame_relay_while_deferring_quiet_relays()
+{
+    let (account, clock, t0) = timed_account();
+    let held_group = group(1);
+    let quiet_group = group(2);
+    let since = t0 - HOUR;
+
+    account.goal(&held_group, since);
+    account.goal(&quiet_group, since);
+
+    let mut policy = account.cool_relay(&held_group, t0);
+    for _ in 0..policy.unit.cooldown_after_unreachable {
+        account
+            .app
+            .settle_recovery_unit(
+                &quiet_group,
+                OTHER_RELAY,
+                Outcome::Unreachable,
+                &policy.unit,
+                t0,
+            )
+            .unwrap();
+    }
+    policy.sweep.min_request_interval = Duration::ZERO;
+    assert!(account.health(RELAY).cooldown.is_some());
+    assert!(account.health(OTHER_RELAY).cooldown.is_some());
+
+    let held_relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let quiet_relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&held_group, &[RELAY]),
+            required(&quiet_group, &[OTHER_RELAY]),
+        ],
+        &[&held_relay, &quiet_relay],
+    );
+    host.tails.stand(&held_group, RELAY, t0);
+    host.tails.stand(&quiet_group, OTHER_RELAY, t0);
+    host.set_held_frames(BTreeSet::from([held_group.clone()]));
+
+    let (runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+    let task = runner.spawn();
+
+    // Wait for the paused runner to enter idle sleep against `RELAY`'s cooldown.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(held_relay.requests(), 0, "held relay is still cooling");
+    assert_eq!(
+        quiet_relay.requests(),
+        0,
+        "quiet relay is cooling and paused"
+    );
+
+    // Both relays reconnect via the pool while maintenance is paused.
+    host.connect(OTHER_RELAY);
+    host.connect(RELAY);
+
+    // Only the held-frame relay should read caps, consume its reconnect probe,
+    // and unblock the held group; the quiet relay's reconnect and caps read
+    // must stay deferred.
+    wait_until("held relay sweeps after reconnect", WAIT, || {
+        held_relay.requests() > 0 && account.debt(&held_group, RELAY, t0 - 1).is_empty()
+    })
+    .await;
+    let paused_caps = host.caps_relays.lock().unwrap().clone();
+    assert!(
+        paused_caps.iter().any(|relay| relay == RELAY),
+        "held-frame relay should run its NIP-11 caps read while paused"
+    );
+    assert!(
+        paused_caps.iter().all(|relay| relay != OTHER_RELAY),
+        "quiet relay must not run any NIP-11 caps read while paused: {paused_caps:?}"
+    );
+    assert!(
+        account.health(RELAY).cooldown.is_none(),
+        "held-frame relay reconnect probe should clear its cooldown"
+    );
+    assert_eq!(
+        quiet_relay.requests(),
+        0,
+        "quiet relay must not sweep on reconnect while maintenance is paused"
+    );
+    assert!(
+        account.health(OTHER_RELAY).cooldown.is_some(),
+        "quiet relay cooldown must stay untouched until maintenance resumes"
+    );
+
+    // Resuming maintenance immediately processes the deferred reconnect and
+    // caps read for the quiet relay and recovers its debt without waiting out
+    // the old cooldown.
+    handle.set_paused(false);
+    wait_until("quiet relay sweeps after resume", WAIT, || {
+        quiet_relay.requests() > 0 && account.debt(&quiet_group, OTHER_RELAY, t0 - 1).is_empty()
+    })
+    .await;
+    assert!(
+        host.caps_relays
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|relay| relay == OTHER_RELAY),
+        "resuming maintenance should run the deferred quiet relay caps read"
+    );
+    assert!(
+        account.health(OTHER_RELAY).cooldown.is_none(),
+        "resuming maintenance should process the deferred quiet reconnect"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+
+    // Shared-relay case: when a held group triggers a reconnect on `RELAY`
+    // while paused, a quiet tail-less group sharing `RELAY` whose settled
+    // window was cleared must appear in `catching_up` status without being
+    // fetched.
+    let shared_held = group(3);
+    let shared_quiet = group(4);
+    let t_shared = clock.now();
+    account.goal(&shared_held, t_shared - HOUR);
+    account.goal(&shared_quiet, t_shared - HOUR);
+    account.swept(&shared_quiet, RELAY, &[], t_shared - HOUR, t_shared);
+    let shared_policy = account.cool_relay(&shared_held, t_shared);
+    let shared_relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let shared_host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&shared_held, &[RELAY]),
+            required(&shared_quiet, &[RELAY]),
+        ],
+        &[&shared_relay],
+    );
+    shared_host.tails.stand(&shared_held, RELAY, t_shared);
+    // `shared_quiet` is tail-less (`history_end == None`) and covered through `t_shared`.
+    let (mut shared_runner, shared_handle) = self::runner(&shared_host, shared_policy);
+    // Establish `shared_quiet`'s settled background window at `t_shared` before
+    // pausing (`shared_held` is cooling on `RELAY`, so zero fetches occur).
+    let _ = idle(shared_runner.step().await);
+    assert_eq!(shared_relay.requests(), 0);
+    assert!(
+        !shared_host
+            .catching_up
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|set| set.contains(&shared_quiet)),
+        "covered quiet tail-less group must start absent from catching_up"
+    );
+
+    shared_handle.set_paused(true);
+    shared_host.set_held_frames(BTreeSet::from([shared_held.clone()]));
+    let _ = idle(shared_runner.step().await);
+    clock.advance(20);
+    shared_handle.relay_reconnected(RELAY);
+
+    // Step runs `shared_held` (sweeping its held debt) and refreshes
+    // `shared_quiet`'s status after clearing its window on `RELAY` without
+    // fetching `shared_quiet`.
+    let swept_held = ran(shared_runner.step().await);
+    assert_eq!(swept_held.key.route, shared_held);
+    assert_eq!(swept_held.outcome, Outcome::Advanced);
+    let _ = idle(shared_runner.step().await);
+    assert_eq!(
+        shared_relay.requests(),
+        1,
+        "only shared_held may fetch on reconnect while paused; shared_quiet must not fetch"
+    );
+    assert!(
+        !account.debt(&shared_quiet, RELAY, t_shared + 20).is_empty(),
+        "shared_quiet must remain unfetched while paused"
+    );
+    assert!(
+        shared_host
+            .catching_up
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|set| set.contains(&shared_quiet)),
+        "quiet tail-less group sharing the reconnected held relay must surface in catching_up"
+    );
+}
+
+/// If maintenance pauses while a multi-relay reconnect batch is already in
+/// flight on its first slow NIP-11 caps read, the runner aborts the quiet caps
+/// batch without starting reads for remaining relays, unblocks queued
+/// foreground repair immediately, and replays the requeued reconnects once
+/// maintenance resumes (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn paused_maintenance_stops_in_flight_multi_relay_reconnect_caps_batch() {
+    let (account, clock, t0) = timed_account();
+    let group_a = group(1);
+    let group_b = group(2);
+    let since = t0 - HOUR;
+
+    account.goal(&group_a, since);
+    account.goal(&group_b, since);
+    account.live_boundary(&group_a, RELAY, since, t0 - 1);
+    account.live_boundary(&group_b, OTHER_RELAY, since, t0 - 1);
+    account.rechecked(&group_a, RELAY, t0);
+    account.rechecked(&group_b, OTHER_RELAY, t0);
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, true)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&group_a, &[RELAY]),
+            required(&group_b, &[OTHER_RELAY]),
+        ],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&group_a, RELAY, t0);
+    host.tails.stand(&group_b, OTHER_RELAY, t0);
+
+    let (runner, handle) = runner(&host, test_policy());
+    let task = runner.spawn();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.caps_calls.load(Ordering::SeqCst), 0);
+
+    // Hold the first caps read, then trigger a two-relay reconnect batch while
+    // unpaused so the runner enters `take_reconnects_with_lanes`.
+    host.caps_gate.hold_from(0);
+    host.connect(RELAY);
+    host.connect(OTHER_RELAY);
+    wait_until("first caps read started", WAIT, || {
+        host.caps_calls.load(Ordering::SeqCst) == 1 && host.caps_gate.waiting() == 1
+    })
+    .await;
+
+    // Pausing mid-batch aborts the pending quiet caps read and must not start
+    // the second relay's caps read.
+    handle.set_paused(true);
+    wait_until("pending quiet caps read cancelled on pause", WAIT, || {
+        host.caps_gate.waiting() == 0
+    })
+    .await;
+    let paused_caps = host.caps_relays.lock().unwrap().clone();
+    assert_eq!(
+        paused_caps,
+        vec![RELAY.to_owned()],
+        "pausing mid-batch must not start caps reads for remaining quiet relays"
+    );
+
+    // Open the gate so explicit foreground repair can process immediately
+    // without having been blocked behind the quiet batch.
+    host.caps_gate.open();
+    let end = handle
+        .repair(PassBound::within(Duration::from_secs(30)))
+        .await
+        .expect("explicit repair succeeds promptly after mid-batch pause");
+    assert!(matches!(end, RepairEnd::Covered));
+    let repaired_caps = host.caps_relays.lock().unwrap().clone();
+    assert!(
+        repaired_caps.iter().any(|relay| relay == OTHER_RELAY),
+        "explicit repair should replay the requeued second relay's caps read: {repaired_caps:?}"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// Paused maintenance (`HeldFramesOnly`) applies the same recovery scope to
+/// broken-unit probe arming and probe wake deadlines: due quiet probes are not
+/// armed while paused, while a held route's future probe still schedules its
+/// wake deadline and arms on time without waiting for resume (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_maintenance_scopes_broken_unit_probe_arming_and_deadlines_to_held_routes() {
+    let (account, clock, t0) = timed_account();
+    let quiet_group = group(1);
+    let held_group = group(2);
+    let since = t0 - HOUR;
+
+    let policy = test_policy();
+    account.goal(&quiet_group, since);
+    account.goal(&held_group, since);
+
+    // Quiet group's broken probe is already due at `t0`.
+    let quiet_parked_at = t0 - RUNNER_PROBE_BASE_SECS;
+    account
+        .app
+        .begin_recovery_unit_attempt(&quiet_group, RELAY, None, quiet_parked_at)
+        .unwrap();
+    let quiet_parked = account
+        .app
+        .settle_recovery_unit(
+            &quiet_group,
+            RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            quiet_parked_at,
+        )
+        .unwrap();
+    assert!(matches!(quiet_parked.state, RecoveryUnitState::Broken(_)));
+    assert_eq!(quiet_parked.next_attempt_at_seconds, t0);
+    assert!(!quiet_parked.probe);
+
+    // Held group's broken probe falls due 100s after `t0`.
+    let held_parked_at = t0 - RUNNER_PROBE_BASE_SECS + 100;
+    account
+        .app
+        .begin_recovery_unit_attempt(&held_group, OTHER_RELAY, None, held_parked_at)
+        .unwrap();
+    let held_parked = account
+        .app
+        .settle_recovery_unit(
+            &held_group,
+            OTHER_RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            held_parked_at,
+        )
+        .unwrap();
+    assert!(matches!(held_parked.state, RecoveryUnitState::Broken(_)));
+    assert_eq!(held_parked.next_attempt_at_seconds, t0 + 100);
+    assert!(!held_parked.probe);
+
+    let quiet_relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let held_relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&quiet_group, &[RELAY]),
+            required(&held_group, &[OTHER_RELAY]),
+        ],
+        &[&quiet_relay, &held_relay],
+    );
+    host.tails.stand(&quiet_group, RELAY, t0);
+    host.tails.stand(&held_group, OTHER_RELAY, t0);
+    host.set_held_frames(BTreeSet::from([held_group.clone()]));
+
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    // At `t0`: held probe is due at `t0 + 100`, quiet probe is due NOW, yet
+    // paused maintenance must NOT arm the quiet probe and MUST return the held
+    // route's future probe deadline (`t0 + 100`).
+    assert_eq!(idle(runner.step().await), Some(t0 + 100));
+    assert!(
+        !account.unit(&quiet_group, RELAY).probe,
+        "paused survey must not arm due broken probes on quiet routes"
+    );
+    assert!(!account.unit(&held_group, OTHER_RELAY).probe);
+    assert_eq!(quiet_relay.requests(), 0);
+    assert_eq!(held_relay.requests(), 0);
+
+    // At `t0 + 100` while still paused: the held route's probe arms and
+    // recovers its unit, while the quiet route's due probe stays unarmed.
+    clock.advance_to(t0 + 100);
+    let summary = ran(runner.step().await);
+    assert_eq!(
+        (&summary.key.route, summary.outcome),
+        (&held_group, Outcome::Advanced)
+    );
+    assert_eq!(
+        account.unit(&held_group, OTHER_RELAY).state,
+        RecoveryUnitState::Active
+    );
+    assert!(
+        !account.unit(&quiet_group, RELAY).probe,
+        "quiet route probe must stay unarmed even after held route probe runs"
+    );
+    assert_eq!(quiet_relay.requests(), 0);
+
+    // Resuming maintenance immediately arms and recovers the quiet route's probe.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(
+        (&resumed.key.route, resumed.outcome),
+        (&quiet_group, Outcome::Advanced)
+    );
+    assert_eq!(
+        account.unit(&quiet_group, RELAY).state,
+        RecoveryUnitState::Active
+    );
+}
+
+/// If `pause_maintenance()` arrives while a background survey debt turn is
+/// already queued on the worker (or right after the survey closure finishes and
+/// before lane spawning), the runner re-checks live pause state inside the
+/// worker turn and discards any stale unpaused survey before spawning quiet
+/// lanes (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_maintenance_while_survey_debt_turn_is_queued_never_arms_quiet_work() {
+    // 1. Pause arrives while the survey debt turn is queued before its closure runs.
+    let account = epoch_account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let quiet_gap = group(1);
+    let quiet_probe = group(2);
+    let since = t0 - HOUR;
+    let policy = test_policy();
+
+    account.goal(&quiet_gap, since);
+    account.goal(&quiet_probe, since);
+    let parked_at = t0 - RUNNER_PROBE_BASE_SECS;
+    account
+        .app
+        .begin_recovery_unit_attempt(&quiet_probe, RELAY, None, parked_at)
+        .unwrap();
+    let parked = account
+        .app
+        .settle_recovery_unit(
+            &quiet_probe,
+            RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            parked_at,
+        )
+        .unwrap();
+    assert_eq!(parked.next_attempt_at_seconds, t0);
+    assert!(!parked.probe);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            epoch_route(&quiet_gap, &[RELAY], 0x0a),
+            required(&quiet_probe, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    host.tails.stand(&quiet_gap, RELAY, t0);
+    host.tails.stand(&quiet_probe, RELAY, t0);
+    record_caps(&account.app, RELAY, caps(500, true), t0);
+
+    // Hold the survey debt turn (index 1, after admission's index 0).
+    host.debt_turn_gate.hold_from(1);
+    let (runner1, handle) = runner(&host, policy);
+    let task = runner1.spawn();
+
+    wait_until("survey debt turn queued", WAIT, || {
+        host.debt_turn_gate.waiting() == 1
+    })
+    .await;
+    // Arm the epoch gap after Turn 0 (`admit`) finished while unpaused, so
+    // only the queued survey turn (Turn 1) can observe it once released.
+    account.arm_gap();
+    handle.set_paused(true);
+    host.debt_turn_gate.open();
+
+    wait_until("queued survey finished", WAIT, || host.debt_turns() >= 2).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        relay.requests(),
+        0,
+        "pausing while survey turn is queued must spawn zero quiet lanes"
+    );
+    assert!(
+        !account.unit(&quiet_probe, RELAY).probe,
+        "pausing while survey turn is queued must not arm quiet broken probes"
+    );
+    let gap = &account.app.recovery_epoch_gaps().unwrap()[0];
+    assert_eq!(
+        (gap.visits, gap.in_progress),
+        (0, false),
+        "pausing while survey turn is queued must not advance quiet epoch-gap visits"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+
+    // 2. Pause arrives right after an unpaused survey closure returns, before
+    //    `plan_background_lanes` spawns lanes: stale `AllDebt` survey is discarded.
+    let (account2, clock2, t2, quiet2) = group_account();
+    account2.goal(&quiet2, t2 - HOUR);
+    let relay2 = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host2 = TestHost::new(
+        &account2,
+        &clock2,
+        vec![required(&quiet2, &[RELAY])],
+        &[&relay2],
+    );
+    host2.tails.stand(&quiet2, RELAY, t2);
+    record_caps(&account2.app, RELAY, caps(500, true), t2);
+    host2.debt_turn_after_gate.hold_from(1);
+
+    let (runner2, handle2) = runner(&host2, test_policy());
+    let task2 = runner2.spawn();
+    wait_until("survey closure finished and awaiting return", WAIT, || {
+        host2.debt_turn_after_gate.waiting() == 1
+    })
+    .await;
+    handle2.set_paused(true);
+    host2.debt_turn_after_gate.open();
+
+    // Wait for the follow-up paused survey turn to run and settle idle.
+    wait_until(
+        "runner settled paused after discarding stale survey",
+        WAIT,
+        || host2.debt_turns() >= 4,
+    )
+    .await;
+    assert_eq!(
+        relay2.requests(),
+        0,
+        "stale unpaused survey must be discarded before spawning quiet lanes"
+    );
+
+    handle2.shutdown();
+    task2.await.unwrap();
+}
+
+/// If recording a paused held-frame relay reconnect fails transiently — even
+/// when a second held-frame relay in the same reconnect batch succeeds while
+/// paced so no lane launches — the runner must retain its reconnect-failure
+/// backoff and retry the failed relay promptly before the hour-long cooldown
+/// ends (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn paused_maintenance_retries_failed_held_frame_reconnect_before_cooldown_ends() {
+    let (account, clock, t0) = timed_account();
+    let held_a = group(1);
+    let held_b = group(2);
+    let since = t0 - HOUR;
+
+    account.goal(&held_a, since);
+    account.goal(&held_b, since);
+    let mut policy = account.cool_relay(&held_a, t0);
+    // Put `held_b` on `OTHER_RELAY` into hour-long `NoProgress` backoff
+    // (`due_at >= t0 + HOUR`) which survives `record_recovery_relay_reconnected`,
+    // so `OTHER_RELAY` succeeds its reconnect write without launching any lane
+    // or generating a lane-completion wake.
+    policy.unit.backoff_base_seconds = HOUR;
+    account
+        .app
+        .begin_recovery_unit_attempt(&held_b, OTHER_RELAY, None, t0)
+        .unwrap();
+    let paced_b = account
+        .app
+        .settle_recovery_unit(&held_b, OTHER_RELAY, Outcome::NoProgress, &policy.unit, t0)
+        .unwrap();
+    assert!(paced_b.next_attempt_at_seconds >= t0 + HOUR);
+    policy.sweep.min_request_interval = Duration::ZERO;
+    let cooling = || account.health(RELAY).cooldown.is_some();
+    assert!(cooling());
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, true)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&held_a, &[RELAY]),
+            required(&held_b, &[OTHER_RELAY]),
+        ],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&held_a, RELAY, t0);
+    host.tails.stand(&held_b, OTHER_RELAY, t0);
+    host.set_held_frames(BTreeSet::from([held_a.clone(), held_b.clone()]));
+
+    let (runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+    let task = runner.spawn();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(relay_a.requests(), 0, "held relay A is cooling");
+    assert_eq!(relay_b.requests(), 0, "held relay B is in unit backoff");
+
+    // Fail the first reconnect write (`RELAY`, sorted before `OTHER_RELAY`)
+    // transiently while `OTHER_RELAY`'s write in the same batch succeeds. The
+    // later success must not clear `RELAY`'s retry backoff.
+    host.fail_next_begin_turns(1);
+    let started = Instant::now();
+    handle.relay_reconnected(RELAY);
+    handle.relay_reconnected(OTHER_RELAY);
+    wait_until(
+        "failed paused reconnect retried despite sibling success",
+        Duration::from_secs(5 * 60),
+        || !cooling() && relay_a.requests() > 0 && account.debt(&held_a, RELAY, t0 - 1).is_empty(),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "paused held-frame reconnect retry must run on short backoff, not 1h cooldown"
+    );
+    assert_eq!(
+        relay_b.requests(),
+        0,
+        "paced sibling relay B must make zero requests across relay A's retry"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// A frozen (`WakeScope::HeldFramesOnly`) one-shot `run_pass` must not arm due
+/// broken-unit probes on quiet routes (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_one_shot_pass_does_not_arm_due_quiet_probes() {
+    let (account, clock, t0, quiet_group) = group_account();
+    let mut policy = test_policy();
+    policy.wake_scope = WakeScope::HeldFramesOnly;
+    account.goal(&quiet_group, t0 - HOUR);
+
+    // Park `quiet_group` so its timed probe is already due at `t0`.
+    let parked_at = t0 - RUNNER_PROBE_BASE_SECS;
+    account
+        .app
+        .begin_recovery_unit_attempt(&quiet_group, RELAY, None, parked_at)
+        .unwrap();
+    let parked = account
+        .app
+        .settle_recovery_unit(
+            &quiet_group,
+            RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            parked_at,
+        )
+        .unwrap();
+    assert!(matches!(parked.state, RecoveryUnitState::Broken(_)));
+    assert_eq!(parked.next_attempt_at_seconds, t0);
+    assert!(!parked.probe);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.single_host(&clock, &quiet_group, &relay);
+    host.tails.stand(&quiet_group, RELAY, t0);
+    let (mut runner, _handle) = runner(&host, policy);
+
+    let report = runner.run_pass(Duration::from_secs(30)).await;
+    assert_eq!(
+        report,
+        PassReport {
+            quanta: 0,
+            advanced: 0,
+        }
+    );
+    assert_eq!(relay.requests(), 0);
+    assert!(
+        !account.unit(&quiet_group, RELAY).probe,
+        "frozen one-shot pass must not arm due broken probes on quiet routes"
+    );
+}
+
+/// When a paused runner observes a future-bounded live-REQ capture at `t0`:
+/// 1. If a retained route's cutoff (`goal_until <= t0`) prevents clock
+///    progression from ever making future seconds owed, the runner must stay
+///    quiescent (`next_due == None`) with zero 1-second timer wakes.
+/// 2. If clock progression CAN make `t0 + 1` owed, `admission::Memory::next_due`
+///    arms the idle timer for `t0 + 1`. A storage failure at `t0 + 1` must honor
+///    admission backoff (`paused_until`) rather than spinning on the expired
+///    `t0 + 1` capture deadline, then persist the fence once backoff elapses and
+///    go quiescent without spinning on later seconds (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn paused_maintenance_persists_future_capture_fence_on_idle_timer_without_wake() {
+    let (account, clock, t0) = timed_account();
+    let uncapped_group = group(1);
+    let capped_group = group(2);
+    let floor = t0 - HOUR;
+    account.goal(&uncapped_group, floor);
+    account.goal(&capped_group, floor);
+    account
+        .app
+        .record_recovery_coverage(
+            &[
+                storage_sqlite::RecoveryCoverageSlice {
+                    route: &uncapped_group,
+                    relay: RELAY,
+                    since_seconds: floor,
+                    until_seconds: t0,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                },
+                storage_sqlite::RecoveryCoverageSlice {
+                    route: &capped_group,
+                    relay: RELAY,
+                    since_seconds: floor,
+                    until_seconds: t0,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                },
+            ],
+            t0,
+        )
+        .unwrap();
+
+    // Part 1: a retained route whose `goal_until <= t0` has a future-dated
+    // capture `[t0 - 30, t0 + 3600]`, yet advancing the clock can never make
+    // `> t0` owed -> runner must go quiescent with zero 1-second timer wakes.
+    let relay_capped = ModelRelay::new(RELAY, caps(500, true)).build();
+    let mut capped_route = required(&capped_group, &[RELAY]);
+    capped_route.goal_until = Some(t0);
+    let host_capped = TestHost::new(&account, &clock, vec![capped_route], &[&relay_capped]);
+    host_capped.counts.lock().unwrap().push(LiveCount {
+        routes: vec![capped_group.clone()],
+        relay: RELAY.to_owned(),
+        since: t0 - 30,
+        oldest_seen: Some(t0 + 3600),
+    });
+    let (mut capped_runner, capped_handle) = runner(&host_capped, test_policy());
+    capped_handle.set_paused(true);
+    assert_eq!(
+        idle(capped_runner.step().await),
+        None,
+        "capped route with goal_until <= t0 must not arm a 1-second capture timer"
+    );
+    assert!(account.app.recovery_unit_fences().unwrap().is_empty());
+
+    // Part 2: uncapped route with future-bounded capture `[t0 - 30, t0 + 3600]`.
+    // Use a 10s local-failure backoff so we can verify that a failed write at
+    // `t0 + 1` honors backoff instead of spinning on the expired `t0 + 1`
+    // capture deadline.
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.single_host(&clock, &uncapped_group, &relay);
+    host.track_live_fences.store(true, Ordering::SeqCst);
+    host.counts.lock().unwrap().push(LiveCount {
+        routes: vec![uncapped_group.clone()],
+        relay: RELAY.to_owned(),
+        since: t0 - 30,
+        oldest_seen: Some(t0 + 3600),
+    });
+
+    let mut policy = test_policy();
+    policy.local_failure_backoff_base_seconds = 10;
+    let (runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+    let task = runner.spawn();
+
+    // Wait for the initial paused pass at `t0` (admit + survey) to finish and
+    // go idle on the `t0 + 1` capture reconciliation timer.
+    wait_until(
+        "initial paused pass finishes at t0",
+        Duration::from_secs(1),
+        || host.debt_turns() >= 2,
+    )
+    .await;
+    assert!(
+        account.app.recovery_unit_fences().unwrap().is_empty(),
+        "no fence should be persisted at t0 while debt through t0 is covered"
+    );
+
+    // Inject one failed admission debt turn at `t0 + 1` WITHOUT calling
+    // `handle.wake()`: the runner wakes on the `t0 + 1` timer, fails admission
+    // planning before writing the fence, and must back off for 10s (`t0 + 11`)
+    // instead of spinning on the expired `t0 + 1` capture deadline.
+    host.fail_debt_preparations(0, 1);
+    let completed_before_t1 = host.debt_turns();
+    clock.advance_to(t0 + 1);
+    wait_until(
+        "paused runner wakes on idle timer at t0 + 1 and finishes backed-off step",
+        Duration::from_secs(5),
+        || {
+            host.failing_preparations.lock().unwrap().1 == 0
+                && host.debt_turns() > completed_before_t1
+        },
+    )
+    .await;
+    assert!(
+        account.app.recovery_unit_fences().unwrap().is_empty(),
+        "failed fence write at t0 + 1 must not persist fence yet"
+    );
+    let turns_after_failure = host.debt_turn_calls.load(Ordering::SeqCst);
+    // Advance 5 seconds inside the 10-second backoff window: zero spin turns!
+    clock.advance_to(t0 + 6);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        host.debt_turn_calls.load(Ordering::SeqCst),
+        turns_after_failure,
+        "expired capture deadline must not override admission failure backoff"
+    );
+
+    // Advance past the 10-second backoff (`t0 + 11`) WITHOUT sending any wake:
+    // admission retries and durably persists `[t0 - 30, t0 + 3600]`.
+    let completed_before_t11 = host.debt_turns();
+    clock.advance_to(t0 + 11);
+    wait_until(
+        "paused runner retries after backoff and persists future capture fence",
+        Duration::from_secs(10),
+        || {
+            !account.app.recovery_unit_fences().unwrap().is_empty()
+                && host.debt_turns() >= completed_before_t11 + 2
+        },
+    )
+    .await;
+    let stored = account.app.recovery_unit_fences().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].route, uncapped_group);
+    assert_eq!(stored[0].range.since_seconds, t0 - 30);
+    assert_eq!(stored[0].range.until_seconds, t0 + 3600);
+    assert_eq!(
+        host.next_fence_expiration(),
+        None,
+        "once [t0 - 30, t0 + 3600] is already owed at t0 + 1, advancing time cannot move release_before and must not keep arming 1-second fence expirations"
+    );
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused quiet future-capture persistence must not issue relay fetches"
+    );
+
+    // Once persisted, advancing time further must not spin on 1-second timers
+    // even though `oldest_seen` is still an hour in the future AND even when
+    // the group carries a staged event blocked behind the existing debt
+    // frontier (`t0 + 1`): a future-ended capture on a member that already owes
+    // older debt cannot move `Group::frontier()` with time alone.
+    let blocked_event = event([1u8; 32], t0 + 50);
+    let mark = account.app.recovery_coverage_mark().unwrap();
+    account
+        .app
+        .stage_recovery_slice(
+            &storage_sqlite::RecoveryStagedSlice {
+                route: &uncapped_group,
+                relay: RELAY,
+                events: &[delivery(&blocked_event)],
+                fetched_bytes: 64,
+                covered: &[],
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            clock.now(),
+        )
+        .unwrap();
+    let turns_before_staged = host.debt_turns();
+    handle.bump();
+    wait_until(
+        "paused runner evaluates blocked staged event once and settles",
+        Duration::from_secs(5),
+        || host.debt_turns() >= turns_before_staged + 2,
+    )
+    .await;
+    assert_eq!(
+        account.app.staged_recovery_total().unwrap().events,
+        1,
+        "staged event at t0 + 50 must stay blocked behind frontier t0 + 1"
+    );
+
+    let turns_after_persist = host.debt_turn_calls.load(Ordering::SeqCst);
+    clock.advance_to(t0 + 70);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        host.debt_turn_calls.load(Ordering::SeqCst),
+        turns_after_persist,
+        "paused runner must stay quiescent with persisted future capture + blocked staged event"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+
+    // Part 3: sibling-relay fence coalescing on the same paused turn evicts
+    // the group from `Admission::read`. `future_capture_reconcile_at` must
+    // refresh the evicted group instead of treating the missing entry as
+    // settled, arm the `t3 + 1` deadline, persist the future capture fence once
+    // `t3 + 1` becomes owed, and survive reopening a fresh runner without live
+    // counts.
+    let t3 = clock.now();
+    let coalesced_group = group(3);
+    account.goal(&coalesced_group, t3 - HOUR);
+    account.swept(&coalesced_group, RELAY, &[], t3 - HOUR, t3);
+    let relay_a = ModelRelay::new(RELAY, caps(500, true)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host_coalesced = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&coalesced_group, &[RELAY, OTHER_RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    host_coalesced.set_counts(vec![
+        // Sibling relay `OTHER_RELAY` has two disjoint owed captures so
+        // `fences_per_unit = 1` coalesces them and evicts `coalesced_group`
+        // from `Admission::read` during `record_fences_for_scope`.
+        LiveCount {
+            routes: vec![coalesced_group.clone()],
+            relay: OTHER_RELAY.to_owned(),
+            since: t3 - 600,
+            oldest_seen: Some(t3 - 500),
+        },
+        LiveCount {
+            routes: vec![coalesced_group.clone()],
+            relay: OTHER_RELAY.to_owned(),
+            since: t3 - 200,
+            oldest_seen: Some(t3 - 100),
+        },
+        // `RELAY` is covered through `t3` and carries a future-bounded capture
+        // `[t3 - 10, t3 + 60]` that first owes a second at `t3 + 1`.
+        LiveCount {
+            routes: vec![coalesced_group.clone()],
+            relay: RELAY.to_owned(),
+            since: t3 - 10,
+            oldest_seen: Some(t3 + 60),
+        },
+    ]);
+    let mut coalesced_policy = test_policy();
+    coalesced_policy.fences_per_unit = 1;
+    let (mut coalesced_runner, coalesced_handle) = self::runner(&host_coalesced, coalesced_policy);
+    coalesced_handle.set_paused(true);
+
+    assert_eq!(
+        idle(coalesced_runner.step().await),
+        Some(t3 + 1),
+        "sibling fence coalescing must not suppress the t3 + 1 reconciliation deadline for RELAY's future capture"
+    );
+    assert!(
+        account
+            .app
+            .recovery_unit_fences()
+            .unwrap()
+            .iter()
+            .any(|f| f.route == coalesced_group
+                && f.relay == OTHER_RELAY
+                && f.range.since_seconds == t3 - 600
+                && f.range.until_seconds == t3 - 100),
+        "sibling relay's two captures must have coalesced into a single fence on the same turn"
+    );
+    assert!(
+        !account
+            .app
+            .recovery_unit_fences()
+            .unwrap()
+            .iter()
+            .any(|f| f.route == coalesced_group && f.relay == RELAY),
+        "RELAY's future capture is not owed yet at t3"
+    );
+
+    clock.advance_to(t3 + 1);
+    assert_eq!(
+        idle(coalesced_runner.step().await),
+        None,
+        "paused step at t3 + 1 must persist RELAY's future capture and go quiescent"
+    );
+    assert_eq!(relay_a.requests(), 0);
+    assert_eq!(relay_b.requests(), 0);
+    assert!(
+        account
+            .app
+            .recovery_unit_fences()
+            .unwrap()
+            .iter()
+            .any(|f| f.route == coalesced_group
+                && f.relay == RELAY
+                && f.range.since_seconds == t3 - 10
+                && f.range.until_seconds == t3 + 60),
+        "RELAY's future capture fence must be persisted at t3 + 1 despite earlier sibling coalescing"
+    );
+
+    // Reopen a fresh runner with empty live counts (simulating restart) and
+    // confirm the persisted fence still holds live frames for `coalesced_group`.
+    drop(coalesced_runner);
+    let reopened_host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&coalesced_group, &[RELAY])],
+        &[&relay_a],
+    );
+    let reopened_fences = reopened_host
+        .debt_turn(None, |turn, _| admission::live_fences(turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        reopened_fences
+            .iter()
+            .any(|fence| fence.routes.contains(&coalesced_group) && fence.release_before == t3 + 1),
+        "persisted future-capture fence must survive reopening without live counts"
+    );
+}
+
+/// Coverage can already reach past now when a relay's clock runs ahead. A
+/// paused runner holding a capture that ends later still sleeps until the
+/// first second it will owe, rather than waking every second on the way there
+/// (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_future_capture_sleeps_until_the_first_second_it_will_owe() {
+    // Seconds from now: covered through, the capture, and when it first owes.
+    let cases = [
+        ("covered past now", 600, (0, 3600), Some(601)),
+        ("starts later", 0, (100, 3600), Some(100)),
+        ("covered whole", 600, (0, 300), None),
+    ];
+    for (case, covered, (since, until), owes_in) in cases {
+        let (account, clock, t0) = timed_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+        let route = group(1);
+        let (since, until) = (t0 + since, t0 + until);
+        let owes_at = owes_in.map(|seconds| t0 + seconds);
+        account.goal(&route, t0 - HOUR);
+        account.swept(&route, RELAY, &[], t0 - HOUR, t0 + covered);
+        let host = account.single_host(&clock, &route, &relay);
+        host.track_live_fences.store(true, Ordering::SeqCst);
+        host.set_counts(vec![LiveCount {
+            routes: vec![route.clone()],
+            relay: RELAY.to_owned(),
+            since,
+            oldest_seen: Some(until),
+        }]);
+        let (mut runner, handle) = runner(&host, test_policy());
+        handle.set_paused(true);
+        assert_eq!(
+            idle(runner.step().await),
+            owes_at,
+            "{case}: admission sleeps until the capture first owes"
+        );
+        assert_eq!(
+            host.next_fence_expiration(),
+            owes_at,
+            "{case}: the cached fences last until the capture first owes"
+        );
+        assert!(account.fences().is_empty(), "{case}: nothing is owed yet");
+
+        if let Some(owes_at) = owes_at {
+            clock.advance_to(owes_at);
+            assert_eq!(idle(runner.step().await), None, "{case}");
+            let fences = account.fences();
+            assert_eq!(fences.len(), 1, "{case}: fenced the second it owes");
+            assert_eq!(fences[0].2.since_seconds, since, "{case}");
+            assert_eq!(fences[0].2.until_seconds, until, "{case}");
+        }
+        assert_eq!(
+            relay.requests(),
+            0,
+            "{case}: a paused runner fetches nothing"
+        );
+    }
+}
+
+/// A staged event held behind one relay's debt waits for that debt. Another
+/// relay of the group that owes nothing is looked at again when it next owes,
+/// not every second while its coverage already reaches past now, and sooner
+/// if it loses that coverage (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_blocked_staging_sleeps_until_a_covered_relay_next_owes() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - 300;
+    let route = group(76);
+    account.goal(&route, floor);
+    let staged = event([76; 32], t0 - 150);
+    account.swept(
+        &route,
+        OTHER_RELAY,
+        std::slice::from_ref(&staged),
+        floor,
+        t0 + 600,
+    );
+    let owing = ModelRelay::new(RELAY, caps(500, false)).build();
+    let covered = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let host = account.paired_host(&clock, &route, &owing, &covered);
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + 601),
+        "nothing about the group changes before its covered relay owes"
+    );
+    account.loss(&route, t0 + 300);
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + 300),
+        "lost coverage brings the wake forward"
+    );
+    clock.advance_to(t0 + 300);
+    assert_eq!(
+        idle(runner.step().await),
+        None,
+        "both relays owe, so the clock alone changes nothing more"
+    );
+    assert!(
+        account.admitted().is_empty(),
+        "the event stays staged behind the owing relay"
+    );
+    assert_eq!(owing.requests() + covered.requests(), 0, "still paused");
+}
+
+/// A relay that stopped answering still serves its group while it owes
+/// nothing, so what the group may release can change once it owes again. The
+/// cached fences last until that second, past what the relay already covers
+/// (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
+    let (account, clock, t0) = timed_account();
+    let route = group(77);
+    let policy = test_policy();
+    account.goal(&route, t0 - HOUR);
+    account.swept(&route, RELAY, &[], t0 - HOUR, t0 + 600);
+    account
+        .app
+        .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
+        .unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.single_host(&clock, &route, &relay);
+    host.track_live_fences.store(true, Ordering::SeqCst);
+    host.set_counts(vec![LiveCount {
+        routes: vec![route.clone()],
+        relay: RELAY.to_owned(),
+        since: t0,
+        oldest_seen: Some(t0 + 300),
+    }]);
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    idle(runner.step().await);
+    assert_eq!(host.next_fence_expiration(), Some(t0 + 601));
+    assert_eq!(relay.requests(), 0, "a paused runner fetches nothing");
+}
+
+/// An account can start or reconnect paused before it has any route. Its
+/// first survey still says nothing is catching up, instead of leaving the
+/// status at "never surveyed"; later surveys that looked at nothing stay
+/// silent (mdk#4625).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_start_without_routes_publishes_its_first_survey_once() {
+    let (account, clock, _) = timed_account();
+    let host = TestHost::new(&account, &clock, Vec::new(), &[]);
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().take(),
+        Some(BTreeSet::new()),
+        "the first survey is published although no route was in scope"
+    );
+
+    idle(runner.step().await);
+    assert_eq!(
+        *host.catching_up.lock().unwrap(),
+        None,
+        "a later survey with nothing in scope publishes nothing"
+    );
+}
+
+/// Pausing maintenance must not clear `catching_up` status for unsurveyed quiet
+/// routes: a paused survey merges status updates only for the routes it
+/// actually surveyed, preserving quiet routes until a full unpaused survey
+/// refreshes them (`mdk#4625`).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_maintenance_preserves_catching_up_status_for_unsurveyed_quiet_routes() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_group = group(71);
+    let held_group = group(72);
+
+    let relay_held = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_quiet = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    account.goal(&quiet_group, floor);
+
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&quiet_group, &[OTHER_RELAY]),
+            required(&held_group, &[RELAY]),
+        ],
+        &[&relay_held, &relay_quiet],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // 1. Initial unpaused survey observes `quiet_group` owing required history
+    //    debt and publishes it as catching up.
+    let initial = ran(runner.step().await);
+    assert_eq!(initial.key.route, quiet_group);
+    assert_eq!(initial.outcome, RecoveryUnitOutcome::Unreachable);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone()])),
+        "unpaused survey must report quiet_group as catching up"
+    );
+
+    // 2. Pause maintenance with no live-held frames: the empty paused survey
+    //    must preserve `quiet_group` in the published catching-up set.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone()])),
+        "empty paused survey must not clear catching_up for unsurveyed quiet_group"
+    );
+
+    // 3. Give `held_group` debt and a live-held frame while paused: the scoped
+    //    paused survey adds `held_group` while sweeping it. Simulate production
+    //    ordering where the next admission turn releases `held_group`'s live
+    //    frame BEFORE the following survey reads held routes: the one-shot
+    //    status refresh must still clear `held_group` without issuing background
+    //    fetches, while keeping `quiet_group` intact.
+    account.goal(&held_group, floor);
+    host.set_held_frames(BTreeSet::from([held_group.clone()]));
+    let held_run = ran(runner.step().await);
+    assert_eq!(held_run.key.route, held_group);
+    assert_eq!(held_run.outcome, RecoveryUnitOutcome::Advanced);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone(), held_group.clone()])),
+        "scoped paused survey must merge held_group into catching_up without dropping quiet_group"
+    );
+    let held_requests_after_sweep = relay_held.requests();
+    host.set_held_frames(BTreeSet::new());
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_held.requests(),
+        held_requests_after_sweep,
+        "one-shot status refresh after releasing live frame must not issue fetches"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone()])),
+        "releasing held_group's live frame after settling debt must clear held_group while preserving quiet_group"
+    );
+
+    // 4. Pause-boundary transition: while unpaused, `held_group` owes debt and
+    //    is held, its unpaused final sweep settles that debt, and maintenance
+    //    pauses + admission releases the live frame BEFORE the first paused
+    //    survey runs. Retaining the held-and-catching-up subset from the prior
+    //    full survey must let that first paused survey clear `held_group`
+    //    while keeping `quiet_group` published.
+    handle.set_paused(false);
+    account.loss(&held_group, floor);
+    host.set_held_frames(BTreeSet::from([held_group.clone()]));
+    let unpaused_final = ran(runner.step().await);
+    assert_eq!(unpaused_final.key.route, held_group);
+    assert_eq!(unpaused_final.outcome, RecoveryUnitOutcome::Advanced);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone(), held_group.clone()])),
+        "unpaused survey before pause must publish both quiet_group and held_group"
+    );
+    let requests_before_pause_boundary = relay_held.requests();
+    handle.set_paused(true);
+    host.set_held_frames(BTreeSet::new());
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_held.requests(),
+        requests_before_pause_boundary,
+        "pause-boundary status refresh must not issue fetches"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone()])),
+        "first paused survey after unpaused final sweep + hold release must clear held_group while preserving quiet_group"
+    );
+
+    // 5. While STILL paused, clearing a quiet route's debt via live coverage
+    //    (e.g. an empty live EOSE) or a standing live tail must clear its
+    //    published catching-up status without issuing any history fetch.
+    let quiet_live_eose_group = group(73);
+    let quiet_tail_group = group(74);
+    account.goal(&quiet_live_eose_group, floor);
+    account.goal(&quiet_tail_group, floor);
+    host.routes.lock().unwrap().extend([
+        required(&quiet_live_eose_group, &[OTHER_RELAY]),
+        required(&quiet_tail_group, &[OTHER_RELAY]),
+    ]);
+    // Run one unpaused step so all three quiet routes are published as
+    // catching up, then pause maintenance again.
+    handle.set_paused(false);
+    let _ = ran(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([
+            quiet_group.clone(),
+            quiet_live_eose_group.clone(),
+            quiet_tail_group.clone(),
+        ])),
+        "all three quiet routes must be published as catching up before pausing"
+    );
+    handle.set_paused(true);
+    let quiet_requests_before_live = relay_quiet.requests();
+
+    // 5a. Empty live EOSE proves `quiet_live_eose_group`'s remaining history
+    //     while paused (with no held frames): status clears with zero fetches.
+    record_boundary(
+        &account.app,
+        &quiet_live_eose_group,
+        OTHER_RELAY,
+        floor,
+        t0,
+        t0,
+    );
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_quiet.requests(),
+        quiet_requests_before_live,
+        "paused live-coverage status refresh must not issue history fetches"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([
+            quiet_group.clone(),
+            quiet_tail_group.clone(),
+        ])),
+        "proving quiet_live_eose_group via live coverage while paused must clear it from catching_up"
+    );
+
+    // 5b. Standing live tail covers `quiet_tail_group`'s debt (without writing
+    //     a coverage slice) while paused: status clears with zero fetches.
+    host.tails.stand(&quiet_tail_group, OTHER_RELAY, floor);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_quiet.requests(),
+        quiet_requests_before_live,
+        "paused live-tail status refresh must not issue history fetches"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_group.clone()])),
+        "covering quiet_tail_group via standing live tail while paused must clear it from catching_up"
+    );
+
+    // 6. Resume maintenance and make `OTHER_RELAY` reachable: full unpaused
+    //    survey drains `quiet_group` and then clears the catching-up set.
+    relay_quiet.reachable.store(true, Ordering::SeqCst);
+    host.connect(OTHER_RELAY);
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, quiet_group);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "full unpaused survey after draining quiet_group must clear catching_up"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock` directly.
+#[tokio::test]
+async fn paused_admission_wakes_on_blocked_staging_cooldown_expiry_and_admits() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - 300;
+    let route = group(73);
+    let mut policy = test_policy();
+    policy.unit.cooldown_base_seconds = 30;
+    policy.unit.cooldown_after_unreachable = 10;
+
+    account.goal(&route, floor);
+    // Relay A (`RELAY`) is unreachable with debt starting at `floor` (`t0 - 300`).
+    // Relay B (`OTHER_RELAY`) is rate-limited into cooldown until `t0 + 30` with
+    // debt starting at `t0 - 100` (covered `[floor, t0 - 101]`). An event is
+    // staged at `t0 - 150`. While Relay B is cooling down, both relays are off
+    // the frontier (`stranded = true`) so Relay A holds the frontier at `floor`
+    // and the staged event at `t0 - 150` is blocked.
+    let staged_event = event([73; 32], t0 - 150);
+    account.swept(
+        &route,
+        OTHER_RELAY,
+        std::slice::from_ref(&staged_event),
+        floor,
+        t0 - 101,
+    );
+    account
+        .app
+        .settle_recovery_unit(
+            &route,
+            RELAY,
+            RecoveryUnitOutcome::Unreachable,
+            &policy.unit,
+            t0,
+        )
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route,
+            OTHER_RELAY,
+            RecoveryUnitOutcome::RateLimited,
+            &policy.unit,
+            t0,
+        )
+        .unwrap();
+    let cooldown_until = t0 + 30;
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY, OTHER_RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&route, RELAY, t0);
+    host.tails.stand(&route, OTHER_RELAY, t0);
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    // 1. Paused step at `t0` with no held frames and no external wake: event is
+    //    blocked behind Relay A's frontier (`floor`), and `Idle` schedules the
+    //    wake at Relay B's cooldown expiry (`t0 + 30`).
+    let first_due = idle(runner.step().await);
+    assert_eq!(
+        first_due,
+        Some(cooldown_until),
+        "paused admission must schedule wake at blocked staging group's cooldown expiry"
+    );
+    assert!(
+        account.admitted().is_empty(),
+        "event at t0 - 150 must stay staged while Relay B is cooling down"
+    );
+
+    // 2. Advance the clock to `cooldown_until` with ZERO relay-health writes
+    //    and ZERO external wakes: Relay B's cooldown has expired so Relay B
+    //    serves the group, moving the frontier to `t0 - 100` and releasing the
+    //    staged event at `t0 - 150` while still paused.
+    clock.advance(30);
+    let second_due = idle(runner.step().await);
+    assert_eq!(
+        second_due, None,
+        "after admitting the unblocked staged event while paused, no further wake is owed"
+    );
+    assert_eq!(
+        account.admitted(),
+        vec![(t0 - 150, staged_event.id.as_bytes().to_vec())],
+        "cooldown expiry must wake paused admission and release the staged event without a DB write or external wake"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock` directly.
+#[tokio::test]
+async fn paused_released_receipt_surfaces_chat_in_recovery_status_without_relay_request() {
+    use cgka_traits::storage::MessageStorage;
+
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let chat_inside = group(74);
+    let chat_beyond = group(75);
+    let gid_inside = cgka_traits::types::GroupId::new(vec![74; 16]);
+    let gid_beyond = cgka_traits::types::GroupId::new(vec![75; 16]);
+
+    account.app.ensure_account_projection("alice").unwrap();
+    for (gid, name) in [(&gid_inside, "inside"), (&gid_beyond, "beyond")] {
+        account
+            ._storage
+            .put_group(&cgka_traits::group::Group {
+                id: gid.clone(),
+                name: name.into(),
+                description: String::new(),
+                epoch: cgka_traits::EpochId(1),
+                members: vec![],
+                required_capabilities: Default::default(),
+                protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+                removed: false,
+                unrecoverable: false,
+                disbanded: None,
+                join_epoch: cgka_traits::EpochId(0),
+                local_copy_install_epoch: cgka_traits::EpochId(0),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
+            })
+            .unwrap();
+    }
+
+    // Both chats start fully covered through `t0`: `chat_inside` has a standing
+    // live tail, while `chat_beyond` is tail-less with a settled window at `t0`.
+    account.goal(&chat_inside, floor);
+    account.goal(&chat_beyond, floor);
+    account.swept(&chat_inside, RELAY, &[], floor, t0);
+    account.swept(&chat_beyond, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let mut route_inside = required(&chat_inside, &[RELAY]);
+    route_inside.group_id = Some(gid_inside.as_slice().to_vec());
+    let mut route_beyond = required(&chat_beyond, &[RELAY]);
+    route_beyond.group_id = Some(gid_beyond.as_slice().to_vec());
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![route_inside, route_beyond],
+        &[&relay],
+    );
+    host.tails.stand(&chat_inside, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // 1. Initial unpaused step confirms both chats are fully covered
+    //    (`known_catching_up` is empty) and seeds `catching_up_status_mark` and
+    //    `chat_beyond`'s tail-less window at `t0`.
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "fully covered chats must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance and release a receipt inside `chat_inside`'s covered
+    //    range (no held live frame): status must immediately include
+    //    `chat_inside` with zero relay requests.
+    handle.set_paused(true);
+    clock.advance(20);
+    let inside_event_id = [0x74; 32];
+    let inside_at = t0 - 60;
+    account
+        .app
+        .record_reconciliation_items(std::iter::once((
+            &chat_inside,
+            &storage_sqlite::TransportReconciliationItem {
+                event_id: inside_event_id,
+                created_at: inside_at,
+            },
+        )))
+        .unwrap();
+    account
+        ._storage
+        .release_message_for_replay_without_stall_evidence(&cgka_traits::MessageRecord {
+            id: cgka_traits::types::MessageId::new(inside_event_id.to_vec()),
+            group_id: gid_inside,
+            epoch: cgka_traits::EpochId(1),
+            state: cgka_traits::MessageState::Processed,
+            payload: Vec::new(),
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused status refresh after releasing a receipt must not issue any relay request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([chat_inside.clone()])),
+        "releasing a receipt on a fully covered chat while paused must add it to recovery status"
+    );
+
+    // 3. While still paused, release a receipt on tail-less `chat_beyond` at
+    //    `t0 + 10` (beyond its settled window `t0`, so only
+    //    `account_recovery_coverage_released` is written): status must include
+    //    both chats, still with zero relay requests.
+    let beyond_event_id = [0x75; 32];
+    let beyond_at = t0 + 10;
+    account
+        .app
+        .record_reconciliation_items(std::iter::once((
+            &chat_beyond,
+            &storage_sqlite::TransportReconciliationItem {
+                event_id: beyond_event_id,
+                created_at: beyond_at,
+            },
+        )))
+        .unwrap();
+    account
+        ._storage
+        .release_message_for_replay_without_stall_evidence(&cgka_traits::MessageRecord {
+            id: cgka_traits::types::MessageId::new(beyond_event_id.to_vec()),
+            group_id: gid_beyond,
+            epoch: cgka_traits::EpochId(1),
+            state: cgka_traits::MessageState::Processed,
+            payload: Vec::new(),
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused status refresh for a released receipt beyond a tail-less window must not issue any relay request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([chat_inside.clone(), chat_beyond.clone()])),
+        "releasing a receipt beyond a tail-less chat's settled window while paused must add it to recovery status"
+    );
+
+    // 4. Resuming maintenance fetches both released receipts and clears
+    //    recovery status.
+    handle.set_paused(false);
+    let _ = ran(runner.step().await);
+    let _ = ran(runner.step().await);
+    let _ = idle(runner.step().await);
+    assert!(
+        relay.requests() >= 2,
+        "resuming maintenance must fetch both released receipts"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "recovery status must clear once resumed sweeps settle both released receipts"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock` directly.
+#[tokio::test]
+async fn paused_tail_lapse_surfaces_chat_in_recovery_status_without_relay_request() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(76);
+
+    // Start fully covered through `t0 - 1` with a standing live tail from `t0`
+    // (`history_end == Some(t0 - 1)`), so nothing is owed initially.
+    account.goal(&quiet_chat, floor);
+    account.swept(&quiet_chat, RELAY, &[], floor, t0 - 1);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&quiet_chat, &[RELAY])],
+        &[&relay],
+    );
+    host.tails.stand(&quiet_chat, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // 1. Initial unpaused step confirms `quiet_chat` is absent from recovery
+    //    status and records its live-tail fingerprint.
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "fully covered chat with standing live tail must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance, advance the clock, and lapse the live subscription
+    //    with ZERO SQLite ledger writes: the route fingerprint change alone
+    //    must trigger a status-only refresh that surfaces `quiet_chat` in
+    //    recovery status without issuing any relay history request.
+    handle.set_paused(true);
+    clock.advance(20);
+    host.tails.lapse(&quiet_chat, RELAY);
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "lapsing a quiet chat's live tail while paused must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_chat.clone()])),
+        "lapsing a quiet chat's live tail while paused must surface it in recovery status even without a ledger write"
+    );
+
+    // 3. Resuming maintenance fetches the uncovered tail gap and clears status.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, quiet_chat);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "resuming maintenance must cover the lapsed tail gap and clear recovery status"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock` directly.
+#[tokio::test]
+async fn paused_standing_tail_clears_settled_window_so_lapse_without_reconnect_updates_status_and_resumes()
+ {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(77);
+
+    // 1. Start tail-less and covered through `t0`: the initial unpaused step
+    //    settles the tail-less window at `t0` with `catching_up` empty.
+    account.goal(&quiet_chat, floor);
+    account.swept(&quiet_chat, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&quiet_chat, &[RELAY])],
+        &[&relay],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "tail-less chat covered through t0 must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance and observe a standing live tail (`live_from = t0 + 1`,
+    //    so `history_end = Some(t0)`): the paused status-only survey must clear
+    //    the old tail-less window at `t0` while issuing zero relay requests.
+    handle.set_paused(true);
+    clock.advance(20);
+    host.tails.stand(&quiet_chat, RELAY, t0 + 1);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "observing a standing tail while paused must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "while the standing tail covers [t0 + 1, now], status stays clear"
+    );
+
+    // 3. Lapse the live tail without reconnecting (as on post-EOSE `CLOSED`):
+    //    because the old tail-less window at `t0` was cleared when the standing
+    //    tail was observed, the paused status-only survey must observe `now`
+    //    (`t0 + 40`), detect the owed gap `[t0 + 1, t0 + 40]`, and surface
+    //    `quiet_chat` in recovery status with zero relay history requests.
+    clock.advance(20);
+    host.tails.lapse(&quiet_chat, RELAY);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "lapsing the standing tail while paused must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_chat.clone()])),
+        "lapsing a previously standing tail while paused must not reuse the stale t0 cutoff"
+    );
+
+    // 4. Resume maintenance without any reconnect: the runner must fetch the
+    //    newly owed gap `[t0 + 1, t0 + 40]` and clear recovery status.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, quiet_chat);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert!(
+        relay.requests() >= 1,
+        "resuming maintenance must fetch the newly owed interval after the tail lapsed"
+    );
+    let remaining_debt = account
+        .app
+        .recovery_unit_debt(&quiet_chat, RELAY, t0 + 40)
+        .unwrap();
+    assert!(
+        remaining_debt.is_empty(),
+        "resumed sweep must cover through t0 + 40 instead of stopping at stale t0, remaining={remaining_debt:?}"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "recovery status must clear once resumed sweep covers the lapsed gap"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock` directly.
+#[tokio::test]
+async fn paused_coalesced_eose_and_closed_between_surveys_renews_window_updates_status_and_resumes()
+{
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(78);
+
+    // 1. Start tail-less and covered through `t0`: the initial unpaused survey
+    //    settles the tail-less window at `t0` with `catching_up` empty and
+    //    `history_end == None`.
+    account.goal(&quiet_chat, floor);
+    account.swept(&quiet_chat, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&quiet_chat, &[RELAY])],
+        &[&relay],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "tail-less chat covered through t0 must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance and simulate an EOSE followed by `CLOSED` both
+    //    happening BEFORE the next survey: both surveys observe
+    //    `history_end == None` (identical route fingerprint), and the
+    //    ended-tail signal carries `(quiet_chat, RELAY)`.
+    handle.set_paused(true);
+    clock.advance(40);
+    handle.note_ended_live_tails([unit_key(&quiet_chat, RELAY)]);
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "coalesced EOSE+CLOSED while paused must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_chat.clone()])),
+        "coalesced EOSE+CLOSED between surveys must invalidate stale t0 cutoff and surface quiet_chat in recovery status"
+    );
+
+    // 3. Resume maintenance without any reconnect: the runner must fetch the
+    //    newly owed gap `[t0 + 1, t0 + 40]` and clear recovery status.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, quiet_chat);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert!(
+        relay.requests() >= 1,
+        "resuming maintenance must fetch the newly owed interval after coalesced EOSE+CLOSED"
+    );
+    let remaining_debt = account
+        .app
+        .recovery_unit_debt(&quiet_chat, RELAY, t0 + 40)
+        .unwrap();
+    assert!(
+        remaining_debt.is_empty(),
+        "resumed sweep must cover through t0 + 40 instead of reusing stale t0, remaining={remaining_debt:?}"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "recovery status must clear once resumed sweep covers the gap"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and deterministic `Gate`.
+#[tokio::test]
+async fn queued_quiet_debt_begin_turn_makes_no_ledger_changes_after_pause() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(81);
+    let broken_chat = group(82);
+    let policy = test_policy();
+
+    // Seed older relay caps (`max_limit = 100`) and a broken sibling unit on the
+    // same relay so calling `begin_batch` with the new relay caps (`500`) would
+    // persist the new caps, rearm `broken_chat`, and open an attempt on `quiet_chat`.
+    account.goal(&quiet_chat, floor);
+    account.goal(&broken_chat, floor);
+    account
+        .app
+        .record_recovery_relay_caps(
+            RELAY,
+            Some(RecoveryRelayCaps {
+                max_limit: Some(100),
+                negentropy: false,
+            }),
+            t0,
+        )
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&broken_chat, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&quiet_chat, &[RELAY]),
+            required(&broken_chat, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    host.tails.stand(&quiet_chat, RELAY, t0);
+    host.tails.stand(&broken_chat, RELAY, t0);
+    host.begin_turn_gate.hold_from(0);
+
+    let (paused_tx, paused_rx) = watch::channel(false);
+    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(PausedIdle::default());
+    let (runner, handle) = RecoveryRunner::waking_on_with_signals(
+        Arc::clone(&host),
+        policy,
+        recovery_credits::private_recovery_credit_pool_for_test(),
+        watch::channel(0).0,
+        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
+        paused_rx,
+        paused_idle_tx,
+    );
+    let open = runner.open_attempts();
+    let task = runner.spawn();
+
+    // Wait until the quiet debt lane has read the new relay caps (`500`) and
+    // queued its `begin_turn` behind the worker gate.
+    let mut spins = 0;
+    while host.begin_turn_gate.waiting() == 0 {
+        spins += 1;
+        assert!(spins < 10_000, "quiet debt lane never reached begin_turn");
+        tokio::task::yield_now().await;
+    }
+
+    let caps_before = account
+        .app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .and_then(|health| health.caps);
+    let quiet_unit_before = account.app.recovery_unit(&quiet_chat, RELAY).unwrap();
+    let broken_unit_before = account.app.recovery_unit(&broken_chat, RELAY).unwrap();
+    let fence_rev_before = account.app.recovery_fence_revision();
+
+    // Pause maintenance while `begin_turn` is queued, then release the worker
+    // turn and wait for the runner to drain cleanly to paused idle.
+    paused_tx.send_replace(true);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    host.begin_turn_gate.open();
+    paused_idle_rx.changed().await.unwrap();
+
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused quiet debt lane must not issue relay requests"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|health| health.caps),
+        caps_before,
+        "queued quiet debt begin_turn must not persist new relay caps after pause"
+    );
+    assert!(
+        account.app.recovery_unit(&quiet_chat, RELAY).unwrap() == quiet_unit_before,
+        "queued quiet debt begin_turn must not open or mutate the quiet unit after pause"
+    );
+    assert!(
+        account.app.recovery_unit(&broken_chat, RELAY).unwrap() == broken_unit_before,
+        "queued quiet debt begin_turn must not rearm broken units after pause"
+    );
+    assert_eq!(
+        account.app.recovery_fence_revision(),
+        fence_rev_before,
+        "queued quiet debt begin_turn must make no ledger writes after pause"
+    );
+    assert!(
+        !open.contains(&unit_key(&quiet_chat, RELAY)),
+        "queued quiet debt begin_turn must leave no open attempt after pause"
+    );
+
+    // Resuming maintenance must keep the runner alive and complete the sweep.
+    paused_tx.send_replace(false);
+    let mut resume_spins = 0;
+    while !account.debt(&quiet_chat, RELAY, t0 - 1).is_empty() {
+        resume_spins += 1;
+        assert!(
+            resume_spins < 10_000,
+            "resumed runner never swept quiet_chat"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|health| health.caps)
+            .and_then(|c| c.max_limit),
+        Some(500),
+        "resuming maintenance must persist the new relay caps and sweep"
+    );
+    assert!(relay.requests() >= 1);
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and deterministic `Gate`.
+#[tokio::test]
+async fn queued_quiet_recheck_begin_turn_makes_no_ledger_changes_after_pause() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(83);
+    let broken_chat = group(84);
+    let policy = test_policy();
+
+    // `quiet_chat` is fully covered with a due recheck; `broken_chat` is broken
+    // on the same relay under older caps (`max_limit = 100`) so calling
+    // `recheck::begin` with the new caps (`500`) would persist caps, rearm
+    // `broken_chat`, and open a recheck attempt on `quiet_chat`.
+    account.goal(&quiet_chat, floor);
+    account.swept(&quiet_chat, RELAY, &[], floor, t0 - 1);
+    account.recheck_due(&quiet_chat);
+    account.goal(&broken_chat, floor);
+    account
+        .app
+        .record_recovery_relay_caps(
+            RELAY,
+            Some(RecoveryRelayCaps {
+                max_limit: Some(100),
+                negentropy: true,
+            }),
+            t0,
+        )
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&broken_chat, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&quiet_chat, &[RELAY]),
+            required(&broken_chat, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    host.tails.stand(&quiet_chat, RELAY, t0);
+    host.tails.stand(&broken_chat, RELAY, t0);
+    host.begin_turn_gate.hold_from(0);
+
+    let (paused_tx, paused_rx) = watch::channel(false);
+    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(PausedIdle::default());
+    let (runner, handle) = RecoveryRunner::waking_on_with_signals(
+        Arc::clone(&host),
+        policy,
+        recovery_credits::private_recovery_credit_pool_for_test(),
+        watch::channel(0).0,
+        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
+        paused_rx,
+        paused_idle_tx,
+    );
+    let open = runner.open_attempts();
+    let task = runner.spawn();
+
+    let mut spins = 0;
+    while host.begin_turn_gate.waiting() == 0 {
+        spins += 1;
+        assert!(
+            spins < 10_000,
+            "quiet recheck lane never reached begin_turn"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let caps_before = account
+        .app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .and_then(|health| health.caps);
+    let quiet_unit_before = account.app.recovery_unit(&quiet_chat, RELAY).unwrap();
+    let broken_unit_before = account.app.recovery_unit(&broken_chat, RELAY).unwrap();
+    let fence_rev_before = account.app.recovery_fence_revision();
+
+    // Pause maintenance while `begin_turn` is queued, then release it and wait
+    // for the runner to drain cleanly to paused idle.
+    paused_tx.send_replace(true);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    host.begin_turn_gate.open();
+    paused_idle_rx.changed().await.unwrap();
+
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused quiet recheck lane must not issue relay requests"
+    );
+    assert!(
+        relay.comparisons().is_empty(),
+        "paused quiet recheck lane must not issue negentropy comparisons"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|health| health.caps),
+        caps_before,
+        "queued quiet recheck begin_turn must not persist new relay caps after pause"
+    );
+    assert!(
+        account.app.recovery_unit(&quiet_chat, RELAY).unwrap() == quiet_unit_before,
+        "queued quiet recheck begin_turn must not open or mutate the recheck unit after pause"
+    );
+    assert!(
+        account.app.recovery_unit(&broken_chat, RELAY).unwrap() == broken_unit_before,
+        "queued quiet recheck begin_turn must not rearm broken units after pause"
+    );
+    assert_eq!(
+        account.app.recovery_fence_revision(),
+        fence_rev_before,
+        "queued quiet recheck begin_turn must make no ledger writes after pause"
+    );
+    assert!(
+        !open.contains(&unit_key(&quiet_chat, RELAY)),
+        "queued quiet recheck begin_turn must leave no open attempt after pause"
+    );
+
+    // Resuming maintenance must keep the runner alive and run the recheck.
+    paused_tx.send_replace(false);
+    let mut resume_spins = 0;
+    while relay.comparisons().is_empty() {
+        resume_spins += 1;
+        assert!(
+            resume_spins < 10_000,
+            "resumed runner never ran quiet_chat recheck"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|health| health.caps)
+            .and_then(|c| c.max_limit),
+        Some(500),
+        "resuming maintenance must persist the new relay caps and complete recheck"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and deterministic `Gate`.
+#[tokio::test]
+async fn queued_held_route_recheck_begin_turn_makes_no_ledger_changes_after_pause_while_uncancelled()
+ {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let held_chat = group(85);
+    let broken_chat = group(86);
+    let policy = test_policy();
+
+    account.goal(&held_chat, floor);
+    account.swept(&held_chat, RELAY, &[], floor, t0 - 1);
+    account.recheck_due(&held_chat);
+    account.goal(&broken_chat, floor);
+    account
+        .app
+        .record_recovery_relay_caps(
+            RELAY,
+            Some(RecoveryRelayCaps {
+                max_limit: Some(100),
+                negentropy: true,
+            }),
+            t0,
+        )
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&broken_chat, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&held_chat, &[RELAY]),
+            required(&broken_chat, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    host.tails.stand(&held_chat, RELAY, t0);
+    host.tails.stand(&broken_chat, RELAY, t0);
+    // Mark `held_chat` as carrying a held live frame: debt sweeps remain
+    // allowed for held routes while paused, but periodic rechecks must still be
+    // suppressed even if the lane token has not been cancelled yet.
+    host.set_held_frames(BTreeSet::from([held_chat.clone()]));
+    host.begin_turn_gate.hold_from(0);
+
+    let (runner, handle) = runner(&host, policy);
+    let open = runner.open_attempts();
+    let ctx = runner.lane_context();
+    let lane_cancel = CancellationToken::new();
+    let req = runner.build_lane_request(
+        select::PickedWork {
+            primary: select::Candidate {
+                key: unit_key(&held_chat, RELAY),
+                group_id: None,
+                best_effort: false,
+                fetch_until: None,
+                owed_seconds: HOUR,
+                position: floor,
+                first_until: t0 - 1,
+                last_served_at: None,
+                due_at: 0,
+                route_demoted: false,
+                route_due_at: 0,
+                relay_unreachable_streak: 0,
+                relay_cooldown: None,
+                blocked: false,
+                recheck: true,
+            },
+            batch_peers: Vec::new(),
+            fenced: false,
+        },
+        false,
+        true,
+        None,
+        lane_cancel.clone(),
+    );
+
+    let exec_task = tokio::spawn(ctx.execute(req));
+    let mut spins = 0;
+    while host.begin_turn_gate.waiting() == 0 {
+        spins += 1;
+        assert!(spins < 10_000, "recheck lane never reached begin_turn");
+        tokio::task::yield_now().await;
+    }
+
+    let caps_before = account
+        .app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .and_then(|health| health.caps);
+    let held_unit_before = account.app.recovery_unit(&held_chat, RELAY).unwrap();
+    let broken_unit_before = account.app.recovery_unit(&broken_chat, RELAY).unwrap();
+    let fence_rev_before = account.app.recovery_fence_revision();
+
+    // Pause maintenance while leaving `lane_cancel` uncancelled, then serve the
+    // queued `begin_turn` closure.
+    handle.set_paused(true);
+    assert!(
+        !lane_cancel.is_cancelled(),
+        "regression exercises pause visibility before lane cancellation"
+    );
+    host.begin_turn_gate.open();
+    let outcome = exec_task.await.unwrap();
+
+    assert!(
+        matches!(outcome.result, LaneResult::Idle),
+        "paused background recheck must return Idle without terminating the runner"
+    );
+    assert_eq!(relay.requests(), 0);
+    assert!(relay.comparisons().is_empty());
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|health| health.caps),
+        caps_before,
+        "paused held-route recheck must not persist new relay caps"
+    );
+    assert!(
+        account.app.recovery_unit(&held_chat, RELAY).unwrap() == held_unit_before,
+        "paused held-route recheck must not open or mutate the recheck unit"
+    );
+    assert!(
+        account.app.recovery_unit(&broken_chat, RELAY).unwrap() == broken_unit_before,
+        "paused held-route recheck must not rearm broken siblings"
+    );
+    assert_eq!(
+        account.app.recovery_fence_revision(),
+        fence_rev_before,
+        "paused held-route recheck must make no ledger writes"
+    );
+    assert!(!open.contains(&unit_key(&held_chat, RELAY)));
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and deterministic `Gate`.
+#[tokio::test]
+async fn paused_reconnect_skips_ledger_writes_when_last_held_route_disappears_before_worker_turn() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let held_chat = group(87);
+    let broken_chat = group(88);
+    let policy = account.cool_relay(&held_chat, t0);
+
+    account.goal(&held_chat, floor);
+    account.goal(&broken_chat, floor);
+    account
+        .app
+        .record_recovery_relay_caps(
+            RELAY,
+            Some(RecoveryRelayCaps {
+                max_limit: Some(100),
+                negentropy: false,
+            }),
+            t0,
+        )
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&broken_chat, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&held_chat, &[RELAY]),
+            required(&broken_chat, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    host.tails.stand(&held_chat, RELAY, t0);
+    host.tails.stand(&broken_chat, RELAY, t0);
+    host.set_held_frames(BTreeSet::from([held_chat.clone()]));
+
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    // Prime `note_reconnects` with the initial connection map before recording
+    // a new reconnect generation, while `held_chat` is still held and `RELAY`
+    // is cooling.
+    let _ = idle(runner.step().await);
+
+    // Hold `begin_turn` (used by the paused held-route reconnect path) and
+    // signal a reconnect on `RELAY`.
+    host.begin_turn_gate.hold_from(0);
+    host.connect(RELAY);
+
+    let step_task = tokio::spawn(async move {
+        let step = runner.step().await;
+        (runner, step)
+    });
+
+    let mut spins = 0;
+    while host.begin_turn_gate.waiting() == 0 {
+        spins += 1;
+        assert!(
+            spins < 10_000,
+            "paused held-route reconnect never reached worker turn"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // The last held route disappears before the worker serves the reconnect turn.
+    host.set_held_frames(BTreeSet::new());
+    let health_before = account.health(RELAY);
+    let broken_unit_before = account.app.recovery_unit(&broken_chat, RELAY).unwrap();
+    let fence_rev_before = account.app.recovery_fence_revision();
+
+    host.begin_turn_gate.open();
+    let (mut runner, step) = step_task.await.unwrap();
+    let _ = idle(step);
+
+    assert_eq!(relay.requests(), 0);
+    assert_eq!(
+        account.health(RELAY).caps,
+        health_before.caps,
+        "stale paused reconnect must not persist new relay caps once held route disappears"
+    );
+    assert_eq!(
+        account.health(RELAY).cooldown,
+        health_before.cooldown,
+        "stale paused reconnect must not clear relay cooldown once held route disappears"
+    );
+    assert!(
+        account.app.recovery_unit(&broken_chat, RELAY).unwrap() == broken_unit_before,
+        "stale paused reconnect must not rearm broken quiet siblings"
+    );
+    assert_eq!(
+        account.app.recovery_fence_revision(),
+        fence_rev_before,
+        "stale paused reconnect must make no ledger writes"
+    );
+    assert!(
+        runner.reconnected().contains(RELAY),
+        "deferred reconnect must remain pending for resume"
+    );
+
+    // Resuming maintenance must process the pending reconnect and apply the
+    // new caps (clearing the cooldown and rearming `broken_chat`).
+    handle.set_paused(false);
+    let _ = ran(runner.step().await);
+    assert_eq!(
+        account.health(RELAY).caps.and_then(|c| c.max_limit),
+        Some(500),
+        "resuming maintenance must apply the deferred reconnect and persist caps"
+    );
+    assert!(
+        !matches!(
+            account
+                .app
+                .recovery_unit(&broken_chat, RELAY)
+                .unwrap()
+                .expect("broken_chat unit exists")
+                .state,
+            RecoveryUnitState::Broken(_)
+        ),
+        "resuming maintenance must rearm broken_chat once caps update applies"
+    );
+}
+
+#[test]
+fn ended_live_tails_collapses_to_invalidate_all_beyond_cap() {
+    let mut pending = EndedLiveTails::default();
+    for index in 0..MAX_PENDING_ENDED_LIVE_TAILS {
+        let mut route = [0u8; 32];
+        route[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        pending.record([unit_key(&Route::Group(route), RELAY)]);
+    }
+    assert!(!pending.all);
+    assert_eq!(pending.units.len(), MAX_PENDING_ENDED_LIVE_TAILS);
+
+    let mut overflow_route = [0u8; 32];
+    overflow_route[..8].copy_from_slice(&(MAX_PENDING_ENDED_LIVE_TAILS as u64).to_be_bytes());
+    pending.record([unit_key(&Route::Group(overflow_route), RELAY)]);
+    assert!(
+        pending.all,
+        "exceeding MAX_PENDING_ENDED_LIVE_TAILS must collapse to invalidate-all"
+    );
+    assert!(
+        pending.units.is_empty(),
+        "collapsing to invalidate-all must clear retained units"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and shared pause watch.
+#[tokio::test]
+async fn quiet_lane_observes_session_pause_watch_before_caps_read_and_preempts_sweep() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(89);
+    let policy = test_policy();
+    account.goal(&quiet_chat, floor);
+
+    // Seed enough events across multiple seconds to force at least two sweep
+    // slices (`max_limit = 5`), holding request 1 until pause preempts it.
+    let events = every([89; 32], floor, floor + 20, 1);
+    let relay = ModelRelay::new(RELAY, caps(5, false))
+        .with_events(events)
+        .interruptible(0)
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&quiet_chat, &[RELAY])],
+        &[&relay],
+    );
+    host.tails.stand(&quiet_chat, RELAY, t0);
+
+    let (paused_tx, paused_rx) = watch::channel(false);
+    let (runner, _handle) = RecoveryRunner::waking_on_with_signals(
+        Arc::clone(&host),
+        policy,
+        recovery_credits::private_recovery_credit_pool_for_test(),
+        watch::channel(0).0,
+        Arc::new(AtomicU64::new(0)),
+        Arc::default(),
+        paused_rx,
+        watch::channel(PausedIdle::default()).0,
+    );
+
+    // 1. If the session pause watch flips to `true` before a ready quiet lane
+    //    executes (even with an uncancelled lane token), `execute` exits
+    //    immediately as `Idle` before calling `relay_caps`.
+    paused_tx.send_replace(true);
+    let ctx = runner.lane_context();
+    let make_req = |cancel: CancellationToken| {
+        runner.build_lane_request(
+            select::PickedWork {
+                primary: select::Candidate {
+                    key: unit_key(&quiet_chat, RELAY),
+                    group_id: None,
+                    best_effort: false,
+                    fetch_until: None,
+                    owed_seconds: HOUR,
+                    position: floor,
+                    first_until: t0 - 1,
+                    last_served_at: None,
+                    due_at: 0,
+                    route_demoted: false,
+                    route_due_at: 0,
+                    relay_unreachable_streak: 0,
+                    relay_cooldown: None,
+                    blocked: false,
+                    recheck: false,
+                },
+                batch_peers: Vec::new(),
+                fenced: false,
+            },
+            false,
+            false,
+            None,
+            cancel,
+        )
+    };
+    let ready_outcome = ctx.execute(make_req(CancellationToken::new())).await;
+    assert!(matches!(ready_outcome.result, LaneResult::Idle));
+    assert_eq!(
+        host.caps_calls.load(Ordering::SeqCst),
+        0,
+        "ready quiet lane must not start NIP-11 relay_caps after pause watch flips"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. If the session pause watch flips to `true` while an in-flight quiet
+    //    sweep is awaiting its next relay reply (with an uncancelled lane
+    //    token), `run_preemptible` cancels the sweep immediately without
+    //    issuing further requests.
+    paused_tx.send_replace(false);
+    relay.gate.hold_from(1);
+    let lane_cancel = CancellationToken::new();
+    let sweep_task = tokio::spawn(runner.lane_context().execute(make_req(lane_cancel.clone())));
+    let mut spins = 0;
+    while relay.gate.waiting() == 0 {
+        spins += 1;
+        assert!(
+            spins < 10_000,
+            "in-flight sweep never reached held request 1"
+        );
+        tokio::task::yield_now().await;
+    }
+    paused_tx.send_replace(true);
+    assert!(
+        !lane_cancel.is_cancelled(),
+        "preemption must be driven directly by the session pause watch"
+    );
+    let _ = sweep_task.await.unwrap();
+    assert_eq!(
+        relay.requests(),
+        2,
+        "preempted sweep must stop after held request 1 without issuing request 2"
+    );
+}
+
+// Single-thread runtime is sufficient: polls `execute` directly so pause and
+// the next request become ready on the exact same poll.
+#[tokio::test]
+async fn run_preemptible_cancels_before_polling_ready_next_request_when_paused_together() {
+    for iteration in 0..20u8 {
+        let (account, clock, t0) = timed_account();
+        let floor = t0 - HOUR;
+        let quiet_chat = group(90 + iteration);
+        let policy = test_policy();
+        account.goal(&quiet_chat, floor);
+
+        // Multi-slice window (`max_limit = 5` over 20 events): request 0 returns
+        // a full page and immediately wants to issue request 1 unless
+        // `run_preemptible` cancels the child token before polling the sweep.
+        let events = every([90 + iteration; 32], floor, floor + 20, 1);
+        let relay = ModelRelay::new(RELAY, caps(5, false))
+            .with_events(events)
+            .build();
+        relay.gate.hold_from(0);
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![required(&quiet_chat, &[RELAY])],
+            &[&relay],
+        );
+        host.tails.stand(&quiet_chat, RELAY, t0);
+
+        let (paused_tx, paused_rx) = watch::channel(false);
+        let (runner, _handle) = RecoveryRunner::waking_on_with_signals(
+            Arc::clone(&host),
+            policy,
+            recovery_credits::private_recovery_credit_pool_for_test(),
+            watch::channel(0).0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::default(),
+            paused_rx,
+            watch::channel(PausedIdle::default()).0,
+        );
+        let req = runner.build_lane_request(
+            select::PickedWork {
+                primary: select::Candidate {
+                    key: unit_key(&quiet_chat, RELAY),
+                    group_id: None,
+                    best_effort: false,
+                    fetch_until: None,
+                    owed_seconds: HOUR,
+                    position: floor,
+                    first_until: t0 - 1,
+                    last_served_at: None,
+                    due_at: 0,
+                    route_demoted: false,
+                    route_due_at: 0,
+                    relay_unreachable_streak: 0,
+                    relay_cooldown: None,
+                    blocked: false,
+                    recheck: false,
+                },
+                batch_peers: Vec::new(),
+                fenced: false,
+            },
+            false,
+            false,
+            None,
+            CancellationToken::new(),
+        );
+        let sweep_fut = runner.lane_context().execute(req);
+        tokio::pin!(sweep_fut);
+
+        // Drive `sweep_fut` until request 0 is parked at `relay.gate`.
+        let wait_for_req0 = async {
+            let mut spins = 0;
+            while relay.gate.waiting() == 0 {
+                spins += 1;
+                assert!(spins < 10_000, "sweep never parked at request 0");
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut sweep_fut => panic!("sweep finished while request 0 was gated"),
+            () = wait_for_req0 => {}
+        }
+
+        // Make BOTH request 0 completion (which leads directly into request 1)
+        // AND the pause watch ready before the next poll of `sweep_fut`.
+        relay.gate.open();
+        paused_tx.send_replace(true);
+        let _ = sweep_fut.await;
+
+        assert_eq!(
+            relay.requests(),
+            1,
+            "iteration {iteration}: biased run_preemptible must cancel before polling a ready sweep into request 1"
+        );
+    }
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_live_capture_beyond_settled_window_surfaces_quiet_chat_in_status_without_fetching()
+{
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let quiet_chat = group(111);
+
+    // 1. Start tail-less and covered through `t0`: the initial unpaused step
+    //    establishes the background window at `t0` with `catching_up` empty.
+    account.goal(&quiet_chat, floor);
+    account.swept(&quiet_chat, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&quiet_chat, &[RELAY])],
+        &[&relay],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "covered quiet chat must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance and prime paused caches + status watermark.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 3. While still paused and still tail-less (unchanged route/tail
+    //    fingerprint, no prior status-watermark write), a live count arrives
+    //    whose unproved capture `[t0 + 1, t0 + 30]` extends beyond the settled
+    //    window `t0`. Admission persists the fence, queues the changed capture
+    //    route for paused status refresh, and status evaluation uses the shared
+    //    fence-aware debt bound—surfacing `quiet_chat` with zero history fetches.
+    clock.advance(40);
+    host.set_counts(vec![LiveCount {
+        routes: vec![quiet_chat.clone()],
+        relay: RELAY.to_owned(),
+        since: t0 + 1,
+        oldest_seen: Some(t0 + 30),
+    }]);
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "new live capture while paused must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([quiet_chat.clone()])),
+        "quiet chat gaining capture debt past its settled window while paused must appear in recovery status"
+    );
+
+    // 4. Resume maintenance: the runner sweeps the captured interval and clears
+    //    `quiet_chat` from recovery status.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, quiet_chat);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert!(relay.requests() >= 1);
+    assert!(
+        account.debt(&quiet_chat, RELAY, t0 + 30).is_empty(),
+        "resumed sweep must cover the captured range through t0 + 30"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "recovery status must clear once resumed sweep covers the capture debt"
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_delivery_loss_after_settled_cutoff_surfaces_quiet_chat_in_status_without_fetching()
+{
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let lost_chat = group(112);
+    let untouched_chat = group(113);
+
+    // 1. Start two tail-less quiet chats covered through `t0`: the initial
+    //    unpaused step establishes background windows at `t0` with `catching_up`
+    //    empty.
+    account.goal(&lost_chat, floor);
+    account.swept(&lost_chat, RELAY, &[], floor, t0);
+    account.goal(&untouched_chat, floor);
+    account.swept(&untouched_chat, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&lost_chat, &[RELAY]),
+            required(&untouched_chat, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "covered quiet chats must start absent from recovery status"
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 2. Pause maintenance and prime paused caches + watermarks.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+    assert_eq!(relay.requests(), 0);
+
+    // 3. While still paused with zero held frames, import delivery loss on
+    //    `lost_chat` strictly after its settled cutoff `t0` (`t0 + 10`). Because
+    //    the loss overlaps no proved rows and the goal already starts at `floor`,
+    //    `recovery_status_mark()` does not advance—only the uncover mark does.
+    clock.advance(20);
+    let status_mark_before = account.app.recovery_status_mark();
+    let coverage_mark_before = account.app.recovery_coverage_mark().unwrap();
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&lost_chat),
+            t0 + 10,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    assert_eq!(
+        account.app.recovery_status_mark(),
+        status_mark_before,
+        "loss after settled cutoff with earlier goal must not advance recovery_status_mark"
+    );
+    assert!(
+        account.app.recovery_coverage_mark().unwrap() > coverage_mark_before,
+        "loss import must advance recovery_coverage_mark"
+    );
+
+    // The paused wake renews `lost_chat`'s settled window before returning from
+    // the no-held fast path and refreshes only `lost_chat`'s recovery status,
+    // surfacing it as catching up with zero relay requests while keeping
+    // `untouched_chat` settled at `t0`.
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused delivery loss must not issue any relay history request"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([lost_chat.clone()])),
+        "quiet chat with delivery loss after settled cutoff while paused must appear in recovery status"
+    );
+
+    // 4. Resume maintenance: `lost_chat` sweeps through `t0 + 20` and clears
+    //    recovery status, while `untouched_chat` keeps its settled window `t0`
+    //    and issues no fetch.
+    handle.set_paused(false);
+    let resumed = ran(runner.step().await);
+    assert_eq!(resumed.key.route, lost_chat);
+    assert_eq!(resumed.outcome, RecoveryUnitOutcome::Advanced);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        1,
+        "only lost_chat must fetch on resume; untouched_chat must keep its settled window"
+    );
+    assert!(
+        account.debt(&lost_chat, RELAY, t0 + 20).is_empty(),
+        "resumed sweep must cover lost_chat through t0 + 20"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "recovery status must clear once resumed sweep covers the loss"
+    );
+
+    // 5. Pause again with `lost_chat` newly covered through `t0 + 20`. Queue
+    //    BOTH `connectivity_restored` AND delivery loss at `t0 + 30` (after the
+    //    new settled cutoff, leaving `recovery_status_mark` unchanged) before
+    //    the same paused step. Preserving `windows_uncover_mark` across
+    //    `take_connectivity_restored` ensures the paused survey still reads
+    //    `recovery_coverage_lost_since` and surfaces `lost_chat` as catching up
+    //    with zero relay requests.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+    let requests_before_conn_loss = relay.requests();
+    clock.advance(20);
+    let status_mark_before_conn = account.app.recovery_status_mark();
+    handle.connectivity_restored();
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&lost_chat),
+            t0 + 30,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    assert_eq!(
+        account.app.recovery_status_mark(),
+        status_mark_before_conn,
+        "loss after settled cutoff must still leave recovery_status_mark unchanged"
+    );
+
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        requests_before_conn_loss,
+        "paused connectivity restoration + delivery loss must issue zero relay requests"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([lost_chat.clone(), untouched_chat.clone()])),
+        "paused delivery loss paired with pending connectivity_restored must surface both lost_chat and the window-cleared untouched_chat in catching_up"
+    );
+
+    // 6. Resume and cover both chats through `t0 + 40`, then pause again.
+    //    Advance the clock and signal ONLY `connectivity_restored` (no loss
+    //    import, no status watermark change): clearing retained windows must
+    //    mark those routes for the next paused status-only survey so newly
+    //    owed history surfaces as catching up with zero relay requests.
+    handle.set_paused(false);
+    let _ = run_until_idle(&mut runner, 8).await;
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "both chats must be caught up after resume"
+    );
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    let requests_before_conn_only = relay.requests();
+    let status_mark_before_conn_only = account.app.recovery_status_mark();
+    clock.advance(20);
+    handle.connectivity_restored();
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        account.app.recovery_status_mark(),
+        status_mark_before_conn_only,
+        "connectivity_restored alone does not advance recovery_status_mark"
+    );
+    assert_eq!(
+        relay.requests(),
+        requests_before_conn_only,
+        "paused connectivity_restored must issue zero relay requests"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([lost_chat, untouched_chat])),
+        "paused connectivity_restored clearing retained windows must surface newly owed quiet tail-less chats in catching_up"
+    );
+}
+
+/// Paused status refreshes must drop stale retained background windows when a
+/// quiet tail-less route becomes suspended (`unrecoverable`) or given-up
+/// (`EpochGap`), so recovering later while paused or on resume observes `now`
+/// instead of a stale pre-suspension cutoff (`mdk#4625`).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_suspended_or_given_up_quiet_route_clears_stale_window_and_fetches_new_history_on_recovery()
+ {
+    let account = epoch_account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let susp_chat = group(114);
+    let gap_chat = group(115);
+
+    account.goal(&susp_chat, floor);
+    account.swept(&susp_chat, RELAY, &[], floor, t0);
+    account.goal(&gap_chat, floor);
+    account.swept(&gap_chat, RELAY, &[], floor, t0);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let mut gap_route = epoch_route(&gap_chat, &[RELAY], 0x0a);
+    gap_route.local_epoch = Some(1);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&susp_chat, &[RELAY]), gap_route],
+        &[&relay],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // 1. Initial unpaused step establishes tail-less background windows at `t0`.
+    let _ = idle(runner.step().await);
+    assert_eq!(relay.requests(), 0);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+
+    // 2. Pause maintenance and prime paused caches.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(relay.requests(), 0);
+
+    // 3. While paused, suspend `susp_chat` (`unrecoverable = true`) and exhaust
+    //    `gap_chat`'s epoch gap at `stalled_epoch = 1` (`local_epoch == 1`).
+    //    The paused refresh must clear both routes' stale `t0` windows without
+    //    fetching.
+    clock.advance(20);
+    {
+        let mut routes = host.routes.lock().unwrap();
+        routes[0].unrecoverable = true;
+    }
+    account.arm_gap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+    let scopes = [storage_sqlite::RecoveryEpochGapScope {
+        route: &gap_chat,
+        since_seconds: floor,
+        relays: &[RELAY.to_owned()],
+    }];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, clock.now())
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .finish_recovery_epoch_gap_retry(ticket, 1, clock.now(), 0, true)
+            .unwrap()
+    );
+    let _ = idle(runner.step().await);
+    assert_eq!(relay.requests(), 0);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "suspended and given-up quiet routes must stay absent from catching_up"
+    );
+
+    // 4. Advance time to `t0 + 40` and recover BOTH routes while still paused
+    //    (`susp_chat.unrecoverable = false`, `gap_chat.local_epoch = Some(2)`).
+    //    Because their stale `t0` windows were cleared, the paused refresh
+    //    must observe `now = t0 + 40` and surface both as catching up with
+    //    zero relay requests.
+    clock.advance(20);
+    {
+        let mut routes = host.routes.lock().unwrap();
+        routes[0].unrecoverable = false;
+        routes[1].local_epoch = Some(2);
+    }
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay.requests(),
+        0,
+        "recovering suspended/given-up quiet routes while paused must not fetch"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([susp_chat.clone(), gap_chat.clone()])),
+        "recovered quiet routes must observe now (t0 + 40) instead of stale pre-suspension cutoff t0"
+    );
+
+    // 5. Resume maintenance: both routes fetch through `t0 + 40` and clear
+    //    recovery status.
+    handle.set_paused(false);
+    let _ = run_until_idle(&mut runner, 8).await;
+    assert!(
+        account.debt(&susp_chat, RELAY, t0 + 40).is_empty(),
+        "resumed sweep must cover recovered suspended route through t0 + 40"
+    );
+    assert!(
+        account.debt(&gap_chat, RELAY, t0 + 40).is_empty(),
+        "resumed sweep must cover recovered given-up route through t0 + 40"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+}
+
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_removed_and_returned_relay_prunes_only_removed_relay_window() {
+    // Regression: when a tail-less group is covered through `t0` on relays A
+    // and B, drops relay A while paused, completes a paused survey, and later
+    // adds relay A back without a reconnect or standing tail, paused cleanup
+    // must prune A's stale `t0` window while keeping B's `t0` cutoff intact.
+    // Upon A's return, paused status must surface the group without fetching,
+    // and resuming must fetch A through `now` while leaving B untouched at `t0`.
+    const RELAY_B: &str = "wss://b.example";
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - HOUR;
+    let chat = group(1);
+    account.goal(&chat, floor);
+    account.swept(&chat, RELAY, &[], floor, t0);
+    account.swept(&chat, RELAY_B, &[], floor, t0);
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&chat, &[RELAY, RELAY_B])],
+        &[&relay_a, &relay_b],
+    );
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // 1. Initial unpaused step establishes tail-less windows at `t0` on both
+    //    relays A and B.
+    let _ = idle(runner.step().await);
+    assert_eq!(relay_a.requests(), 0);
+    assert_eq!(relay_b.requests(), 0);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+
+    // 2. Pause maintenance and prime paused caches.
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    assert_eq!(relay_a.requests(), 0);
+    assert_eq!(relay_b.requests(), 0);
+
+    // 3. While paused, remove relay A from the route (leaving relay B active)
+    //    and complete a paused survey: A's stale `t0` window must be pruned
+    //    while B retains its `t0` cutoff.
+    clock.advance(20);
+    {
+        let mut routes = host.routes.lock().unwrap();
+        routes[0] = required(&chat, &[RELAY_B]);
+    }
+    let _ = idle(runner.step().await);
+    assert_eq!(relay_a.requests(), 0);
+    assert_eq!(relay_b.requests(), 0);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new()),
+        "relay B must retain its t0 cutoff so the group stays quiet while A is absent"
+    );
+
+    // 4. Advance time to `t0 + 40` and add relay A back (no reconnect, no live
+    //    tail). Because A's stale `t0` window was pruned, paused status must
+    //    surface the group as catching up (owing `t0 + 1..=t0 + 40` on A) with
+    //    zero relay fetches.
+    clock.advance(20);
+    {
+        let mut routes = host.routes.lock().unwrap();
+        routes[0] = required(&chat, &[RELAY, RELAY_B]);
+    }
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_a.requests(),
+        0,
+        "re-adding relay A while paused must not fetch"
+    );
+    assert_eq!(relay_b.requests(), 0);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([chat.clone()])),
+        "returning relay A must observe now (t0 + 40) instead of stale t0 cutoff"
+    );
+
+    // 5. Resume maintenance: relay A fetches through `t0 + 40`, while relay B
+    //    retains its original `t0` cutoff and issues zero requests.
+    handle.set_paused(false);
+    let _ = run_until_idle(&mut runner, 8).await;
+    assert!(
+        relay_a.requests() > 0,
+        "resumed sweep must fetch returning relay A through t0 + 40"
+    );
+    assert!(
+        account.debt(&chat, RELAY, t0 + 40).is_empty(),
+        "returning relay A must be covered through t0 + 40"
+    );
+    assert_eq!(
+        relay_b.requests(),
+        0,
+        "unchanged relay B must retain its original t0 cutoff and issue zero requests"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+
+    // 6. Whole-route removal while paused: cover relay B through `t0 + 40` too
+    //    so both relays are fully covered at `t1 = t0 + 40`, pause again, drop
+    //    the entire covered route, complete a paused survey, advance time to
+    //    `t1 + 40`, and restore the route without a reconnect. Paused cleanup
+    //    must prune the vanished route's stale `t1` windows (even though it was
+    //    not in `known_catching_up`), so restoring it surfaces `chat` while
+    //    paused (zero fetches) and resuming covers both relays through `t1 + 40`.
+    let t1 = t0 + 40;
+    account.swept(&chat, RELAY_B, &[], floor, t1);
+    let _ = idle(runner.step().await);
+    handle.set_paused(true);
+    let _ = idle(runner.step().await);
+    let req_a_before_drop = relay_a.requests();
+    let req_b_before_drop = relay_b.requests();
+
+    clock.advance(20);
+    host.routes.lock().unwrap().clear();
+    let _ = idle(runner.step().await);
+    assert_eq!(relay_a.requests(), req_a_before_drop);
+    assert_eq!(relay_b.requests(), req_b_before_drop);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+
+    clock.advance(20);
+    *host.routes.lock().unwrap() = vec![required(&chat, &[RELAY, RELAY_B])];
+    let _ = idle(runner.step().await);
+    assert_eq!(
+        relay_a.requests(),
+        req_a_before_drop,
+        "restoring a previously covered route while paused must not fetch"
+    );
+    assert_eq!(relay_b.requests(), req_b_before_drop);
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::from([chat.clone()])),
+        "restored route must observe now (t1 + 40) instead of stale pre-removal cutoff"
+    );
+
+    handle.set_paused(false);
+    let _ = run_until_idle(&mut runner, 8).await;
+    assert!(
+        relay_a.requests() > req_a_before_drop,
+        "resumed sweep must fetch relay A through t1 + 40 after whole-route restore"
+    );
+    assert!(
+        relay_b.requests() > req_b_before_drop,
+        "resumed sweep must fetch relay B through t1 + 40 after whole-route restore"
+    );
+    assert!(
+        account.debt(&chat, RELAY, t1 + 40).is_empty(),
+        "relay A must be covered through t1 + 40"
+    );
+    assert!(
+        account.debt(&chat, RELAY_B, t1 + 40).is_empty(),
+        "relay B must be covered through t1 + 40"
+    );
+    assert_eq!(
+        host.catching_up.lock().unwrap().as_ref(),
+        Some(&BTreeSet::new())
+    );
+}
+
+/// Regression: pausing maintenance must cancel ONLY quiet background lanes and
+/// never cancel an in-flight held-frame lane (such as a held-frame reconnect
+/// probe), so the probe completes across pause instead of being burned and
+/// stalling the held frame until the old cooldown expires (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn pause_edge_keeps_in_flight_held_frame_reconnect_probe_alive_while_cancelling_quiet_lane() {
+    let (account, clock, t0) = timed_account();
+    let held_chat = group(121);
+    let quiet_chat = group(122);
+    let floor = t0 - HOUR;
+
+    account.goal(&held_chat, floor);
+    account.goal(&quiet_chat, floor);
+    let mut policy = account.cool_relay(&held_chat, t0);
+    policy.max_concurrent_relay_lanes = 2;
+    policy.sweep.min_request_interval = Duration::ZERO;
+    assert!(
+        account.health(RELAY).cooldown.is_some(),
+        "held relay starts in cooldown so connectivity_restored launches a reconnect probe"
+    );
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    relay_a.gate.hold_from(0);
+    relay_b.gate.hold_from(0);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&held_chat, &[RELAY]),
+            required(&quiet_chat, &[OTHER_RELAY]),
+        ],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&held_chat, RELAY, t0);
+    host.tails.stand(&quiet_chat, OTHER_RELAY, t0);
+    host.set_held_frames(BTreeSet::from([held_chat.clone()]));
+
+    let (runner, handle) = runner(&host, policy);
+    let task = runner.spawn();
+
+    // Connectivity restoration + relay reconnect allows one held-frame
+    // reconnect probe on `RELAY` while `OTHER_RELAY` runs a normal quiet
+    // background sweep.
+    handle.connectivity_restored();
+    handle.relay_reconnected(RELAY);
+    wait_until(
+        "both held-frame reconnect probe and quiet lane reached relay gates",
+        Duration::from_secs(10),
+        || relay_a.gate.waiting() == 1 && relay_b.gate.waiting() == 1,
+    )
+    .await;
+
+    // Pause maintenance while both lanes are in flight: the quiet lane on
+    // `OTHER_RELAY` must cancel promptly, while the held-frame reconnect probe
+    // on `RELAY` stays alive and parked at its gate.
+    handle.set_paused(true);
+    wait_until(
+        "quiet lane cancelled on pause edge while held-frame probe stayed alive",
+        Duration::from_secs(10),
+        || relay_b.gate.waiting() == 0,
+    )
+    .await;
+    assert_eq!(
+        relay_a.gate.waiting(),
+        1,
+        "pause edge must not cancel an in-flight held-frame reconnect probe"
+    );
+
+    // Release the held-frame probe's gate while still paused: it must complete,
+    // settle the reconnect probe, clear the cooldown, and cover `held_chat`
+    // while `quiet_chat` stays uncovered.
+    relay_a.gate.open();
+    wait_until(
+        "held-frame reconnect probe finished and covered debt while paused",
+        Duration::from_secs(10),
+        || {
+            account.debt(&held_chat, RELAY, t0 - 1).is_empty()
+                && account.health(RELAY).cooldown.is_none()
+        },
+    )
+    .await;
+    assert!(
+        !account.debt(&quiet_chat, OTHER_RELAY, t0 - 1).is_empty(),
+        "cancelled quiet lane must leave quiet debt uncovered while paused"
+    );
+
+    relay_b.gate.open();
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// Regression: a clock-dependent live fence (such as a group that starts
+/// unfenced at `T` because a tail-less `Active`+`Unreachable` retained sibling
+/// is covered through `T`, and must become fenced at `T + 1` once that
+/// sibling's debt grows) must:
+/// 1. Wake the paused runner on its idle deadline without any external wake.
+/// 2. Honor storage-failure backoff when both admission and survey preparations
+///    fail at `T + 1` instead of spinning on the already-expired fence deadline.
+/// 3. Refresh the affected group's live fence once the backoff elapses, start
+///    zero quiet network recovery, and settle back to indefinite sleep once the
+///    expiration clears.
+/// 4. Ignore unrelated relay reconnects while paused with only a quiet cooldown
+///    fence timer and no held-frame recovery demand (`mdk#4625`).
+#[tokio::test(start_paused = true)]
+async fn paused_runner_wakes_for_clock_sensitive_fence_expiration_without_external_wake() {
+    let (account, clock, t0) = timed_account();
+    let route_a = group(123);
+    let route_b = group(124);
+    let floor = t0 - HOUR;
+    let mut policy = test_policy();
+    policy.local_failure_backoff_base_seconds = 10;
+
+    account.goal(&route_a, floor);
+    account.goal(&route_b, floor);
+
+    // `route_a` on `RELAY` has a persisted fence and failed `NoProgress`
+    // (`left = true`, `pursued = true`, still owing its capture).
+    account
+        .app
+        .set_recovery_unit_fences(&route_a, RELAY, &[range(t0 - 60, t0)])
+        .unwrap();
+    account
+        .app
+        .begin_recovery_unit_attempt(&route_a, RELAY, None, t0)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&route_a, RELAY, Outcome::NoProgress, &policy.unit, t0)
+        .unwrap();
+
+    // Tail-less retained sibling `route_b` on `OTHER_RELAY` (`goal_until = t0 + 900`)
+    // is `Active` + `Unreachable` and covered through `t0`: at `t0`,
+    // `serves = true` keeps the group unfenced, while at `t0 + 1` its debt
+    // grows and strands the group so `route_a`'s fence must activate.
+    account.swept(&route_b, OTHER_RELAY, &[], floor, t0);
+    account
+        .app
+        .begin_recovery_unit_attempt(&route_b, OTHER_RELAY, None, t0)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route_b,
+            OTHER_RELAY,
+            Outcome::Unreachable,
+            &policy.unit,
+            t0,
+        )
+        .unwrap();
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let shared_group_id = Some(vec![0x77; 16]);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            RunnerRoute {
+                group_id: shared_group_id.clone(),
+                local_epoch: Some(2),
+                ..required(&route_a, &[RELAY])
+            },
+            RunnerRoute {
+                group_id: shared_group_id,
+                local_epoch: Some(2),
+                goal_until: Some(t0 + 900),
+                ..required(&route_b, &[OTHER_RELAY])
+            },
+        ],
+        &[&relay_a, &relay_b],
+    );
+    host.track_live_fences.store(true, Ordering::SeqCst);
+
+    let (runner, handle) = runner(&host, policy);
+    let mut paused_idle = runner.signals.paused_idle.subscribe();
+    handle.set_paused(true);
+    let task = runner.spawn();
+
+    // 1. Wait for the paused runner to settle at `t0`: group is unfenced,
+    //    no quiet fetches ran, and the host exposes `next_fence_expiration = t0 + 1`.
+    paused_idle.changed().await.unwrap();
+    assert!(
+        host.pushed_fences.lock().unwrap().is_empty(),
+        "group must start unfenced at t0 while sibling route_b serves through t0"
+    );
+    assert_eq!(
+        host.next_fence_expiration(),
+        Some(t0 + 1),
+        "cached snapshot must schedule a paused wakeup for t0 + 1"
+    );
+    assert_eq!(relay_a.requests(), 0);
+    assert_eq!(relay_b.requests(), 0);
+
+    // 2. Fail BOTH admission and survey preparations at `t0 + 1`: `last_fenced`
+    //    retains the expired `t0 + 1` deadline, yet the runner must honor the
+    //    10s local-failure backoff instead of spinning on zero-duration sleeps.
+    let calls_before_t1 = host.debt_turn_calls.load(Ordering::SeqCst);
+    host.fail_debt_preparations(0, 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    paused_idle.changed().await.unwrap();
+    assert_eq!(
+        host.failing_preparations.lock().unwrap().1,
+        0,
+        "both admission and survey preparations must have failed at t0 + 1"
+    );
+    assert_eq!(
+        host.next_fence_expiration(),
+        Some(t0 + 1),
+        "failed preparations at t0 + 1 must leave the expired fence deadline cached"
+    );
+    assert_eq!(
+        host.debt_turn_calls.load(Ordering::SeqCst),
+        calls_before_t1,
+        "neither failed preparation reached turn execution"
+    );
+
+    // Advance 5s inside the 10s backoff window: zero retry attempts!
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.debt_turn_calls.load(Ordering::SeqCst),
+        calls_before_t1,
+        "expired cached fence deadline must not defeat storage-failure backoff"
+    );
+
+    // 3. Advance the remaining 5s past the 10s backoff WITHOUT sending any
+    //    external wake: the paused runner retries automatically, activates the
+    //    group's live fence, starts zero quiet network recovery, and clears
+    //    `next_fence_expiration()`.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    paused_idle.changed().await.unwrap();
+    let fences = host.pushed_fences.lock().unwrap().clone();
+    assert_eq!(
+        fences.len(),
+        1,
+        "paused runner must activate the clock-sensitive live fence after backoff without any external wake"
+    );
+    assert!(
+        fences[0].routes.contains(&route_a) && fences[0].routes.contains(&route_b),
+        "activated fence must cover both group routes"
+    );
+    assert_eq!(
+        host.next_fence_expiration(),
+        None,
+        "once route_b starts owing, no further clock-sensitive fence expiry remains"
+    );
+    assert_eq!(
+        relay_a.requests(),
+        0,
+        "paused fence refresh must not start quiet network recovery on relay A"
+    );
+    assert_eq!(
+        relay_b.requests(),
+        0,
+        "paused fence refresh must not start quiet network recovery on relay B"
+    );
+
+    // 4. Advance another 60s while still paused: zero further turns must run
+    //    (proving no post-expiry periodic wake loop).
+    let turns_after_expiry = host.debt_turns();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.debt_turns(),
+        turns_after_expiry,
+        "paused runner must stay asleep once the clock-sensitive fence expiry clears"
+    );
+
+    // 5. Arm a quiet relay cooldown (so `next_fence_expiration()` schedules a
+    //    future fence-expiry sleep while paused with zero held-frame demand),
+    //    then publish unrelated relay reconnects: they must not wake the
+    //    paused runner or run debt turns.
+    let now_for_cooldown = clock.now();
+    account
+        .app
+        .begin_recovery_unit_attempt(&route_a, RELAY, None, now_for_cooldown)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route_a,
+            RELAY,
+            Outcome::RateLimited,
+            &policy.unit,
+            now_for_cooldown,
+        )
+        .unwrap();
+    handle.bump();
+    paused_idle.changed().await.unwrap();
+    assert!(
+        host.next_fence_expiration()
+            .is_some_and(|at| at > now_for_cooldown),
+        "quiet relay cooldown must arm a future fence-expiration timer"
+    );
+    let turns_before_reconnect = host.debt_turns();
+    host.connect(OTHER_RELAY);
+    host.connect(RELAY);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.debt_turns(),
+        turns_before_reconnect,
+        "unrelated relay reconnects must not wake a paused runner whose only timer is a quiet fence expiration"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
 }
 
 mod tx_batching;

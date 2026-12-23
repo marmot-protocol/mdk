@@ -731,3 +731,363 @@ fn stage_recovery_slice_reports_exact_newly_covered_seconds() {
         }
     );
 }
+
+#[test]
+fn staged_summary_cache_handles_incremental_updates_rollbacks_and_sibling_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("staged-cache.sqlite");
+    let key = crate::SqlCipherKey::raw([0x42; 32]);
+    let storage1 = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+    let storage2 = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+    let app1 = storage1.app_storage();
+    let app2 = storage2.app_storage();
+
+    let route_a = group(1);
+    let route_b = group(2);
+    let route_c = group(3);
+
+    // Cold read starts empty and warms cache.
+    assert_eq!(app1.staged_recovery_routes().unwrap(), Vec::new());
+    assert_eq!(
+        app1.staged_recovery_total().unwrap(),
+        RecoveryStagedUsage::default()
+    );
+
+    // Stage on route_a -> incremental refresh updates total and route list.
+    let mark = app1.recovery_coverage_mark().unwrap();
+    stage(&app1, &route_a, RELAY, &[delivery(1)], range(10, 20), mark);
+    let usage_a = app1
+        .staged_recovery_usage(std::slice::from_ref(&route_a), None)
+        .unwrap();
+    assert_eq!(usage_a.events, 1);
+    assert_eq!(app1.staged_recovery_total().unwrap(), usage_a);
+    assert_eq!(
+        app1.staged_recovery_routes().unwrap(),
+        vec![route_a.clone()]
+    );
+
+    // Rolled-back transaction that reads staged_recovery_total() mid-tx must
+    // observe the uncommitted row inside the tx and restore committed totals
+    // after rollback.
+    let tx_err: Result<(), cgka_traits::storage::StorageError> = app1.with_transaction(|| {
+        let mark = app1.recovery_coverage_mark()?;
+        app1.stage_recovery_slice(
+            &RecoveryStagedSlice {
+                route: &route_b,
+                relay: RELAY,
+                events: &[delivery(2)],
+                fetched_bytes: 0,
+                covered: &[],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            NOW,
+        )?;
+        assert_eq!(app1.staged_recovery_total()?.events, 2);
+        assert_eq!(
+            app1.staged_recovery_routes()?,
+            vec![route_a.clone(), route_b.clone()]
+        );
+        Err(cgka_traits::storage::StorageError::Backend(
+            "intentional rollback".into(),
+        ))
+    });
+    assert!(
+        matches!(
+            tx_err,
+            Err(cgka_traits::storage::StorageError::Backend(ref msg))
+                if msg == "intentional rollback"
+        ),
+        "transaction must reach the intentional rollback sentinel (got {tx_err:?})"
+    );
+    assert_eq!(app1.staged_recovery_total().unwrap(), usage_a);
+    assert_eq!(
+        app1.staged_recovery_routes().unwrap(),
+        vec![route_a.clone()]
+    );
+
+    // Sibling connection commit invalidates app1 via PRAGMA data_version.
+    let mark2 = app2.recovery_coverage_mark().unwrap();
+    stage(&app2, &route_c, RELAY, &[delivery(3)], range(30, 40), mark2);
+    let usage_c = app2
+        .staged_recovery_usage(std::slice::from_ref(&route_c), None)
+        .unwrap();
+    assert_eq!(
+        app1.staged_recovery_routes().unwrap(),
+        vec![route_a.clone(), route_c.clone()]
+    );
+    assert_eq!(
+        app1.staged_recovery_total().unwrap(),
+        RecoveryStagedUsage {
+            events: usage_a.events + usage_c.events,
+            bytes: usage_a.bytes + usage_c.bytes,
+        }
+    );
+
+    // Reclaiming route_a removes it cleanly via incremental update.
+    app1.reclaim_staged_recovery_routes(std::slice::from_ref(&route_a))
+        .unwrap();
+    assert_eq!(app1.staged_recovery_routes().unwrap(), vec![route_c]);
+    assert_eq!(app1.staged_recovery_total().unwrap(), usage_c);
+}
+
+#[test]
+fn staged_summary_cache_observes_raw_external_commit_paired_with_counted_sibling_commit() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static STAGED_SCANS: Cell<usize> = const { Cell::new(0) };
+        static STAGED_ROUTE_READS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_staged_sql(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        let s = sql.trim_start();
+        if s.starts_with("SELECT") && s.contains("FROM account_recovery_staged") {
+            if s.contains("GROUP BY") {
+                STAGED_SCANS.with(|c| c.set(c.get() + 1));
+            } else {
+                STAGED_ROUTE_READS.with(|c| c.set(c.get() + 1));
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("staged-external-sibling.sqlite");
+    let app_storage = SqliteAccountStorage::from_connection_with_options(
+        rusqlite::Connection::open(&db_path).unwrap(),
+        crate::SqliteStorageOptions::default(),
+    )
+    .unwrap();
+    let engine_storage = SqliteAccountStorage::from_connection_with_options(
+        rusqlite::Connection::open(&db_path).unwrap(),
+        crate::SqliteStorageOptions::default(),
+    )
+    .unwrap();
+    let app = app_storage.app_storage();
+
+    let route_a = group(1);
+    let route_b = group(2);
+
+    // 1. Warm the empty cache on `app` and confirm repeated warm reads +
+    //    same-connection incremental dirty-route updates avoid full scans.
+    assert_eq!(app.staged_recovery_total().unwrap().events, 0);
+    STAGED_SCANS.with(|c| c.set(0));
+    STAGED_ROUTE_READS.with(|c| c.set(0));
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_staged_sql))
+        .unwrap();
+    assert_eq!(app.staged_recovery_total().unwrap().events, 0);
+    assert_eq!(STAGED_SCANS.with(Cell::get), 0);
+    assert_eq!(STAGED_ROUTE_READS.with(Cell::get), 0);
+
+    // 2. External process (raw SQLite connection outside `GroupWriteCounter`,
+    //    with production `declared = false` — no `expect_uncounted_writes_for_test`)
+    //    commits a staged row on `route_a`, AND in the same window our counted
+    //    sibling `engine_storage` commits an unrelated `openmls_values` row.
+    //    `app` must NEVER promote the stale cached zero across the
+    //    `PRAGMA data_version` advance.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let (kind_a, id_a) = route_a.storage_key();
+        raw.execute(
+            "INSERT INTO account_recovery_staged
+             (event_id, route_kind, route_id, relay, created_at_seconds, payload, metadata, format, bytes, staged_at_seconds)
+             VALUES (X'11', ?1, ?2, ?3, 15, X'00', X'00', 1, 64, ?4)",
+            params![kind_a, id_a, RELAY, NOW as i64],
+        )
+        .unwrap();
+    }
+    {
+        let conn = engine_storage.lock().unwrap();
+        conn.execute(
+            "INSERT INTO openmls_values (provider_version, label, storage_key, value)
+             VALUES (1, X'00', ?1, X'00')",
+            [&[0x99u8; 32][..]],
+        )
+        .unwrap();
+    }
+
+    let total = app.staged_recovery_total().unwrap();
+    assert_eq!(
+        total.events, 1,
+        "counted sibling commit in the same window must not mask a raw external commit to account_recovery_staged"
+    );
+    assert_eq!(total.bytes, 64);
+    assert_eq!(app.staged_recovery_routes().unwrap(), vec![route_a.clone()]);
+
+    // 3. Same-connection staged write on `route_b` refreshes incrementally
+    //    (1 dirty-route lookup, 0 full GROUP BY scans).
+    STAGED_SCANS.with(|c| c.set(0));
+    STAGED_ROUTE_READS.with(|c| c.set(0));
+    let mark2 = app.recovery_coverage_mark().unwrap();
+    stage(&app, &route_b, RELAY, &[delivery(2)], range(30, 40), mark2);
+    assert_eq!(app.staged_recovery_total().unwrap().events, 2);
+    assert_eq!(
+        app.staged_recovery_routes().unwrap(),
+        vec![route_a, route_b]
+    );
+    assert_eq!(
+        STAGED_SCANS.with(Cell::get),
+        0,
+        "same-connection staged write must refresh incrementally without full GROUP BY scan"
+    );
+    assert_eq!(
+        STAGED_ROUTE_READS.with(Cell::get),
+        1,
+        "same-connection staged write must query only the single dirty route"
+    );
+
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    engine_storage.close().unwrap();
+    app_storage.close().unwrap();
+}
+
+/// Regression: during an incremental `with_staged_summary` dirty-route refresh
+/// (when only `route_b` is in the dirty set and `route_a` is cached at zero),
+/// a sibling connection may commit staging `route_a` and reclaiming `route_b`
+/// right before the dirty-route SELECT runs. Rechecking `PRAGMA data_version`
+/// after reading the dirty routes must detect the sibling commit and fall back
+/// to the atomic full `GROUP BY` summary so the account is never reported empty
+/// (`mdk#4625`).
+#[test]
+fn staged_summary_refresh_falls_back_on_concurrent_stage_then_reclaim_interleaving() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::{Cell, RefCell};
+
+    struct InterleaveState {
+        sibling_app: SqliteAppStorage,
+        route_a: TransportReconciliationRoute,
+        route_b: TransportReconciliationRoute,
+        fired: bool,
+    }
+
+    thread_local! {
+        static INTERLEAVE: RefCell<Option<InterleaveState>> = const { RefCell::new(None) };
+        static DIRTY_READS: Cell<usize> = const { Cell::new(0) };
+        static FALLBACK_SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn interleave_on_dirty_read(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        let s = sql.trim_start();
+        if s.starts_with("SELECT") && s.contains("FROM account_recovery_staged") {
+            if s.contains("GROUP BY") {
+                FALLBACK_SCANS.with(|c| c.set(c.get() + 1));
+            } else if s.contains("WHERE route_kind = ?1") {
+                DIRTY_READS.with(|c| c.set(c.get() + 1));
+                INTERLEAVE.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if let Some(state) = slot.as_mut()
+                        && !state.fired
+                    {
+                        state.fired = true;
+                        let mark = state.sibling_app.recovery_coverage_mark().unwrap();
+                        stage(
+                            &state.sibling_app,
+                            &state.route_a,
+                            RELAY,
+                            &[delivery(3)],
+                            range(40, 50),
+                            mark,
+                        );
+                        let removed = state
+                            .sibling_app
+                            .reclaim_staged_recovery_routes(std::slice::from_ref(&state.route_b))
+                            .unwrap();
+                        assert_eq!(
+                            removed, 2,
+                            "sibling must reclaim both staged rows on route_b"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("staged-interleave.sqlite");
+    let key = SqlCipherKey::raw([0x44; 32]);
+    let app_storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+    let sibling_storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+    let app = app_storage.app_storage();
+    let sibling_app = sibling_storage.app_storage();
+
+    let route_a = group(1);
+    let route_b = group(2);
+
+    // 1. Warm the staged summary cache on `app` with `route_b` staged (1 event)
+    //    and `route_a` absent (cached zero).
+    let mark1 = app.recovery_coverage_mark().unwrap();
+    stage(&app, &route_b, RELAY, &[delivery(1)], range(10, 20), mark1);
+    assert_eq!(app.staged_recovery_total().unwrap().events, 1);
+
+    // 2. Dirty ONLY `route_b` via `app` (same connection, so `data_version`
+    //    still matches `cached.data_version` and the next summary read enters
+    //    the incremental dirty-route refresh with `dirty = {route_b}`).
+    let mark2 = app.recovery_coverage_mark().unwrap();
+    stage(&app, &route_b, RELAY, &[delivery(2)], range(21, 30), mark2);
+
+    // 3. Arm the trace hook so the sibling stages `route_a` and then reclaims
+    //    `route_b` right before `app`'s dirty-route SELECT for `route_b` runs.
+    INTERLEAVE.with(|slot| {
+        *slot.borrow_mut() = Some(InterleaveState {
+            sibling_app,
+            route_a: route_a.clone(),
+            route_b: route_b.clone(),
+            fired: false,
+        });
+    });
+    DIRTY_READS.with(|c| c.set(0));
+    FALLBACK_SCANS.with(|c| c.set(0));
+    app_storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(interleave_on_dirty_read),
+        )
+        .unwrap();
+
+    let total = app.staged_recovery_total().unwrap();
+
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = INTERLEAVE.with(|slot| slot.borrow_mut().take().is_some_and(|s| s.fired));
+
+    assert!(
+        fired,
+        "interleaving hook must have fired before route_b's dirty-route SELECT"
+    );
+    assert_eq!(
+        DIRTY_READS.with(Cell::get),
+        1,
+        "dirty-route refresh must have attempted the single dirty route_b read"
+    );
+    assert_eq!(
+        FALLBACK_SCANS.with(Cell::get),
+        1,
+        "post-read data_version mismatch must fall back to the atomic full GROUP BY summary"
+    );
+    assert_eq!(
+        total.events, 1,
+        "account must never be reported empty when route_a was staged before route_b was reclaimed"
+    );
+    assert!(
+        total.bytes > 0,
+        "fallback summary must retain route_a's staged bytes for admission backpressure"
+    );
+    assert_eq!(
+        app.staged_recovery_routes().unwrap(),
+        vec![route_a],
+        "cached summary must reflect route_a and drop reclaimed route_b"
+    );
+
+    sibling_storage.close().unwrap();
+    app_storage.close().unwrap();
+}

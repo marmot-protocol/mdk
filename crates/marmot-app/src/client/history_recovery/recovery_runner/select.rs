@@ -71,9 +71,6 @@ pub(super) struct Candidate {
     pub(super) relay_unreachable_streak: u32,
     /// Relay's active cooldown `(since, until)` with `until > now`, if any.
     pub(super) relay_cooldown: Option<(u64, u64)>,
-    /// Largest `observed_cap` seen on any current unit of this relay during
-    /// the survey, supplying relay-wide count-proof evidence without extra SQL.
-    pub(super) relay_observed_cap: Option<u32>,
     /// It waits for new evidence, not for time: a broken unit without a probe,
     /// a suspended group, or a relay staging holds back. Or for admission: a
     /// group it cannot drain, whose hold or wait ends at admission's own due
@@ -104,6 +101,16 @@ pub(super) struct Survey {
     /// suspended ([`RunnerHost::surveyed`](super::RunnerHost)). Hosts see
     /// only routes, so which of a route's relays still owe is left out.
     pub(super) catching_up: BTreeSet<TransportReconciliationRoute>,
+    /// Routes actually surveyed to compute [`Self::catching_up`]: `None` for a
+    /// full account survey, or `Some(scope)` for a paused scoped survey so the
+    /// runner merges updates for surveyed routes without clearing catching-up
+    /// status on unsurveyed quiet routes.
+    pub(super) surveyed_routes: Option<BTreeSet<TransportReconciliationRoute>>,
+    /// Subset of [`Self::catching_up`] that was inside the held scope on this
+    /// turn (whether full or paused), so the next paused survey can refresh
+    /// their status once if admission releases their live frames before the
+    /// next survey runs (including across an unpaused-to-paused transition).
+    pub(super) held_catching_up: BTreeSet<TransportReconciliationRoute>,
     /// When the earliest timed probe of a broken unit on a relay a current,
     /// unsuspended route requires falls due. Its unit is blocked until a debt
     /// turn arms it, so an idle runner wakes for it.
@@ -488,6 +495,8 @@ pub(super) struct BackgroundSurvey<'a> {
     pub(super) windows: &'a mut BackgroundWindows,
     pub(super) uncover_mark: &'a mut Option<RecoveryCoverageMark>,
     pub(super) local_holds: &'a BTreeSet<UnitKey>,
+    pub(super) maintenance_paused: bool,
+    pub(super) status_refresh: &'a BTreeSet<TransportReconciliationRoute>,
 }
 
 /// Durable demotion flag and earliest route-eligible timestamp (`0` when
@@ -533,74 +542,505 @@ pub(super) fn route_group_key(candidate: &Candidate) -> Option<Vec<u8>> {
     }
 }
 
-/// Survey the current routes' owing debt and re-checks. Nothing is written;
-/// when `turn.repair_until.is_none()` newly observed re-check units may be
-/// baseline-seeded once so periodic re-checks defer by one interval, while
-/// steady-state turns write nothing.
+pub(super) fn held_frames_for_turn(turn: &DebtTurn<'_>) -> BTreeSet<TransportReconciliationRoute> {
+    let held_groups: BTreeSet<&[u8]> = turn
+        .routes
+        .iter()
+        .filter(|route| turn.live_held_frames.contains(&route.route))
+        .filter_map(|route| route.group_id.as_deref())
+        .collect();
+    turn.routes
+        .iter()
+        .filter(|route| {
+            turn.live_held_frames.contains(&route.route)
+                || route
+                    .group_id
+                    .as_deref()
+                    .is_some_and(|group| held_groups.contains(group))
+        })
+        .map(|route| route.route.clone())
+        .collect()
+}
+
+/// Arm due broken-unit probes inside `wake_scope` before either admission or
+/// survey evaluates epoch-gap settlement or debt selection.
+pub(super) fn arm_due_probes_for_scope(
+    turn: &DebtTurn<'_>,
+    policy: &RecoveryRunnerPolicy,
+    wake_scope: WakeScope,
+    held_hints: Option<&BTreeSet<TransportReconciliationRoute>>,
+) -> StorageResult<BTreeSet<TransportReconciliationRoute>> {
+    let held_frames = held_frames_for_turn(turn);
+    match wake_scope {
+        WakeScope::AllDebt => {
+            turn.app
+                .arm_due_recovery_probes(turn.now, policy.unit.max_broken_probes)?;
+        }
+        WakeScope::HeldFramesOnly => {
+            let scoped_routes: Vec<_> = turn
+                .routes
+                .iter()
+                .map(|route| &route.route)
+                .filter(|route| {
+                    held_frames.contains(*route)
+                        || held_hints.is_some_and(|hints| hints.contains(*route))
+                })
+                .cloned()
+                .collect();
+            turn.app.arm_due_recovery_probes_for_routes(
+                &scoped_routes,
+                turn.now,
+                policy.unit.max_broken_probes,
+            )?;
+        }
+    }
+    Ok(held_frames)
+}
+
+/// Test helper for direct survey callers without a pre-armed `survey_for_pick`
+/// turn. Production turns arm probes once before epoch-gap advancement and call
+/// [`survey_with_pre_armed`].
+#[cfg(test)]
 pub(super) fn survey<'t>(
     turn: &DebtTurn<'t>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
     admission: &mut Admission<'t>,
     given_up_groups: &BTreeSet<Vec<u8>>,
+    background: Option<BackgroundSurvey<'_>>,
+) -> StorageResult<Survey> {
+    let wake_scope = match background.as_ref() {
+        Some(bg) if bg.maintenance_paused => WakeScope::HeldFramesOnly,
+        Some(_) => policy.wake_scope,
+        None => WakeScope::AllDebt,
+    };
+    let held_frames = arm_due_probes_for_scope(turn, policy, wake_scope, None)?;
+    survey_with_pre_armed(
+        turn,
+        policy,
+        stalled,
+        admission,
+        given_up_groups,
+        wake_scope,
+        None,
+        held_frames,
+        background,
+    )
+}
+
+/// Shared tail-less background debt upper bound used by both normal selection
+/// and paused status-only refreshes: starts from the unit's retained window (or
+/// `now`), and extends through any active epoch-gap visit, live-capture fence,
+/// or newly released receipt bound.
+fn background_fetch_until(
+    bg: &BackgroundSurvey<'_>,
+    route: &RunnerRoute,
+    key: &UnitKey,
+    now: u64,
+    fenced_until: Option<u64>,
+    released_until: Option<u64>,
+) -> u64 {
+    let visit = route
+        .group_id
+        .as_ref()
+        .and_then(|group| bg.visit_ends.get(group))
+        .copied()
+        .unwrap_or(0);
+    bg.windows
+        .get(&route.group_id)
+        .and_then(|units| units.get(key))
+        .copied()
+        .unwrap_or(now)
+        .max(visit)
+        .max(fenced_until.unwrap_or(0))
+        .max(released_until.unwrap_or(0))
+}
+
+/// Evaluates `catching_up` status for paused status-only routes without turning
+/// them into fetch candidates or mutating retained windows of still-tail-less
+/// units. When a unit now has a standing live tail (`history_end.is_some()`),
+/// clears any stale tail-less window entry for that unit so a later tail lapse
+/// without reconnect observes `now` instead of the older settled cutoff.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, admission, given-up groups, background windows, route filters, released bounds, and output set are distinct inputs"
+)]
+fn collect_status_only_catching_up<'t>(
+    turn: &DebtTurn<'t>,
+    admission: &mut Admission<'t>,
+    given_up_groups: &BTreeSet<Vec<u8>>,
+    mut background: Option<&mut BackgroundSurvey<'_>>,
+    refresh_routes: &BTreeSet<TransportReconciliationRoute>,
+    exclude_routes: Option<&BTreeSet<TransportReconciliationRoute>>,
+    released: &BTreeMap<TransportReconciliationRoute, u64>,
+    catching_up: &mut BTreeSet<TransportReconciliationRoute>,
+) -> StorageResult<()> {
+    let app = turn.app;
+    let now = turn.now;
+    let is_target = |route: &RunnerRoute| {
+        if !refresh_routes.contains(&route.route)
+            || exclude_routes.is_some_and(|excluded| excluded.contains(&route.route))
+        {
+            return false;
+        }
+        let given_up = route
+            .group_id
+            .as_deref()
+            .is_some_and(|group_id| given_up_groups.contains(group_id));
+        !suspended(route) && !given_up
+    };
+    // Clear stale retained windows for any refreshed route that became
+    // suspended, given-up, goal-capped, or unlisted while paused, AND prune
+    // any `(route, relay)` entry whose relay left the route or now has a
+    // standing live tail, so recovering or re-adding a relay later observes
+    // `now` instead of a stale cutoff (marmot-app/AGENTS.md window invariant).
+    if let Some(bg) = background.as_deref_mut()
+        && !bg.windows.is_empty()
+    {
+        let mut present = BTreeSet::new();
+        let mut ineligible = BTreeSet::new();
+        let mut eligible_relays: BTreeMap<&TransportReconciliationRoute, BTreeSet<&str>> =
+            BTreeMap::new();
+        for route in turn.routes {
+            present.insert(&route.route);
+            if !refresh_routes.contains(&route.route)
+                || exclude_routes.is_some_and(|excluded| excluded.contains(&route.route))
+            {
+                continue;
+            }
+            let given_up = route
+                .group_id
+                .as_deref()
+                .is_some_and(|group_id| given_up_groups.contains(group_id));
+            if suspended(route) || given_up || route.goal_until.is_some() {
+                ineligible.insert(route.route.clone());
+            } else {
+                eligible_relays
+                    .entry(&route.route)
+                    .or_default()
+                    .extend(route.relays().filter_map(|(relay, _)| {
+                        turn.tails
+                            .history_end(&route.route, relay)
+                            .is_none()
+                            .then_some(relay)
+                    }));
+            }
+        }
+        for route in refresh_routes {
+            if !exclude_routes.is_some_and(|excluded| excluded.contains(route))
+                && !present.contains(route)
+            {
+                ineligible.insert(route.clone());
+            }
+        }
+        if !ineligible.is_empty() || !eligible_relays.is_empty() {
+            for units in bg.windows.values_mut() {
+                units.retain(|key, _| {
+                    !ineligible.contains(&key.route)
+                        && eligible_relays
+                            .get(&key.route)
+                            .is_none_or(|relays| relays.contains(key.relay.as_str()))
+                });
+            }
+            bg.windows.retain(|_, units| !units.is_empty());
+        }
+    }
+    let mut tail_less_target_routes = BTreeSet::new();
+    for route in turn.routes {
+        if !is_target(route) || route.goal_until.is_some() {
+            continue;
+        }
+        let has_tailless_required = route.relays().any(|(relay, best_effort)| {
+            !best_effort && turn.tails.history_end(&route.route, relay).is_none()
+        });
+        if !has_tailless_required {
+            continue;
+        }
+        tail_less_target_routes.insert(route.route.clone());
+    }
+    let fenced = if tail_less_target_routes.is_empty() {
+        BTreeMap::new()
+    } else {
+        admission.fenced_routes_for_scope(Some(&tail_less_target_routes))?
+    };
+    let mut status_units = Vec::new();
+    for route in turn.routes {
+        if !is_target(route) {
+            continue;
+        }
+        for (relay, best_effort) in route.relays() {
+            if best_effort {
+                continue;
+            }
+            let key = UnitKey {
+                route: route.route.clone(),
+                relay: relay.to_owned(),
+            };
+            let history_end = turn.tails.history_end(&route.route, relay);
+            let fetch_until = background.as_deref().and_then(|bg| {
+                if route.goal_until.is_some() || history_end.is_some() {
+                    return None;
+                }
+                Some(background_fetch_until(
+                    bg,
+                    route,
+                    &key,
+                    now,
+                    fenced.get(&route.route).copied(),
+                    released.get(&route.route).copied(),
+                ))
+            });
+            let owed_until = turn.owed_until_capped(route, relay, fetch_until);
+            status_units.push((route, key, owed_until));
+        }
+    }
+    if status_units.is_empty() {
+        return Ok(());
+    }
+    let query: Vec<_> = status_units
+        .iter()
+        .map(|(route, key, owed_until)| (&route.route, key.relay.as_str(), *owed_until))
+        .collect();
+    let debts = app.recovery_unit_debts_keyed(&query)?;
+    for ((route, _, _), (debt, unit)) in status_units.into_iter().zip(debts) {
+        if debt.is_empty() {
+            continue;
+        }
+        let parked = unit
+            .as_ref()
+            .is_some_and(|unit| matches!(unit.state, RecoveryUnitState::Broken(_)));
+        if !parked {
+            catching_up.insert(route.route.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile retained background history windows against any coverage losses or
+/// receipt releases logged since `*bg.uncover_mark`, advancing `*bg.uncover_mark`
+/// to the current coverage mark.
+///
+/// Returns `(released, status_routes)` where `released` holds the newest
+/// released receipt second per tracked uncovered route and `status_routes`
+/// (populated while paused) holds routes whose delivery loss or receipt release
+/// renewed/extended a background window so paused status-only refreshes observe
+/// newly owed history without making those quiet routes fetch candidates.
+fn reconcile_background_windows(
+    app: &storage_sqlite::SqliteAppStorage,
+    routes: &[RunnerRoute],
+    bg: &mut BackgroundSurvey<'_>,
+    maintenance_paused: bool,
+) -> StorageResult<(
+    BTreeMap<TransportReconciliationRoute, u64>,
+    BTreeSet<TransportReconciliationRoute>,
+)> {
+    let mark = app.recovery_coverage_mark()?;
+    let mut status_routes = BTreeSet::new();
+    let released = match *bg.uncover_mark {
+        Some(prev) if prev != mark && (maintenance_paused || !bg.windows.is_empty()) => {
+            match app.recovery_coverage_lost_since(prev)? {
+                None => {
+                    if maintenance_paused {
+                        status_routes.extend(routes.iter().map(|route| route.route.clone()));
+                    }
+                    bg.windows.clear();
+                    BTreeMap::new()
+                }
+                Some(lost_routes) => {
+                    if !lost_routes.is_empty() {
+                        let lost: BTreeSet<TransportReconciliationRoute> =
+                            lost_routes.into_iter().collect();
+                        for units in bg.windows.values_mut() {
+                            units.retain(|key, _| !lost.contains(&key.route));
+                        }
+                        bg.windows.retain(|_, units| !units.is_empty());
+                        if maintenance_paused {
+                            status_routes.extend(lost);
+                        }
+                    }
+                    if bg.windows.values().all(BTreeMap::is_empty) {
+                        BTreeMap::new()
+                    } else {
+                        let to_query: Vec<TransportReconciliationRoute> =
+                            match app.recovery_coverage_uncovered_routes_since(prev)? {
+                                Some(uncovered) if uncovered.is_empty() => Vec::new(),
+                                Some(uncovered) => {
+                                    let affected: BTreeSet<TransportReconciliationRoute> =
+                                        uncovered.into_iter().collect();
+                                    let mut matched = BTreeSet::new();
+                                    'scan: for units in bg.windows.values() {
+                                        for key in units.keys() {
+                                            if affected.contains(&key.route) {
+                                                matched.insert(key.route.clone());
+                                                if matched.len() == affected.len() {
+                                                    break 'scan;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    matched.into_iter().collect()
+                                }
+                                None => bg
+                                    .windows
+                                    .values()
+                                    .flat_map(|units| units.keys().map(|key| key.route.clone()))
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect(),
+                            };
+                        if to_query.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            app.recovery_coverage_newest_released(to_query.iter())?
+                        }
+                    }
+                }
+            }
+        }
+        _ => BTreeMap::new(),
+    };
+    if maintenance_paused && !released.is_empty() {
+        // Apply newly released receipt bounds to retained quiet windows before
+        // advancing `*bg.uncover_mark` so a release on a quiet tail-less route
+        // while paused is reflected in paused status and is not lost on resume.
+        for units in bg.windows.values_mut() {
+            for (key, until) in units.iter_mut() {
+                if let Some(&released_until) = released.get(&key.route)
+                    && released_until > *until
+                {
+                    *until = released_until;
+                    status_routes.insert(key.route.clone());
+                }
+            }
+        }
+    }
+    *bg.uncover_mark = Some(mark);
+    Ok((released, status_routes))
+}
+
+/// Survey the current routes' owing debt and re-checks reusing the `wake_scope`
+/// and `held_frames` already armed for this turn (single probe-arming owner per
+/// turn for both background and one-shot passes).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, policy, scope, pre-armed held routes, and optional background state are distinct inputs"
+)]
+pub(super) fn survey_with_pre_armed<'t>(
+    turn: &DebtTurn<'t>,
+    policy: &RecoveryRunnerPolicy,
+    stalled: &Stalled,
+    admission: &mut Admission<'t>,
+    given_up_groups: &BTreeSet<Vec<u8>>,
+    wake_scope: WakeScope,
+    held_hints: Option<&BTreeSet<TransportReconciliationRoute>>,
+    held_frames: BTreeSet<TransportReconciliationRoute>,
     mut background: Option<BackgroundSurvey<'_>>,
 ) -> StorageResult<Survey> {
     let app = turn.app;
     let now = turn.now;
+    let maintenance_paused = background.as_ref().is_some_and(|bg| bg.maintenance_paused);
+    let in_held_scope = |route: &TransportReconciliationRoute| {
+        held_frames.contains(route) || held_hints.is_some_and(|hints| hints.contains(route))
+    };
+    let paused_scope = maintenance_paused.then(|| {
+        turn.routes
+            .iter()
+            .map(|route| &route.route)
+            .filter(|route| in_held_scope(route))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    });
+    let (released, window_status_routes) = if let Some(bg) = background.as_mut() {
+        reconcile_background_windows(app, turn.routes, bg, maintenance_paused)?
+    } else {
+        (BTreeMap::new(), BTreeSet::new())
+    };
+    let status_refresh = if maintenance_paused {
+        let mut routes = background
+            .as_ref()
+            .map(|bg| bg.status_refresh.clone())
+            .unwrap_or_default();
+        routes.extend(window_status_routes.iter().cloned());
+        (!routes.is_empty()).then_some(routes)
+    } else {
+        None
+    };
+    let extra_given_up = if maintenance_paused && !window_status_routes.is_empty() {
+        let extra = admission.given_up_groups_for_scope(&window_status_routes)?;
+        (!extra.is_empty()).then_some(extra)
+    } else {
+        None
+    };
+    let effective_given_up: std::borrow::Cow<'_, BTreeSet<Vec<u8>>> = match extra_given_up {
+        Some(mut extra) => {
+            extra.extend(given_up_groups.iter().cloned());
+            std::borrow::Cow::Owned(extra)
+        }
+        None => std::borrow::Cow::Borrowed(given_up_groups),
+    };
+    if paused_scope.as_ref().is_some_and(BTreeSet::is_empty) {
+        // Unaffected quiet tail-less routes keep their established history
+        // windows across pause/resume (mdk#3538) instead of polling a fresh
+        // cutoff at `now` on unpause, while delivery-loss renewals and receipt
+        // releases applied above refresh only the affected routes' catching-up
+        // status without making them fetch candidates.
+        let mut catching_up = BTreeSet::new();
+        let surveyed_routes = if let Some(refresh_routes) = status_refresh {
+            collect_status_only_catching_up(
+                turn,
+                admission,
+                &effective_given_up,
+                background.as_mut(),
+                &refresh_routes,
+                None,
+                &released,
+                &mut catching_up,
+            )?;
+            Some(refresh_routes)
+        } else {
+            Some(BTreeSet::new())
+        };
+        return Ok(Survey {
+            candidates: Vec::new(),
+            rechecks: Vec::new(),
+            paused_until: None,
+            fenced: BTreeSet::new(),
+            held_frames,
+            window: turn
+                .routes
+                .iter()
+                .filter(|route| route.window)
+                .map(|route| route.route.clone())
+                .collect(),
+            catching_up,
+            held_catching_up: BTreeSet::new(),
+            surveyed_routes,
+            probe_due: None,
+            epoch_gap_groups: BTreeSet::new(),
+        });
+    }
     let paused_until = app
         .recovery_account_paused_until(&policy.unit, now)?
         .filter(|until| *until > now);
     let route_schedules = if turn.repair_until.is_some() {
         BTreeMap::new()
+    } else if let Some(scope) = paused_scope.as_ref() {
+        let scoped_routes: Vec<TransportReconciliationRoute> = scope.iter().cloned().collect();
+        app.recovery_route_schedules_for_routes(&scoped_routes, &policy.unit, now)?
     } else {
         app.recovery_route_schedules(&policy.unit, now)?
     };
     let mut relay_healths = BTreeMap::new();
-    let fenced = admission.fenced_routes()?;
-    let released = if let Some(bg) = background.as_mut() {
-        let mark = app.recovery_coverage_mark()?;
-        let released = match *bg.uncover_mark {
-            Some(prev) if prev != mark && !bg.windows.is_empty() => {
-                match app.recovery_coverage_lost_since(prev)? {
-                    None => {
-                        bg.windows.clear();
-                        BTreeMap::new()
-                    }
-                    Some(lost_routes) => {
-                        if !lost_routes.is_empty() {
-                            let lost: BTreeSet<TransportReconciliationRoute> =
-                                lost_routes.into_iter().collect();
-                            for units in bg.windows.values_mut() {
-                                units.retain(|key, _| !lost.contains(&key.route));
-                            }
-                        }
-                        let tracked: Vec<TransportReconciliationRoute> = bg
-                            .windows
-                            .values()
-                            .flat_map(|units| units.keys().map(|key| key.route.clone()))
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        if tracked.is_empty() {
-                            BTreeMap::new()
-                        } else {
-                            app.recovery_coverage_newest_released(tracked.iter())?
-                        }
-                    }
-                }
-            }
-            _ => BTreeMap::new(),
-        };
-        *bg.uncover_mark = Some(mark);
-        released
-    } else {
-        BTreeMap::new()
-    };
+    let fenced = admission.fenced_routes_for_scope(paused_scope.as_ref())?;
     let mut current_windows = BackgroundWindows::new();
     // Every unit's window first, then one read of all their debts: a turn
     // otherwise takes the ledger once per unit.
     let mut units = Vec::new();
     for route in turn.routes {
+        let in_held = in_held_scope(&route.route);
+        if maintenance_paused && !in_held {
+            continue;
+        }
         let given_up = route
             .group_id
             .as_deref()
@@ -626,49 +1066,59 @@ pub(super) fn survey<'t>(
                 {
                     return None;
                 }
-                let group = &route.group_id;
-                let visit = group.as_ref().and_then(|group| bg.visit_ends.get(group));
-                let until = bg
-                    .windows
-                    .get(group)
-                    .and_then(|units| units.get(&key))
-                    .copied()
-                    .unwrap_or(now)
-                    .max(visit.copied().unwrap_or(0))
-                    .max(fenced.get(&route.route).copied().unwrap_or(0))
-                    .max(released.get(&route.route).copied().unwrap_or(0));
+                let until = background_fetch_until(
+                    bg,
+                    route,
+                    &key,
+                    now,
+                    fenced.get(&route.route).copied(),
+                    released.get(&route.route).copied(),
+                );
                 current_windows
-                    .entry(group.clone())
+                    .entry(route.group_id.clone())
                     .or_default()
                     .insert(key.clone(), until);
                 Some(until)
             });
             let owed_until = turn.owed_until_capped(route, relay, fetch_until);
-            units.push((route, key, best_effort, fetch_until, owed_until));
+            units.push((route, key, best_effort, fetch_until, owed_until, in_held));
         }
     }
-    let debts = app.recovery_unit_debts(
-        &units
+    let debts = if units.is_empty() {
+        Vec::new()
+    } else {
+        let query: Vec<_> = units
             .iter()
-            .map(|(route, key, _, _, owed_until)| (&route.route, key.relay.as_str(), *owed_until))
-            .collect::<Vec<_>>(),
-    )?;
+            .map(|(route, key, _, _, owed_until, _)| {
+                (&route.route, key.relay.as_str(), *owed_until)
+            })
+            .collect();
+        if maintenance_paused {
+            app.recovery_unit_debts_keyed(&query)?
+        } else {
+            app.recovery_unit_debts(&query)?
+        }
+    };
     let mut candidates = Vec::new();
     let mut catching_up = BTreeSet::new();
+    if let Some(refresh_routes) = status_refresh.as_ref() {
+        collect_status_only_catching_up(
+            turn,
+            admission,
+            &effective_given_up,
+            background.as_mut(),
+            refresh_routes,
+            paused_scope.as_ref(),
+            &released,
+            &mut catching_up,
+        )?;
+    }
+    let mut held_catching_up = BTreeSet::new();
     let mut unit_states = BTreeMap::new();
-    // Share observed caps only across units of the same route kind on the same
-    // relay (Inbox kind-1059 queries vs Group kind-445/#h queries) so a relay
-    // with per-kind query caps cannot cross-certify another kind's slices.
-    let mut relay_observed_caps = BTreeMap::<(String, bool), u32>::new();
-    for ((route, key, best_effort, fetch_until, _), (debt, unit)) in units.into_iter().zip(debts) {
+    for ((route, key, best_effort, fetch_until, _, in_held), (debt, unit)) in
+        units.into_iter().zip(debts)
+    {
         if let Some(unit) = &unit {
-            if let Some(cap) = unit.observed_cap {
-                let is_inbox = matches!(route.route, TransportReconciliationRoute::Inbox);
-                relay_observed_caps
-                    .entry((key.relay.clone(), is_inbox))
-                    .and_modify(|max| *max = (*max).max(cap))
-                    .or_insert(cap);
-            }
             unit_states.insert(key.clone(), unit.clone());
         }
         let Some(first) = debt.first() else {
@@ -711,6 +1161,9 @@ pub(super) fn survey<'t>(
         // group is likewise quiesced and excluded from catching_up.
         if !best_effort && !parked && !suspended(route) && !given_up {
             catching_up.insert(route.route.clone());
+            if in_held {
+                held_catching_up.insert(route.route.clone());
+            }
         }
         candidates.push(Candidate {
             key,
@@ -726,54 +1179,64 @@ pub(super) fn survey<'t>(
             route_due_at,
             relay_unreachable_streak: health.unreachable_streak,
             relay_cooldown: health.cooldown,
-            relay_observed_cap: None,
             blocked: broken || suspended(route) || given_up || held_back,
             recheck: false,
         });
     }
-    for candidate in &mut candidates {
-        let is_inbox = matches!(candidate.key.route, TransportReconciliationRoute::Inbox);
-        candidate.relay_observed_cap = relay_observed_caps
-            .get(&(candidate.key.relay.clone(), is_inbox))
-            .copied();
-    }
     if let Some(bg) = &mut background {
-        *bg.windows = current_windows;
+        if let Some(scope) = paused_scope.as_ref() {
+            // Preserve quiet routes' established history windows across
+            // pause/resume (mdk#3538); update only the held routes surveyed in
+            // this turn.
+            for units in bg.windows.values_mut() {
+                units.retain(|key, _| !scope.contains(&key.route));
+            }
+            bg.windows.retain(|_, units| !units.is_empty());
+            for (group, units) in current_windows {
+                bg.windows.entry(group).or_default().extend(units);
+            }
+        } else {
+            *bg.windows = current_windows;
+        }
     }
-    let probe_due = app
-        .pending_recovery_probes(policy.unit.max_broken_probes)?
-        .into_iter()
-        .filter(|unit| {
-            turn.routes.iter().any(|route| {
-                route.route == unit.route
-                    && !suspended(route)
-                    && !route
-                        .group_id
-                        .as_deref()
-                        .is_some_and(|group_id| given_up_groups.contains(group_id))
-                    && route.required.contains(&unit.relay)
+    let probe_due = if maintenance_paused {
+        unit_states
+            .values()
+            .filter(|unit| {
+                matches!(unit.state, RecoveryUnitState::Broken(_))
+                    && !unit.probe
+                    && unit.backoff_step <= policy.unit.max_broken_probes
+                    && turn.routes.iter().any(|route| {
+                        route.route == unit.route
+                            && !suspended(route)
+                            && !route
+                                .group_id
+                                .as_deref()
+                                .is_some_and(|group_id| given_up_groups.contains(group_id))
+                            && route.required.contains(&unit.relay)
+                    })
             })
-        })
-        .map(|unit| unit.next_attempt_at_seconds)
-        .min();
-    let held_groups: BTreeSet<&[u8]> = turn
-        .routes
-        .iter()
-        .filter(|route| turn.live_held_frames.contains(&route.route))
-        .filter_map(|route| route.group_id.as_deref())
-        .collect();
-    let held_frames: BTreeSet<TransportReconciliationRoute> = turn
-        .routes
-        .iter()
-        .filter(|route| {
-            turn.live_held_frames.contains(&route.route)
-                || route
-                    .group_id
-                    .as_deref()
-                    .is_some_and(|group| held_groups.contains(group))
-        })
-        .map(|route| route.route.clone())
-        .collect();
+            .map(|unit| unit.next_attempt_at_seconds)
+            .min()
+    } else {
+        app.pending_recovery_probes(policy.unit.max_broken_probes)?
+            .into_iter()
+            .filter(|unit| {
+                let in_scope = wake_scope == WakeScope::AllDebt || in_held_scope(&unit.route);
+                in_scope
+                    && turn.routes.iter().any(|route| {
+                        route.route == unit.route
+                            && !suspended(route)
+                            && !route
+                                .group_id
+                                .as_deref()
+                                .is_some_and(|group_id| given_up_groups.contains(group_id))
+                            && route.required.contains(&unit.relay)
+                    })
+            })
+            .map(|unit| unit.next_attempt_at_seconds)
+            .min()
+    };
     // Paused surveys and background surveys (`background.is_some()`, where
     // `pick_many` runs with `new_round = true`) discard `rechecks` whenever
     // the account is paused or an in-scope required debt unit is immediately
@@ -784,6 +1247,7 @@ pub(super) fn survey<'t>(
     // direct callers still compute `rechecks` unless paused because
     // `memory.served` can exhaust debt candidates into `pick_rechecks_many`.
     let skip_rechecks = paused_until.is_some()
+        || maintenance_paused
         || background.as_ref().is_some_and(|bg| {
             candidates.iter().any(|candidate| {
                 !candidate.blocked
@@ -792,8 +1256,7 @@ pub(super) fn survey<'t>(
                     && candidate.route_due_at <= now
                     && candidate.relay_cooldown.is_none()
                     && !bg.local_holds.contains(&candidate.key)
-                    && (policy.wake_scope == WakeScope::AllDebt
-                        || held_frames.contains(&candidate.key.route))
+                    && (wake_scope == WakeScope::AllDebt || in_held_scope(&candidate.key.route))
             })
         });
     let rechecks = if skip_rechecks {
@@ -810,6 +1273,12 @@ pub(super) fn survey<'t>(
             &mut relay_healths,
         )?
     };
+    let surveyed_routes = paused_scope.map(|mut scope| {
+        if let Some(refresh) = status_refresh {
+            scope.extend(refresh);
+        }
+        scope
+    });
     Ok(Survey {
         candidates,
         rechecks,
@@ -823,6 +1292,8 @@ pub(super) fn survey<'t>(
             .map(|route| route.route.clone())
             .collect(),
         catching_up,
+        held_catching_up,
+        surveyed_routes,
         probe_due,
         epoch_gap_groups: BTreeSet::new(),
     })
@@ -1331,6 +1802,30 @@ fn plan_unit(
 /// Peers that require NIP-77 comparison, no longer owe overlapping windows,
 /// are blocked/ineligible, or would exceed the remaining hourly attempt cap
 /// are skipped without charging attempts.
+/// Recompute the largest persisted `observed_cap` for `(relay, is_inbox)`
+/// strictly across the current `(route, relay)` memberships in `routes`
+/// (including quiet current routes and excluding retired/removed routes).
+fn relay_observed_cap_for_current_routes(
+    app: &storage_sqlite::SqliteAppStorage,
+    routes: &[RunnerRoute],
+    is_inbox: bool,
+    relay: &str,
+) -> StorageResult<Option<u32>> {
+    let current_units: Vec<(&TransportReconciliationRoute, &str)> = routes
+        .iter()
+        .filter(|route| matches!(route.route, TransportReconciliationRoute::Inbox) == is_inbox)
+        .filter(|route| route.relays().any(|(r, _)| r == relay))
+        .map(|route| (&route.route, relay))
+        .collect();
+    if current_units.is_empty() {
+        return Ok(None);
+    }
+    Ok(app
+        .recovery_relay_observed_caps(&current_units)?
+        .get(&(relay.to_owned(), is_inbox))
+        .copied())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "turn, admission and candidate inputs stay separate borrows"
@@ -1348,6 +1843,12 @@ pub(super) fn begin_batch(
     let app = turn.app;
     let now = turn.now;
     let relay = primary.key.relay.as_str();
+    // Recompute same-relay, same-kind `observed_cap` from the live `turn.routes`
+    // memberships at begin time so a route removed between survey and begin
+    // cannot leak stale observed-cap evidence into `plan_unit`.
+    let primary_is_inbox = matches!(primary.key.route, TransportReconciliationRoute::Inbox);
+    let current_relay_observed_cap =
+        relay_observed_cap_for_current_routes(app, turn.routes, primary_is_inbox, relay)?;
     let (rearmed_caps, begun) = app.with_transaction(|| {
         let has_primary_route = turn.routes.iter().any(|route| {
             route.route == primary.key.route
@@ -1375,7 +1876,7 @@ pub(super) fn begin_batch(
             compares,
             policy,
             primary.fetch_until,
-            primary.relay_observed_cap,
+            current_relay_observed_cap,
             allow_cooldown_probe_since,
         )?
         else {
@@ -1448,7 +1949,7 @@ pub(super) fn begin_batch(
                 compares,
                 policy,
                 peer.fetch_until,
-                peer.relay_observed_cap,
+                current_relay_observed_cap,
                 allow_cooldown_probe_since,
             )?
             else {
@@ -1525,7 +2026,8 @@ mod tests {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::Cell;
     use storage_sqlite::{
-        CopyFloorReason, RecoveryCoverageProof, RecoveryCoverageSlice, SqliteAccountStorage,
+        CopyFloorReason, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryCoverageSlice,
+        SqliteAccountStorage,
     };
 
     const RELAY_A: &str = "wss://a.example";
@@ -1667,6 +2169,8 @@ mod tests {
                     windows: &mut windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &empty_holds,
+                    maintenance_paused: false,
+                    status_refresh: &BTreeSet::new(),
                 }),
             )
             .unwrap();
@@ -1879,6 +2383,8 @@ mod tests {
                     windows: &mut windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &local_holds,
+                    maintenance_paused: false,
+                    status_refresh: &BTreeSet::new(),
                 }),
             )
             .unwrap()
@@ -1938,5 +2444,504 @@ mod tests {
             }
             now = hold_until;
         }
+    }
+
+    #[test]
+    fn paused_maintenance_survey_scopes_debt_reads_to_held_routes_and_fast_paths_when_none_held() {
+        struct OpenTails;
+        impl LiveTailRead for OpenTails {
+            fn history_end(
+                &self,
+                _route: &TransportReconciliationRoute,
+                _relay: &str,
+            ) -> Option<u64> {
+                None
+            }
+        }
+
+        thread_local! {
+            static TRACED_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn watch_sql(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(stmt, raw_sql) = event {
+                let text = stmt.expanded_sql().unwrap_or_else(|| raw_sql.to_owned());
+                TRACED_SQL.with(|log| log.borrow_mut().push(text));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("paused-survey-scaling.sqlite");
+        let db_key = storage_sqlite::SqlCipherKey::raw([0x33; 32]);
+        let storage = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+        let app = storage.app_storage();
+        let quiet_route = group(1);
+        let held_route = group(2);
+
+        for relay in [RELAY_A, RELAY_B] {
+            app.record_recovery_relay_caps(
+                relay,
+                Some(RecoveryRelayCaps {
+                    max_limit: Some(500),
+                    negentropy: true,
+                }),
+                NOW,
+            )
+            .unwrap();
+        }
+        // Only `quiet_route` starts with an active coverage goal (real debt).
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(&quiet_route),
+            FLOOR,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+
+        let routes = vec![
+            runner_route(quiet_route.clone(), 1, &[RELAY_B], &[]),
+            runner_route(held_route.clone(), 2, &[RELAY_A], &[]),
+        ];
+        let tails = OpenTails;
+        let stalled = Stalled::default();
+        let visits = BTreeMap::new();
+        let empty_holds = BTreeSet::new();
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let policy = RecoveryRunnerPolicy::default();
+
+        let run_paused_survey = |held_frames: &BTreeSet<TransportReconciliationRoute>,
+                                 held_hints: Option<&BTreeSet<TransportReconciliationRoute>>,
+                                 windows: &mut BackgroundWindows|
+         -> (Survey, Vec<String>) {
+            let mut uncover_mark = None;
+            let turn = DebtTurn {
+                app: &app,
+                routes: &routes,
+                inbox: [0u8; 32],
+                now: NOW,
+                tails: &tails,
+                live_counts: &[],
+                live_held_frames: held_frames,
+                audit: &noop_audit,
+                audits: false,
+                repair_until: None,
+            };
+            let mut admission = Admission::new(&turn);
+            let given_up = BTreeSet::new();
+            TRACED_SQL.with(|log| log.borrow_mut().clear());
+            storage
+                .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(watch_sql))
+                .unwrap();
+            let surveyed = survey_with_pre_armed(
+                &turn,
+                &policy,
+                &stalled,
+                &mut admission,
+                &given_up,
+                WakeScope::HeldFramesOnly,
+                held_hints,
+                held_frames.clone(),
+                Some(BackgroundSurvey {
+                    visit_ends: &visits,
+                    windows,
+                    uncover_mark: &mut uncover_mark,
+                    local_holds: &empty_holds,
+                    maintenance_paused: true,
+                    status_refresh: &BTreeSet::new(),
+                }),
+            )
+            .unwrap();
+            storage
+                .trace_queries_for_test(TraceEventCodes::empty(), None)
+                .unwrap();
+            let traced = TRACED_SQL.with(|log| log.borrow().clone());
+            (surveyed, traced)
+        };
+
+        // 1. No held routes: fast path checks only the singleton uncover-state
+        //    generation (so delivery-loss renewals still surface in paused
+        //    status) without reading debt/coverage/span/health tables, and
+        //    preserves quiet routes' established tail-less windows across
+        //    pause/resume.
+        let empty_held = BTreeSet::new();
+        let mut windows = BackgroundWindows::new();
+        let quiet_key = UnitKey {
+            route: quiet_route.clone(),
+            relay: RELAY_B.to_owned(),
+        };
+        windows
+            .entry(Some(vec![1; 16]))
+            .or_default()
+            .insert(quiet_key.clone(), NOW - 10);
+        let (none_held, traced) = run_paused_survey(&empty_held, None, &mut windows);
+        assert_eq!(
+            traced.len(),
+            1,
+            "paused survey with no held routes must only check the singleton uncover-state generation: {traced:?}"
+        );
+        assert!(
+            traced[0].contains("FROM account_recovery_coverage_uncover_state"),
+            "unexpected SQL on paused no-held fast path: {traced:?}"
+        );
+        assert!(none_held.candidates.is_empty());
+        assert!(none_held.rechecks.is_empty());
+        assert!(none_held.catching_up.is_empty());
+        assert_eq!(none_held.probe_due, None);
+        assert_eq!(
+            windows
+                .get(&Some(vec![1; 16]))
+                .and_then(|units| units.get(&quiet_key))
+                .copied(),
+            Some(NOW - 10),
+            "paused no-held fast path must preserve quiet tail-less windows"
+        );
+
+        // 2. Held route has no coverage goal while quiet route has debt: because
+        //    quiet routes are excluded before keyed debt reads, coverage/span/health
+        //    tables are never queried and quiet windows stay preserved.
+        let held_set = BTreeSet::from([held_route.clone()]);
+        let (held_no_goal, traced) = run_paused_survey(&held_set, None, &mut windows);
+        assert!(
+            !traced.iter().any(|sql| {
+                sql.trim_end().ends_with("FROM account_recovery_coverage")
+                    || sql.contains("FROM account_recovery_unit_spans")
+                    || sql.contains("FROM account_recovery_relays")
+            }),
+            "quiet route debt must not reach coverage/span/health reads: {traced:?}"
+        );
+        assert!(held_no_goal.candidates.is_empty());
+        assert!(held_no_goal.catching_up.is_empty());
+        assert!(held_no_goal.rechecks.is_empty());
+        assert_eq!(
+            windows
+                .get(&Some(vec![1; 16]))
+                .and_then(|units| units.get(&quiet_key))
+                .copied(),
+            Some(NOW - 10),
+            "paused held-route survey must preserve quiet tail-less windows"
+        );
+
+        // 3. Both routes have debt on distinct relays: only the held route's unit
+        //    reaches debt/health evaluation, candidate construction, and catching_up,
+        //    while quiet routes' established windows remain intact.
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(&held_route),
+            FLOOR,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        let (held_debt, traced) = run_paused_survey(&held_set, None, &mut windows);
+        assert_eq!(held_debt.candidates.len(), 1);
+        assert_eq!(held_debt.candidates[0].key.route, held_route);
+        assert_eq!(held_debt.candidates[0].key.relay, RELAY_A);
+        assert_eq!(held_debt.catching_up, BTreeSet::from([held_route.clone()]));
+        assert!(held_debt.rechecks.is_empty());
+        assert!(windows.contains_key(&Some(vec![2; 16])));
+        assert_eq!(
+            windows
+                .get(&Some(vec![1; 16]))
+                .and_then(|units| units.get(&quiet_key))
+                .copied(),
+            Some(NOW - 10),
+            "paused held-route survey must update held windows without discarding quiet windows"
+        );
+        assert!(
+            traced
+                .iter()
+                .any(|sql| sql.contains("FROM account_recovery_relays") && sql.contains(RELAY_A)),
+            "held route relay health should be queried: {traced:?}"
+        );
+        assert!(
+            !traced
+                .iter()
+                .any(|sql| sql.contains("FROM account_recovery_relays") && sql.contains(RELAY_B)),
+            "quiet route relay health must not be queried under pause: {traced:?}"
+        );
+
+        // 4. Held hints (without live held_frames) scope identically to the hinted route.
+        let (hinted_debt, traced) = run_paused_survey(&empty_held, Some(&held_set), &mut windows);
+        assert_eq!(hinted_debt.candidates.len(), 1);
+        assert_eq!(hinted_debt.candidates[0].key.route, held_route);
+        assert!(
+            !traced
+                .iter()
+                .any(|sql| sql.contains("FROM account_recovery_relays") && sql.contains(RELAY_B)),
+            "quiet route relay health must not be queried for held hints: {traced:?}"
+        );
+
+        // 5. Query-work scaling: growing the quiet ledger (many quiet groups with
+        //    coverage slices, parked spans, unit rows, and armed live-REQ fences)
+        //    must keep SQLite VM steps for the paused held-route survey bounded
+        //    instead of scaling linearly with quiet history.
+        thread_local! {
+            static VM_STEPS: std::cell::RefCell<(i64, std::collections::HashMap<String, i32>)> =
+                std::cell::RefCell::new((0, std::collections::HashMap::new()));
+        }
+        fn watch_vm_steps(event: TraceEvent<'_>) {
+            VM_STEPS.with_borrow_mut(|(total, starts)| match event {
+                TraceEvent::Stmt(stmt, _) => {
+                    starts
+                        .entry(stmt.sql().into_owned())
+                        .or_insert_with(|| stmt.get_status(rusqlite::StatementStatus::VmStep));
+                }
+                TraceEvent::Profile(stmt, _) => {
+                    let before = starts.remove(stmt.sql().as_ref()).unwrap_or(0);
+                    *total +=
+                        i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep) - before);
+                }
+                _ => {}
+            });
+        }
+        let measure_paused_held_steps = |measure_storage: &SqliteAccountStorage,
+                                         measure_app: &storage_sqlite::SqliteAppStorage,
+                                         routes: &[RunnerRoute]|
+         -> i64 {
+            let mut measure_windows = BackgroundWindows::new();
+            let mut uncover_mark = None;
+            let turn = DebtTurn {
+                app: measure_app,
+                routes,
+                inbox: [0u8; 32],
+                now: NOW,
+                tails: &tails,
+                live_counts: &[],
+                live_held_frames: &held_set,
+                audit: &noop_audit,
+                audits: false,
+                repair_until: None,
+            };
+            let mut admission = Admission::new(&turn);
+            let given_up = BTreeSet::new();
+            VM_STEPS.with_borrow_mut(|state| {
+                state.0 = 0;
+                state.1.clear();
+            });
+            measure_storage
+                .trace_queries_for_test(
+                    TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+                    Some(watch_vm_steps),
+                )
+                .unwrap();
+            let surveyed = survey_with_pre_armed(
+                &turn,
+                &policy,
+                &stalled,
+                &mut admission,
+                &given_up,
+                WakeScope::HeldFramesOnly,
+                None,
+                held_set.clone(),
+                Some(BackgroundSurvey {
+                    visit_ends: &visits,
+                    windows: &mut measure_windows,
+                    uncover_mark: &mut uncover_mark,
+                    local_holds: &empty_holds,
+                    maintenance_paused: true,
+                    status_refresh: &BTreeSet::new(),
+                }),
+            )
+            .unwrap();
+            measure_storage
+                .trace_queries_for_test(TraceEventCodes::empty(), None)
+                .unwrap();
+            assert_eq!(surveyed.candidates.len(), 1);
+            assert_eq!(surveyed.candidates[0].key.route, held_route);
+            VM_STEPS.with_borrow(|state| state.0)
+        };
+
+        // Arm a fence on the held route too so fenced_routes_for_scope exercises
+        // its keyed fence + group-debt path at both quiet-ledger sizes.
+        app.set_recovery_unit_fences(
+            &held_route,
+            RELAY_A,
+            &[RecoveryCoverageRange {
+                since_seconds: NOW - 60,
+                until_seconds: NOW,
+            }],
+        )
+        .unwrap();
+        let small_steps = measure_paused_held_steps(&storage, &app, &routes);
+        assert!(small_steps > 0);
+
+        let mut grown_routes = routes.clone();
+        // Add 20 quiet routes sharing the held relay (`RELAY_A`) and 20 quiet
+        // routes on `RELAY_B` so both survey and `begin_batch` exercise quiet
+        // siblings on the held relay as well as unrelated relays.
+        for byte in 10u8..50u8 {
+            let extra = group(byte);
+            let relay = if byte < 30 { RELAY_A } else { RELAY_B };
+            app.widen_recovery_coverage_goals(
+                std::slice::from_ref(&extra),
+                FLOOR,
+                CopyFloorReason::Clamp,
+            )
+            .unwrap();
+            let slices: Vec<_> = (0u64..10)
+                .map(|i| RecoveryCoverageSlice {
+                    route: &extra,
+                    relay,
+                    since_seconds: FLOOR + i * 20,
+                    until_seconds: FLOOR + i * 20 + 5,
+                    proof: RecoveryCoverageProof::LiveBoundary,
+                })
+                .collect();
+            app.record_recovery_coverage(&slices, NOW).unwrap();
+            app.begin_recovery_unit_attempt(&extra, relay, None, NOW)
+                .unwrap();
+            app.settle_recovery_unit(
+                &extra,
+                relay,
+                RecoveryUnitOutcome::Refused,
+                &policy.unit,
+                NOW,
+            )
+            .unwrap();
+            if byte == 10 {
+                app.record_recovery_unit_slicing(&extra, RELAY_A, 60, Some(25))
+                    .unwrap();
+            }
+            app.set_recovery_unit_fences(
+                &extra,
+                relay,
+                &[RecoveryCoverageRange {
+                    since_seconds: NOW - 30,
+                    until_seconds: NOW,
+                }],
+            )
+            .unwrap();
+            grown_routes.push(runner_route(extra, byte, &[relay], &[]));
+        }
+
+        let large_steps = measure_paused_held_steps(&storage, &app, &grown_routes);
+        assert!(
+            large_steps <= small_steps + small_steps / 2,
+            "paused held-route SQLite work grew with quiet ledger (including quiet routes on RELAY_A): small={small_steps}, large={large_steps}"
+        );
+
+        // Freshly opened cold handle: paused survey does NOT read observed_cap
+        // at all (work stays bounded even with 20 quiet RELAY_A + 20 quiet
+        // RELAY_B routes), while `begin_batch` populates the per-connection
+        // ObservedCapsCache strictly via PK lookups for current RELAY_A routes
+        // and keeps warm and single-unit invalidated calls O(1).
+        let cold_storage = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+        let cold_app = cold_storage.app_storage();
+        let cold_survey_steps = measure_paused_held_steps(&cold_storage, &cold_app, &grown_routes);
+        assert!(
+            cold_survey_steps <= small_steps + small_steps / 2,
+            "paused held-route survey SQLite work grew on a freshly opened cold handle: small={small_steps}, cold={cold_survey_steps}"
+        );
+
+        let measure_begin_batch = |measure_storage: &SqliteAccountStorage,
+                                   measure_app: &storage_sqlite::SqliteAppStorage,
+                                   routes: &[RunnerRoute],
+                                   candidate: &Candidate|
+         -> (Option<u32>, i64, usize) {
+            thread_local! {
+                static BEGIN_TRACE: std::cell::RefCell<(
+                    i64,
+                    std::collections::HashMap<String, i32>,
+                    usize,
+                )> = std::cell::RefCell::new((0, std::collections::HashMap::new(), 0));
+            }
+            fn watch_begin(event: TraceEvent<'_>) {
+                BEGIN_TRACE.with_borrow_mut(|(total, starts, cap_reads)| match event {
+                    TraceEvent::Stmt(stmt, _) => {
+                        let sql = stmt.sql();
+                        if sql.contains("SELECT observed_cap FROM account_recovery_units") {
+                            *cap_reads += 1;
+                        }
+                        starts
+                            .entry(sql.into_owned())
+                            .or_insert_with(|| stmt.get_status(rusqlite::StatementStatus::VmStep));
+                    }
+                    TraceEvent::Profile(stmt, _) => {
+                        let before = starts.remove(stmt.sql().as_ref()).unwrap_or(0);
+                        *total +=
+                            i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep) - before);
+                    }
+                    _ => {}
+                });
+            }
+            let turn = DebtTurn {
+                app: measure_app,
+                routes,
+                inbox: [0u8; 32],
+                now: NOW,
+                tails: &tails,
+                live_counts: &[],
+                live_held_frames: &held_set,
+                audit: &noop_audit,
+                audits: false,
+                repair_until: None,
+            };
+            let mut admission = Admission::new(&turn);
+            BEGIN_TRACE.with_borrow_mut(|state| {
+                state.0 = 0;
+                state.1.clear();
+                state.2 = 0;
+            });
+            measure_storage
+                .trace_queries_for_test(
+                    TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+                    Some(watch_begin),
+                )
+                .unwrap();
+            let begun = begin_batch(
+                &turn,
+                &mut admission,
+                candidate,
+                &[],
+                None,
+                false,
+                &policy,
+                None,
+            )
+            .unwrap();
+            measure_storage
+                .trace_queries_for_test(TraceEventCodes::empty(), None)
+                .unwrap();
+            let observed_cap = match begun {
+                Some(BegunBatch::Single(plan)) => plan.observed_cap,
+                _ => panic!("expected Single BegunBatch for held_route"),
+            };
+            let (steps, cap_reads) = BEGIN_TRACE.with_borrow(|state| (state.0, state.2));
+            (observed_cap, steps, cap_reads)
+        };
+
+        let held_candidate = &held_debt.candidates[0];
+        let (cold_cap, _cold_begin_steps, cold_cap_reads) =
+            measure_begin_batch(&cold_storage, &cold_app, &grown_routes, held_candidate);
+        assert_eq!(
+            cold_cap,
+            Some(25),
+            "cold begin_batch must inherit observed_cap from current quiet RELAY_A sibling"
+        );
+        assert_eq!(
+            cold_cap_reads, 21,
+            "cold begin_batch must query observed_cap only for the 21 current RELAY_A units (not RELAY_B)"
+        );
+
+        let (warm_cap, warm_begin_steps, warm_cap_reads) =
+            measure_begin_batch(&cold_storage, &cold_app, &grown_routes, held_candidate);
+        assert_eq!(warm_cap, Some(25));
+        assert_eq!(
+            warm_cap_reads, 0,
+            "warm begin_batch must reuse ObservedCapsCache with zero observed_cap SQL reads"
+        );
+
+        cold_app
+            .record_recovery_unit_slicing(&held_route, RELAY_A, 60, Some(30))
+            .unwrap();
+        let (invalidated_cap, invalidated_begin_steps, invalidated_cap_reads) =
+            measure_begin_batch(&cold_storage, &cold_app, &grown_routes, held_candidate);
+        assert_eq!(invalidated_cap, Some(30));
+        assert_eq!(
+            invalidated_cap_reads, 1,
+            "single-unit observed_cap update must re-read only the dirty (held_route, RELAY_A) unit"
+        );
+        assert!(
+            invalidated_begin_steps <= warm_begin_steps + warm_begin_steps / 2,
+            "invalidated begin_batch work must stay bounded near warm steady state: warm={warm_begin_steps}, invalidated={invalidated_begin_steps}"
+        );
+        cold_storage.close().unwrap();
+        storage.close().unwrap();
     }
 }

@@ -269,6 +269,7 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
             return Err(SweepSinkError);
         };
         let key = self.plan.key.clone();
+        let routes = std::collections::BTreeSet::from([key.route.clone()]);
         let mark = self.plan.mark;
         let range = RecoveryCoverageRange {
             since_seconds: slice.since,
@@ -276,7 +277,9 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
         };
         let staged = self
             .host
-            .turn(move |turn| stage(turn, &key, &deliveries, fetched_bytes, range, mark))
+            .scoped_turn(routes, move |turn| {
+                stage(turn, &key, &deliveries, fetched_bytes, range, mark)
+            })
             .await;
         let stop = match staged {
             None => SinkStop::WorkerGone,

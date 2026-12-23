@@ -298,6 +298,7 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
             return Err(SweepSinkError);
         };
         let key = self.plan.key.clone();
+        let routes = std::collections::BTreeSet::from([key.route.clone()]);
         let mark = self.plan.mark;
         let covered_ranges = self.plan.covered_ranges.clone();
         let proof = if self.plan.recheck && !found {
@@ -311,7 +312,7 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
         });
         let staged = self
             .host
-            .turn(move |turn| {
+            .scoped_turn(routes, move |turn| {
                 stage(
                     turn,
                     &key,

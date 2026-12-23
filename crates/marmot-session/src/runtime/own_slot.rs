@@ -100,7 +100,7 @@ where
         foreign: &[ForeignSlotPublication],
     ) -> AccountResult<ForeignSlotOutcome> {
         let mut outcome = ForeignSlotOutcome::default();
-        if foreign.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
+        if foreign.is_empty() || self.key_package_slot_withdrawn || self.maintenance_is_paused() {
             return Ok(outcome);
         }
         let latest_signable = self
@@ -166,7 +166,7 @@ where
         ciphersuite: u16,
         empty: &[TransportEndpoint],
     ) -> AccountResult<bool> {
-        if empty.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
+        if empty.is_empty() || self.key_package_slot_withdrawn || self.maintenance_is_paused() {
             return Ok(false);
         }
         let Some(lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {
@@ -252,7 +252,7 @@ where
         ciphersuite: u16,
         stale: &[TransportEndpoint],
     ) -> AccountResult<bool> {
-        if stale.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
+        if stale.is_empty() || self.key_package_slot_withdrawn || self.maintenance_is_paused() {
             return Ok(false);
         }
         let Some(mut lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? else {

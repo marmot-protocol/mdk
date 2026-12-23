@@ -458,6 +458,13 @@ impl GroupWriteCounter {
     /// the triggers did not see, so every group's count, the KeyPackage count
     /// and the write count move.
     ///
+    /// Note that `PRAGMA data_version` only reports that *at least one* other
+    /// connection committed since the previous check, not how many: a counted
+    /// in-process commit in the same window does not prove the absence of a
+    /// concurrent uncounted cross-process commit. Caches that require
+    /// cross-process freshness must therefore invalidate on `PRAGMA data_version`
+    /// advances rather than promoting across counted sibling commits.
+    ///
     /// SQLite also moves it without a commit hook: a WAL truncate (its own
     /// checkpoints, a close's), a `VACUUM`, and the rollback of a transaction
     /// that spilled into a fully checkpointed WAL. Every other path that
@@ -662,7 +669,10 @@ fn note_named(scope: i64, kind: i64, key: ValueRef<'_>) -> Option<Note> {
 /// Register the counting function and commit hook on `connection`, create
 /// the TEMP triggers that call it, and apply its notes as it is released. Run
 /// once per connection, after migrations.
-pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWriteCounter> {
+pub(crate) fn install(
+    connection: &SharedConnection,
+    recovery_invalidations: Arc<crate::cross::handles::RecoveryInvalidationBuffer>,
+) -> StorageResult<GroupWriteCounter> {
     let counter = {
         let mut conn = connection.lock()?;
         let counter =
@@ -711,31 +721,45 @@ pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWrite
         // connection's TEMP schema. A later TEMP write still counts as a
         // commit: it can explain a move it did not cause, never flag one.
         let committed = Arc::clone(&counter.connection);
+        let committed_recovery = Arc::clone(&recovery_invalidations);
         conn.commit_hook(Some(move || {
             committed.commits.fetch_add(1, Ordering::AcqRel);
             committed.chat_list_tx_epoch.fetch_add(1, Ordering::AcqRel);
+            committed_recovery.note_commit();
             false
         }))
         .storage()?;
         // SQLite cannot say whether the transaction spilled, or whether it
         // wrote at all, so every rollback counts.
         let rolled_back = counter.clone();
+        let rolled_back_recovery = Arc::clone(&recovery_invalidations);
         conn.rollback_hook(Some(move || {
             rolled_back
                 .connection
                 .chat_list_tx_epoch
                 .fetch_add(1, Ordering::AcqRel);
             rolled_back.note_hookless_move(false);
+            rolled_back_recovery.discard_uncommitted();
         }))
         .storage()?;
         counter
     };
     let applied = counter.clone();
+    let applied_recovery = Arc::clone(&recovery_invalidations);
     let moved = counter.clone();
+    let moved_recovery = recovery_invalidations;
     connection.set_hooks(ConnectionHooks {
-        release: Box::new(move |conn| applied.apply(conn)),
+        release: Box::new(move |conn| {
+            applied.apply(conn);
+            applied_recovery.flush_if_autocommit(conn);
+        }),
         hookless_move: Box::new(move |change| {
             moved.note_hookless_move(change == HooklessMove::Vacuum);
+            match change {
+                HooklessMove::Vacuum => moved_recovery.invalidate_all(),
+                HooklessMove::Rollback => moved_recovery.discard_uncommitted(),
+                HooklessMove::WalTruncate => {}
+            }
         }),
     })?;
     Ok(counter)

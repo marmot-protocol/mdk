@@ -112,36 +112,121 @@ struct LastFencedState {
     ticket: ReplayFenceTicket,
     routing_version: u64,
     connection_serial: u64,
+    data_version: i64,
     fence_revision: u64,
+    non_uncover_fence_revision: u64,
+    coverage_mark: storage_sqlite::RecoveryCoverageMark,
     inputs_hash: u64,
     computed_at: u64,
 }
 
-fn routes_and_tails_fingerprint(
-    routes: &[super::RunnerRoute],
+#[derive(Clone)]
+struct LastFenced {
+    /// Inputs of the last FULL (unscoped) live-fence computation. Kept
+    /// distinct from `last_state` so a paused scoped refresh never stamps the
+    /// full-account computation time for a subsequent `begin_turn`.
+    full_state: LastFencedState,
+    /// Inputs of the most recent live-fence push (full or scoped).
+    last_state: LastFencedState,
+    snapshot: super::admission::LiveFenceSnapshot,
+    /// Per-route fingerprints of `(RunnerRoute metadata, required-relay tails)`
+    /// for `last_state`, so a route-local tail change (e.g. a single-route
+    /// uncover breaking that route's live tail) invalidates only that route
+    /// instead of forcing a full-account fence refresh.
+    route_fingerprints: Arc<BTreeMap<TransportReconciliationRoute, u64>>,
+    /// Routes whose durable recovery state changed in a scoped settlement turn
+    /// since the last fence refresh; merged into the next paused scoped refresh
+    /// so quiet groups are not rescanned.
+    dirty_routes: BTreeSet<TransportReconciliationRoute>,
+    /// Relays whose frontier-relevant health/cooldown changed in a scoped
+    /// settlement turn; expanded on the next paused scoped refresh only to
+    /// routes requiring those relays.
+    dirty_relays: BTreeSet<String>,
+}
+
+pub(super) fn route_fingerprint(
+    route: &super::RunnerRoute,
     tails: &dyn super::tails::LiveTailRead,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    routes.len().hash(&mut hasher);
-    for route in routes {
-        match &route.route {
-            TransportReconciliationRoute::Group(id) => {
-                0u8.hash(&mut hasher);
-                id.hash(&mut hasher);
-            }
-            TransportReconciliationRoute::Inbox => 1u8.hash(&mut hasher),
-        }
-        route.group_id.hash(&mut hasher);
-        route.unrecoverable.hash(&mut hasher);
-        route.local_epoch.hash(&mut hasher);
-        route.goal_until.hash(&mut hasher);
-        route.required.len().hash(&mut hasher);
-        for relay in &route.required {
-            relay.hash(&mut hasher);
-            tails.history_end(&route.route, relay).hash(&mut hasher);
-        }
+    route.group_id.hash(&mut hasher);
+    route.unrecoverable.hash(&mut hasher);
+    route.local_epoch.hash(&mut hasher);
+    route.goal_until.hash(&mut hasher);
+    route.required.len().hash(&mut hasher);
+    for relay in &route.required {
+        relay.hash(&mut hasher);
+        tails.history_end(&route.route, relay).hash(&mut hasher);
+    }
+    route.best_effort.len().hash(&mut hasher);
+    for relay in &route.best_effort {
+        relay.hash(&mut hasher);
+        tails.history_end(&route.route, relay).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+fn routes_and_tails_hash_with(
+    routes: &[super::RunnerRoute],
+    mut fingerprint_for: impl FnMut(&super::RunnerRoute) -> u64,
+) -> u64 {
+    let mut total = std::collections::hash_map::DefaultHasher::new();
+    routes.len().hash(&mut total);
+    for route in routes {
+        let fp = fingerprint_for(route);
+        match &route.route {
+            TransportReconciliationRoute::Group(id) => {
+                0u8.hash(&mut total);
+                id.hash(&mut total);
+            }
+            TransportReconciliationRoute::Inbox => 1u8.hash(&mut total),
+        }
+        fp.hash(&mut total);
+    }
+    total.finish()
+}
+
+fn routes_and_tails_hash(
+    routes: &[super::RunnerRoute],
+    tails: &dyn super::tails::LiveTailRead,
+) -> u64 {
+    routes_and_tails_hash_with(routes, |route| route_fingerprint(route, tails))
+}
+
+fn routes_and_tails_hash_from_fingerprints(
+    routes: &[super::RunnerRoute],
+    fingerprints: &BTreeMap<TransportReconciliationRoute, u64>,
+) -> u64 {
+    routes_and_tails_hash_with(routes, |route| {
+        fingerprints.get(&route.route).copied().unwrap_or(0)
+    })
+}
+
+pub(super) fn route_fingerprints(
+    routes: &[super::RunnerRoute],
+    tails: &dyn super::tails::LiveTailRead,
+) -> BTreeMap<TransportReconciliationRoute, u64> {
+    routes
+        .iter()
+        .map(|route| (route.route.clone(), route_fingerprint(route, tails)))
+        .collect()
+}
+
+fn diff_route_fingerprints(
+    prev: &BTreeMap<TransportReconciliationRoute, u64>,
+    current: &BTreeMap<TransportReconciliationRoute, u64>,
+) -> Option<Vec<TransportReconciliationRoute>> {
+    if prev.len() != current.len() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (route, fp) in current {
+        let prev_fp = prev.get(route)?;
+        if prev_fp != fp {
+            changed.push(route.clone());
+        }
+    }
+    Some(changed)
 }
 
 /// What one account gives its runner.
@@ -156,14 +241,15 @@ pub(crate) struct AccountRunnerHost {
     inbox: Option<[u8; 32]>,
     /// Where the account's recovery status reads the routes the runner's
     /// last survey found catching up.
-    catching_up: watch::Sender<Option<BTreeSet<TransportReconciliationRoute>>>,
+    catching_up: watch::Sender<Option<Arc<BTreeSet<TransportReconciliationRoute>>>>,
     /// The account's relay pool. An account whose transport has not
     /// registered yet has none, so each debt turn looks again until it does.
     relay_client: Mutex<Option<NostrSdkRelayClient>>,
-    /// Maximum failed timed probes a broken unit runs before going quiescent.
-    max_broken_probes: u32,
-    /// Last fence-input snapshot pushed via `fence_live_frames`.
-    last_fenced: Arc<Mutex<Option<LastFencedState>>>,
+    /// Last fence-input snapshot and live-fence list pushed via `fence_live_frames`.
+    /// Written only on the account worker. [`RunnerHost::next_fence_expiration`]
+    /// locks it on an async worker, so hold the lock only to read or replace
+    /// the state, never across a ledger read.
+    last_fenced: Arc<Mutex<Option<Arc<LastFenced>>>>,
 }
 
 impl AccountRunnerHost {
@@ -231,7 +317,12 @@ impl AccountRunnerHost {
     /// account-level housekeeping while still reading live state and pushing
     /// updated live fences after a successful turn so caps-change rearming and
     /// saturation clears never leave an unfenced window).
-    async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
+    async fn run_debt_turn<T, F>(
+        &self,
+        housekeeping: bool,
+        paused: Option<watch::Receiver<bool>>,
+        turn: F,
+    ) -> Option<StorageResult<T>>
     where
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
@@ -240,7 +331,6 @@ impl AccountRunnerHost {
         // has registered one.
         self.find_relay_client().await;
         let inbox = self.inbox;
-        let max_broken_probes = self.max_broken_probes;
         let last_fenced = Arc::clone(&self.last_fenced);
         let kind = if housekeeping {
             RunnerTurnKind::Debt
@@ -251,23 +341,23 @@ impl AccountRunnerHost {
             Box::pin(async move {
                 let app = runner_storage(client)?;
                 let now = unix_now();
+                let block_in_place = client.runtime.block_in_place_on_multi_thread();
+                let maintenance_paused = paused.as_ref().is_some_and(|p| *p.borrow());
                 if housekeeping
-                    && let Err(error) =
-                        prepare_debt_housekeeping(client, &app, now, max_broken_probes)
+                    && let Err(error) = maybe_block_in_place(block_in_place, || {
+                        prepare_debt_housekeeping(client, &app, now, !maintenance_paused)
+                    })
                 {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
                 let routing_version = client.routing.version();
                 let connection_serial = app.connection_serial();
-                let mut routes = match client.recovery_runner_routes_at(now) {
-                    Ok(routes) => routes,
-                    Err(error) => return Some(Err(error)),
-                };
-                if inbox.is_none() {
-                    routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
-                }
-                let (result, fences, current_fenced) = {
+                let (result, fences) = match maybe_block_in_place(block_in_place, || {
+                    let mut routes = client.recovery_runner_routes_at(now)?;
+                    if inbox.is_none() {
+                        routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
+                    }
                     let audit =
                         |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
                     let debt = DebtTurn {
@@ -282,34 +372,176 @@ impl AccountRunnerHost {
                         audits: client.audit_v5_enabled(),
                         repair_until: None,
                     };
+                    let pre_turn_data_version = app.data_version()?;
+                    let pre_turn_non_uncover_rev = app.recovery_non_uncover_fence_revision();
+                    let pre_turn_coverage_mark = app.recovery_coverage_mark()?;
                     let mut admission = Admission::new(&debt);
                     let result = turn(&debt, &mut admission);
+                    let paused_scope = admission.take_paused_refresh_scope();
+                    let mut lazy_route_fingerprints = admission.take_route_fingerprints();
+                    let inputs_hash = if housekeeping && result.is_ok() && paused_scope.is_none() {
+                        let fps = lazy_route_fingerprints
+                            .get_or_insert_with(|| Arc::new(route_fingerprints(&routes, &*tails)));
+                        routes_and_tails_hash_from_fingerprints(&routes, fps)
+                    } else {
+                        match lazy_route_fingerprints.as_ref() {
+                            Some(fps) => routes_and_tails_hash_from_fingerprints(&routes, fps),
+                            None => routes_and_tails_hash(&routes, &*tails),
+                        }
+                    };
                     let current = LastFencedState {
                         ticket: live.ticket,
                         routing_version,
                         connection_serial,
+                        data_version: app.data_version()?,
                         fence_revision: app.recovery_fence_revision(),
-                        inputs_hash: routes_and_tails_fingerprint(&routes, &*tails),
+                        non_uncover_fence_revision: app.recovery_non_uncover_fence_revision(),
+                        coverage_mark: app.recovery_coverage_mark()?,
+                        inputs_hash,
                         computed_at: now,
                     };
-                    let needs_fences = housekeeping
-                        || admission.fences_or_staged_invalidated()
-                        || *last_fenced
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            != Some(current);
-                    let fences = (result.is_ok() && needs_fences).then(|| admission.live_fences());
-                    (result, fences, current)
-                };
-                if let Some(fences) = fences {
-                    let fences = match fences {
-                        Ok(fences) => fences,
-                        Err(error) => return Some(Err(error)),
+                    let prev_fenced = last_fenced
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let prev_fenced = prev_fenced.as_deref();
+                    let expected_post_turn_non_uncover = pre_turn_non_uncover_rev
+                        .saturating_add(admission.own_fence_non_uncover_delta());
+                    let unattributed_non_uncover =
+                        current.non_uncover_fence_revision != expected_post_turn_non_uncover;
+                    let mid_turn_uncover = current.coverage_mark != pre_turn_coverage_mark;
+                    let mid_turn_external_commit = current.data_version != pre_turn_data_version;
+                    let fences = if result.is_ok() {
+                        let scoped_changes = if let (Some(_), Some(prev)) =
+                            (paused_scope.as_ref(), prev_fenced)
+                            && !admission.fences_or_staged_invalidated()
+                            && current.computed_at >= prev.last_state.computed_at
+                            && prev.last_state.ticket == current.ticket
+                            && prev.last_state.routing_version == current.routing_version
+                            && prev.last_state.connection_serial == current.connection_serial
+                            && prev.last_state.data_version == pre_turn_data_version
+                            && !mid_turn_external_commit
+                            && prev.last_state.non_uncover_fence_revision
+                                == pre_turn_non_uncover_rev
+                            && !unattributed_non_uncover
+                        {
+                            let changed_tail_routes =
+                                if prev.last_state.inputs_hash == current.inputs_hash {
+                                    Some(Vec::new())
+                                } else {
+                                    let current_fps =
+                                        lazy_route_fingerprints.get_or_insert_with(|| {
+                                            Arc::new(route_fingerprints(&routes, &*tails))
+                                        });
+                                    diff_route_fingerprints(&prev.route_fingerprints, current_fps)
+                                };
+                            let uncovered_routes =
+                                if prev.last_state.coverage_mark == current.coverage_mark {
+                                    Some(Vec::new())
+                                } else {
+                                    app.recovery_coverage_uncovered_routes_since(
+                                        prev.last_state.coverage_mark,
+                                    )?
+                                };
+                            match (changed_tail_routes, uncovered_routes) {
+                                (Some(mut routes), Some(uncovered)) => {
+                                    routes.extend(uncovered);
+                                    Some(routes)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let (Some(mut scope), Some(prev), Some(changed_routes)) =
+                            (paused_scope, prev_fenced, scoped_changes)
+                        {
+                            // Merge routes dirtied by scoped settlement
+                            // turns, route-local uncovers / receipt
+                            // releases, route-local tail changes, and any
+                            // quiet fenced group whose cached status
+                            // expired at or before `now` (e.g. a relay
+                            // cooldown ending or a clock-bounded active
+                            // member starting to owe).
+                            scope.extend(prev.dirty_routes.iter().cloned());
+                            if !prev.dirty_relays.is_empty() {
+                                for route in &routes {
+                                    if route
+                                        .required
+                                        .iter()
+                                        .any(|relay| prev.dirty_relays.contains(relay))
+                                    {
+                                        scope.insert(route.route.clone());
+                                    }
+                                }
+                            }
+                            scope.extend(changed_routes);
+                            for (routes, expires_at) in &prev.snapshot.clock_sensitive {
+                                if *expires_at <= now {
+                                    scope.extend(routes.iter().cloned());
+                                }
+                            }
+                            if scope.is_empty()
+                                && prev.last_state.non_uncover_fence_revision
+                                    == current.non_uncover_fence_revision
+                                && prev.last_state.coverage_mark == current.coverage_mark
+                                && prev.last_state.inputs_hash == current.inputs_hash
+                            {
+                                None
+                            } else {
+                                if mid_turn_uncover {
+                                    admission.invalidate_all();
+                                }
+                                let refreshed = admission
+                                    .live_fences_snapshot_for_scope(&prev.snapshot, &scope)?;
+                                let fps = lazy_route_fingerprints.take().unwrap_or_else(|| {
+                                    Arc::new(route_fingerprints(&routes, &*tails))
+                                });
+                                Some((refreshed, prev.full_state, current, fps))
+                            }
+                        } else {
+                            let needs_fences = housekeeping
+                                || admission.fences_or_staged_invalidated()
+                                || prev_fenced.map(|prev| prev.full_state) != Some(current);
+                            if needs_fences {
+                                if unattributed_non_uncover
+                                    || mid_turn_uncover
+                                    || mid_turn_external_commit
+                                {
+                                    admission.invalidate_all();
+                                }
+                                let snapshot = admission.live_fences_snapshot()?;
+                                let fps = lazy_route_fingerprints.take().unwrap_or_else(|| {
+                                    Arc::new(route_fingerprints(&routes, &*tails))
+                                });
+                                Some((snapshot, current, current, fps))
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     };
-                    client.fence_live_frames(live.ticket, &fences).await;
+                    Ok::<_, cgka_traits::storage::StorageError>((result, fences))
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Some(Err(error)),
+                };
+                if let Some((snapshot, full_state, last_state, route_fingerprints)) = fences {
+                    client
+                        .fence_live_frames(live.ticket, &snapshot.fences)
+                        .await;
                     *last_fenced
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(current_fenced);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::new(LastFenced {
+                            full_state,
+                            last_state,
+                            snapshot,
+                            route_fingerprints,
+                            dirty_routes: BTreeSet::new(),
+                            dirty_relays: BTreeSet::new(),
+                        }));
                 }
                 Some(result)
             })
@@ -318,29 +550,34 @@ impl AccountRunnerHost {
     }
 }
 
+use crate::runtime::maybe_block_in_place;
+
 /// Account-level preparation run before survey/admission/repair debt turns (not
 /// per-lane begin turns).
 fn prepare_debt_housekeeping(
     client: &mut AppClient,
     app: &SqliteAppStorage,
     now: u64,
-    max_broken_probes: u32,
+    run_epoch_gap_handoffs: bool,
 ) -> StorageResult<()> {
-    // An advance queues local reassessment; a sweep alone ends no gap.
-    client.queue_epoch_gap_handoffs();
-    if let Err(error) = client.check_direct_epoch_handoffs() {
-        return Err(match error {
-            crate::AppError::Storage(error) => error,
-            error => cgka_traits::StorageError::Backend(error.privacy_safe_kind().into()),
-        });
-    }
     client.settle_recovery_route_changes(app, now)?;
     // After the goals, so a rejoin retires what they owe.
     client.settle_recovery_rejoins(app, now)?;
     client.prune_runner_retention(app, now)?;
-    // Broken units whose probe time passed owe their park again, up to the
-    // configured finite probe cap.
-    app.arm_due_recovery_probes(now, max_broken_probes)?;
+    if run_epoch_gap_handoffs {
+        // An advance queues local reassessment; a sweep alone ends no gap.
+        // Runs before the turn's `epoch_gap::advance` so a direct client whose
+        // local epoch already advanced clears the resolved gap before any retry
+        // visit can burn budget or uncover coverage. Skipped on paused
+        // background wakes so quiet parked/pending epoch gaps are not scanned.
+        client.queue_epoch_gap_handoffs();
+        client
+            .check_direct_epoch_handoffs()
+            .map_err(|error| match error {
+                crate::AppError::Storage(error) => error,
+                error => cgka_traits::StorageError::Backend(error.privacy_safe_kind().into()),
+            })?;
+    }
     Ok(())
 }
 
@@ -353,24 +590,93 @@ impl RunnerHost for AccountRunnerHost {
     {
         self.on_client(RunnerTurnKind::Bookkeeping, move |client| {
             Box::pin(async move {
-                let app = runner_storage(client)?;
-                let audit = |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
-                Some(turn(&WorkerTurn {
-                    app: &app,
-                    now: unix_now(),
-                    audit: &audit,
-                }))
+                maybe_block_in_place(client.runtime.block_in_place_on_multi_thread(), || {
+                    let app = runner_storage(client)?;
+                    let audit =
+                        |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
+                    Some(turn(&WorkerTurn {
+                        app: &app,
+                        now: unix_now(),
+                        audit: &audit,
+                    }))
+                })
             })
         })
         .await
     }
 
-    async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    async fn scoped_turn<T, F>(
+        &self,
+        routes: BTreeSet<TransportReconciliationRoute>,
+        turn: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let last_fenced = Arc::clone(&self.last_fenced);
+        self.on_client(RunnerTurnKind::Bookkeeping, move |client| {
+            Box::pin(async move {
+                maybe_block_in_place(client.runtime.block_in_place_on_multi_thread(), || {
+                    let app = runner_storage(client)?;
+                    let before_data_version = app.data_version().ok();
+                    let before_rev = app.recovery_fence_revision();
+                    let before_non_uncover = app.recovery_non_uncover_fence_revision();
+                    let before_own_non_uncover = app.own_recovery_non_uncover_fence_revision();
+                    let before_relay_mark = app.recovery_relay_health_mark();
+                    let audit =
+                        |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
+                    let value = turn(&WorkerTurn {
+                        app: &app,
+                        now: unix_now(),
+                        audit: &audit,
+                    });
+                    let after_data_version = app.data_version().ok();
+                    let after_rev = app.recovery_fence_revision();
+                    let after_non_uncover = app.recovery_non_uncover_fence_revision();
+                    let after_own_non_uncover = app.own_recovery_non_uncover_fence_revision();
+                    if let (Some(before_dv), Some(after_dv)) =
+                        (before_data_version, after_data_version)
+                        && after_dv == before_dv
+                        && (after_non_uncover != before_non_uncover || after_rev != before_rev)
+                        && after_non_uncover.saturating_sub(before_non_uncover)
+                            == after_own_non_uncover.saturating_sub(before_own_non_uncover)
+                    {
+                        let (_, changed_relays) =
+                            app.recovery_relay_health_changed_relays_since(before_relay_mark);
+                        if let Some(changed_relays) = changed_relays {
+                            let mut guard = last_fenced
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(prev) = guard.as_mut()
+                                && prev.last_state.data_version == before_dv
+                                && prev.last_state.non_uncover_fence_revision == before_non_uncover
+                            {
+                                let prev = Arc::make_mut(prev);
+                                prev.last_state.fence_revision = after_rev;
+                                prev.last_state.non_uncover_fence_revision = after_non_uncover;
+                                prev.dirty_routes.extend(routes);
+                                prev.dirty_relays.extend(changed_relays);
+                            }
+                        }
+                    }
+                    Some(value)
+                })
+            })
+        })
+        .await
+    }
+
+    async fn debt_turn<T, F>(
+        &self,
+        paused: Option<watch::Receiver<bool>>,
+        turn: F,
+    ) -> Option<StorageResult<T>>
     where
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(true, turn).await
+        self.run_debt_turn(true, paused, turn).await
     }
 
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -378,7 +684,7 @@ impl RunnerHost for AccountRunnerHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(false, turn).await
+        self.run_debt_turn(false, None, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -535,7 +841,10 @@ impl RunnerHost for AccountRunnerHost {
                         outcomes.push(failed);
                     }
                 } else if (needs_flush || client.has_pending_recovered_batch_save())
-                    && let Err(error) = client.flush_recovered_delivery_batch()
+                    && let Err(error) = maybe_block_in_place(
+                        client.runtime.block_in_place_on_multi_thread(),
+                        || client.flush_recovered_delivery_batch(),
+                    )
                 {
                     saw_error = true;
                     outcomes.truncate(last_flushed_index);
@@ -546,7 +855,9 @@ impl RunnerHost for AccountRunnerHost {
                     client.open_read_state_unit();
                 }
                 // Before the runner's settle can let any staged copy go.
-                client.record_deferred_reconciliation_items(&inventory);
+                maybe_block_in_place(client.runtime.block_in_place_on_multi_thread(), || {
+                    client.record_deferred_reconciliation_items(&inventory);
+                });
                 Some(outcomes)
             })
         })
@@ -567,14 +878,31 @@ impl RunnerHost for AccountRunnerHost {
         self.relay_plane.is_shutting_down()
     }
 
-    fn surveyed(&self, catching_up: BTreeSet<TransportReconciliationRoute>) {
+    fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>) {
         self.catching_up.send_if_modified(|last| {
-            let changed = last.as_ref() != Some(&catching_up);
+            let changed = match last.as_ref() {
+                Some(prev) => !Arc::ptr_eq(prev, &catching_up) && prev != &catching_up,
+                None => true,
+            };
             if changed {
                 *last = Some(catching_up);
             }
             changed
         });
+    }
+
+    fn next_fence_expiration(&self) -> Option<u64> {
+        self.last_fenced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|last| {
+                last.snapshot
+                    .clock_sensitive
+                    .iter()
+                    .map(|(_, expires_at)| *expires_at)
+                    .min()
+            })
     }
 }
 
@@ -711,15 +1039,18 @@ impl AppClient {
             inbox: <[u8; 32]>::try_from(account_id.as_slice()).ok(),
             account_id,
             catching_up: self.routing.recovery_runner_catching_up(),
-            max_broken_probes: policy.unit.max_broken_probes,
             last_fenced: Arc::new(Mutex::new(None)),
         };
-        let (runner, handle) = RecoveryRunner::waking_on_with_connectivity(
+        let (runner, handle) = RecoveryRunner::waking_on_with_signals(
             Arc::new(host),
             policy,
             self.history_recovery.state.recovery_credits.clone(),
             self.routing.recovery_runner_wake(),
             self.routing.recovery_runner_connectivity_restored(),
+            self.routing.recovery_runner_ended_live_tails(),
+            self.runtime.subscribe_maintenance_paused(),
+            #[cfg(test)]
+            self.app.inner.recovery_runner_paused_idle.clone(),
         );
         let refund = OpenAttemptRefund {
             open: runner.open_attempts(),
@@ -733,6 +1064,17 @@ impl AppClient {
             turns,
             refund,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn build_recovery_runner_for_test(
+        &self,
+    ) -> (
+        RecoveryRunner<AccountRunnerHost>,
+        mpsc::Receiver<RunnerTurn>,
+    ) {
+        let AccountRunner { runner, turns, .. } = self.build_recovery_runner().await;
+        (runner, turns)
     }
 
     /// Whether the worker starts a runner it lacks: no failed ownership

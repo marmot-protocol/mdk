@@ -28,6 +28,11 @@ pub(crate) struct AccountRecoveryOwner {
     /// armed fence, so a `CursorPersistence::Frozen` wake-collection runner
     /// wakes to fetch only that held group.
     replay_fence_held_generation: Option<u64>,
+    /// The adapter's live-tail-ended generation at the last synchronization.
+    /// It moves when a standing live count ends on disconnect or post-EOSE
+    /// `CLOSED`, so a paused recovery runner wakes to refresh recovery status
+    /// even when no fence was armed and no frame or ledger write occurs.
+    replay_live_tail_ended_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +89,7 @@ impl AccountRecoveryOwner {
             replay_observed_generation: None,
             replay_fence_ticket: None,
             replay_fence_held_generation: None,
+            replay_live_tail_ended_generation: None,
         }
     }
 
@@ -182,6 +188,7 @@ impl AppClient {
         // runner even when the generation needs no new pass (mdk#3333).
         let ticket = observation.fence_ticket();
         let held_gen = observation.fence_held_generation();
+        let tail_ended_gen = observation.live_tail_ended_generation();
         let ticket_changed =
             self.recovery_owner.replay_fence_ticket.replace(ticket) != Some(ticket);
         let held_changed = self
@@ -189,7 +196,37 @@ impl AppClient {
             .replay_fence_held_generation
             .replace(held_gen)
             != Some(held_gen);
-        if ticket_changed || held_changed {
+        let prev_tail_ended_gen = self
+            .recovery_owner
+            .replay_live_tail_ended_generation
+            .replace(tail_ended_gen);
+        let tail_ended_changed = prev_tail_ended_gen != Some(tail_ended_gen);
+        let mut woke_for_ended_tails = false;
+        if tail_ended_changed {
+            let since = prev_tail_ended_gen.unwrap_or(0);
+            match observation.live_tail_ended_units_since(since) {
+                Some(units) if !units.is_empty() => {
+                    let ended = units.into_iter().map(|(group_route, endpoint)| {
+                        let route = match group_route {
+                            Some(id) => storage_sqlite::TransportReconciliationRoute::Group(id),
+                            None => storage_sqlite::TransportReconciliationRoute::Inbox,
+                        };
+                        crate::client::history_recovery::recovery_runner::UnitKey {
+                            route,
+                            relay: transport_nostr::canonical_relay(endpoint.as_str()),
+                        }
+                    });
+                    self.routing.note_ended_live_tails(ended);
+                    woke_for_ended_tails = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.routing.note_ended_live_tails_all();
+                    woke_for_ended_tails = true;
+                }
+            }
+        }
+        if !woke_for_ended_tails && (ticket_changed || held_changed || tail_ended_changed) {
             self.wake_recovery_runner();
         }
         if self
@@ -881,5 +918,85 @@ mod tests {
         );
         assert_eq!(client.recovery_seam_owed, Some(false));
         assert!(!client.recovery_owed());
+    }
+
+    /// When a group's live REQ receives EOSE and then `CLOSED` before the
+    /// recovery runner surveys it (coalesced between two surveys),
+    /// `synchronize_native_replay` must forward the exact ended `(route, relay)`
+    /// unit into `AppTransportRouting` and wake the recovery runner (`mdk#4625`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronize_native_replay_forwards_coalesced_eose_and_closed_ended_live_tail_units() {
+        let (_dir, app, relay, mut client) = native_fixture().await;
+        let group = client
+            .create_group("coalesced-eose-closed", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_hex = hex::encode(group.as_slice());
+        let nostr_group_id: [u8; 32] = hex::decode(
+            &app.load_state("alice")
+                .unwrap()
+                .groups
+                .iter()
+                .find(|record| record.group_id_hex == group_hex)
+                .expect("created group persisted")
+                .nostr_routing
+                .nostr_group_id_hex,
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let route = storage_sqlite::TransportReconciliationRoute::Group(nostr_group_id);
+
+        // Open transport while replies are held so no EOSE has arrived yet, and
+        // establish the pre-EOSE `replay_live_tail_ended_generation` baseline.
+        client.prepare_transport().await.unwrap();
+        client.synchronize_native_replay().await.unwrap();
+        let mut wake = client.routing.recovery_runner_wake().subscribe();
+        let _ = wake.borrow_and_update();
+
+        // Find the live group REQ id and endpoint, then coalesce EOSE + CLOSED
+        // before calling `synchronize_native_replay`.
+        let (group_sub_id, endpoint) = {
+            let obs = client.adapter.replay_admission().await;
+            obs.sources()
+                .find_map(|source| {
+                    source
+                        .group_routes()
+                        .any(|r| *r == nostr_group_id)
+                        .then(|| {
+                            let ep = source.endpoints().next().expect("group endpoint");
+                            (source.id().to_owned(), ep.endpoint().clone())
+                        })
+                })
+                .expect("active group live REQ")
+        };
+
+        relay.answer_held_replies().await;
+        relay
+            .close_subscription(&endpoint, &group_sub_id, "request refused")
+            .await;
+
+        client.synchronize_native_replay().await.unwrap();
+        assert!(
+            wake.has_changed().unwrap(),
+            "coalesced EOSE+CLOSED must wake the recovery runner"
+        );
+        let ended = client
+            .routing
+            .recovery_runner_ended_live_tails()
+            .lock()
+            .unwrap()
+            .units
+            .clone();
+        assert!(
+            ended.contains(&crate::client::history_recovery::recovery_runner::UnitKey {
+                route,
+                relay: transport_nostr::canonical_relay(endpoint.as_str()),
+            }),
+            "synchronize_native_replay must forward the exact ended (route, relay) unit (len={})",
+            ended.len()
+        );
     }
 }

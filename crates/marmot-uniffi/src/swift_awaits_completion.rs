@@ -8,6 +8,7 @@
 //! exports.
 
 pub(crate) const SWIFT_AWAITS_COMPLETION: &[&str] = &[
+    "uniffi_marmot_uniffi_fn_method_conversationwindowsubscription_cancel",
     "uniffi_marmot_uniffi_fn_method_marmot_apply_relay_repair",
     "uniffi_marmot_uniffi_fn_method_marmot_clear_dismissed_relay_warnings",
     "uniffi_marmot_uniffi_fn_method_marmot_dismiss_relay_warning",

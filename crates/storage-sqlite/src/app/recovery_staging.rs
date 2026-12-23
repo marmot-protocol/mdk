@@ -30,7 +30,84 @@ use crate::{
 use cgka_traits::TransportDelivery;
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(crate) struct StagedSummaryCache {
+    data_version: i64,
+    staged_mark: crate::RecoveryStatusMark,
+    per_route: BTreeMap<TransportReconciliationRoute, RecoveryStagedUsage>,
+    total: RecoveryStagedUsage,
+}
+
+fn staged_route_usage_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+) -> StorageResult<RecoveryStagedUsage> {
+    let (kind, id) = route.storage_key();
+    let (events, bytes): (i64, i64) = conn
+        .query_row_cached(
+            "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_recovery_staged
+             WHERE route_kind = ?1 AND route_id = ?2",
+            params![kind, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .storage()?;
+    Ok(RecoveryStagedUsage {
+        events: i64_to_u64(events)?,
+        bytes: i64_to_u64(bytes)?,
+    })
+}
+
+fn read_full_staged_summary_tx(
+    conn: &Connection,
+) -> StorageResult<(
+    BTreeMap<TransportReconciliationRoute, RecoveryStagedUsage>,
+    RecoveryStagedUsage,
+)> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT route_kind, route_id, COUNT(*), COALESCE(SUM(bytes), 0)
+             FROM account_recovery_staged
+             GROUP BY route_kind, route_id",
+        )
+        .storage()?;
+    let mut rows = stmt.query([]).storage()?;
+    let mut per_route = BTreeMap::new();
+    let mut total = RecoveryStagedUsage::default();
+    while let Some(row) = rows.next().storage()? {
+        let kind: i64 = row.get(0).storage()?;
+        let id: Vec<u8> = row.get(1).storage()?;
+        let events = i64_to_u64(row.get::<_, i64>(2).storage()?)?;
+        let bytes = i64_to_u64(row.get::<_, i64>(3).storage()?)?;
+        if events > 0 {
+            let route = route_from(kind, &id)?;
+            let usage = RecoveryStagedUsage { events, bytes };
+            total.events = total.events.saturating_add(events);
+            total.bytes = total.bytes.saturating_add(bytes);
+            per_route.insert(route, usage);
+        }
+    }
+    Ok((per_route, total))
+}
+
+fn apply_staged_route_updates(
+    per_route: &mut BTreeMap<TransportReconciliationRoute, RecoveryStagedUsage>,
+    total: &mut RecoveryStagedUsage,
+    updates: Vec<(TransportReconciliationRoute, RecoveryStagedUsage)>,
+) {
+    for (route, usage) in updates {
+        if let Some(old) = per_route.remove(&route) {
+            total.events = total.events.saturating_sub(old.events);
+            total.bytes = total.bytes.saturating_sub(old.bytes);
+        }
+        if usage.events > 0 {
+            total.events = total.events.saturating_add(usage.events);
+            total.bytes = total.bytes.saturating_add(usage.bytes);
+            per_route.insert(route, usage);
+        }
+    }
+}
 
 /// Artifact-local version of the `metadata` encoding, as for spill rows.
 const STAGED_FORMAT: i64 = 1;
@@ -519,39 +596,102 @@ impl SqliteAppStorage {
         Ok(usage)
     }
 
+    fn with_staged_summary<T>(
+        &self,
+        f: impl FnOnce(
+            &BTreeMap<TransportReconciliationRoute, RecoveryStagedUsage>,
+            RecoveryStagedUsage,
+        ) -> T,
+    ) -> StorageResult<T> {
+        let conn = self.lock()?;
+        let data_version: i64 = conn
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .storage()?;
+        let autocommit = conn.is_autocommit();
+        let mut slot = self
+            .recovery_caches
+            .staged_summary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(cached) = slot.as_mut()
+            && cached.data_version == data_version
+        {
+            let (current_mark, changed) = self
+                .recovery_fence_counters
+                .staged_changed_routes_since(cached.staged_mark);
+            let pending = if autocommit {
+                Some(Vec::new())
+            } else {
+                self.recovery_invalidations.pending_staged_routes()
+            };
+            if let (Some(shared_dirty), Some(pending_dirty)) = (changed, pending) {
+                let dirty: BTreeSet<TransportReconciliationRoute> =
+                    shared_dirty.into_iter().chain(pending_dirty).collect();
+                if dirty.is_empty() {
+                    return Ok(f(&cached.per_route, cached.total));
+                }
+                let mut updates = Vec::with_capacity(dirty.len());
+                for route in dirty {
+                    let usage = staged_route_usage_tx(&conn, &route)?;
+                    updates.push((route, usage));
+                }
+                let post_data_version: i64 = conn
+                    .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+                    .storage()?;
+                if post_data_version == data_version {
+                    if autocommit {
+                        apply_staged_route_updates(
+                            &mut cached.per_route,
+                            &mut cached.total,
+                            updates,
+                        );
+                        cached.staged_mark = current_mark;
+                        return Ok(f(&cached.per_route, cached.total));
+                    }
+                    let mut per_route = cached.per_route.clone();
+                    let mut total = cached.total;
+                    apply_staged_route_updates(&mut per_route, &mut total, updates);
+                    return Ok(f(&per_route, total));
+                }
+            }
+        }
+        let mark_before = self.recovery_fence_counters.staged_mark();
+        let full_dv_before: i64 = conn
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .storage()?;
+        let (per_route, total) = read_full_staged_summary_tx(&conn)?;
+        let full_dv_after: i64 = conn
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .storage()?;
+        let out = f(&per_route, total);
+        if autocommit {
+            if full_dv_before == full_dv_after {
+                *slot = Some(StagedSummaryCache {
+                    data_version: full_dv_after,
+                    staged_mark: mark_before,
+                    per_route,
+                    total,
+                });
+            } else {
+                *slot = None;
+            }
+        } else if slot
+            .as_ref()
+            .is_some_and(|cached| cached.data_version != full_dv_after)
+        {
+            *slot = None;
+        }
+        Ok(out)
+    }
+
     /// The routes that have staged events.
     pub fn staged_recovery_routes(&self) -> StorageResult<Vec<TransportReconciliationRoute>> {
-        self.lock()?
-            .prepare_cached(
-                "SELECT DISTINCT route_kind, route_id FROM account_recovery_staged
-                 ORDER BY route_kind, route_id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .storage()?
-            .map(|row| {
-                let (kind, id) = row.storage()?;
-                route_from(kind, &id)
-            })
-            .collect()
+        self.with_staged_summary(|per_route, _| per_route.keys().cloned().collect())
     }
 
     /// Everything staged on the account.
     pub fn staged_recovery_total(&self) -> StorageResult<RecoveryStagedUsage> {
-        let (events, bytes): (i64, i64) = self
-            .lock()?
-            .query_row_cached(
-                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_recovery_staged",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .storage()?;
-        Ok(RecoveryStagedUsage {
-            events: i64_to_u64(events)?,
-            bytes: i64_to_u64(bytes)?,
-        })
+        self.with_staged_summary(|_, total| total)
     }
 }
 

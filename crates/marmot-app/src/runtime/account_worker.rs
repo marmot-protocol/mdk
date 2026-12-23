@@ -1519,6 +1519,7 @@ async fn run_app_runtime_account_worker(
     #[cfg(any(test, feature = "app-performance-telemetry"))]
     install_storage_telemetry(&client, shared.observer.performance());
     client.runtime_telemetry = Some(shared.observer.performance().clone());
+    client.runtime.set_block_in_place_on_multi_thread(true);
     client
         .history_recovery
         .set_recovery_credits(shared.recovery_credit_pool());
@@ -1977,6 +1978,9 @@ async fn run_app_runtime_account_worker(
     #[cfg(test)]
     let started = (TokioInstant::now(), std::time::Instant::now());
     let mut maintenance_paused = client.runtime.maintenance_is_paused();
+    if maintenance_paused {
+        disarm_paused_maintenance_jobs(&mut schedule, &client, &attachment_admission);
+    }
     // When session maintenance next has work is re-read once after anything
     // that may have moved it: a command that can change state, a receive, a
     // convergence pass, a recovery turn, a scheduled recovery, post-join,
@@ -2106,6 +2110,15 @@ async fn run_app_runtime_account_worker(
             maintenance_paused = !maintenance_paused;
             schedule.wake(schedule::Job::PostJoin);
             schedule.wake(schedule::Job::HistoryDispatch);
+            if maintenance_paused {
+                disarm_paused_maintenance_jobs(&mut schedule, &client, &attachment_admission);
+            } else {
+                schedule.wake(schedule::Job::ContentBackfill);
+                if legacy_message_promotion.status == LegacyMessagePromotionStatus::Pending {
+                    schedule.wake(schedule::Job::LegacyPromotion);
+                }
+                schedule.wake(schedule::Job::Housekeeping);
+            }
             // Device-group passes owe nothing while paused, and on resume
             // the next run finds what they owe (mdk#3265). Any open-time
             // automatic KeyPackage preparation deferred while paused also runs
@@ -3844,6 +3857,7 @@ async fn run_app_runtime_account_worker(
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
+                                    reopened.runtime.set_block_in_place_on_multi_thread(true);
                                     reopened.history_recovery.set_recovery_credits(shared.recovery_credit_pool());
                                     // A reconnect open is deferred like the
                                     // startup open; drain the hydration
@@ -3977,6 +3991,13 @@ async fn run_app_runtime_account_worker(
                         // the watchdog or counts as a missed wake.
                         schedule = schedule::Schedule::opened();
                         maintenance_paused = client.runtime.maintenance_is_paused();
+                        if maintenance_paused {
+                            disarm_paused_maintenance_jobs(
+                                &mut schedule,
+                                &client,
+                                &attachment_admission,
+                            );
+                        }
                         wake_retained_sends_after_transport_start(
                             &mut client,
                             &mut scheduled_convergence,
@@ -4252,7 +4273,7 @@ async fn run_app_runtime_account_worker(
                         TokioInstant::now(),
                     );
                 }
-                if !startup_draining {
+                if !startup_draining && !maintenance_paused {
                     schedule.wake(schedule::Job::Housekeeping);
                 }
             }
@@ -4291,42 +4312,52 @@ async fn run_app_runtime_account_worker(
             let telemetry = shared.observer.performance().clone();
             let retry = || Some(TokioInstant::now() + schedule::RETRY_WHILE_OWED);
             if schedule.due(schedule::Job::ContentBackfill, now, now_wall) {
-                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceContentBackfill);
-                let backfill = client.backfill_content_reports();
-                step.finish_app(&backfill);
-                let next = if backfill.is_err() {
-                    tracing::warn!(target: "marmot_app::account_worker",
-                        method = "report_backfill", "report backfill deferred");
-                    retry()
+                if maintenance_paused {
+                    schedule.arm(schedule::Job::ContentBackfill, None);
                 } else {
-                    // The next batch on a later turn, until done. A
-                    // deadline at now waits for a timer turn, so every
-                    // ready arm above this one, and the tick, go first.
-                    client
-                        .content_report_backfill_owed()
-                        .then(TokioInstant::now)
-                };
-                schedule.arm(schedule::Job::ContentBackfill, next);
+                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceContentBackfill);
+                    let backfill =
+                        crate::runtime::run_blocking_in_place(|| client.backfill_content_reports());
+                    step.finish_app(&backfill);
+                    let next = if backfill.is_err() {
+                        tracing::warn!(target: "marmot_app::account_worker",
+                            method = "report_backfill", "report backfill deferred");
+                        retry()
+                    } else {
+                        // Pace consecutive background batches cooperatively so
+                        // multi-batch backfills never spin on `marmotkit-rt`.
+                        client
+                            .content_report_backfill_owed()
+                            .then(|| TokioInstant::now() + BACKGROUND_BATCH_PACE)
+                    };
+                    schedule.arm(schedule::Job::ContentBackfill, next);
+                }
             }
             if schedule.due(schedule::Job::LegacyPromotion, now, now_wall) {
-                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceLegacyPromotion);
-                let outcome =
-                    run_legacy_message_promotion_batch(&client, &mut legacy_message_promotion);
-                step.finish(outcome);
-                let next = match legacy_message_promotion.status {
-                    LegacyMessagePromotionStatus::Pending
-                        if outcome == TelemetryOutcome::Failure =>
-                    {
-                        retry()
-                    }
-                    // The next batch on a later turn, behind every ready
-                    // arm above this one and the tick: a deadline at now
-                    // still waits for a timer turn.
-                    LegacyMessagePromotionStatus::Pending => Some(TokioInstant::now()),
-                    LegacyMessagePromotionStatus::Complete
-                    | LegacyMessagePromotionStatus::Halted => None,
-                };
-                schedule.arm(schedule::Job::LegacyPromotion, next);
+                if maintenance_paused {
+                    schedule.arm(schedule::Job::LegacyPromotion, None);
+                } else {
+                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceLegacyPromotion);
+                    let outcome = crate::runtime::run_blocking_in_place(|| {
+                        run_legacy_message_promotion_batch(&client, &mut legacy_message_promotion)
+                    });
+                    step.finish(outcome);
+                    let next = match legacy_message_promotion.status {
+                        LegacyMessagePromotionStatus::Pending
+                            if outcome == TelemetryOutcome::Failure =>
+                        {
+                            retry()
+                        }
+                        // Pace consecutive background batches cooperatively so
+                        // multi-batch promotions never spin on `marmotkit-rt`.
+                        LegacyMessagePromotionStatus::Pending => {
+                            Some(TokioInstant::now() + BACKGROUND_BATCH_PACE)
+                        }
+                        LegacyMessagePromotionStatus::Complete
+                        | LegacyMessagePromotionStatus::Halted => None,
+                    };
+                    schedule.arm(schedule::Job::LegacyPromotion, next);
+                }
             }
             if schedule.due(schedule::Job::DevicePairing, now, now_wall) {
                 // Pairing timers, KeyPackage retries and link settlement.
@@ -4369,16 +4400,27 @@ async fn run_app_runtime_account_worker(
                         attachments::housekeeping_reason(&client, &attachment_admission),
                     ),
                 );
-                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceCompaction);
-                crate::client::boxed(|| {
-                    attachments::compact_if_due(&client, &shared, &mut attachment_admission)
-                })
-                .await;
-                step.finish(TelemetryOutcome::Success);
-                attachments::spawn_legacy_migration(&client, &shared, &mut attachment_admission);
+                if !maintenance_paused {
+                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceCompaction);
+                    crate::client::boxed(|| {
+                        attachments::compact_if_due(&client, &shared, &mut attachment_admission)
+                    })
+                    .await;
+                    step.finish(TelemetryOutcome::Success);
+                }
+                attachments::spawn_legacy_migration(
+                    &client,
+                    &shared,
+                    &mut attachment_admission,
+                    maintenance_paused,
+                );
                 schedule.arm(
                     schedule::Job::Housekeeping,
-                    attachments::next_housekeeping_at(&client, &attachment_admission),
+                    attachments::next_housekeeping_at(
+                        &client,
+                        &attachment_admission,
+                        maintenance_paused,
+                    ),
                 );
             }
             if schedule.due(schedule::Job::KeyPackageCatchUp, now, now_wall) {
@@ -4859,10 +4901,18 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::LocalSubmission => {
             !flags.local_submission_due && client.local_submission_pending()
         }
-        schedule::Job::ContentBackfill => client.content_report_backfill_owed(),
-        schedule::Job::LegacyPromotion => flags.legacy_promotion_pending,
+        schedule::Job::ContentBackfill => {
+            !client.runtime.maintenance_is_paused() && client.content_report_backfill_owed()
+        }
+        schedule::Job::LegacyPromotion => {
+            !client.runtime.maintenance_is_paused() && flags.legacy_promotion_pending
+        }
         schedule::Job::DevicePairing => client.device_pairing_owed(),
-        schedule::Job::Housekeeping => attachments::housekeeping_owed_now(client, flags.admission),
+        schedule::Job::Housekeeping => attachments::housekeeping_owed_now(
+            client,
+            flags.admission,
+            client.runtime.maintenance_is_paused(),
+        ),
         schedule::Job::KeyPackageCatchUp => client.key_package_maintenance_requires_catch_up(),
         schedule::Job::Push => client.push_timing_owed(),
         schedule::Job::HistoryDispatch => client
@@ -4877,6 +4927,32 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
+    }
+}
+
+/// Cooperative delay between consecutive background storage-maintenance batches
+/// (`ContentBackfill`, `LegacyPromotion`) so multi-batch backlogs yield room to
+/// foreground commands and never spin on `marmotkit-rt`.
+const BACKGROUND_BATCH_PACE: Duration = Duration::from_millis(25);
+
+/// Clear wakes and deadlines for pure background storage-maintenance jobs while
+/// `pause_maintenance` is active. Keep-media retention expiry stays armed on
+/// its startup/hourly schedule so user-selected retention policies still run
+/// while legacy migration and database compaction remain paused.
+fn disarm_paused_maintenance_jobs(
+    schedule: &mut schedule::Schedule,
+    client: &AppClient,
+    admission: &attachments::Admission,
+) {
+    schedule.arm(schedule::Job::ContentBackfill, None);
+    schedule.arm(schedule::Job::LegacyPromotion, None);
+    if attachments::keep_media_due_now(client, admission) {
+        schedule.wake(schedule::Job::Housekeeping);
+    } else {
+        schedule.arm(
+            schedule::Job::Housekeeping,
+            attachments::next_housekeeping_at(client, admission, true),
+        );
     }
 }
 
@@ -15913,5 +15989,151 @@ mod tests {
         assert!(!scheduled.ready_noop_attempts.contains_key(&group_id));
         assert!(!scheduled.retry_attempts.contains_key(&group_id));
         assert_eq!(scheduled.deadlines[&group_id], TokioInstant::now());
+    }
+
+    // Single-thread runtime is sufficient: exercises command dispatch and the session-owned pause watch directly.
+    #[tokio::test]
+    async fn pause_maintenance_command_publishes_to_recovery_runner_before_replying_stopping_ready_quiet_lane()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_acc = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise().with_device_groups(false),
+        );
+        let mut alice = app.client("alice").await.unwrap();
+        let (runner, mut runner_turns) = alice.build_recovery_runner_for_test().await;
+        assert!(!runner.is_paused_for_test(), "runner starts unpaused");
+
+        let (events, _) = RuntimeEventSender::channel(16);
+        let shared = RuntimeSharedServices::default();
+        let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
+        let unit = WorkerUnitGauge::default();
+        let (commands_tx, host_rx) = WorkerCommands::host_channel(8, unit.clone());
+        let (mut inbox, _own) = WorkerInbox::new_host(host_rx);
+        let mut pending = VecDeque::new();
+        let (media_http, _media_rx) = media_http_context(MEDIA_HTTP_IN_FLIGHT_LIMIT);
+
+        struct PauseReplyWaker {
+            pause_watch: tokio::sync::watch::Receiver<bool>,
+            paused_at_send: std::sync::atomic::AtomicBool,
+            woken: std::sync::atomic::AtomicBool,
+        }
+        impl std::task::Wake for PauseReplyWaker {
+            fn wake(self: Arc<Self>) {
+                self.paused_at_send.store(
+                    *self.pause_watch.borrow(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let (pause_tx, pause_rx) = oneshot::channel();
+        let waker_state = Arc::new(PauseReplyWaker {
+            pause_watch: runner.paused_watch_for_test(),
+            paused_at_send: std::sync::atomic::AtomicBool::new(false),
+            woken: std::sync::atomic::AtomicBool::new(false),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&waker_state));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut pause_rx = Box::pin(pause_rx);
+        // Register our custom waker on `pause_rx` so `oneshot::Sender::send`
+        // invokes `Wake::wake` synchronously at the exact point the reply is
+        // sent, proving the pause watch is published BEFORE replying.
+        assert!(pause_rx.as_mut().poll(&mut cx).is_pending());
+        commands_tx
+            .try_send(AccountWorkerCommand::PauseMaintenance { respond: pause_tx })
+            .unwrap();
+        let queued = inbox.try_recv().unwrap();
+
+        // Dispatch the host command without running any subsequent worker loop
+        // iteration: the runner's session-owned pause watch must already be
+        // `true` at the exact instant `PauseMaintenance` sends its reply.
+        handle_account_worker_command(
+            &mut alice,
+            queued,
+            AccountWorkerCommandContext {
+                commands: &mut inbox,
+                pending: &mut pending,
+                app: &app,
+                publish: WorkerEvents::new(&events, &alice_acc.account_id_hex, "alice"),
+                shared: &shared,
+                media_http: &media_http,
+                scheduled_convergence: &mut scheduled_convergence,
+                recovery_runner: None,
+                unit: &unit,
+                sign_in_held: false,
+            },
+        )
+        .await;
+
+        assert!(
+            waker_state.woken.load(std::sync::atomic::Ordering::SeqCst),
+            "PauseMaintenance command must wake the reply receiver synchronously"
+        );
+        assert!(
+            waker_state
+                .paused_at_send
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "recovery runner pause watch must already be true at the exact instant PauseMaintenance replies"
+        );
+        let reply = match pause_rx.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(reply)) => reply,
+            other => panic!("expected Ready(Ok(_)) reply from PauseMaintenance, got {other:?}"),
+        };
+        assert!(
+            matches!(reply, Ok(())),
+            "PauseMaintenance command must reply Ok(())"
+        );
+        assert!(
+            runner
+                .execute_ready_quiet_lane_for_test(
+                    storage_sqlite::TransportReconciliationRoute::Group([0x55; 32]),
+                    "wss://relay.example",
+                    crate::unix_now_seconds(),
+                )
+                .await,
+            "ready quiet lane must exit immediately as Idle without starting relay_caps or turns"
+        );
+        assert!(
+            runner_turns.try_recv().is_err(),
+            "ready quiet lane must not queue a begin_turn after PauseMaintenance replies"
+        );
+
+        let (resume_tx, mut resume_rx) = oneshot::channel();
+        commands_tx
+            .try_send(AccountWorkerCommand::ResumeMaintenance { respond: resume_tx })
+            .unwrap();
+        let queued = inbox.try_recv().unwrap();
+        handle_account_worker_command(
+            &mut alice,
+            queued,
+            AccountWorkerCommandContext {
+                commands: &mut inbox,
+                pending: &mut pending,
+                app: &app,
+                publish: WorkerEvents::new(&events, &alice_acc.account_id_hex, "alice"),
+                shared: &shared,
+                media_http: &media_http,
+                scheduled_convergence: &mut scheduled_convergence,
+                recovery_runner: None,
+                unit: &unit,
+                sign_in_held: false,
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(resume_rx.try_recv(), Ok(Ok(()))),
+            "ResumeMaintenance command must reply Ok(())"
+        );
+        assert!(
+            !runner.is_paused_for_test(),
+            "recovery runner must observe resume before ResumeMaintenance replies"
+        );
     }
 }

@@ -10571,20 +10571,53 @@ pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account
     .expect("reopened worker serving commands");
 }
 
-/// `pause_maintenance` survives account worker reconnects, and `resume_maintenance`
-/// restores unpaused maintenance across subsequent reconnects (`mdk#2923`).
+/// `pause_maintenance` survives account worker reconnects, initializes recovery
+/// status for already-owing quiet chats on the reopened paused runner without
+/// sending history requests, and `resume_maintenance` restores unpaused
+/// maintenance across subsequent reconnects (`mdk#2923`, `mdk#4625`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
+    use futures::future::BoxFuture;
+    use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+    use nostr_sdk::prelude::Filter;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug, Default)]
+    struct CountHistoryRequests {
+        count: Arc<AtomicUsize>,
+    }
+
+    impl QueryPolicy for CountHistoryRequests {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxFuture<'a, QueryPolicyResult> {
+            Box::pin(async move {
+                if query.until.is_some() && query.ids.is_none() {
+                    self.count.fetch_add(1, Ordering::SeqCst);
+                }
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let home = marmot_account::AccountHome::open(dir.path());
     let alice = home.create_account("alice").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let history_requests = CountHistoryRequests::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(history_requests.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_device_groups(false),
-    )
-    .with_test_relay_client(relay);
+        &relay_url,
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_allow_loopback_relay_endpoints(true),
+    );
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("pause reconnect", &[])
@@ -10592,11 +10625,73 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    client.sync().await.unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    let nostr_group_id: [u8; 32] = hex::decode(
+        &app.load_state("alice")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|record| record.group_id_hex == group_hex)
+            .expect("created group persisted")
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let route = storage_sqlite::TransportReconciliationRoute::Group(nostr_group_id);
     drop(client);
+
+    // Save a recent cursor, so every live REQ from here on asks only for the
+    // last few minutes. Without one it asks for everything, and a relay that
+    // answers the reopened REQ before the first paused survey pays the debt
+    // uncovered below, which then owes nothing to report.
+    let started = crate::unix_now_seconds();
+    let mut state = app.load_state("alice").unwrap();
+    state.last_transport_timestamp = Some(started.saturating_sub(60));
+    app.save_state(&state).unwrap();
+    // Leave a hole older than that for startup recovery to fetch, so the wait
+    // below cannot end before the recovery has run.
+    let ledger = app.account_storage("alice").unwrap().app_storage();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            started.saturating_sub(600),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
 
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
+    // Let the initial startup recovery pass drain before pausing so no
+    // pre-pause sweep races with the paused reconnect request count.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let recovered = ledger
+                .recovery_unit_debt(&route, &relay_url, started.saturating_sub(10))
+                .unwrap()
+                .is_empty();
+            let status = runtime.account_recovery_status("alice").await.unwrap();
+            if recovered && status.catching_up_group_ids_hex.is_empty() && !status.inbox_catching_up
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial recovery settles before pause");
+
+    // Count requests only once the paused runner is idle with no lane left,
+    // so none it had already begun lands in the paused reconnect's count.
+    let mut paused_idle = app.inner.recovery_runner_paused_idle.subscribe();
+    let _ = paused_idle.borrow_and_update();
     runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), paused_idle.changed())
+        .await
+        .expect("paused runner must go idle before reconnect")
+        .expect("paused_idle watch stays open");
     assert!(
         runtime
             .maintenance_status("alice", &group)
@@ -10606,6 +10701,20 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
         "maintenance is paused before reconnect"
     );
 
+    // Give the quiet group history debt while paused before reconnecting so the
+    // reopened worker spawns a fresh paused runner with no prior status
+    // watermark.
+    let closing_runner = paused_idle.borrow_and_update().runner;
+    let history_before_paused_reconnect = history_requests.count.load(Ordering::SeqCst);
+    let now = crate::unix_now_seconds();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            now.saturating_sub(3600),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
     assert!(
         runtime
@@ -10614,6 +10723,36 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
             .unwrap()
             .paused,
         "pause_maintenance must survive worker reconnect"
+    );
+
+    // The reopened paused runner must initialize recovery status for the owing
+    // quiet chat on its first survey without sending any history requests.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = runtime.account_recovery_status("alice").await.unwrap();
+            if status.catching_up_group_ids_hex.contains(&group_hex) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owing quiet chat must appear in account_recovery_status after paused reconnect");
+    // The status is published before the runner picks what to fetch, so count
+    // only once the reopened runner, not the closing one, has gone idle with
+    // the debt its survey found still owed.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        paused_idle
+            .wait_for(|idle| idle.runner != closing_runner && idle.catching_up.contains(&route)),
+    )
+    .await
+    .expect("reopened paused runner must go idle still owing the quiet chat")
+    .expect("paused_idle watch stays open");
+    assert_eq!(
+        history_requests.count.load(Ordering::SeqCst),
+        history_before_paused_reconnect,
+        "paused runner initialized after worker reconnect must not send history requests"
     );
 
     // Queueing a manual self-update while paused must remain held in Paused
@@ -10638,6 +10777,30 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
             .paused,
         "maintenance resumes cleanly"
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = runtime.account_recovery_status("alice").await.unwrap();
+            if !status.catching_up_group_ids_hex.contains(&group_hex) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resuming maintenance must drain the owing quiet chat");
+    assert!(
+        history_requests.count.load(Ordering::SeqCst) > history_before_paused_reconnect,
+        "resuming maintenance must actually fetch history from the relay instead of parking the unit"
+    );
+    // A live REQ keeps the second it opened in, and the reopened one can have
+    // opened within `now`, so history owes only the seconds before that.
+    let remaining_debt = ledger
+        .recovery_unit_debt(&route, &relay_url, now.saturating_sub(1))
+        .unwrap();
+    assert!(
+        remaining_debt.is_empty(),
+        "resuming maintenance must restore coverage over the deliberately uncovered interval, remaining={remaining_debt:?}"
+    );
 
     // A later reconnect after resume keeps maintenance unpaused.
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
@@ -10649,6 +10812,199 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
             .paused,
         "resumed state must stay unpaused across a later reconnect"
     );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// When a spawned recovery runner is idle under `pause_maintenance` with a
+/// standing live tail on a fully covered quiet chat, disconnecting the relay
+/// (without delivering a frame or writing to the ledger) must wake the paused
+/// runner via `live_tail_ended_generation` to surface the chat in
+/// `account_recovery_status()` with zero history requests (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_idle_runner_wakes_on_relay_disconnect_to_update_recovery_status_without_history_request()
+ {
+    use futures::future::BoxFuture;
+    use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+    use nostr_sdk::prelude::{Filter, Kind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone, Debug, Default)]
+    struct ObserveRelayQueries {
+        history_requests: Arc<AtomicUsize>,
+        live_group_sub_seen: Arc<AtomicBool>,
+    }
+
+    impl QueryPolicy for ObserveRelayQueries {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxFuture<'a, QueryPolicyResult> {
+            Box::pin(async move {
+                if query.until.is_some() && query.ids.is_none() {
+                    self.history_requests.fetch_add(1, Ordering::SeqCst);
+                } else if query.until.is_none()
+                    && query.ids.is_none()
+                    && query
+                        .kinds
+                        .as_ref()
+                        .is_some_and(|kinds| kinds.contains(&Kind::MlsGroupMessage))
+                {
+                    self.live_group_sub_seen.store(true, Ordering::SeqCst);
+                }
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let _alice = home.create_account("alice").unwrap();
+    let observer = ObserveRelayQueries::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(observer.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_allow_loopback_relay_endpoints(true),
+    );
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("paused disconnect status", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    let nostr_group_id: [u8; 32] = hex::decode(
+        &app.load_state("alice")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|record| record.group_id_hex == group_hex)
+            .expect("created group persisted")
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let route = storage_sqlite::TransportReconciliationRoute::Group(nostr_group_id);
+    drop(client);
+
+    // Seed an older coverage goal/hole before starting the runtime so the
+    // unpaused runner sweeps through `history_end = live_from - 1`, leaving
+    // `live_from` itself covered only by the standing live tail.
+    let now = crate::unix_now_seconds();
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            now.saturating_sub(600),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Wait until the live group REQ has been served, the unpaused runner has
+    // swept the older debt and gone idle (`catching_up` empty), and the live
+    // tail is standing (`recovery_unit_debt` through `now - 10` is empty while
+    // `live_from` itself stays uncovered in SQLite).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let live_seen = observer.live_group_sub_seen.load(Ordering::SeqCst);
+            let status = runtime.account_recovery_status("alice").await.unwrap();
+            let older_settled = app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .recovery_unit_debt(&route, &relay_url, now.saturating_sub(10))
+                .unwrap()
+                .is_empty();
+            if live_seen && older_settled && status.catching_up_group_ids_hex.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("spawned runner must settle initial debt behind standing live tail and go idle");
+
+    // Pause maintenance and synchronize on the runner entering its paused idle
+    // `tokio::select!` wait (after BOTH admission and its pause-triggered
+    // survey turn complete) BEFORE shutting down the relay.
+    let mut paused_idle = app.inner.recovery_runner_paused_idle.subscribe();
+    let _ = paused_idle.borrow_and_update();
+    runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), paused_idle.changed())
+        .await
+        .expect("paused runner must enter its paused idle wait before disconnect")
+        .expect("paused_idle watch stays open");
+    assert!(
+        runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused
+    );
+    let _ = paused_idle.borrow_and_update();
+    let ledger = app.account_storage("alice").unwrap().app_storage();
+    let status_mark_before = ledger.recovery_status_mark();
+    let history_before_disconnect = observer.history_requests.load(Ordering::SeqCst);
+
+    // Disconnect the relay without delivering any frame or writing to the
+    // ledger. The standing live tail ending must wake the idle paused runner
+    // and surface `group` in `account_recovery_status()` with zero history
+    // requests.
+    relay.shutdown();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = runtime.account_recovery_status("alice").await.unwrap();
+            if status.catching_up_group_ids_hex.contains(&group_hex) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("disconnecting the relay must wake the paused idle runner to update recovery status");
+    // The status is published before the runner picks what to fetch, so count
+    // only once it has gone idle again with the ended tail still owed.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            paused_idle
+                .changed()
+                .await
+                .expect("paused_idle watch stays open");
+            if paused_idle.borrow_and_update().catching_up.contains(&route) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("disconnect wake must return to paused idle still owing the quiet chat");
+    assert_eq!(
+        observer.history_requests.load(Ordering::SeqCst),
+        history_before_disconnect,
+        "waking the paused runner on relay disconnect must not issue any history request"
+    );
+    assert_eq!(
+        ledger
+            .recovery_status_changed_routes_since(status_mark_before)
+            .1,
+        Some(Vec::new()),
+        "disconnect status update must happen without any SQLite recovery status write"
+    );
+
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -11182,4 +11538,376 @@ async fn startup_welcome_consuming_secondary_key_package_waits_for_jitter_deadli
     drop(bob);
     drop(alice);
     bob_runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Pausing maintenance gates pure background storage-maintenance jobs
+/// (`ContentBackfill`, `LegacyPromotion`, `Housekeeping`) across paused 15s
+/// watchdog ticks and worker reconnects without tripping watchdog missed-wake
+/// alerts, and `resume_maintenance` wakes them and promotes remaining pending
+/// legacy rows (`mdk#4625`).
+// Needs one thread: Tokio pauses its clock only on a current-thread runtime.
+#[tokio::test]
+async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+
+    // Seed 37 pending legacy `cgka_messages` rows (`openmls_content = -1`,
+    // exceeding one 32-row promotion batch) so batch 1 leaves 5 real rows
+    // pending when we pause maintenance.
+    let mut seed_client = app.client("alice").await.unwrap();
+    let group = seed_client
+        .create_group("legacy promotion pause", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("selected members create a group");
+    drop(seed_client);
+    let db_path = app.account_storage_path("alice");
+    let signing_keys = app.account_home().load_signing_keys("alice").unwrap();
+    let sqlcipher_key = app
+        .sqlcipher_key(
+            "alice",
+            &signing_keys,
+            &db_path,
+            crate::SqlcipherDatabaseKind::Session,
+        )
+        .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&db_path);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &conn,
+        &sqlcipher_key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    for index in 0u8..37 {
+        let mut id = [0u8; 32];
+        id[0] = 0x99;
+        id[31] = index;
+        conn.execute(
+            "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record, payload, openmls_content)
+             VALUES (?1, ?2, 0, 1, 2, NULL, x'', -1)",
+            rusqlite::params![id.as_slice(), group.as_slice()],
+        )
+        .unwrap();
+    }
+    let pending_legacy_rows = || -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM cgka_messages WHERE openmls_content = -1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending_legacy_rows(), 37);
+
+    // Pause Tokio virtual time before starting the worker and advance in 10ms
+    // steps (< 25ms `BACKGROUND_BATCH_PACE`) until startup catch-up finishes
+    // and runs batch 1 (32 rows), leaving batch 2 scheduled +25ms ahead with
+    // 5 real legacy rows still pending when we pause maintenance.
+    tokio::time::pause();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let count = |op| startup_stage_snapshot(&runtime, op).completed;
+    let _ = runtime.maintenance_status("alice", &group).await;
+    for _ in 0..500 {
+        if count(RuntimeOp::WorkerMaintenanceContentBackfill) > 0
+            && count(RuntimeOp::WorkerMaintenanceLegacyPromotion) > 0
+        {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    assert!(
+        count(RuntimeOp::WorkerMaintenanceContentBackfill) > 0
+            && count(RuntimeOp::WorkerMaintenanceLegacyPromotion) > 0,
+        "initial startup storage batch ran"
+    );
+    assert_eq!(
+        pending_legacy_rows(),
+        5,
+        "batch 1 promoted 32 rows and left 5 legacy rows pending under 25ms pacing"
+    );
+
+    runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::resume();
+    let backfill_before = count(RuntimeOp::WorkerMaintenanceContentBackfill);
+    let promotion_before = count(RuntimeOp::WorkerMaintenanceLegacyPromotion);
+    let compaction_before = count(RuntimeOp::WorkerMaintenanceCompaction);
+
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    let _ = runtime.maintenance_status("alice", &group).await;
+
+    // Advance virtual time across a full 15s watchdog tick (also past the 25ms
+    // batch pace) while 5 real legacy rows remain pending on the paused worker.
+    let ticks_before = count(RuntimeOp::WorkerMaintenance);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    timeout(Duration::from_secs(10), async {
+        while count(RuntimeOp::WorkerMaintenance) == ticks_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("paused worker completes a 15s watchdog tick");
+    let _ = runtime.key_package_maintenance_status("alice").await;
+
+    assert_eq!(
+        pending_legacy_rows(),
+        5,
+        "paused maintenance must leave pending legacy rows unpromoted across watchdog ticks"
+    );
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceContentBackfill),
+        backfill_before,
+        "ContentBackfill must not run on a paused reopened worker"
+    );
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceLegacyPromotion),
+        promotion_before,
+        "LegacyPromotion must not run on a paused reopened worker"
+    );
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceCompaction),
+        compaction_before,
+        "Housekeeping must not run on a paused reopened worker"
+    );
+    for op in [
+        RuntimeOp::WatchdogMissedWakeContentBackfill,
+        RuntimeOp::WatchdogMissedWakeLegacyPromotion,
+        RuntimeOp::WatchdogMissedWakeHousekeeping,
+    ] {
+        assert_eq!(
+            count(op),
+            0,
+            "paused maintenance must not trip watchdog missed wake for {}",
+            op.as_str()
+        );
+    }
+
+    // Resuming maintenance immediately wakes the gated storage-maintenance jobs
+    // and promotes the remaining 5 pending legacy rows.
+    runtime.resume_maintenance("alice").await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while count(RuntimeOp::WorkerMaintenanceContentBackfill) <= backfill_before
+            || count(RuntimeOp::WorkerMaintenanceLegacyPromotion) <= promotion_before
+            || count(RuntimeOp::WorkerMaintenanceCompaction) <= compaction_before
+            || pending_legacy_rows() > 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resume_maintenance wakes gated background storage jobs and promotes remaining rows");
+    assert_eq!(pending_legacy_rows(), 0);
+
+    drop(conn);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Pausing maintenance gates compaction and legacy attachment migration, but
+/// keeps the user-selected "Keep media" retention sweep running on its hourly
+/// deadline so attachments that age past the window while paused still leave
+/// `Ready` for `CleanedBySetting` (`mdk#4625`).
+// Needs one thread: Tokio pauses its clock only on a current-thread runtime.
+#[tokio::test]
+async fn pause_maintenance_keeps_hourly_keep_media_expiry_running() {
+    let dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+
+    let mut seed_client = app.client("alice").await.unwrap();
+    let group = seed_client
+        .create_group("keep media pause", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("selected members create a group");
+    let group_id_hex = hex::encode(group.as_slice());
+    drop(seed_client);
+
+    tokio::time::pause();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let count = |op| startup_stage_snapshot(&runtime, op).completed;
+    let _ = runtime.maintenance_status("alice", &group).await;
+    for _ in 0..500 {
+        if count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0 {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    assert!(
+        count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0,
+        "startup housekeeping batch must complete before pausing"
+    );
+
+    runtime.pause_maintenance("alice").await.unwrap();
+    let compaction_before = count(RuntimeOp::WorkerMaintenanceCompaction);
+    let batches_before = count(RuntimeOp::WorkerMaintenanceHousekeepingBatch);
+
+    // Seed two retained attachments while maintenance is paused: one whose
+    // message timestamp is past the ThirtyDays keep-media window and one fresh
+    // attachment whose legacy DB body must remain unmigrated while paused.
+    let now = crate::unix_now_seconds();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let seed_retained = |msg_id_hex: &str, src_id_hex: &str, received_at: u64, bytes: &[u8]| {
+        let (mut reference, _) = crate::media::tests::attachment_worker_fixture(bytes);
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("https://media.example/{}", reference.ciphertext_sha256),
+        }];
+        let tag = vec![
+            "imeta".into(),
+            format!("v {}", reference.version),
+            format!("locator blossom-v1 {}", reference.locators[0].value),
+            format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
+            format!("plaintext_sha256 {}", reference.plaintext_sha256),
+            format!("nonce {}", reference.nonce_hex),
+            format!("m {}", reference.media_type),
+            format!("filename {}", reference.file_name),
+        ];
+        app_storage
+            .record_app_event(&storage_sqlite::StoredAppEvent {
+                group_id_hex: group_id_hex.clone(),
+                message_id_hex: msg_id_hex.to_owned(),
+                source_message_id_hex: Some(src_id_hex.to_owned()),
+                source_epoch: Some(0),
+                direction: "received".into(),
+                sender: "33".repeat(32),
+                plaintext: String::new(),
+                kind: 9,
+                tags: vec![tag],
+                recorded_at: received_at,
+                received_at,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        let demands = app_storage.attachment_worker_demands(16).unwrap();
+        let demand = demands
+            .into_iter()
+            .find(|demand| demand.entry.message_id_hex == msg_id_hex)
+            .expect("recorded app event produces an attachment worker demand");
+        let digest = crate::media::media_hash_from_reference(&reference).unwrap();
+        app_storage
+            .request_automatic_acquisition(&demand.group_id_hex, &demand.entry, digest, received_at)
+            .unwrap();
+        app_storage
+            .acknowledge_attachment_worker_demand(&demand)
+            .unwrap();
+        let asset = app_storage
+            .due_attachment_acquisitions(received_at, 1)
+            .unwrap()
+            .remove(0);
+        let job = app_storage
+            .claim_attachment_acquisition(&asset, received_at, received_at + 60)
+            .unwrap()
+            .expect("seeded acquisition must be claimable");
+        assert_eq!(
+            app_storage
+                .complete_attachment_acquisition(&job, bytes, received_at, 10_000_000)
+                .unwrap(),
+            storage_sqlite::AttachmentPublishResult::Published
+        );
+    };
+    let expired_msg = "11".repeat(32);
+    let expired_src = "22".repeat(32);
+    let fresh_msg = "44".repeat(32);
+    let fresh_src = "55".repeat(32);
+    seed_retained(&expired_msg, &expired_src, 10, b"expired attachment bytes");
+    seed_retained(&fresh_msg, &fresh_src, now, b"fresh attachment bytes");
+    app_storage
+        .set_attachment_keep_media(storage_sqlite::AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+
+    assert_eq!(
+        app_storage
+            .attachment_transfer_status(&group_id_hex, &expired_msg, &expired_src, 0, now, true)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+    assert_eq!(
+        app_storage
+            .attachment_transfer_status(&group_id_hex, &fresh_msg, &fresh_src, 0, now, true)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+    assert!(
+        app_storage.legacy_attachment_bytes().unwrap() > 0,
+        "fresh attachment starts as a legacy DB body"
+    );
+
+    // Cross the hourly Keep-media expiry deadline while maintenance stays
+    // paused, then resume Tokio time so the spawned blocking sweep completes.
+    tokio::time::advance(Duration::from_secs(3605)).await;
+    tokio::time::resume();
+    timeout(Duration::from_secs(10), async {
+        while count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) <= batches_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("hourly keep-media sweep must run while maintenance is paused");
+    let _ = runtime.maintenance_status("alice", &group).await;
+
+    assert_eq!(
+        app_storage
+            .attachment_transfer_status(&group_id_hex, &expired_msg, &expired_src, 0, now, true)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentTransferState::CleanedBySetting,
+        "expired attachment must transition to CleanedBySetting while maintenance is paused"
+    );
+    assert_eq!(
+        app_storage
+            .attachment_transfer_status(&group_id_hex, &fresh_msg, &fresh_src, 0, now, true)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentTransferState::Ready,
+        "non-expired attachment must remain Ready"
+    );
+    assert!(
+        app_storage.legacy_attachment_bytes().unwrap() > 0,
+        "legacy body migration must stay gated while maintenance is paused"
+    );
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceCompaction),
+        compaction_before,
+        "database compaction must stay gated while maintenance is paused"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeHousekeeping),
+        0,
+        "paused hourly keep-media schedule must not trip watchdog missed wake"
+    );
+
+    drop(app_storage);
+    drop(storage);
+    runtime.shutdown_and_close().await.unwrap();
 }

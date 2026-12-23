@@ -97,6 +97,102 @@ pub(super) struct Admission {
     /// (mdk#2923 §4): finished one-time work stops, and the media sweep runs
     /// only when something may have left work for it.
     pub(super) latches: HousekeepingLatches,
+    /// Optional deterministic test barrier that holds a queued housekeeping
+    /// blocking task right before it begins executing its phases.
+    #[cfg(test)]
+    housekeeping_start_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds housekeeping right after
+    /// reading the download policy and immediately before legacy migration.
+    #[cfg(test)]
+    housekeeping_post_policy_gate: Option<Arc<HousekeepingBlockingGate>>,
+}
+
+#[cfg(test)]
+pub(super) struct HousekeepingBlockingGate {
+    arrived: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    released: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+pub(super) struct HousekeepingGateGuard {
+    gate: Arc<HousekeepingBlockingGate>,
+    arrived: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl HousekeepingGateGuard {
+    pub(super) async fn wait_until_arrived_or_exit(
+        &mut self,
+        task: &mut tokio::task::JoinHandle<()>,
+    ) {
+        tokio::select! {
+            res = &mut self.arrived => {
+                res.expect("housekeeping blocking gate sender dropped before arrival");
+            }
+            res = task => {
+                panic!("housekeeping batch exited before reaching blocking checkpoint: {res:?}");
+            }
+        }
+    }
+
+    pub(super) fn release(&self) {
+        self.gate.release();
+    }
+}
+
+#[cfg(test)]
+impl Drop for HousekeepingGateGuard {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+#[cfg(test)]
+impl HousekeepingBlockingGate {
+    pub(super) fn new() -> (Arc<Self>, HousekeepingGateGuard) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let gate = Arc::new(Self {
+            arrived: std::sync::Mutex::new(Some(arrived_tx)),
+            released: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        });
+        let guard = HousekeepingGateGuard {
+            gate: Arc::clone(&gate),
+            arrived: arrived_rx,
+        };
+        (gate, guard)
+    }
+
+    fn arrive_and_wait(&self) {
+        if let Some(tx) = self
+            .arrived
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*released {
+            released = self
+                .cv
+                .wait(released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *released = true;
+        self.cv.notify_all();
+    }
 }
 
 /// Housekeeping state derived from one opened account database. Keyed to its
@@ -134,6 +230,9 @@ pub(super) struct HousekeepingLatches {
     /// failure, so a failure that persists costs one pass per recheck, not
     /// one per tick.
     sweep_rescan_due: Option<TokioInstant>,
+    /// A queued housekeeping batch aborted optional work because maintenance
+    /// paused before or during execution; re-check immediately once resumed.
+    paused_interrupted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HousekeepingLatches {
@@ -336,10 +435,15 @@ fn spawn_upload_promotion(
 /// migration is owed, otherwise hourly or after a deletion. The startup
 /// truncate runs on the first batch. A batch that pauses for free space,
 /// resumes, finishes, or drops a corrupt body wakes attachment observers.
+/// When `maintenance_paused` is true, only the user-selected "Keep media"
+/// retention sweep runs on its startup/hourly schedule; legacy body migration,
+/// database-held avatar migration, page reclamation, and compaction checks wait
+/// until maintenance resumes.
 pub(super) fn spawn_legacy_migration(
     client: &AppClient,
     shared: &RuntimeSharedServices,
     admission: &mut Admission,
+    maintenance_paused: bool,
 ) {
     use std::sync::atomic::Ordering;
     if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen
@@ -359,14 +463,23 @@ pub(super) fn spawn_legacy_migration(
     let sweep_keep_media = admission.keep_media_more.load(Ordering::Acquire)
         || admission.keep_media_due.is_none_or(|due| now >= due);
     let latches = &mut admission.latches;
-    let legacy_owed = !HousekeepingLatches::done(&latches.legacy_bodies_done);
-    let avatars_owed = !HousekeepingLatches::done(&latches.database_avatars_done);
-    let startup = !admission.startup_wal_settled.load(Ordering::Acquire);
-    let recheck = latches.recheck_due.is_none_or(|due| now >= due);
+    let was_paused_interrupted =
+        !maintenance_paused && latches.paused_interrupted.swap(false, Ordering::AcqRel);
+    let legacy_owed =
+        !maintenance_paused && !HousekeepingLatches::done(&latches.legacy_bodies_done);
+    let avatars_owed =
+        !maintenance_paused && !HousekeepingLatches::done(&latches.database_avatars_done);
+    let startup = !maintenance_paused && !admission.startup_wal_settled.load(Ordering::Acquire);
+    let recheck = !maintenance_paused
+        && (was_paused_interrupted || latches.recheck_due.is_none_or(|due| now >= due));
     // A deletion frees pages: reclaim checks again. A failed read counts as
-    // one, so the batch still runs.
-    let cleanup = app_storage.media_cleanup_epoch().ok();
-    let deleted = cleanup.is_none() || cleanup != latches.batch_cleanup_seen;
+    // one, so the batch still runs. While paused, leave `batch_cleanup_seen`
+    // untouched so deletions during pause are still noticed on resume.
+    let cleanup = (!maintenance_paused)
+        .then(|| app_storage.media_cleanup_epoch().ok())
+        .flatten();
+    let deleted =
+        !maintenance_paused && (cleanup.is_none() || cleanup != latches.batch_cleanup_seen);
     // An owed WAL truncate is not a trigger of its own: every batch retries
     // it, so it waits for the hourly recheck or a deletion. A reader that
     // keeps blocking it then costs one batch per recheck, not one per tick.
@@ -377,7 +490,9 @@ pub(super) fn spawn_legacy_migration(
         admission.keep_media_more.store(false, Ordering::Release);
         admission.keep_media_due = Some(now + KEEP_MEDIA_SWEEP_INTERVAL);
     }
-    latches.batch_cleanup_seen = cleanup;
+    if !maintenance_paused {
+        latches.batch_cleanup_seen = cleanup;
+    }
     if recheck {
         latches.recheck_due = Some(now + HOUSEKEEPING_RECHECK_INTERVAL);
     }
@@ -385,18 +500,26 @@ pub(super) fn spawn_legacy_migration(
     // the pages also sees them, after its legacy and avatar steps. A
     // deletion frees pages too. Neither happens on an idle tick, so this
     // costs an idle account nothing.
-    let check_compaction = (recheck || deleted || legacy_owed || avatars_owed)
+    let check_compaction = !maintenance_paused
+        && (recheck || deleted || legacy_owed || avatars_owed)
         && !admission.compaction_attempted
         && !HousekeepingLatches::done(&latches.compaction_settled);
+    let optional_work =
+        legacy_owed || avatars_owed || startup || recheck || deleted || check_compaction;
     let legacy_done = latches.legacy_bodies_done.clone();
     let avatars_done = latches.database_avatars_done.clone();
     let compaction_settled = latches.compaction_settled.clone();
+    let paused_interrupted = latches.paused_interrupted.clone();
+    let paused_watch = client.runtime.subscribe_maintenance_paused();
     let label = client.state.label.clone();
     let media = match client.app.account_media_store(&label, &storage) {
         Ok(media) => media,
         Err(_) => {
             if sweep_keep_media {
                 admission.keep_media_more.store(true, Ordering::Release);
+            }
+            if was_paused_interrupted {
+                paused_interrupted.store(true, Ordering::Release);
             }
             tracing::warn!(target: "marmot_app::storage_maintenance",
                 method = "migrate_legacy_attachments",
@@ -414,11 +537,19 @@ pub(super) fn spawn_legacy_migration(
     let compaction_due = admission.compaction_due.clone();
     let keep_media_more = admission.keep_media_more.clone();
     let cancel = admission.tasks.token();
+    #[cfg(test)]
+    let start_gate = admission.housekeeping_start_gate.clone();
+    #[cfg(test)]
+    let post_policy_gate = admission.housekeeping_post_policy_gate.clone();
     let batch = shared
         .observer
         .performance()
         .observe(RuntimeOp::WorkerMaintenanceHousekeepingBatch);
     admission.legacy_migration = Some(admission.tasks.spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(gate) = start_gate {
+            gate.arrive_and_wait();
+        }
         if cancel.is_cancelled() {
             if sweep_keep_media {
                 keep_media_more.store(true, Ordering::Release);
@@ -427,22 +558,10 @@ pub(super) fn spawn_legacy_migration(
             return;
         }
         let app_storage = storage.app_storage();
-        let Ok(reserve) = app_storage
-            .attachment_download_policy(&fallback_policy)
-            .map(|policy| policy.disk_reserve)
-        else {
-            if sweep_keep_media {
-                keep_media_more.store(true, Ordering::Release);
-            }
-            tracing::warn!(target: "marmot_app::storage_maintenance",
-                method = "migrate_legacy_attachments",
-                "legacy attachment migration batch deferred");
-            batch.finish(TelemetryOutcome::Failure);
-            return;
-        };
-        let free = || crate::media::attachment_resume::available_space(&account_dir);
         // "Keep media" first, so bodies past the window are not moved only
-        // to be removed.
+        // to be removed. Keep-media expiry runs even while maintenance is
+        // paused so user-selected retention windows are still enforced on
+        // their startup/hourly schedule.
         let mut outcome = TelemetryOutcome::Success;
         if sweep_keep_media {
             let deadline = std::time::Instant::now() + KEEP_MEDIA_SWEEP_BUDGET;
@@ -474,10 +593,48 @@ pub(super) fn spawn_legacy_migration(
                 }
             }
         }
+        // Re-read the session's live pause watch before starting optional
+        // housekeeping and between every phase so a pause acknowledged while
+        // this batch was queued, sweeping retention, or waiting on SQLite for
+        // the download policy immediately stops migrations, page reclamation,
+        // and compaction checks.
+        let paused_now =
+            || maintenance_paused || *paused_watch.borrow() || paused_watch.has_changed().is_err();
+        if paused_now() {
+            if !maintenance_paused && optional_work {
+                paused_interrupted.store(true, Ordering::Release);
+            }
+            batch.finish(outcome);
+            return;
+        }
         if cancel.is_cancelled() {
             batch.finish(TelemetryOutcome::Cancelled);
             return;
         }
+        let Ok(reserve) = app_storage
+            .attachment_download_policy(&fallback_policy)
+            .map(|policy| policy.disk_reserve)
+        else {
+            tracing::warn!(target: "marmot_app::storage_maintenance",
+                method = "migrate_legacy_attachments",
+                "legacy attachment migration batch deferred");
+            batch.finish(TelemetryOutcome::Failure);
+            return;
+        };
+        #[cfg(test)]
+        if let Some(gate) = post_policy_gate {
+            gate.arrive_and_wait();
+        }
+        if cancel.is_cancelled() {
+            batch.finish(TelemetryOutcome::Cancelled);
+            return;
+        }
+        if paused_now() {
+            paused_interrupted.store(true, Ordering::Release);
+            batch.finish(outcome);
+            return;
+        }
+        let free = || crate::media::attachment_resume::available_space(&account_dir);
         if legacy_owed {
             let changed = crate::media::legacy_migration::run_batch(
                 &app_storage,
@@ -501,6 +658,11 @@ pub(super) fn spawn_legacy_migration(
             batch.finish(TelemetryOutcome::Cancelled);
             return;
         }
+        if paused_now() {
+            paused_interrupted.store(true, Ordering::Release);
+            batch.finish(outcome);
+            return;
+        }
         // Then images still held in the database move into cache files
         // (mdk#2314 step 9), so compaction can return their pages.
         if avatars_owed {
@@ -516,11 +678,21 @@ pub(super) fn spawn_legacy_migration(
             batch.finish(TelemetryOutcome::Cancelled);
             return;
         }
+        if paused_now() {
+            paused_interrupted.store(true, Ordering::Release);
+            batch.finish(outcome);
+            return;
+        }
         if crate::media::storage_compaction::reclaim(&app_storage, startup) && startup {
             startup_wal_settled.store(true, Ordering::Release);
         }
         if cancel.is_cancelled() {
             batch.finish(TelemetryOutcome::Cancelled);
+            return;
+        }
+        if paused_now() {
+            paused_interrupted.store(true, Ordering::Release);
+            batch.finish(outcome);
             return;
         }
         if check_compaction {
@@ -1038,10 +1210,27 @@ struct HousekeepingWork {
     cleanup_changed: bool,
 }
 
-fn housekeeping_work(client: &AppClient, admission: &Admission) -> Option<HousekeepingWork> {
+fn housekeeping_work(
+    client: &AppClient,
+    admission: &Admission,
+    maintenance_paused: bool,
+) -> Option<HousekeepingWork> {
     use std::sync::atomic::Ordering;
     if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen {
         return None;
+    }
+    let now = TokioInstant::now();
+    if maintenance_paused {
+        let poll = admission
+            .legacy_migration
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            || admission.keep_media_more.load(Ordering::Acquire);
+        return Some(HousekeepingWork {
+            poll,
+            at: Some(admission.keep_media_due.unwrap_or(now)),
+            cleanup_changed: false,
+        });
     }
     let Ok(storage) = client.app.account_storage(&client.state.label) else {
         // Look again in 15 s, as the attachment pass does on a failed read,
@@ -1052,7 +1241,6 @@ fn housekeeping_work(client: &AppClient, admission: &Admission) -> Option<Housek
             cleanup_changed: false,
         });
     };
-    let now = TokioInstant::now();
     let latches = &admission.latches;
     let compaction_flagged =
         !admission.compaction_attempted && admission.compaction_due.load(Ordering::Acquire);
@@ -1061,6 +1249,7 @@ fn housekeeping_work(client: &AppClient, admission: &Admission) -> Option<Housek
         .as_ref()
         .is_some_and(|task| !task.is_finished())
         || admission.keep_media_more.load(Ordering::Acquire)
+        || latches.paused_interrupted.load(Ordering::Acquire)
         || !HousekeepingLatches::done(&latches.legacy_bodies_done)
         || !HousekeepingLatches::done(&latches.database_avatars_done)
         || !admission.startup_wal_settled.load(Ordering::Acquire)
@@ -1125,13 +1314,28 @@ pub(super) fn housekeeping_reason(client: &AppClient, admission: &Admission) -> 
     )
 }
 
+/// Whether the "Keep media" retention sweep is already due right now (startup,
+/// hourly deadline reached, or an earlier sweep hit its time budget).
+pub(super) fn keep_media_due_now(client: &AppClient, admission: &Admission) -> bool {
+    if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen {
+        return false;
+    }
+    admission
+        .keep_media_more
+        .load(std::sync::atomic::Ordering::Acquire)
+        || admission
+            .keep_media_due
+            .is_none_or(|due| due <= TokioInstant::now())
+}
+
 /// When the housekeeping job should next run on its own: in 15 s while it
 /// polls or a deletion waits for a batch, else at its earliest deadline.
 pub(super) fn next_housekeeping_at(
     client: &AppClient,
     admission: &Admission,
+    maintenance_paused: bool,
 ) -> Option<TokioInstant> {
-    let work = housekeeping_work(client, admission)?;
+    let work = housekeeping_work(client, admission, maintenance_paused)?;
     let now = TokioInstant::now();
     let retry = now + super::schedule::RETRY_WHILE_OWED;
     [
@@ -1145,8 +1349,12 @@ pub(super) fn next_housekeeping_at(
 
 /// The watchdog's read, from the same [`housekeeping_work`] its schedule
 /// reads: whether the housekeeping job has work due now.
-pub(super) fn housekeeping_owed_now(client: &AppClient, admission: &Admission) -> bool {
-    housekeeping_work(client, admission).is_some_and(|work| {
+pub(super) fn housekeeping_owed_now(
+    client: &AppClient,
+    admission: &Admission,
+    maintenance_paused: bool,
+) -> bool {
+    housekeeping_work(client, admission, maintenance_paused).is_some_and(|work| {
         work.poll || work.cleanup_changed || work.at.is_some_and(|at| at <= TokioInstant::now())
     })
 }

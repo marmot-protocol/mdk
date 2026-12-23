@@ -65,11 +65,11 @@ where
         self.watched_welcomes_due(now, &mut due);
         // An unfinished search for unrecorded Welcome expiries is owed too,
         // retried on each pass until it reads (`welcome_delivery`).
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             self.reinit_offers_due(now, &mut due);
         }
         if !self.pending_leaf_reconciliations.is_empty()
-            || (!self.maintenance_paused && self.reinit_work_owed())
+            || (!self.maintenance_is_paused() && self.reinit_work_owed())
             || self.welcome_expiries_unfinished()
             || !self.sealing_commits.is_empty()
             || self.seal_rollback_batch.is_some()
@@ -83,7 +83,7 @@ where
         }
         let obligations = self.session.maintenance_obligations()?;
         let founding_welcomes_unfinished = self.session.founding_welcomes_unfinished();
-        let live_groups = if !self.maintenance_paused || founding_welcomes_unfinished {
+        let live_groups = if !self.maintenance_is_paused() || founding_welcomes_unfinished {
             self.session.live_group_ids()?
         } else {
             Vec::new()
@@ -98,7 +98,7 @@ where
         {
             due.owed();
         }
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             let elapsed = self.monotonic_clock.elapsed();
             for group_id in live_groups {
                 let Some(state) = skips_group_this_tick(self.session.group_maintenance(&group_id))?
@@ -146,7 +146,7 @@ where
                 }
             }
         }
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             self.account_devices_activations_due(held, &mut due);
         }
         for obligation in obligations
@@ -238,7 +238,7 @@ where
         held: &[(GroupId, Timestamp)],
         due: &mut MaintenanceDue,
     ) -> AccountResult<()> {
-        if self.maintenance_paused || self.key_package_slot_withdrawn {
+        if self.maintenance_is_paused() || self.key_package_slot_withdrawn {
             return Ok(());
         }
         let quarantined = self.session.quarantined_groups();
@@ -306,7 +306,7 @@ where
             return Ok(());
         }
         let active_suites = self.session.supported_ciphersuite_ids();
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             for (cs, state) in &lifecycles {
                 if Self::disabled_secondary_slot_needs_withdrawal(&active_suites, *cs, state)
                     && !self.collect_slot_withdrawal_endpoints(state).is_empty()
@@ -332,7 +332,7 @@ where
                 continue;
             }
             let Some(lifecycle) = lifecycles.get(&ciphersuite) else {
-                if !self.maintenance_paused {
+                if !self.maintenance_is_paused() {
                     due.owed();
                 }
                 continue;
@@ -370,7 +370,7 @@ where
                         now,
                     ) || pending.signed_event.is_none() =>
                 {
-                    if !self.maintenance_paused {
+                    if !self.maintenance_is_paused() {
                         due.owed();
                     }
                 }
@@ -385,7 +385,7 @@ where
                         }
                     }
                 }
-                None if self.maintenance_paused => {}
+                None if self.maintenance_is_paused() => {}
                 None if self.current_key_package_replacement_due_for(
                     ciphersuite,
                     lifecycle,

@@ -1593,8 +1593,21 @@ mod tests {
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE), "armed at its EOSE");
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
+        coverage
+            .endpoint_deadlines
+            .get_mut(&id)
+            .unwrap()
+            .get_mut(&RelayIndex(1))
+            .unwrap()
+            .connection = Some(RelayConnection::new(1, 1));
+        let ended_gen_before = coverage.ended_live_tails.lock().unwrap().generation;
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
         assert_eq!(held_from(&coverage, 0), None);
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            ended_gen_before,
+            "ending an unadmitted count must not record an ended live tail"
+        );
     }
 
     /// A count the relay closes and the SDK sends again ends unadmitted: the
@@ -1610,8 +1623,21 @@ mod tests {
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
+        coverage
+            .endpoint_deadlines
+            .get_mut(&id)
+            .unwrap()
+            .get_mut(&RelayIndex(1))
+            .unwrap()
+            .connection = Some(RelayConnection::new(1, 1));
+        let ended_gen_before = coverage.ended_live_tails.lock().unwrap().generation;
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
         assert_eq!(held_from(&coverage, 0), None, "the count ended unadmitted");
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            ended_gen_before,
+            "a kept close on an unadmitted count must not record an ended live tail"
+        );
         coverage.record_eose(&id, RelayIndex(1));
         assert!(
             coverage.endpoint_deadlines[&id][&RelayIndex(1)]

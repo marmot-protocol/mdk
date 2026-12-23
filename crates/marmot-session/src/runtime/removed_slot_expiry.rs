@@ -59,7 +59,7 @@ where
         &mut self,
         held: &[GroupId],
     ) -> AccountDeviceEffects {
-        if self.maintenance_paused || self.key_package_slot_withdrawn {
+        if self.maintenance_is_paused() || self.key_package_slot_withdrawn {
             return AccountDeviceEffects::default();
         }
         self.drop_expired_removed_slots(held)

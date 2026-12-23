@@ -321,6 +321,9 @@ impl ReplayEndpointView<'_> {
     }
 }
 
+/// One `(group_route_or_inbox, endpoint)` unit whose standing live tail ended.
+pub type EndedLiveTailUnit<'a> = (Option<[u8; 32]>, &'a TransportEndpoint);
+
 impl ReplayAdmissionStatus<'_> {
     fn coverage(&self) -> Option<&AccountReplayCoverage> {
         self._guard.account_replay_coverage.get(self.account_id)
@@ -377,6 +380,56 @@ impl ReplayAdmissionStatus<'_> {
     pub fn fence_held_generation(&self) -> u64 {
         self.coverage()
             .map_or(0, |coverage| coverage.fence_held_generation)
+    }
+
+    fn ended_live_tails_log(&self) -> Option<&Arc<std::sync::Mutex<LiveTailEndedLog>>> {
+        self._guard
+            .ended_live_tails
+            .get(self.account_id)
+            .or_else(|| {
+                self._guard
+                    .account_replay_coverage
+                    .get(self.account_id)
+                    .map(|coverage| &coverage.ended_live_tails)
+            })
+    }
+
+    /// Monotonic counter incremented whenever a standing live count ends on
+    /// disconnect, post-EOSE `CLOSED`, subscription retirement, boundary drop,
+    /// deactivation, or replacement for this account.
+    pub fn live_tail_ended_generation(&self) -> u64 {
+        self.ended_live_tails_log().map_or(0, |log| {
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .generation
+        })
+    }
+
+    /// Units `(group_route_or_inbox, endpoint)` whose standing live tail ended
+    /// strictly after `since`, or `None` if entries were evicted (or the
+    /// generation moved backward) so callers should conservatively renew all
+    /// windows.
+    pub fn live_tail_ended_units_since(&self, since: u64) -> Option<Vec<EndedLiveTailUnit<'_>>> {
+        let Some(log_cell) = self.ended_live_tails_log() else {
+            return Some(Vec::new());
+        };
+        let log = log_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if since == log.generation {
+            return Some(Vec::new());
+        }
+        if since < log.evicted_before || since > log.generation {
+            return None;
+        }
+        let mut units = Vec::new();
+        for &(generation, route, relay) in &log.log {
+            if generation > since {
+                let endpoint = self._guard.relay_index.resolve(relay)?;
+                units.push((route, endpoint));
+            }
+        }
+        Some(units)
     }
 
     /// This iterator and its endpoint views allocate nothing.

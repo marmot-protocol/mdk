@@ -1857,10 +1857,17 @@ impl Marmot {
             .await?)
     }
 
+    /// Pause background maintenance for an account (periodic maintenance,
+    /// quiet history-recovery sweeps and rechecks, content-report backfill,
+    /// legacy message-row promotion, and periodic compaction). Live delivery,
+    /// held-frame fence unblocking, and explicit foreground repair passes stay
+    /// active. Hosts should pause only while backgrounded and call
+    /// `resume_maintenance` upon returning to the foreground.
     pub async fn pause_maintenance(&self, account_ref: String) -> Result<(), MarmotKitError> {
         Ok(self.runtime.pause_maintenance(&account_ref).await?)
     }
 
+    /// Resume background maintenance paused by `pause_maintenance`.
     pub async fn resume_maintenance(&self, account_ref: String) -> Result<(), MarmotKitError> {
         Ok(self.runtime.resume_maintenance(&account_ref).await?)
     }

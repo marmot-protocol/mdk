@@ -122,7 +122,7 @@ where
         held: &[GroupId],
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if !self.account_devices_auto_activation || self.maintenance_paused {
+        if !self.account_devices_auto_activation || self.maintenance_is_paused() {
             return Ok(());
         }
         let now = self.wall_clock.now();

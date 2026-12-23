@@ -10,8 +10,8 @@ use transport_nostr_adapter::{
 };
 
 use super::scenario_tests::{
-    Fixture, RELAY, STORED_AT, await_admission, fixture, fixture_with_stored, owed, reactivate,
-    relay, release_receipt, routes, scripted_app, set_recent_cursor,
+    Fixture, RELAY, STORED_AT, await_admission, fault_connection, fixture, fixture_with_stored,
+    owed, reactivate, receipt, relay, release_receipt, routes, scripted_app, set_recent_cursor,
 };
 use super::{
     LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
@@ -303,9 +303,10 @@ fn the_tail_starts_past_released_seconds() {
     let route = |n| TransportReconciliationRoute::Group([n; 32]);
     let facts = [fact((1..=4).map(route).collect(), count(0, None), false)];
     let released = BTreeMap::from([
-        (route(2), REQUESTED - 5),
-        (route(3), REQUESTED),
-        (route(4), REQUESTED + 5),
+        (route(1), None),
+        (route(2), Some(REQUESTED - 5)),
+        (route(3), Some(REQUESTED)),
+        (route(4), Some(REQUESTED + 5)),
     ]);
     let tails = LiveCoverage::opened_at(None).tails(&facts, &released);
     let owed = |n| tails.owed_until(&route(n), &relay(), 5_000);
@@ -756,6 +757,193 @@ async fn a_released_second_stays_owed_under_the_tail() {
         !owed(&fixture, &INBOX, later).await,
         "the inbox does not carry it"
     );
+}
+
+/// Another process sharing the database can delete a released second, by its
+/// own retention pruning for one, without moving any counter this process
+/// keeps. The next observation still reads the ledger again, so the tail goes
+/// back over the second instead of owing it for good (mdk#4625).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_second_another_process_deletes_returns_to_the_tail() {
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let sent = unix_now_seconds();
+    release_receipt(&fixture, &app, &group, [0xfa; 32], sent);
+    let later = sent + 6 * HOUR;
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(tails.owed_until(&group, &relay(), later), sent);
+
+    // A bare connection has none of the TEMP triggers behind this process's
+    // counters, exactly like a connection another process opened.
+    let deleted = fault_connection(&fixture.client)
+        .execute("DELETE FROM account_recovery_coverage_released", [])
+        .unwrap();
+    assert_eq!(deleted, 1, "the other process deletes the released second");
+
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "a deleted released second must not keep holding the tail back"
+    );
+}
+
+thread_local! {
+    /// What another connection does just before each of the observation's
+    /// reads of the released bounds, the first after its changed-route scan.
+    static BEFORE_BOUND_READS: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn run_before_bound_read(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
+    if sql.contains("SELECT EXISTS(SELECT 1 FROM account_recovery_coverage_released)")
+        && let Some(write) = BEFORE_BOUND_READS.with(|writes| writes.borrow_mut().pop_front())
+    {
+        write();
+    }
+}
+
+/// `live_tails` at `now`, with the first of `writes` committed between its
+/// changed-route scan and its bound read, and each later one before the next
+/// time it reads the bounds again.
+async fn live_tails_around(
+    fixture: &Fixture,
+    app: &storage_sqlite::SqliteAppStorage,
+    now: u64,
+    writes: Vec<Box<dyn FnOnce()>>,
+) -> super::LiveTails {
+    use rusqlite::trace::TraceEventCodes;
+
+    // Loss on the inbox, through this process's own connection, is what makes
+    // a warm cache scan for changed routes and read a bound again. The scan
+    // names the inbox alone.
+    app.uncover_recovery_coverage(&[INBOX], now, storage_sqlite::CopyFloorReason::Loss)
+        .unwrap();
+    BEFORE_BOUND_READS.with(|slot| *slot.borrow_mut() = writes.into());
+    fixture
+        .storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(run_before_bound_read),
+        )
+        .unwrap();
+    let tails = fixture.client.live_tails(app, now).await;
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        BEFORE_BOUND_READS.with(|writes| writes.borrow().is_empty()),
+        "every write must land before a bound read"
+    );
+    tails
+}
+
+/// A second connection to the fixture's account, as another process holds.
+fn sibling_storage(
+    fixture: &Fixture,
+    app: &storage_sqlite::SqliteAppStorage,
+) -> storage_sqlite::SqliteAccountStorage {
+    let sibling = crate::MarmotApp::with_relays_and_config(
+        fixture._dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .account_storage("alice")
+    .unwrap();
+    assert!(
+        !sibling.app_storage().shares_connection_with(app),
+        "the sibling must commit through a second connection"
+    );
+    sibling
+}
+
+/// Another process can commit after the changed-route scan, on a route the
+/// scan did not name. The same observation still uses what that commit left:
+/// a second it released is owed at once, and one it deleted no longer holds
+/// the tail back. Its commit wakes nobody here, so the next observation could
+/// be a long way off (mdk#4625).
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
+#[tokio::test]
+async fn a_commit_between_the_scan_and_the_bound_read_moves_the_same_tail() {
+    use cgka_traits::storage::MessageStorage;
+
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let sent = unix_now_seconds();
+    let later = sent + 6 * HOUR;
+    let sibling = sibling_storage(&fixture, &app);
+    let receipt = receipt(&fixture, &app, &group, [0xfb; 32], sent);
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "the tail covers the second before its release"
+    );
+
+    let release = move || sibling.release_message_for_replay(&receipt).unwrap();
+    let tails = live_tails_around(&fixture, &app, later, vec![Box::new(release)]).await;
+    assert_eq!(
+        tails.owed_until(&group, &relay(), later),
+        sent,
+        "the observation the release landed in already owes the second"
+    );
+
+    let other_process = fault_connection(&fixture.client);
+    let delete = move || {
+        let deleted = other_process
+            .execute("DELETE FROM account_recovery_coverage_released", [])
+            .unwrap();
+        assert_eq!(deleted, 1, "the other process deletes the released second");
+    };
+    let tails = live_tails_around(&fixture, &app, later, vec![Box::new(delete)]).await;
+    assert!(
+        tails.owed_until(&group, &relay(), later) < sent,
+        "the observation the delete landed in already covers the second again"
+    );
+}
+
+/// An observation whose ledger moves during every one of its bound reads
+/// keeps no tail, so nothing it could not check is left out of replay. The
+/// next one reads a ledger that stands still and has its tail back.
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
+#[tokio::test]
+async fn an_observation_whose_ledger_never_stands_still_keeps_no_tail() {
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let later = unix_now_seconds() + 6 * HOUR;
+    let settled = fixture.client.live_tails(&app, later).await;
+    let covered_from = settled.owed_until(&group, &relay(), later);
+    assert!(covered_from < later, "the group starts with a tail");
+
+    let sibling = sibling_storage(&fixture, &app).app_storage();
+    let writes = (0..super::RELEASED_BOUNDS_READS)
+        .map(|_| {
+            let sibling = sibling.clone();
+            Box::new(move || {
+                sibling
+                    .uncover_recovery_coverage(
+                        &[INBOX],
+                        later,
+                        storage_sqlite::CopyFloorReason::Loss,
+                    )
+                    .unwrap();
+            }) as Box<dyn FnOnce()>
+        })
+        .collect();
+    let tails = live_tails_around(&fixture, &app, later, writes).await;
+    assert_eq!(
+        tails.owed_until(&group, &relay(), later),
+        later,
+        "bounds that never matched the ledger prove nothing"
+    );
+
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(tails.owed_until(&group, &relay(), later), covered_from);
 }
 
 /// A count that fences a group after the owner already synchronized its
@@ -1211,5 +1399,183 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
         tails_c.owed_until(&INBOX, &relay(), later),
         later,
         "post-write delivery_loss_blocks_cursor guard must withhold live tail"
+    );
+}
+
+/// Regression: if a sibling connection appends an uncover that prunes an
+/// earlier receipt release on `route_a` between `pruned_through` and the
+/// uncover-log scan during `live_tails`, `LiveCoverage`'s released-receipt
+/// cache must NOT miss `route_a` or suppress recovery of its released second
+/// (`mdk#4625`).
+// Needs one thread: the hook that commits mid-read is thread-local to the reads it interrupts.
+#[tokio::test]
+async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_mid_read() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    struct SiblingPrune {
+        sibling_app: storage_sqlite::SqliteAppStorage,
+        route_b: TransportReconciliationRoute,
+        now: u64,
+        fired: bool,
+    }
+
+    thread_local! {
+        static LIVE_PRUNE_HOOK: RefCell<Option<SiblingPrune>> = const { RefCell::new(None) };
+    }
+
+    fn fire_sibling_prune(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if sql.contains(
+            "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers",
+        ) && sql.contains("WHERE generation > ?1")
+            && !sql.contains("until_seconds")
+        {
+            LIVE_PRUNE_HOOK.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some(state) = slot.as_mut()
+                    && !state.fired
+                {
+                    state.fired = true;
+                    state
+                        .sibling_app
+                        .uncover_recovery_coverage(
+                            std::slice::from_ref(&state.route_b),
+                            state.now.saturating_sub(60),
+                            storage_sqlite::CopyFloorReason::Loss,
+                        )
+                        .unwrap();
+                }
+            });
+        }
+    }
+
+    let f = fixture().await;
+    let app = f.storage.app_storage();
+    let sibling_storage = crate::MarmotApp::with_relays_and_config(
+        f._dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .account_storage("alice")
+    .unwrap();
+    let sibling_app = sibling_storage.app_storage();
+    assert!(
+        !sibling_app.shares_connection_with(&app),
+        "regression must use a genuine second SQLite connection"
+    );
+
+    let all_routes = routes(&f.client);
+    let route_a = all_routes
+        .iter()
+        .find(|r| matches!(r, TransportReconciliationRoute::Group(_)))
+        .expect("fixture has a group route")
+        .clone();
+    let route_b = INBOX;
+    let now = unix_now_seconds();
+
+    // 1. Warm `LiveCoverage::released_cache` on `f.client` with no released
+    //    receipts; `route_a`'s live tail covers through `now`.
+    let initial_tails = f.client.live_tails(&app, now).await;
+    assert!(
+        initial_tails.owed_until(&route_a, &relay(), now) < now,
+        "initial live tail must cover route_a through now before any release"
+    );
+
+    // 2. Through the client's own connection, release a receipt on `route_a` at
+    //    `released_at` (generation 1) via `stage_recovery_slice` +
+    //    `reclaim_staged_recovery_routes`, then fill the uncover log to its
+    //    4,096-row bound with `route_b` uncovers inside one transaction. Any
+    //    commit by the sibling before the observation would drop the whole
+    //    cache, and the incremental scan this test interrupts would not run.
+    let released_at = now;
+    let transport_group_id = match route_a {
+        TransportReconciliationRoute::Group(id) => id.to_vec(),
+        TransportReconciliationRoute::Inbox => unreachable!("route_a is a group route"),
+    };
+    let staged_delivery = cgka_traits::TransportDelivery {
+        account_id: cgka_traits::MemberId::new(vec![0xaa; 32]),
+        group_id_hint: None,
+        message: cgka_traits::transport::TransportMessage {
+            id: cgka_traits::MessageId::new(vec![0x33; 32]),
+            payload: vec![0x44; 32],
+            timestamp: cgka_traits::transport::Timestamp(released_at),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("nostr".to_owned()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id,
+            },
+        },
+        received_at: cgka_traits::transport::Timestamp(released_at),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".to_owned()),
+            plane: cgka_traits::TransportDeliveryPlane::Group,
+            endpoint: Some(cgka_traits::TransportEndpoint(relay())),
+            subscription_id: Some("prune-interleave".to_owned()),
+            wire: None,
+        },
+    };
+    let stage_mark = app.recovery_coverage_mark().unwrap();
+    app.stage_recovery_slice(
+        &storage_sqlite::RecoveryStagedSlice {
+            route: &route_a,
+            relay: &relay(),
+            events: &[staged_delivery],
+            fetched_bytes: 0,
+            covered: &[],
+            proof: RecoveryCoverageProof::SweepSlice,
+            mark: stage_mark,
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        app.reclaim_staged_recovery_routes(std::slice::from_ref(&route_a))
+            .unwrap(),
+        1
+    );
+    app.with_transaction(|| {
+        for _ in 0..4095 {
+            app.uncover_recovery_coverage(
+                std::slice::from_ref(&route_b),
+                now.saturating_sub(60),
+                storage_sqlite::CopyFloorReason::Loss,
+            )?;
+        }
+        Ok::<_, cgka_traits::storage::StorageError>(())
+    })
+    .unwrap();
+
+    // 3. Arm the trace hook so the sibling prunes `route_a`'s generation-1
+    //    uncover right before `f.client`'s uncover-log scan runs.
+    LIVE_PRUNE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(SiblingPrune {
+            sibling_app,
+            route_b,
+            now,
+            fired: false,
+        });
+    });
+    f.storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(fire_sibling_prune))
+        .unwrap();
+
+    let tails_after = f.client.live_tails(&app, now).await;
+
+    f.storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = LIVE_PRUNE_HOOK.with(|slot| slot.borrow_mut().take().is_some_and(|s| s.fired));
+
+    assert!(
+        fired,
+        "sibling prune hook must have fired between pruned_through and uncover scan"
+    );
+    assert_eq!(
+        tails_after.owed_until(&route_a, &relay(), now),
+        released_at,
+        "live tail must start past route_a's released second and never suppress its recovery"
     );
 }

@@ -440,6 +440,10 @@ pub struct AccountDeviceSession {
     /// the runtime and the app take their own from [`Self::audit_recorder`].
     audit: SharedRecorder,
     open_timings: SessionOpenTimings,
+    /// Opt-in for callers guaranteed to execute on a spawned multi-thread Tokio
+    /// worker task (never inside a `LocalSet`): moves synchronous engine ingest
+    /// and convergence turns off the async worker via `block_in_place`.
+    block_in_place_on_multi_thread: bool,
 }
 
 #[derive(Default)]
@@ -801,7 +805,20 @@ impl AccountDeviceSession {
             welcome_selection: Arc::new(futures::lock::Mutex::new(())),
             audit,
             open_timings,
+            block_in_place_on_multi_thread: false,
         })
+    }
+
+    /// Opt in to `tokio::task::block_in_place` for synchronous engine turns on
+    /// multi-thread Tokio workers. Callers must only enable this when every
+    /// async call on this session runs on a spawned multi-thread worker task
+    /// (never inside a `tokio::task::LocalSet`).
+    pub fn set_block_in_place_on_multi_thread(&mut self, enabled: bool) {
+        self.block_in_place_on_multi_thread = enabled;
+    }
+
+    pub fn block_in_place_on_multi_thread(&self) -> bool {
+        self.block_in_place_on_multi_thread
     }
 
     /// Stage timings captured by [`Self::open`]; durations and aggregate
@@ -2740,9 +2757,11 @@ impl AccountDeviceSession {
         );
         let transport_context = audit_transport_context(delivery.source.clone());
         let _selection = self.pause_welcome_publishes().await;
-        let outcome = self
-            .engine
-            .begin_ingest_with_audit_context(&delivery.message, Some(transport_context));
+        let block_in_place = self.block_in_place_on_multi_thread;
+        let outcome = run_blocking_in_place(block_in_place, || {
+            self.engine
+                .begin_ingest_with_audit_context(&delivery.message, Some(transport_context))
+        });
         let outcome = match outcome {
             Ok(AuditedIngest::InboxSealed(pending)) => {
                 let unsealed = self.sealer.unseal(&delivery.message).await;
@@ -2769,8 +2788,10 @@ impl AccountDeviceSession {
                         Some(peeled),
                     ));
                 }
-                self.engine
-                    .ingest_unsealed_with_audit_context(pending, unsealed)
+                run_blocking_in_place(block_in_place, || {
+                    self.engine
+                        .ingest_unsealed_with_audit_context(pending, unsealed)
+                })
             }
             Ok(AuditedIngest::Complete(outcome)) => Ok(outcome),
             Err(error) => Err(error),
@@ -3044,7 +3065,9 @@ impl AccountDeviceSession {
             "advancing convergence"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let results = self.engine.advance_convergence(group_id);
+        let block_in_place = self.block_in_place_on_multi_thread;
+        let results =
+            run_blocking_in_place(block_in_place, || self.engine.advance_convergence(group_id));
         self.refresh_welcome_holds();
         let results = results?;
         tracing::debug!(
@@ -3076,7 +3099,10 @@ impl AccountDeviceSession {
             "advancing convergence inputs without draining queued outbound intents"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let settled = self.engine.advance_convergence_inputs(group_id);
+        let block_in_place = self.block_in_place_on_multi_thread;
+        let settled = run_blocking_in_place(block_in_place, || {
+            self.engine.advance_convergence_inputs(group_id)
+        });
         self.refresh_welcome_holds();
         let settled = settled?;
         tracing::debug!(
@@ -5046,5 +5072,21 @@ fn delivery_plane_label(plane: TransportDeliveryPlane) -> &'static str {
         TransportDeliveryPlane::AccountInbox => "account_inbox",
         TransportDeliveryPlane::Group => "group",
         TransportDeliveryPlane::Ephemeral => "ephemeral",
+    }
+}
+
+/// Move synchronous MLS/SQLite work off a multi-threaded Tokio worker when
+/// explicitly opted in by a spawned multi-thread worker task (`enabled == true`).
+/// Callers that may run inside a `tokio::task::LocalSet` leave `enabled == false`
+/// so `block_in_place` never panics.
+fn run_blocking_in_place<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return work();
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }

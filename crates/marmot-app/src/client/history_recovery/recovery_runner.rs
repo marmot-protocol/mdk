@@ -282,13 +282,36 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
         T: Send + 'static;
 
+    /// Like [`Self::turn`], when the storage mutations inside `turn` affect
+    /// only `routes` (plus any frontier-relevant relay health changes recorded
+    /// by SQLite's relay-health log). Hosts that cache live-fence snapshots can
+    /// attribute the `recovery_fence_revision` bump to `routes` and the changed
+    /// relays, keeping the next paused wake scoped instead of forcing a
+    /// full-account rescan.
+    async fn scoped_turn<T, F>(
+        &self,
+        _routes: BTreeSet<TransportReconciliationRoute>,
+        turn: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.turn(turn).await
+    }
+
     /// Run a full survey/housekeeping `turn` on the worker: prepares route
-    /// changes, rejoins, retention pruning, epoch-gap handoffs, and due probes,
-    /// reads live tails and live counts ([`AppClient::recovery_runner_live_state`](crate::client::AppClient)),
+    /// changes, rejoins, retention pruning, epoch-gap handoffs (skipped when
+    /// `paused` is `Some` and currently `true`), and due probes, reads live
+    /// tails and live counts ([`AppClient::recovery_runner_live_state`](crate::client::AppClient)),
     /// runs `turn`, and pushes updated live fences. Preparation errors are
     /// returned without calling `turn`, through the same local-failure handling
     /// as its storage reads. `None` means stopped.
-    async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    async fn debt_turn<T, F>(
+        &self,
+        paused: Option<watch::Receiver<bool>>,
+        turn: F,
+    ) -> Option<StorageResult<T>>
     where
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static;
@@ -365,8 +388,17 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         false
     }
     /// The routes the last survey found still catching up, for the account's
-    /// recovery status. Called after every survey; the host keeps the last.
-    fn surveyed(&self, catching_up: BTreeSet<TransportReconciliationRoute>);
+    /// recovery status. Called with the runner's merged status snapshot after
+    /// the first survey and each non-empty one; the host keeps the last.
+    fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>);
+    /// Earliest wall-clock unix second at which a cached live-fence decision
+    /// can expire purely from time passing (for example, a relay cooldown
+    /// ending or a tail-less member starting to owe). Included in
+    /// the runner's idle deadline so expired fences refresh without waiting
+    /// for an unrelated wake.
+    fn next_fence_expiration(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A quantum the relay plane's shutdown cut is preempted, not refused: the
@@ -442,6 +474,53 @@ pub(crate) fn recovery_runner_counts() -> RecoveryRunnerCounts {
 
 /// Wake signals other than the coalescing watch, and the runner's aggregate
 /// counts.
+/// Maximum number of distinct pending ended live-tail `(route, relay)` pairs
+/// buffered before collapsing to an invalidate-all marker (`all = true`). Keeps
+/// memory bounded even for directly owned clients that run only explicit passes
+/// and never drain background windows.
+pub(crate) const MAX_PENDING_ENDED_LIVE_TAILS: usize = 256;
+
+/// Units whose standing live tail ended (on disconnect or post-EOSE `CLOSED`)
+/// since the runner last polled them.
+#[derive(Default)]
+pub(crate) struct EndedLiveTails {
+    pub(crate) all: bool,
+    pub(crate) units: BTreeSet<UnitKey>,
+}
+
+impl EndedLiveTails {
+    pub(crate) fn record(&mut self, units: impl IntoIterator<Item = UnitKey>) {
+        if self.all {
+            return;
+        }
+        for unit in units {
+            self.units.insert(unit);
+            if self.units.len() > MAX_PENDING_ENDED_LIVE_TAILS {
+                self.record_all();
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn record_all(&mut self) {
+        self.all = true;
+        self.units.clear();
+    }
+}
+
+/// What a paused runner reports each time it goes idle with no lane left.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct PausedIdle {
+    /// Which runner went idle. A reconnect replaces an account's runner, and
+    /// the closing one can still report while the test waits for the next.
+    pub(crate) runner: u64,
+    /// The routes its last successful survey left catching up. A runner
+    /// publishes that status before it picks its lanes and normally reports
+    /// here after picking, so a route listed here was passed over.
+    pub(crate) catching_up: Arc<BTreeSet<TransportReconciliationRoute>>,
+}
+
 struct Signals {
     /// Relays that reconnected since the runner last looked.
     reconnected: Mutex<BTreeSet<String>>,
@@ -451,21 +530,44 @@ struct Signals {
     /// Generation counter incremented on genuine `ConnectivityRestored` edges
     /// so the runner clears per-spell reconnect-probe memory across relays.
     connectivity_restored: Arc<AtomicU64>,
+    /// Units whose standing live tail ended, shared with `AppTransportRouting`
+    /// so coalesced EOSE+`CLOSED` sequences between two surveys still renew
+    /// the affected unit's window and refresh paused status.
+    ended_live_tails: Arc<Mutex<EndedLiveTails>>,
     /// Generation counter incremented only by explicit
     /// [`RecoveryRunnerHandle::bump`] calls so routine non-window wakes (live
     /// EOSE fence tickets, single-relay reconnects, route changes) wake the
     /// runner without wiping unrelated tail-less units' proved background
     /// windows.
     renew_windows: AtomicU64,
+    /// Notified right before `RecoveryRunner::run` enters its idle `select!`
+    /// wait while paused with no active lanes, so runtime tests can establish
+    /// a deterministic paused-idle barrier without racing admission/survey.
+    #[cfg(test)]
+    paused_idle: watch::Sender<PausedIdle>,
+    /// This runner's [`PausedIdle::runner`].
+    #[cfg(test)]
+    runner_number: u64,
 }
 
 impl Signals {
-    fn new(connectivity_restored: Arc<AtomicU64>) -> Self {
+    fn new(
+        connectivity_restored: Arc<AtomicU64>,
+        ended_live_tails: Arc<Mutex<EndedLiveTails>>,
+        #[cfg(test)] paused_idle: watch::Sender<PausedIdle>,
+    ) -> Self {
+        #[cfg(test)]
+        static RUNNERS_BUILT: AtomicU64 = AtomicU64::new(0);
         Self {
             reconnected: Mutex::default(),
             late_findings: AtomicU64::new(0),
             connectivity_restored,
+            ended_live_tails,
             renew_windows: AtomicU64::new(0),
+            #[cfg(test)]
+            paused_idle,
+            #[cfg(test)]
+            runner_number: RUNNERS_BUILT.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 }
@@ -577,6 +679,8 @@ const PASS_REQUESTS: usize = 4;
 pub(crate) struct RecoveryRunnerHandle {
     wake: watch::Sender<u64>,
     hints: watch::Sender<PriorityHints>,
+    #[cfg(test)]
+    paused: Option<watch::Sender<bool>>,
     passes: mpsc::Sender<Request>,
     signals: Arc<Signals>,
     cancel: CancellationToken,
@@ -600,6 +704,23 @@ impl RecoveryRunnerHandle {
         self.hints.send_replace(hints);
     }
 
+    /// Pause or resume background recovery sweeps, periodic re-checks, epoch-gap
+    /// return visits, and timed probes on standalone test runners that do not
+    /// subscribe to an [`AccountRuntime`] pause watch.
+    #[cfg(test)]
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused
+            .as_ref()
+            .expect("set_paused requires a standalone test runner; production runners follow AccountRuntime's pause watch")
+            .send_if_modified(|current| {
+                if *current == paused {
+                    return false;
+                }
+                *current = paused;
+                true
+            });
+    }
+
     /// The relay plane reconnected `relay`: its cooldown ends, its caps are
     /// read again, and the next selection reads fresh tails. Only `relay`'s
     /// own background windows renew (in `record_reconnected_relay`).
@@ -619,6 +740,19 @@ impl RecoveryRunnerHandle {
         self.signals
             .connectivity_restored
             .fetch_add(1, Ordering::Release);
+        self.wake_only();
+    }
+
+    /// Record specific `(route, relay)` units whose standing live tail ended
+    /// (e.g. a coalesced EOSE+`CLOSED` sequence between surveys) and wake the
+    /// runner.
+    #[cfg(test)]
+    pub(crate) fn note_ended_live_tails(&self, units: impl IntoIterator<Item = UnitKey>) {
+        self.signals
+            .ended_live_tails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(units);
         self.wake_only();
     }
 
@@ -682,6 +816,7 @@ pub(crate) struct RecoveryRunner<H> {
     windows_uncover_mark: Option<storage_sqlite::RecoveryCoverageMark>,
     wake: watch::Receiver<u64>,
     hints: watch::Receiver<PriorityHints>,
+    paused: watch::Receiver<bool>,
     /// Last observed `PriorityHints`, so changing chat windows only renews
     /// newly prioritized routes instead of all background groups.
     seen_hints: PriorityHints,
@@ -697,6 +832,37 @@ pub(crate) struct RecoveryRunner<H> {
     connections: Option<Connections>,
     /// The account breaker's pause last reported, so each pause logs once.
     reported_pause: Option<u64>,
+    /// Routes that were in a survey's held scope while catching up, so the next
+    /// paused survey can refresh their status once if admission releases their
+    /// live frames before the next survey runs.
+    paused_catching_up_held: BTreeSet<TransportReconciliationRoute>,
+    /// Routes currently published as catching up, used while paused to detect
+    /// quiet routes whose live coverage or live tail cleared their debt without
+    /// rescanning unrelated quiet routes on idle wakes.
+    known_catching_up: Arc<BTreeSet<TransportReconciliationRoute>>,
+    /// Last observed per-route tail/metadata fingerprint for all routes in
+    /// `turn.routes`, so tail lapses or route changes refresh status while
+    /// paused even without a SQLite ledger write.
+    status_route_fps: Arc<BTreeMap<TransportReconciliationRoute, u64>>,
+    /// Last route-scoped recovery status watermark observed during survey so a
+    /// live-coverage or unit-state write while paused refreshes only the
+    /// affected catching-up quiet route(s) without re-querying unrelated quiet
+    /// routes when held routes stage or settle sweeps.
+    catching_up_status_mark: Option<storage_sqlite::RecoveryStatusMark>,
+    catching_up_status_data_version: Option<i64>,
+    /// Routes whose standing live tail ended between surveys (e.g. coalesced
+    /// EOSE + `CLOSED` where both surveys observe `history_end == None`),
+    /// retained until the next survey turn succeeds so paused status refreshes
+    /// them even when `status_route_fps` did not change.
+    pending_ended_tail_routes: BTreeSet<TransportReconciliationRoute>,
+    /// Set when ended live-tail tracking overflowed or reset, forcing the next
+    /// paused survey to refresh all current routes.
+    pending_ended_tail_all: bool,
+    /// Quiet routes whose live-count capture changed while paused (collected
+    /// during admission), so the next paused survey refreshes their recovery
+    /// status against the updated capture fence even if the route/tail
+    /// fingerprint and status watermark did not change.
+    pending_capture_status_routes: BTreeSet<TransportReconciliationRoute>,
     /// Attempts begun and not settled, for its owner to refund on a stop.
     open: OpenAttempts,
     /// Begins abandoned as raced, coalesced per route for the audit.
@@ -714,6 +880,11 @@ pub(crate) struct RecoveryRunner<H> {
     seen_connectivity_restored: u64,
     /// Last observed `Signals::renew_windows` generation.
     seen_renew_windows: u64,
+    /// Whether the most recent paused background survey observed outstanding
+    /// held-frame recovery demand, so relay reconnects wake a paused runner
+    /// only when a live-fenced frame actually awaits recovery (not for quiet
+    /// fence-expiration timers).
+    paused_held_frame_demand: bool,
 }
 
 /// Result of awaiting a future bounded by runner cancellation and an optional
@@ -886,6 +1057,7 @@ struct LaneRequest {
     meta: LaneMeta,
     work: PickedWork,
     fenced: bool,
+    held_at_pick: bool,
     compares: bool,
     pass: Option<PassBound>,
     cancel: CancellationToken,
@@ -899,6 +1071,24 @@ struct LaneContext<H> {
     signals: Arc<Signals>,
     open: OpenAttempts,
     races: Arc<Mutex<audit::Races>>,
+    paused: watch::Receiver<bool>,
+    hints: watch::Receiver<PriorityHints>,
+    runner_cancel: CancellationToken,
+}
+
+/// Outcome of a lane's `begin_turn` closure after revalidating cancellation,
+/// pass bounds, and maintenance pause scope on the account worker.
+enum BeginGate<T> {
+    Begun(T),
+    Raced,
+    Cancelled,
+    PausedOrEnded,
+}
+
+enum ReconnectApply {
+    Applied,
+    Deferred,
+    Failed,
 }
 
 /// Early exit from pick preparation (reconnects, admission, or survey) and
@@ -922,6 +1112,36 @@ struct PreparedPick {
     hints: PriorityHints,
     admission_due: Option<u64>,
     now: u64,
+    wake_scope: WakeScope,
+}
+
+pub(super) fn effective_wake_scope(
+    base_scope: WakeScope,
+    background: bool,
+    paused: bool,
+) -> WakeScope {
+    if background && paused {
+        WakeScope::HeldFramesOnly
+    } else {
+        base_scope
+    }
+}
+
+async fn wait_until_paused(paused: &mut Option<watch::Receiver<bool>>) {
+    match paused {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn bounded_cancel<T>(
@@ -929,33 +1149,53 @@ async fn bounded_cancel<T>(
     pass: Option<&PassBound>,
     read: impl Future<Output = T>,
 ) -> Result<T, BoundedEnd> {
+    bounded_cancel_or_paused(cancel, pass, None, read).await
+}
+
+async fn bounded_cancel_or_paused<T>(
+    cancel: &CancellationToken,
+    pass: Option<&PassBound>,
+    mut paused: Option<watch::Receiver<bool>>,
+    read: impl Future<Output = T>,
+) -> Result<T, BoundedEnd> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(BoundedEnd::Stopped),
         () = pass_end(pass) => Err(BoundedEnd::PassEnded),
+        () = wait_until_paused(&mut paused) => Err(BoundedEnd::PassEnded),
         value = read => Ok(value),
     }
 }
 
-/// Run a network quantum future under a child token cancelled when `pass` ends,
-/// allowing the quantum to interrupt and report its metered bytes cleanly.
+/// Run a network quantum future under a child token cancelled when `pass` ends
+/// or when `paused` transitions to `true` for a quiet background lane, allowing
+/// the quantum to interrupt and report its metered bytes cleanly.
 async fn run_preemptible<T, F>(
     cancel: &CancellationToken,
     pass: Option<&PassBound>,
+    mut paused: Option<watch::Receiver<bool>>,
     run: impl FnOnce(CancellationToken) -> F,
 ) -> T
 where
     F: Future<Output = T>,
 {
     let preempt = cancel.child_token();
+    if paused.as_ref().is_some_and(|rx| *rx.borrow()) {
+        preempt.cancel();
+    }
     let future = run(preempt.clone());
     tokio::pin!(future);
     tokio::select! {
-        ran = &mut future => ran,
+        biased;
         () = pass_end(pass) => {
             preempt.cancel();
             future.await
         }
+        () = wait_until_paused(&mut paused) => {
+            preempt.cancel();
+            future.await
+        }
+        ran = &mut future => ran,
     }
 }
 
@@ -1151,9 +1391,12 @@ impl<H: RunnerHost> LaneContext<H> {
     async fn refund_open_attempt(&self, key: &UnitKey) -> Option<()> {
         let open = self.open.clone();
         let key = key.clone();
+        let routes = BTreeSet::from([key.route.clone()]);
         let policy = self.policy.unit;
         self.host
-            .turn(move |turn| open.refund_one(&key, turn.app, &policy, turn.now))
+            .scoped_turn(routes, move |turn| {
+                open.refund_one(&key, turn.app, &policy, turn.now)
+            })
             .await
     }
 
@@ -1194,9 +1437,11 @@ impl<H: RunnerHost> LaneContext<H> {
             batch_suppression,
             failure_method,
         } = settle;
+        let mut settled_routes = BTreeSet::from([plan.key.route.clone()]);
+        settled_routes.extend(peer_keys.iter().map(|key| key.route.clone()));
         let outcome = match self
             .host
-            .turn(move |turn| {
+            .scoped_turn(settled_routes, move |turn| {
                 let settled = if plan.best_effort && peer_keys.is_empty() && batch_charge.is_none()
                 {
                     quantum::settle(turn, &plan, &report, &policy)
@@ -1294,9 +1539,13 @@ impl<H: RunnerHost> LaneContext<H> {
                 .map(|entry| races.take(&entry.plan.key.route))
                 .collect()
         };
+        let settled_routes: BTreeSet<TransportReconciliationRoute> = entries
+            .iter()
+            .map(|entry| entry.plan.key.route.clone())
+            .collect();
         let Some(settled_units) = self
             .host
-            .turn(move |turn| {
+            .scoped_turn(settled_routes, move |turn| {
                 // Batch the single wire-byte charge and every route's
                 // stage+settle+slicing into one SQLite transaction, with each
                 // step isolated in its own savepoint so a partial sibling
@@ -1434,44 +1683,64 @@ impl<H: RunnerHost> LaneContext<H> {
         outcome
     }
 
+    fn cancelled_outcome(&self, meta: LaneMeta) -> LaneOutcome {
+        if self.runner_cancel.is_cancelled() {
+            LaneOutcome::stopped(meta)
+        } else {
+            LaneOutcome::idle(meta)
+        }
+    }
+
     async fn execute(self, req: LaneRequest) -> LaneOutcome {
         let meta = req.meta.clone();
+        let quiet_background =
+            req.pass.is_none() && (req.work.primary.recheck || !req.held_at_pick);
+        let pause_preempt = quiet_background.then(|| self.paused.clone());
+        if quiet_background && *self.paused.borrow() {
+            return LaneOutcome::idle(meta);
+        }
         // Fetch NIP-11 relay caps BEFORE acquiring a scarce process-wide
         // RecoveryCreditPool permit so a slow/stalled HTTP fetch never holds a
         // recovery credit across accounts or other relay lanes.
-        let caps = match bounded_cancel(
+        let caps = match bounded_cancel_or_paused(
             &req.cancel,
             req.pass.as_ref(),
+            pause_preempt.clone(),
             self.host.relay_caps(&meta.relay),
         )
         .await
         {
             Ok(caps) => caps,
-            Err(BoundedEnd::Stopped) => return LaneOutcome::stopped(meta),
+            Err(BoundedEnd::Stopped) => return self.cancelled_outcome(meta),
             Err(BoundedEnd::PassEnded) => return LaneOutcome::idle(meta),
         };
 
-        let credit = match bounded_cancel(
+        let credit = match bounded_cancel_or_paused(
             &req.cancel,
             req.pass.as_ref(),
+            pause_preempt.clone(),
             recovery_credits::acquire_recovery_credit(&self.credits),
         )
         .await
         {
             Ok(credit) => credit,
-            Err(BoundedEnd::Stopped) => return LaneOutcome::stopped(meta),
+            Err(BoundedEnd::Stopped) => return self.cancelled_outcome(meta),
             Err(BoundedEnd::PassEnded) => return LaneOutcome::idle(meta),
         };
 
         let outcome = if req.work.primary.recheck {
-            self.run_recheck(req, caps).await
+            self.run_recheck(req, caps, pause_preempt).await
         } else {
-            self.run_debt(req, caps).await
+            self.run_debt(req, caps, pause_preempt).await
         };
         drop(credit);
         outcome
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lane metadata, candidate, plan, audit, pass bound, cancel token, and pause watch are distinct inputs"
+    )]
     async fn execute_single_debt_plan(
         &self,
         meta: LaneMeta,
@@ -1480,6 +1749,7 @@ impl<H: RunnerHost> LaneContext<H> {
         fetch_audit: Option<audit::FetchAudit>,
         pass: Option<&PassBound>,
         cancel: &CancellationToken,
+        pause_preempt: Option<watch::Receiver<bool>>,
     ) -> LaneOutcome {
         let policy = self.policy;
         let best_effort = candidate.best_effort;
@@ -1497,7 +1767,7 @@ impl<H: RunnerHost> LaneContext<H> {
         // The pass's end preempts the quantum as shutdown does. The sweep's
         // own deadline stays the quantum's, so a cut pass reads as a
         // preemption, never as the relay's verdict.
-        let (report, facts) = run_preemptible(cancel, pass, |preempt| {
+        let (report, facts) = run_preemptible(cancel, pass, pause_preempt, |preempt| {
             let host = &*self.host;
             let plan = &plan;
             async move {
@@ -1558,7 +1828,12 @@ impl<H: RunnerHost> LaneContext<H> {
         lane_outcome
     }
 
-    async fn run_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
+    async fn run_debt(
+        &self,
+        req: LaneRequest,
+        caps: Option<RelayCaps>,
+        pause_preempt: Option<watch::Receiver<bool>>,
+    ) -> LaneOutcome {
         let policy = self.policy;
         let meta = req.meta;
         let primary = req.work.primary;
@@ -1581,25 +1856,73 @@ impl<H: RunnerHost> LaneContext<H> {
 
         let primary_for_turn = primary.clone();
         let peers_for_turn = peers.clone();
+        let is_background = req.pass.is_none();
+        let paused = self.paused.clone();
+        let hints = self.hints.clone();
+        let cancel_for_turn = req.cancel.clone();
+        let pass_for_turn = req.pass.clone();
         let begun = match self
             .begin_turn(req.pass.as_ref(), move |turn, admission| {
+                let maintenance_paused = is_background && *paused.borrow();
+                if cancel_for_turn.is_cancelled() {
+                    if maintenance_paused {
+                        admission.set_paused_refresh_scope(BTreeSet::new());
+                    }
+                    return Ok(BeginGate::Cancelled);
+                }
+                if pass_for_turn.as_ref().is_some_and(PassBound::ended) {
+                    return Ok(BeginGate::PausedOrEnded);
+                }
+                let wake_scope = effective_wake_scope(
+                    policy.effective_wake_scope(pass_for_turn.as_ref()),
+                    is_background,
+                    maintenance_paused,
+                );
+                let effective_peers = if wake_scope == WakeScope::HeldFramesOnly {
+                    let held_frames = select::held_frames_for_turn(turn);
+                    let held_hints = &hints.borrow().held;
+                    let in_held = |route: &TransportReconciliationRoute| {
+                        held_frames.contains(route) || held_hints.contains(route)
+                    };
+                    if !in_held(&primary_for_turn.key.route) {
+                        if maintenance_paused {
+                            admission.set_paused_refresh_scope(BTreeSet::new());
+                        }
+                        return Ok(BeginGate::PausedOrEnded);
+                    }
+                    peers_for_turn
+                        .iter()
+                        .filter(|peer| in_held(&peer.key.route))
+                        .cloned()
+                        .collect()
+                } else {
+                    peers_for_turn
+                };
+                let rev_before = turn.app.recovery_non_uncover_fence_revision();
                 let begun = select::begin_batch(
                     turn,
                     admission,
                     &primary_for_turn,
-                    &peers_for_turn,
+                    &effective_peers,
                     caps,
                     compares,
                     &policy,
                     probe_since,
                 )?;
+                if maintenance_paused
+                    && turn.app.recovery_non_uncover_fence_revision() == rev_before
+                {
+                    let mut scope = BTreeSet::from([primary_for_turn.key.route.clone()]);
+                    scope.extend(effective_peers.iter().map(|peer| peer.key.route.clone()));
+                    admission.set_paused_refresh_scope(scope);
+                }
                 let Some(begun) = begun else {
-                    return Ok(None);
+                    return Ok(BeginGate::Raced);
                 };
                 match begun {
                     BegunBatch::Single(plan) => {
                         let fetch_audit = track_begun_debt(turn, &open, &plan, repair, fenced);
-                        Ok(Some(BegunBatchWithAudit::Single(
+                        Ok(BeginGate::Begun(BegunBatchWithAudit::Single(
                             plan,
                             Box::new(fetch_audit),
                         )))
@@ -1613,7 +1936,7 @@ impl<H: RunnerHost> LaneContext<H> {
                             .iter()
                             .map(|entry| track_begun_debt(turn, &open, &entry.plan, repair, fenced))
                             .collect();
-                        Ok(Some(BegunBatchWithAudit::Batch {
+                        Ok(BeginGate::Begun(BegunBatchWithAudit::Batch {
                             entries,
                             audits,
                             query_since,
@@ -1625,8 +1948,10 @@ impl<H: RunnerHost> LaneContext<H> {
             .await
         {
             None => return LaneOutcome::stopped(meta),
-            Some(Ok(Some(begun))) => begun,
-            Some(Ok(None)) => return LaneOutcome::raced(meta, primary),
+            Some(Ok(BeginGate::Cancelled)) => return self.cancelled_outcome(meta),
+            Some(Ok(BeginGate::PausedOrEnded)) => return LaneOutcome::idle(meta),
+            Some(Ok(BeginGate::Begun(begun))) => begun,
+            Some(Ok(BeginGate::Raced)) => return LaneOutcome::raced(meta, primary),
             Some(Err(error)) => {
                 let peer_keys: Vec<UnitKey> = peers.into_iter().map(|peer| peer.key).collect();
                 return self
@@ -1645,6 +1970,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         *fetch_audit,
                         req.pass.as_ref(),
                         &req.cancel,
+                        pause_preempt,
                     )
                     .await;
             }
@@ -1664,21 +1990,26 @@ impl<H: RunnerHost> LaneContext<H> {
             routes = entries.len(),
         );
 
-        let execution = run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
-            let entries = &entries;
-            async move {
-                quantum::run_batch(
-                    &*self.host,
-                    entries,
-                    query_since,
-                    query_until,
-                    deadline,
-                    &preempt,
-                    &policy,
-                )
-                .await
-            }
-        })
+        let execution = run_preemptible(
+            &req.cancel,
+            req.pass.as_ref(),
+            pause_preempt.clone(),
+            |preempt| {
+                let entries = &entries;
+                async move {
+                    quantum::run_batch(
+                        &*self.host,
+                        entries,
+                        query_since,
+                        query_until,
+                        deadline,
+                        &preempt,
+                        &policy,
+                    )
+                    .await
+                }
+            },
+        )
         .await;
 
         let (primary_entry, primary_audit, peer_keys, report, batch_suppression, batch_charge) =
@@ -1720,7 +2051,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     // Run ordinary single-route sweep on primary within the
                     // remaining quantum deadline.
                     let mut report =
-                        run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
+                        run_preemptible(&req.cancel, req.pass.as_ref(), pause_preempt, |preempt| {
                             let plan = &primary_entry.plan;
                             async move {
                                 quantum::run(&*self.host, plan, deadline, &preempt, &policy).await
@@ -1800,35 +2131,76 @@ impl<H: RunnerHost> LaneContext<H> {
         .await
     }
 
-    async fn run_recheck(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
+    async fn run_recheck(
+        &self,
+        req: LaneRequest,
+        caps: Option<RelayCaps>,
+        pause_preempt: Option<watch::Receiver<bool>>,
+    ) -> LaneOutcome {
         let policy = self.policy;
         let meta = req.meta;
         let candidate = req.work.primary;
         let key = candidate.key.clone();
         let probe_since = meta.probe_since;
         let open = self.open.clone();
+        let is_background = req.pass.is_none();
+        let paused = self.paused.clone();
+        let hints = self.hints.clone();
+        let cancel_for_turn = req.cancel.clone();
+        let pass_for_turn = req.pass.clone();
         let (plan, fetch_audit) = match self
             .begin_turn(req.pass.as_ref(), move |turn, admission| {
-                let plan = recheck::begin(turn, admission, &key, caps, &policy, probe_since)?;
-                Ok(plan.map(|plan| {
-                    open.begun(&plan.compare.key, AttemptKind::Recheck);
-                    let fetch_audit = build_fetch_audit(
-                        turn,
-                        &key,
-                        false,
-                        true,
-                        |_| marmot_forensics::RecoveryRunnerPurpose::Recheck,
-                        false,
-                        &plan.compare.ranges,
-                    );
-                    (plan, fetch_audit)
-                }))
+                let maintenance_paused = is_background && *paused.borrow();
+                if cancel_for_turn.is_cancelled() {
+                    if maintenance_paused {
+                        admission.set_paused_refresh_scope(BTreeSet::new());
+                    }
+                    return Ok(BeginGate::Cancelled);
+                }
+                // Paused surveys suppress every periodic re-check (re-checks
+                // only compare already-covered history and never unblock a
+                // live-fenced frame), so never begin a background re-check
+                // once maintenance is paused—even if the route carries a held
+                // frame or the lane token has not been cancelled yet.
+                if maintenance_paused {
+                    admission.set_paused_refresh_scope(BTreeSet::new());
+                    return Ok(BeginGate::PausedOrEnded);
+                }
+                if pass_for_turn.as_ref().is_some_and(PassBound::ended) {
+                    return Ok(BeginGate::PausedOrEnded);
+                }
+                let wake_scope = policy.effective_wake_scope(pass_for_turn.as_ref());
+                if wake_scope == WakeScope::HeldFramesOnly {
+                    let held_frames = select::held_frames_for_turn(turn);
+                    let held_hints = &hints.borrow().held;
+                    if !held_frames.contains(&key.route) && !held_hints.contains(&key.route) {
+                        return Ok(BeginGate::PausedOrEnded);
+                    }
+                }
+                match recheck::begin(turn, admission, &key, caps, &policy, probe_since)? {
+                    Some(plan) => {
+                        open.begun(&plan.compare.key, AttemptKind::Recheck);
+                        let fetch_audit = build_fetch_audit(
+                            turn,
+                            &key,
+                            false,
+                            true,
+                            |_| marmot_forensics::RecoveryRunnerPurpose::Recheck,
+                            false,
+                            &plan.compare.ranges,
+                        );
+                        Ok(BeginGate::Begun((plan, fetch_audit)))
+                    }
+                    None => Ok(BeginGate::Raced),
+                }
             })
             .await
         {
             None => return LaneOutcome::stopped(meta),
-            Some(Ok(Some(begun))) => begun,
-            Some(Ok(None)) => return LaneOutcome::raced(meta, candidate),
+            Some(Ok(BeginGate::Cancelled)) => return self.cancelled_outcome(meta),
+            Some(Ok(BeginGate::PausedOrEnded)) => return LaneOutcome::idle(meta),
+            Some(Ok(BeginGate::Begun(begun))) => begun,
+            Some(Ok(BeginGate::Raced)) => return LaneOutcome::raced(meta, candidate),
             Some(Err(error)) => {
                 return self
                     .handle_begin_failure("recheck_begin", error, meta, candidate, &[])
@@ -1847,19 +2219,21 @@ impl<H: RunnerHost> LaneContext<H> {
             ranges
         );
 
-        let (report, facts) = run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
-            let compare = &plan.compare;
-            async move { compare::run(&*self.host, compare, deadline, &preempt, &policy).await }
-        })
-        .await;
+        let (report, facts) =
+            run_preemptible(&req.cancel, req.pass.as_ref(), pause_preempt, |preempt| {
+                let compare = &plan.compare;
+                async move { compare::run(&*self.host, compare, deadline, &preempt, &policy).await }
+            })
+            .await;
         let report = preempted_by_transport_stop(&*self.host, report);
         let would_not_compare = compare::would_not_compare(&plan.compare, facts.end);
         let open = self.open.clone();
         let raced = self.take_raced(&candidate.key.route);
         let duration_ms = elapsed_ms(started);
+        let settled_routes = BTreeSet::from([plan.compare.key.route.clone()]);
         let settled = match self
             .host
-            .turn(move |turn| {
+            .scoped_turn(settled_routes, move |turn| {
                 let settled = recheck::settle(turn, &plan, &report, &facts, &policy);
                 // `recheck::settle` commits unstaged bytes, settle, and
                 // progress in one transaction, so a failed progress write rolls
@@ -1936,6 +2310,7 @@ enum BegunBatchWithAudit {
 }
 
 impl<H: RunnerHost> RecoveryRunner<H> {
+    #[cfg(test)]
     pub(crate) fn new(
         host: Arc<H>,
         policy: RecoveryRunnerPolicy,
@@ -1946,29 +2321,60 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
     /// As [`Self::new`], also woken by every bump of `wake`: the account's
     /// chokepoints bump the sender its routing holds, whoever owns the runner.
+    #[cfg(test)]
     pub(crate) fn waking_on(
         host: Arc<H>,
         policy: RecoveryRunnerPolicy,
         credits: Arc<RecoveryCreditPool>,
         wake: watch::Sender<u64>,
     ) -> (Self, RecoveryRunnerHandle) {
-        Self::waking_on_with_connectivity(host, policy, credits, wake, Arc::new(AtomicU64::new(0)))
+        let (paused_tx, paused_rx) = watch::channel(false);
+        let (runner, handle) = Self::waking_on_with_signals(
+            host,
+            policy,
+            credits,
+            wake,
+            Arc::new(AtomicU64::new(0)),
+            Arc::default(),
+            paused_rx,
+            watch::channel(PausedIdle::default()).0,
+        );
+        let handle = RecoveryRunnerHandle {
+            paused: Some(paused_tx),
+            ..handle
+        };
+        (runner, handle)
     }
 
-    /// As [`Self::waking_on`], also observing `connectivity_restored` so
-    /// `AppClient::note_connectivity_restored` refreshes per-spell
-    /// reconnect-probe allowance across relays.
-    pub(crate) fn waking_on_with_connectivity(
+    /// Constructs a runner driven by `host`, woken by `wake`, and observing
+    /// `connectivity_restored`, `ended_live_tails`, and the session-owned
+    /// `paused` watch.
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "host, policy, credit pool, wake watch, signal channels, pause watch, and test paused_idle are distinct runner wiring inputs"
+        )
+    )]
+    pub(crate) fn waking_on_with_signals(
         host: Arc<H>,
         policy: RecoveryRunnerPolicy,
         credits: Arc<RecoveryCreditPool>,
         wake: watch::Sender<u64>,
         connectivity_restored: Arc<AtomicU64>,
+        ended_live_tails: Arc<Mutex<EndedLiveTails>>,
+        paused: watch::Receiver<bool>,
+        #[cfg(test)] paused_idle: watch::Sender<PausedIdle>,
     ) -> (Self, RecoveryRunnerHandle) {
         let (hints_tx, hints) = watch::channel(PriorityHints::default());
         let (passes_tx, passes) = mpsc::channel(PASS_REQUESTS);
         let seen_connectivity_restored = connectivity_restored.load(Ordering::Acquire);
-        let signals = Arc::new(Signals::new(connectivity_restored));
+        let signals = Arc::new(Signals::new(
+            connectivity_restored,
+            ended_live_tails,
+            #[cfg(test)]
+            paused_idle,
+        ));
         let cancel = CancellationToken::new();
         let runner = Self {
             host,
@@ -1979,6 +2385,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             windows_uncover_mark: None,
             wake: wake.subscribe(),
             hints,
+            paused,
             seen_hints: PriorityHints::default(),
             passes,
             cancel: cancel.clone(),
@@ -1988,16 +2395,27 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             reconnect_failures: 0,
             connections: None,
             reported_pause: None,
+            paused_catching_up_held: BTreeSet::new(),
+            known_catching_up: Arc::new(BTreeSet::new()),
+            status_route_fps: Arc::new(BTreeMap::new()),
+            catching_up_status_mark: None,
+            catching_up_status_data_version: None,
+            pending_ended_tail_routes: BTreeSet::new(),
+            pending_ended_tail_all: false,
+            pending_capture_status_routes: BTreeSet::new(),
             open: OpenAttempts::default(),
             races: Arc::default(),
             unwritten_races: Arc::default(),
             suspended: Arc::default(),
             seen_connectivity_restored,
             seen_renew_windows: 0,
+            paused_held_frame_demand: false,
         };
         let handle = RecoveryRunnerHandle {
             wake,
             hints: hints_tx,
+            #[cfg(test)]
+            paused: None,
             passes: passes_tx,
             signals,
             cancel,
@@ -2009,6 +2427,59 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// once it has stopped ([`OpenAttempts::refund`]).
     pub(crate) fn open_attempts(&self) -> OpenAttempts {
         self.open.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused_for_test(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paused_watch_for_test(&self) -> watch::Receiver<bool> {
+        self.paused.clone()
+    }
+
+    /// Execute a ready quiet background debt lane with an uncancelled token,
+    /// returning `true` when it exited immediately as `LaneResult::Idle`.
+    #[cfg(test)]
+    pub(crate) async fn execute_ready_quiet_lane_for_test(
+        &self,
+        route: TransportReconciliationRoute,
+        relay: &str,
+        now: u64,
+    ) -> bool {
+        let ctx = self.lane_context();
+        let req = self.build_lane_request(
+            select::PickedWork {
+                primary: select::Candidate {
+                    key: UnitKey {
+                        route,
+                        relay: relay.to_owned(),
+                    },
+                    group_id: None,
+                    best_effort: false,
+                    fetch_until: None,
+                    owed_seconds: 60,
+                    position: now.saturating_sub(60),
+                    first_until: now,
+                    last_served_at: None,
+                    due_at: 0,
+                    route_demoted: false,
+                    route_due_at: 0,
+                    relay_unreachable_streak: 0,
+                    relay_cooldown: None,
+                    blocked: false,
+                    recheck: false,
+                },
+                batch_peers: Vec::new(),
+                fenced: false,
+            },
+            false,
+            false,
+            None,
+            CancellationToken::new(),
+        );
+        matches!(ctx.execute(req).await.result, LaneResult::Idle)
     }
 
     /// Run the account's task until it is shut down or its worker is gone.
@@ -2024,6 +2495,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             signals: Arc::clone(&self.signals),
             open: self.open.clone(),
             races: Arc::clone(&self.races),
+            paused: self.paused.clone(),
+            hints: self.hints.clone(),
+            runner_cancel: self.cancel.clone(),
         }
     }
 
@@ -2031,6 +2505,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &self,
         work: PickedWork,
         fenced: bool,
+        held_at_pick: bool,
         pass: Option<PassBound>,
         cancel: CancellationToken,
     ) -> LaneRequest {
@@ -2052,6 +2527,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             meta,
             work,
             fenced,
+            held_at_pick,
             compares,
             pass,
             cancel,
@@ -2186,15 +2662,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lanes: &mut JoinSet<LaneOutcome>,
         in_flight: &mut InFlightLanes,
         lane_cancel: &mut CancellationToken,
+        quiet_lane_cancel: &mut CancellationToken,
     ) -> bool {
         self.drain_lanes(lanes, in_flight, lane_cancel).await;
         if self.cancel.is_cancelled() {
             return true;
         }
         *lane_cancel = self.cancel.child_token();
+        *quiet_lane_cancel = lane_cancel.child_token();
         self.serve(request).await;
         self.windows.clear();
-        self.windows_uncover_mark = None;
         false
     }
 
@@ -2207,12 +2684,23 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let mut lanes: JoinSet<LaneOutcome> = JoinSet::new();
         let mut in_flight = InFlightLanes::default();
         let mut lane_cancel = self.cancel.child_token();
+        // Child token for quiet background lanes (debt without a held frame
+        // and periodic rechecks). Cancelled on the pause edge while leaving
+        // in-flight held-frame lanes and their reconnect probes running.
+        let mut quiet_lane_cancel = lane_cancel.child_token();
         let max_lanes = self.policy.max_concurrent_relay_lanes.max(1);
+        let mut was_paused = *self.paused.borrow_and_update();
 
         loop {
             if let Ok(request) = self.passes.try_recv() {
                 if self
-                    .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
+                    .serve_request(
+                        request,
+                        &mut lanes,
+                        &mut in_flight,
+                        &mut lane_cancel,
+                        &mut quiet_lane_cancel,
+                    )
                     .await
                 {
                     break;
@@ -2222,15 +2710,48 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             if self.cancel.is_cancelled() {
                 break;
             }
+            let now_paused = *self.paused.borrow_and_update();
+            if now_paused && !was_paused {
+                quiet_lane_cancel.cancel();
+                if self.cancel.is_cancelled() {
+                    break;
+                }
+                quiet_lane_cancel = lane_cancel.child_token();
+            }
+            was_paused = now_paused;
 
             let next_due = if lanes.len() < max_lanes {
                 match self
-                    .plan_background_lanes(&mut lanes, &mut in_flight, &lane_cancel)
+                    .plan_background_lanes(
+                        &mut lanes,
+                        &mut in_flight,
+                        &lane_cancel,
+                        &quiet_lane_cancel,
+                    )
                     .await
                 {
                     PrepareExit::Stopped => break,
                     PrepareExit::Idle { next_due } => {
-                        self.retry_reconnects_by_excluding(&in_flight.relays, next_due)
+                        if !now_paused && *self.paused.borrow() {
+                            continue;
+                        }
+                        // Only merge cached fence expirations when neither
+                        // survey nor admission is in local-failure backoff;
+                        // otherwise an already-expired deadline would override
+                        // failure backoff with a zero-duration spin.
+                        let fence_due = if self.survey_failures == 0
+                            && !self.admission.is_backing_off(self.host.now_seconds())
+                        {
+                            self.host.next_fence_expiration()
+                        } else {
+                            None
+                        };
+                        let next_due = sooner(next_due, fence_due);
+                        if now_paused && self.reconnect_failures == 0 {
+                            next_due
+                        } else {
+                            self.retry_reconnects_by_excluding(&in_flight.relays, next_due)
+                        }
                     }
                 }
             } else {
@@ -2246,6 +2767,19 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 None
             };
 
+            #[cfg(test)]
+            if now_paused && lanes.is_empty() {
+                self.signals.paused_idle.send_replace(PausedIdle {
+                    runner: self.signals.runner_number,
+                    catching_up: Arc::clone(&self.known_catching_up),
+                });
+            }
+
+            let watch_connections = !now_paused
+                || self.paused_held_frame_demand
+                || !lanes.is_empty()
+                || self.reconnect_failures > 0;
+
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
@@ -2256,9 +2790,20 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 }
                 Some(request) = self.passes.recv() => {
                     if self
-                        .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
+                        .serve_request(
+                            request,
+                            &mut lanes,
+                            &mut in_flight,
+                            &mut lane_cancel,
+                            &mut quiet_lane_cancel,
+                        )
                         .await
                     {
+                        break;
+                    }
+                }
+                changed = self.paused.changed() => {
+                    if changed.is_err() {
                         break;
                     }
                 }
@@ -2272,13 +2817,25 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         break;
                     }
                 }
-                () = Connections::published(&mut self.connections) => {}
+                () = Connections::published(&mut self.connections), if watch_connections => {}
                 () = sleep_for(sleep) => {}
             }
         }
         self.drain_lanes(&mut lanes, &mut in_flight, &lane_cancel)
             .await;
         tracing::debug!(target: TARGET, method = "run", "recovery runner stopped");
+    }
+
+    /// Effective wake scope for this step: explicit passes always run
+    /// `AllDebt`, while background maintenance pause restricts the runner to
+    /// `HeldFramesOnly` so live-fenced frames still unblock without running
+    /// quiet background debt, epoch-gap visits, probes, or re-checks.
+    pub(super) fn effective_wake_scope(&self, pass: Option<&PassBound>) -> WakeScope {
+        effective_wake_scope(
+            self.policy.effective_wake_scope(pass),
+            pass.is_none(),
+            *self.paused.borrow(),
+        )
     }
 
     /// Unified pick prelude shared by both background multi-lane planning and
@@ -2302,7 +2859,41 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             self.take_window_renewals();
         }
         self.note_reconnects();
-        self.take_reconnects_with_lanes(pass, active).await?;
+        if pass.is_none() && *self.paused.borrow() {
+            let prepared = self.survey_for_pick(pass).await?;
+            // While maintenance is paused, defer reconnect caps/probe work for
+            // quiet relays, but still process pending reconnects for any relay
+            // needed to unblock a live-fenced frame (otherwise a frame held on
+            // a relay that reconnected during a cooldown would wait out the old
+            // cooldown).
+            let needed_relays: BTreeSet<String> = {
+                let pending = self.reconnected();
+                prepared
+                    .survey
+                    .candidates
+                    .iter()
+                    .filter(|candidate| {
+                        pending.contains(&candidate.key.relay)
+                            && !active.as_ref().is_some_and(|(_, in_flight)| {
+                                in_flight.relays.contains(&candidate.key.relay)
+                            })
+                    })
+                    .map(|candidate| candidate.key.relay.clone())
+                    .collect()
+            };
+            if needed_relays.is_empty() {
+                self.reconnect_failures = 0;
+                return Ok(prepared);
+            }
+            if self
+                .take_reconnects_with_lanes(pass, active, Some(&needed_relays))
+                .await?
+            {
+                return self.survey_for_pick(pass).await;
+            }
+            return Ok(prepared);
+        }
+        let _ = self.take_reconnects_with_lanes(pass, active, None).await?;
         self.survey_for_pick(pass).await
     }
 
@@ -2322,14 +2913,45 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let suspended = Arc::clone(&self.suspended);
         let races = Arc::clone(&self.unwritten_races);
         let background = pass.is_none();
-        let wake_scope = self.policy.effective_wake_scope(pass);
-        let allow_epoch_gap = wake_scope == WakeScope::AllDebt;
+        let base_scope = policy.effective_wake_scope(pass);
+        let paused = self.paused.clone();
         let local_holds =
             background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
+        let held_hints = self.hints.borrow().held.clone();
+        let paused_catching_up_held = self.paused_catching_up_held.clone();
+        let known_catching_up = Arc::clone(&self.known_catching_up);
+        let status_route_fps = Arc::clone(&self.status_route_fps);
+        let catching_up_status_mark = self.catching_up_status_mark;
+        let catching_up_status_data_version = self.catching_up_status_data_version;
+        let pending_ended_tail_routes = self.pending_ended_tail_routes.clone();
+        let pending_ended_tail_all = self.pending_ended_tail_all;
+        let pending_capture_status_routes = self.pending_capture_status_routes.clone();
         let mut windows = self.windows.clone();
         let mut uncover_mark = self.windows_uncover_mark;
-        let (mut survey, epoch_gap_due, windows, uncover_mark) = match self
+        let (
+            mut survey,
+            epoch_gap_due,
+            windows,
+            uncover_mark,
+            wake_scope,
+            next_known_catching_up,
+            next_tail_fps,
+            next_status_mark,
+            next_status_data_version,
+        ) = match self
             .debt_turn(pass, move |turn, admission| {
+                // Re-read pause state when the worker actually executes this
+                // turn so a `pause_maintenance()` processed while the turn was
+                // queued cannot arm quiet probes or advance quiet epoch gaps.
+                let maintenance_paused = background && *paused.borrow();
+                let wake_scope = effective_wake_scope(base_scope, background, maintenance_paused);
+                let allow_epoch_gap = wake_scope == WakeScope::AllDebt;
+                // Arm due probes inside the active scope before epoch-gap
+                // advancement inspects whether any required relay still owes
+                // an active visit; reuse its held-frame set in `select::survey`
+                // so the turn does not run duplicate probe-arming checks.
+                let pre_armed_held_frames =
+                    select::arm_due_probes_for_scope(turn, &policy, wake_scope, Some(&held_hints))?;
                 // Each row is written where what it records is: whatever
                 // fails later in the turn, none of them is written again.
                 let races =
@@ -2353,13 +2975,86 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 } else {
                     epoch_gap::Advanced::default()
                 };
-                let given_up_groups = admission.given_up_groups()?;
-                let mut survey = select::survey(
+                let current_route_fps = Arc::clone(admission.route_fingerprints());
+                let current_data_version = turn.app.data_version()?;
+                let (current_status_mark, status_changed_routes) = match catching_up_status_mark {
+                    Some(prev)
+                        if maintenance_paused
+                            && catching_up_status_data_version == Some(current_data_version) =>
+                    {
+                        turn.app.recovery_status_changed_routes_since(prev)
+                    }
+                    _ => (turn.app.recovery_status_mark(), None),
+                };
+                let mut status_refresh = paused_catching_up_held;
+                if maintenance_paused {
+                    if pending_ended_tail_all {
+                        status_refresh.extend(current_route_fps.keys().cloned());
+                    } else {
+                        status_refresh.extend(pending_ended_tail_routes.iter().cloned());
+                    }
+                    status_refresh.extend(pending_capture_status_routes.iter().cloned());
+                    match status_changed_routes {
+                        None => {
+                            // First paused survey (e.g. startup or worker
+                            // reconnect while paused), account-wide epoch-gap
+                            // mutation, or status-log eviction: run one
+                            // status-only refresh across all current routes and
+                            // any previously known catching-up routes before
+                            // adopting `current_status_mark`, without issuing
+                            // fetches.
+                            status_refresh.extend(current_route_fps.keys().cloned());
+                            status_refresh.extend(known_catching_up.iter().cloned());
+                            status_refresh.extend(status_route_fps.keys().cloned());
+                        }
+                        Some(changed_routes) => {
+                            // Refresh every route whose durable recovery status
+                            // or in-memory route/tail fingerprint changed since
+                            // the previous survey—both routes already in
+                            // `known_catching_up` that may have cleared and
+                            // fully covered routes that started owing history
+                            // (e.g. from a released receipt or a lapsed live
+                            // tail while paused)—plus any route removed since
+                            // the previous survey so its stale window is pruned,
+                            // while keeping quiet routes out of fetch selection.
+                            status_refresh.extend(changed_routes);
+                            for (route, &fp) in &*current_route_fps {
+                                if status_route_fps.get(route) != Some(&fp) {
+                                    status_refresh.insert(route.clone());
+                                }
+                            }
+                            for route in known_catching_up.iter().chain(status_route_fps.keys()) {
+                                if !current_route_fps.contains_key(route) {
+                                    status_refresh.insert(route.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let given_up_groups = if maintenance_paused {
+                    let mut refresh_scope = pre_armed_held_frames.clone();
+                    refresh_scope.extend(held_hints.iter().cloned());
+                    let given_up = if status_refresh.is_empty() {
+                        admission.given_up_groups_for_scope(&refresh_scope)?
+                    } else {
+                        let mut status_scope = refresh_scope.clone();
+                        status_scope.extend(status_refresh.iter().cloned());
+                        admission.given_up_groups_for_scope(&status_scope)?
+                    };
+                    admission.set_paused_refresh_scope(refresh_scope);
+                    given_up
+                } else {
+                    admission.given_up_groups()?
+                };
+                let mut survey = select::survey_with_pre_armed(
                     turn,
                     &policy,
                     &stalled,
                     admission,
                     &given_up_groups,
+                    wake_scope,
+                    Some(&held_hints),
+                    pre_armed_held_frames,
                     local_holds
                         .as_ref()
                         .map(|local_holds| select::BackgroundSurvey {
@@ -2367,10 +3062,51 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             windows: &mut windows,
                             uncover_mark: &mut uncover_mark,
                             local_holds,
+                            maintenance_paused,
+                            status_refresh: &status_refresh,
                         }),
                 )?;
+                let next_known_catching_up = match &survey.surveyed_routes {
+                    None => {
+                        if *known_catching_up == survey.catching_up {
+                            known_catching_up
+                        } else {
+                            Arc::new(survey.catching_up.clone())
+                        }
+                    }
+                    Some(scope) if scope.is_empty() => known_catching_up,
+                    Some(scope) => {
+                        let changed = scope.iter().any(|route| {
+                            survey.catching_up.contains(route) != known_catching_up.contains(route)
+                        });
+                        if !changed {
+                            known_catching_up
+                        } else {
+                            let mut merged = (*known_catching_up).clone();
+                            for route in scope {
+                                if survey.catching_up.contains(route) {
+                                    merged.insert(route.clone());
+                                } else {
+                                    merged.remove(route);
+                                }
+                            }
+                            Arc::new(merged)
+                        }
+                    }
+                };
+                let next_route_fps = current_route_fps;
                 survey.epoch_gap_groups = visits.active_groups;
-                Ok((survey, visits.next_due, windows, uncover_mark))
+                Ok((
+                    survey,
+                    visits.next_due,
+                    windows,
+                    uncover_mark,
+                    wake_scope,
+                    next_known_catching_up,
+                    next_route_fps,
+                    current_status_mark,
+                    current_data_version,
+                ))
             })
             .await
         {
@@ -2393,8 +3129,28 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         };
         self.windows = windows;
         self.windows_uncover_mark = uncover_mark;
+        self.known_catching_up = next_known_catching_up;
+        self.status_route_fps = next_tail_fps;
+        let first_survey = self
+            .catching_up_status_mark
+            .replace(next_status_mark)
+            .is_none();
+        self.catching_up_status_data_version = Some(next_status_data_version);
+        self.pending_ended_tail_all = false;
+        self.pending_ended_tail_routes.clear();
+        self.pending_capture_status_routes.clear();
         let admission_due = sooner(admission_due, epoch_gap_due);
-        self.host.surveyed(std::mem::take(&mut survey.catching_up));
+        self.paused_catching_up_held = std::mem::take(&mut survey.held_catching_up);
+        let surveyed_any = survey
+            .surveyed_routes
+            .take()
+            .is_none_or(|scope| !scope.is_empty());
+        // A survey that looked at no route changes no status, but the first
+        // one still replaces "never surveyed": an account can start or
+        // reconnect paused before it has a route.
+        if first_survey || surveyed_any {
+            self.host.surveyed(Arc::clone(&self.known_catching_up));
+        }
         let now = self.host.now_seconds();
         if let Some(exit) = self.report_pause(survey.paused_until, now).await {
             return Err(exit);
@@ -2426,6 +3182,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             hints,
             admission_due,
             now,
+            wake_scope,
         })
     }
 
@@ -2434,16 +3191,23 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lanes: &mut JoinSet<LaneOutcome>,
         in_flight: &mut InFlightLanes,
         lane_cancel: &CancellationToken,
+        quiet_lane_cancel: &CancellationToken,
     ) -> PrepareExit {
         let PreparedPick {
             survey,
             hints,
             admission_due,
             now,
+            wake_scope,
         } = match self.prepare_pick(None, Some((lanes, in_flight))).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit,
         };
+        if wake_scope != self.effective_wake_scope(None) {
+            return PrepareExit::Idle { next_due: None };
+        }
+        self.paused_held_frame_demand = wake_scope == WakeScope::HeldFramesOnly
+            && (!survey.candidates.is_empty() || !survey.rechecks.is_empty());
         let available_slots = self
             .policy
             .max_concurrent_relay_lanes
@@ -2473,8 +3237,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         };
         for work in picked {
             let fenced = work.fenced;
+            let held_at_pick = hints.held.contains(&work.primary.key.route);
+            let quiet_background = work.primary.recheck || !held_at_pick;
+            let cancel = if quiet_background {
+                quiet_lane_cancel.child_token()
+            } else {
+                lane_cancel.child_token()
+            };
             let ctx = self.lane_context();
-            let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
+            let req = self.build_lane_request(work, fenced, held_at_pick, None, cancel);
             in_flight.insert(&req.meta);
             lanes.spawn(ctx.execute(req));
         }
@@ -2501,7 +3272,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.host.debt_turn(with_repair_bound(pass, run)).await
+        let paused = pass.is_none().then(|| self.paused.clone());
+        self.host
+            .debt_turn(paused, with_repair_bound(pass, run))
+            .await
     }
 
     /// One step: admit, then select, caps, credit, begin, quantum, stage, settle.
@@ -2545,10 +3319,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             hints,
             admission_due,
             now,
+            wake_scope,
         } = match self.prepare_pick(pass, None).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit.into_step(),
         };
+        if wake_scope != self.effective_wake_scope(pass) {
+            return Step::Idle { next_due: None };
+        }
         let empty = BTreeSet::new();
         let empty_groups = BTreeSet::new();
         let work = match select::pick_many(
@@ -2570,21 +3348,35 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         let fenced = work.fenced;
+        let held_at_pick = hints.held.contains(&work.primary.key.route);
         let ctx = self.lane_context();
-        let req = self.build_lane_request(work, fenced, pass.cloned(), self.cancel.child_token());
+        let req = self.build_lane_request(
+            work,
+            fenced,
+            held_at_pick,
+            pass.cloned(),
+            self.cancel.child_token(),
+        );
         let outcome = ctx.execute(req).await;
         self.apply_lane_outcome(outcome)
     }
 
     /// Observe any genuine `ConnectivityRestored` edge signaled since the last
-    /// step, clearing per-spell reconnect-probe memory across relays.
+    /// step, clearing per-spell reconnect-probe memory across relays and
+    /// queuing cleared window routes for paused status refresh.
     fn take_connectivity_restored(&mut self) {
         let current = self.signals.connectivity_restored.load(Ordering::Acquire);
         if current != self.seen_connectivity_restored {
             self.seen_connectivity_restored = current;
             self.memory.connectivity_restored();
+            if !self.pending_ended_tail_all {
+                for units in self.windows.values() {
+                    for key in units.keys() {
+                        self.pending_ended_tail_routes.insert(key.route.clone());
+                    }
+                }
+            }
             self.windows.clear();
-            self.windows_uncover_mark = None;
         }
     }
 
@@ -2595,8 +3387,37 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let current = self.signals.renew_windows.load(Ordering::Acquire);
         if current != self.seen_renew_windows {
             self.seen_renew_windows = current;
+            if !self.pending_ended_tail_all {
+                for units in self.windows.values() {
+                    for key in units.keys() {
+                        self.pending_ended_tail_routes.insert(key.route.clone());
+                    }
+                }
+            }
             self.windows.clear();
-            self.windows_uncover_mark = None;
+        }
+        let ended_tails = {
+            let mut guard = self
+                .signals
+                .ended_live_tails
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if ended_tails.all {
+            self.windows.clear();
+            self.pending_ended_tail_all = true;
+            self.pending_ended_tail_routes.clear();
+        } else if !ended_tails.units.is_empty() {
+            for units in self.windows.values_mut() {
+                units.retain(|key, _| !ended_tails.units.contains(key));
+            }
+            self.windows.retain(|_, units| !units.is_empty());
+            if !self.pending_ended_tail_all {
+                for key in ended_tails.units {
+                    self.pending_ended_tail_routes.insert(key.route);
+                }
+            }
         }
         let current = self.hints.borrow_and_update().clone();
         if current != self.seen_hints {
@@ -2656,19 +3477,39 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         pass: Option<&PassBound>,
         mut active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
-    ) -> Result<(), PrepareExit> {
-        let mut relays = match active.as_ref() {
-            Some((_, in_flight)) => {
-                let mut guard = self.reconnected();
-                let (busy, ready) = std::mem::take(&mut *guard)
-                    .into_iter()
-                    .partition(|relay| in_flight.relays.contains(relay));
-                *guard = busy;
-                ready
+        only_relays: Option<&BTreeSet<String>>,
+    ) -> Result<bool, PrepareExit> {
+        let mut relays = {
+            let mut guard = self.reconnected();
+            let mut ready = BTreeSet::new();
+            let mut deferred = BTreeSet::new();
+            for relay in std::mem::take(&mut *guard) {
+                let busy = active
+                    .as_ref()
+                    .is_some_and(|(_, in_flight)| in_flight.relays.contains(&relay));
+                let wanted = only_relays.is_none_or(|filter| filter.contains(&relay));
+                if busy || !wanted {
+                    deferred.insert(relay);
+                } else {
+                    ready.insert(relay);
+                }
             }
-            None => std::mem::take(&mut *self.reconnected()),
+            *guard = deferred;
+            ready
         };
+        let mut interrupt_on_pause = pass.is_none() && only_relays.is_none();
+        let mut paused = self.paused.clone();
+        let mut applied = false;
+        let mut batch_failed = false;
         while let Some(relay) = relays.pop_first() {
+            if interrupt_on_pause && *paused.borrow_and_update() {
+                relays.insert(relay);
+                self.reconnected().append(&mut relays);
+                if batch_failed {
+                    self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+                }
+                return Err(PrepareExit::Idle { next_due: None });
+            }
             let caps_outcome = match active.as_mut() {
                 Some((lanes, in_flight)) => {
                     let host = Arc::clone(&self.host);
@@ -2678,6 +3519,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         tokio::select! {
                             biased;
                             () = self.cancel.cancelled() => break Err(PrepareExit::Stopped),
+                            changed = paused.changed(), if interrupt_on_pause => {
+                                if changed.is_err() {
+                                    interrupt_on_pause = false;
+                                } else if *paused.borrow_and_update() {
+                                    break Err(PrepareExit::Idle { next_due: None });
+                                }
+                            }
                             Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
                                 if self.handle_joined_lane(
                                     joined,
@@ -2691,92 +3539,231 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         }
                     }
                 }
-                None => bounded_cancel(&self.cancel, pass, self.host.relay_caps(&relay))
-                    .await
-                    .map(|caps| caps.map(recovery_caps))
-                    .map_err(|end| match end {
-                        BoundedEnd::Stopped => PrepareExit::Stopped,
-                        BoundedEnd::PassEnded => PrepareExit::Idle { next_due: None },
-                    }),
+                None => {
+                    let read = bounded_cancel(&self.cancel, pass, self.host.relay_caps(&relay));
+                    tokio::pin!(read);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = paused.changed(), if interrupt_on_pause => {
+                                if changed.is_err() {
+                                    interrupt_on_pause = false;
+                                } else if *paused.borrow_and_update() {
+                                    break Err(PrepareExit::Idle { next_due: None });
+                                }
+                            }
+                            outcome = &mut read => {
+                                break outcome
+                                    .map(|caps| caps.map(recovery_caps))
+                                    .map_err(|end| match end {
+                                        BoundedEnd::Stopped => PrepareExit::Stopped,
+                                        BoundedEnd::PassEnded => PrepareExit::Idle { next_due: None },
+                                    });
+                            }
+                        }
+                    }
+                }
             };
             let caps = match caps_outcome {
                 Ok(caps) => caps,
                 Err(exit) => {
                     relays.insert(relay);
                     self.reconnected().append(&mut relays);
+                    if batch_failed {
+                        self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+                    }
                     return Err(exit);
                 }
             };
-            self.record_reconnected_relay(relay, caps).await?;
+            match self
+                .record_reconnected_relay(
+                    relay,
+                    caps,
+                    pass,
+                    interrupt_on_pause,
+                    only_relays.is_some(),
+                )
+                .await
+            {
+                Ok(ReconnectApply::Applied) => applied = true,
+                Ok(ReconnectApply::Deferred) => {}
+                Ok(ReconnectApply::Failed) => batch_failed = true,
+                Err(exit) => {
+                    self.reconnected().append(&mut relays);
+                    if batch_failed {
+                        self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+                    }
+                    return Err(exit);
+                }
+            }
         }
-        Ok(())
+        if batch_failed {
+            self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+        } else if applied {
+            self.reconnect_failures = 0;
+        }
+        Ok(applied)
     }
 
     async fn record_reconnected_relay(
         &mut self,
         relay: String,
         caps: Option<RecoveryRelayCaps>,
-    ) -> Result<(), PrepareExit> {
+        pass: Option<&PassBound>,
+        interrupt_on_pause: bool,
+        require_held_if_paused: bool,
+    ) -> Result<ReconnectApply, PrepareExit> {
+        enum ReconnectOutcome {
+            Stopped,
+            PassEnded,
+            Paused,
+            Deferred,
+            Recorded(Option<(u64, bool)>),
+        }
+        fn write_reconnected_relay(
+            app: &SqliteAppStorage,
+            now: u64,
+            audit: audit::AuditHook<'_>,
+            written: &str,
+            caps: Option<RecoveryRelayCaps>,
+            policy: &RecoveryRunnerPolicy,
+        ) -> cgka_traits::storage::StorageResult<Option<(u64, bool)>> {
+            let (cooldown, rearmed) = app.with_transaction(|| {
+                let spell_since =
+                    app.record_recovery_relay_reconnected(written, &policy.unit, now)?;
+                let cooldown = match spell_since {
+                    Some(since) => {
+                        let active = app
+                            .recovery_relay_health(written)?
+                            .and_then(|health| health.cooldown)
+                            .is_some_and(|(_, until)| until > now);
+                        Some((since, active))
+                    }
+                    None => None,
+                };
+                let rearmed = if caps.is_some() {
+                    Some(app.record_recovery_relay_caps(written, caps, now)?)
+                } else {
+                    None
+                };
+                Ok::<_, cgka_traits::storage::StorageError>((cooldown, rearmed))
+            })?;
+            if let Some(rearmed) = rearmed {
+                audit::rearmed(
+                    audit,
+                    RecoveryRunnerChange::CapsRearmed,
+                    Some(written),
+                    rearmed as u64,
+                );
+            }
+            Ok(cooldown)
+        }
+
         let written = relay.clone();
         let policy = self.policy;
-        let recorded = self
-            .host
-            .turn(move |turn| {
-                let (cooldown, rearmed) = turn.app.with_transaction(|| {
-                    let spell_since = turn.app.record_recovery_relay_reconnected(
-                        &written,
-                        &policy.unit,
-                        turn.now,
-                    )?;
-                    let cooldown = match spell_since {
-                        Some(since) => {
-                            let active = turn
-                                .app
-                                .recovery_relay_health(&written)?
-                                .and_then(|health| health.cooldown)
-                                .is_some_and(|(_, until)| until > turn.now);
-                            Some((since, active))
+        let paused = self.paused.clone();
+        let cancel = self.cancel.clone();
+        let recorded = if require_held_if_paused && pass.is_none() {
+            let hints = self.hints.clone();
+            self.host
+                .begin_turn(move |turn, admission| {
+                    let maintenance_paused = *paused.borrow();
+                    if cancel.is_cancelled() {
+                        if maintenance_paused {
+                            admission.set_paused_refresh_scope(BTreeSet::new());
                         }
-                        None => None,
-                    };
-                    let rearmed = if caps.is_some() {
-                        Some(
-                            turn.app
-                                .record_recovery_relay_caps(&written, caps, turn.now)?,
-                        )
-                    } else {
-                        None
-                    };
-                    Ok::<_, cgka_traits::storage::StorageError>((cooldown, rearmed))
-                })?;
-                if let Some(rearmed) = rearmed {
-                    audit::rearmed(
-                        turn.audit,
-                        RecoveryRunnerChange::CapsRearmed,
-                        Some(&written),
-                        rearmed as u64,
-                    );
-                }
-                Ok::<_, cgka_traits::storage::StorageError>(cooldown)
-            })
-            .await;
+                        return Ok(ReconnectOutcome::Stopped);
+                    }
+                    if maintenance_paused {
+                        let held_frames = select::held_frames_for_turn(turn);
+                        let held_hints = &hints.borrow().held;
+                        let relay_still_held = turn.routes.iter().any(|route| {
+                            !select::suspended(route)
+                                && (held_frames.contains(&route.route)
+                                    || held_hints.contains(&route.route))
+                                && route.relays().any(|(r, _)| r == written)
+                        });
+                        if !relay_still_held {
+                            admission.set_paused_refresh_scope(BTreeSet::new());
+                            return Ok(ReconnectOutcome::Deferred);
+                        }
+                    }
+                    let rev_before = turn.app.recovery_non_uncover_fence_revision();
+                    let cooldown = write_reconnected_relay(
+                        turn.app, turn.now, turn.audit, &written, caps, &policy,
+                    )?;
+                    if maintenance_paused
+                        && turn.app.recovery_non_uncover_fence_revision() == rev_before
+                    {
+                        admission.set_paused_refresh_scope(BTreeSet::new());
+                    }
+                    Ok(ReconnectOutcome::Recorded(cooldown))
+                })
+                .await
+        } else {
+            let pass_bound = pass.cloned();
+            self.host
+                .turn(move |turn| {
+                    if cancel.is_cancelled() {
+                        return Ok::<_, cgka_traits::storage::StorageError>(
+                            ReconnectOutcome::Stopped,
+                        );
+                    }
+                    if pass_bound.as_ref().is_some_and(PassBound::ended) {
+                        return Ok(ReconnectOutcome::PassEnded);
+                    }
+                    if interrupt_on_pause && *paused.borrow() {
+                        return Ok(ReconnectOutcome::Paused);
+                    }
+                    let cooldown = write_reconnected_relay(
+                        turn.app, turn.now, turn.audit, &written, caps, &policy,
+                    )?;
+                    Ok(ReconnectOutcome::Recorded(cooldown))
+                })
+                .await
+        };
         match recorded {
-            None => return Err(PrepareExit::Stopped),
+            None => {
+                self.reconnected().insert(relay);
+                Err(PrepareExit::Stopped)
+            }
+            Some(Ok(ReconnectOutcome::Stopped)) => {
+                self.reconnected().insert(relay);
+                Err(PrepareExit::Stopped)
+            }
+            Some(Ok(ReconnectOutcome::PassEnded)) => {
+                self.reconnected().insert(relay);
+                Err(PrepareExit::Idle { next_due: None })
+            }
+            Some(Ok(ReconnectOutcome::Paused)) => {
+                self.reconnected().insert(relay);
+                Err(PrepareExit::Idle { next_due: None })
+            }
+            Some(Ok(ReconnectOutcome::Deferred)) => {
+                self.reconnected().insert(relay);
+                Ok(ReconnectApply::Deferred)
+            }
             Some(Err(error)) => {
                 // Retried on the local-failure backoff (`retry_reconnects_by_excluding`).
                 log_failure("relay_reconnected", error);
-                self.reconnect_failures = self.reconnect_failures.saturating_add(1);
                 self.reconnected().insert(relay);
+                Ok(ReconnectApply::Failed)
             }
-            Some(Ok(cooldown)) => {
-                self.reconnect_failures = 0;
+            Some(Ok(ReconnectOutcome::Recorded(cooldown))) => {
                 self.memory.relay_reconnected(&relay, cooldown);
                 for units in self.windows.values_mut() {
-                    units.retain(|key, _| key.relay != relay);
+                    units.retain(|key, _| {
+                        let keep = key.relay != relay;
+                        if !keep && !self.pending_ended_tail_all {
+                            self.pending_ended_tail_routes.insert(key.route.clone());
+                        }
+                        keep
+                    });
                 }
+                self.windows.retain(|_, units| !units.is_empty());
+                Ok(ReconnectApply::Applied)
             }
         }
-        Ok(())
     }
 
     /// Add the relays the pool has connected again since the last look to

@@ -1594,3 +1594,197 @@ async fn parked_and_retired_epoch_gap_quiesces_rechecks_and_background_debt_unti
     );
     assert!(account.debt(&retired_route, RELAY, t_after - 1).is_empty());
 }
+
+/// If the sole required relay has a broken-unit probe that becomes due while
+/// the final epoch-gap visit is in progress, admission must arm the due probe
+/// before checking whether the visit has exhausted — otherwise admission would
+/// prematurely park the gap before survey can arm and sweep the probe (`mdk#4625`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epoch_gap_final_visit_arms_due_probe_before_admission_settles_visit() {
+    let (account, clock, t0, route) = epoch_group();
+    let policy = test_policy();
+    let since = t0 - 100;
+    account.goal(&route, since);
+
+    let ticket = account.arm_gap_ticket();
+    let scopes = [RecoveryEpochGapScope {
+        route: &route,
+        since_seconds: since,
+        relays: &[RELAY.to_owned()],
+    }];
+    // Reach the final exhausting visit (`visits == max_visits`, in_progress == true).
+    let max_visits = u64::from(policy.unit.break_after_no_progress);
+    for visit in 1..max_visits {
+        assert!(
+            account
+                .app
+                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, t0)
+                .unwrap()
+        );
+        assert!(
+            account
+                .app
+                .finish_recovery_epoch_gap_retry(ticket, visit, t0, 0, false)
+                .unwrap()
+        );
+    }
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, t0)
+            .unwrap()
+    );
+
+    // Park the sole required relay as Broken with its timed probe due at `t0 + RUNNER_PROBE_BASE_SECS`.
+    account
+        .app
+        .begin_recovery_unit_attempt(&route, RELAY, None, t0)
+        .unwrap();
+    let parked = account
+        .app
+        .settle_recovery_unit(&route, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+    assert!(matches!(parked.state, RecoveryUnitState::Broken(_)));
+    assert!(!parked.probe);
+    let probe_at = parked.next_attempt_at_seconds;
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![epoch_route(&route, &[RELAY], 0x0a)],
+        &[&relay],
+    );
+    host.tails.stand(&route, RELAY, probe_at);
+    let (mut owner, _handle) = runner(&host, policy);
+
+    // Advance directly to when the probe is due. `step()` runs `admit()` BEFORE
+    // `survey()`; arming the due probe inside admission keeps the final visit
+    // alive so the probe actually sweeps and recovers the unit.
+    clock.advance_to(probe_at);
+    let summary = ran(owner.step().await);
+    assert_eq!(
+        (&summary.key.route, summary.outcome),
+        (&route, Outcome::Advanced)
+    );
+    assert_eq!(account.unit(&route, RELAY).state, RecoveryUnitState::Active);
+    assert!(
+        account
+            .app
+            .recovery_given_up_epoch_gaps()
+            .unwrap()
+            .is_empty(),
+        "due probe on final visit must not be pre-empted by premature gap exhaustion"
+    );
+}
+
+/// While paused, admission skips durable fence persistence for a parked/dismissed
+/// `EpochGap` group (`scoped_fence_groups` excludes given-up groups). If a live
+/// Commit subsequently advances `local_epoch > stalled_epoch` while still paused
+/// without changing the live capture or coverage mark, admission must invalidate
+/// the settled capture entry, persist the fence with zero relay requests, and
+/// retain the fence if live counts are lost on restart (`mdk#4625`).
+// Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
+#[tokio::test]
+async fn paused_parked_group_epoch_advance_persists_settled_capture_fence_without_fetching() {
+    let (account, clock, t0, route) = epoch_group();
+    let since = t0 - 600;
+    account.goal(&route, since);
+
+    // Exhaust the group's epoch gap at `stalled_epoch = 1` so `is_group_given_up`
+    // returns `true` while `local_epoch == Some(1)`.
+    let ticket = account.arm_gap_ticket();
+    let scopes = [RecoveryEpochGapScope {
+        route: &route,
+        since_seconds: since,
+        relays: &[RELAY.to_owned()],
+    }];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, t0)
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .finish_recovery_epoch_gap_retry(ticket, 1, t0, 0, true)
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .recovery_epoch_gap_given_up(&[0x0a], Some(1))
+            .unwrap(),
+        "exhausted gap must be given up at local_epoch == stalled_epoch (1)"
+    );
+    assert!(
+        !account
+            .app
+            .recovery_epoch_gap_given_up(&[0x0a], Some(2))
+            .unwrap(),
+        "advancing local_epoch past stalled_epoch (2 > 1) must restore eligibility"
+    );
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let mut owned = epoch_route(&route, &[RELAY], 0x0a);
+    owned.local_epoch = Some(1);
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    host.set_counts(vec![LiveCount {
+        routes: vec![route.clone()],
+        relay: RELAY.to_owned(),
+        since: t0 - 600,
+        oldest_seen: Some(t0 - 100),
+    }]);
+
+    let (mut owner, handle) = runner(&host, test_policy());
+    handle.set_paused(true);
+
+    // 1. First paused step: group is given up at epoch 1, so admission must not
+    //    persist the fence yet (nor issue any relay fetch).
+    let _ = idle(owner.step().await);
+    assert_eq!(relay.requests(), 0);
+    assert!(
+        account.app.recovery_unit_fences().unwrap().is_empty(),
+        "given-up group at epoch 1 must not persist live capture fence"
+    );
+
+    // 2. While still paused, a live Commit advances `local_epoch` to 2 without
+    //    changing the live count or coverage mark. Admission must notice the
+    //    group's eligibility change and persist the capture fence without
+    //    fetching history.
+    let mark_before = account.app.recovery_coverage_mark().unwrap();
+    host.routes.lock().unwrap()[0].local_epoch = Some(2);
+    let _ = idle(owner.step().await);
+    assert_eq!(
+        account.app.recovery_coverage_mark().unwrap(),
+        mark_before,
+        "coverage mark stayed unchanged across local_epoch advance"
+    );
+    assert_eq!(
+        relay.requests(),
+        0,
+        "paused fence persistence after epoch advance must not fetch history"
+    );
+    let persisted = account.app.recovery_unit_fences().unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].route, route);
+    assert_eq!(persisted[0].relay, RELAY);
+    assert_eq!(persisted[0].range.since_seconds, t0 - 600);
+    assert_eq!(persisted[0].range.until_seconds, t0 - 100);
+
+    // 3. Drop live counts (simulating restart) and verify the persisted fence
+    //    still holds live frames for the group.
+    host.set_counts(Vec::new());
+    let fences = host
+        .debt_turn(None, |turn, _| admission::live_fences(turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        fences
+            .iter()
+            .any(|fence| fence.routes.contains(&route) && fence.release_before == t0 - 600),
+        "persisted fence must survive losing live counts on restart"
+    );
+}
