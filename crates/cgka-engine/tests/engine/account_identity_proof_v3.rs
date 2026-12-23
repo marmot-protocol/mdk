@@ -2569,6 +2569,13 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
         "expected specific InvalidAccountIdentityProof when only V2 offer exists, got {reject_err:?}"
     );
 
+    assert_eq!(
+        alice
+            .reinit_upgrade_account_proof_transition(&old_gid, PQ_SUITE)
+            .unwrap(),
+        ReInitAccountProofTransition::Preserve
+    );
+
     // Bob now mints a valid v3-equipped 0x0020 ReInit offer and broadcasts it via kind 462 -> 463.
     // Advance clock by 1s so the v3 offer deterministically outranks the earlier stale v2 offer in `offer_sort_key`.
     clock.set(now_secs + 1);
@@ -2600,6 +2607,13 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
             .reinit_offers
             .len(),
         2
+    );
+
+    assert_eq!(
+        alice
+            .reinit_upgrade_account_proof_transition(&old_gid, PQ_SUITE)
+            .unwrap(),
+        ReInitAccountProofTransition::RequireV3Only
     );
 
     // Stage and settle Phase-1 ReInit with RequireV3Only (using the replacement v3 offer).
@@ -2744,16 +2758,14 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
         stale.encode_base64().unwrap(),
     );
 
-    assert_eq!(
-        alice_storage
-            .get_group(&ev_gid)
-            .unwrap()
-            .reinit_offers
-            .len(),
-        1
-    );
+    let stale_offers = alice_storage.get_group(&ev_gid).unwrap().reinit_offers;
+    assert_eq!(stale_offers.len(), 1);
+    exchange_offer(&mut alice, &mut carol, &ev_gid, now_secs, "d".repeat(64));
+    let mut v3_offers = alice_storage.get_group(&ev_gid).unwrap().reinit_offers;
+    v3_offers.retain(|offer| !stale_offers.contains(offer));
+    assert_eq!(v3_offers.len(), 1);
 
-    // Activating 0x8011 on `ev_gid` immediately evicts Carol's stale 0x8009-only ReInit offer!
+    // Activating 0x8011 on `ev_gid` evicts only Carol's stale 0x8009-only ReInit offer.
     let SendResult::GroupEvolution {
         msg: act_msg,
         pending: act_pending,
@@ -2766,14 +2778,57 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     };
     alice.confirm_published(act_pending).unwrap();
     deliver_commit(&mut carol, &ev_gid, act_msg);
-    assert!(
-        alice_storage
-            .get_group(&ev_gid)
-            .unwrap()
-            .reinit_offers
-            .is_empty(),
-        "activating 0x8011 must evict stale 0x8009-only ReInit offers"
+    assert_eq!(
+        alice_storage.get_group(&ev_gid).unwrap().reinit_offers,
+        v3_offers
     );
+}
+
+/// An offer proves the account's `ML-DSA-44` key. Once the account adopts
+/// another key, the retained offer would found the upgraded group on the old
+/// one.
+#[test]
+fn a_retained_reinit_offer_is_replaced_once_the_account_pq_key_changes() {
+    let now_secs = SystemWallClock.now().0;
+    let clock = FixedClock::at(now_secs);
+    let client = |seed: &[u8]| {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        build_pq_client(seed, storage, ProofMode::Dual, &clock)
+    };
+    let mut alice = client(b"pq-key-alice");
+    let mut bob = client(b"pq-key-bob");
+    let gid = found_and_join(
+        &mut alice,
+        group_request("PQ Key", vec![bob.fresh_key_package().unwrap()]),
+        [&mut bob],
+    );
+    let admin = alice.self_id();
+    let answer = |bob: &mut Engine<SqliteAccountStorage>, request_id: &str| {
+        let request = MarmotAppEvent::new(
+            hex::encode(admin.as_slice()),
+            now_secs,
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            Vec::new(),
+            ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), request_id.repeat(64))
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        bob.handle_inbound_reinit_request(&gid, 0, &admin, &request)
+            .unwrap()
+            .unwrap()
+            .key_package_ref
+    };
+
+    let first = answer(&mut bob, "1");
+    assert_eq!(answer(&mut bob, "2"), first);
+    bob.replace_account_identity_proof_v3_signer(&AdoptedV3Signer {
+        classical: v3_proof_signer(b"pq-key-bob"),
+        pq: MlDsa44ProofKeyPair::from_seed([0x47; 32]),
+        fail: false,
+    })
+    .unwrap();
+    assert_ne!(answer(&mut bob, "3"), first);
 }
 
 #[test]
@@ -3461,6 +3516,29 @@ fn opaque_v3_group_context_entry_and_activation_strip() {
     );
     expect_commit_dropped(&mut bob, &gid, keeps_stray.clone());
     expect_commit_dropped(&mut carol, &gid, keeps_stray);
+
+    // An update of another component leaves it alone.
+    let SendResult::GroupEvolution { msg, pending, .. } = bob
+        .send(SendIntent::UpdateGroupData {
+            group_id: gid.clone(),
+            name: Some("Renamed".into()),
+            description: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    bob.confirm_published(pending).unwrap();
+    deliver_commit(&mut carol, &gid, msg);
+    for engine in [&bob, &carol] {
+        assert_eq!(engine.group_record(&gid).unwrap().name, "Renamed");
+        assert_eq!(
+            engine
+                .app_component(&gid, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                .unwrap(),
+            Some(stray.clone())
+        );
+    }
 
     // This engine's own activation strips it in the same Commit.
     let SendResult::GroupEvolution { msg, pending, .. } =

@@ -1,7 +1,7 @@
 //! Group reinitialization (`marmot.group.reinit.v1` / RFC 9420 §11.2 two-phase `ReInit`).
 //!
 //! Owns:
-//! - Ciphersuite upgrade security ordering & `0x800e` device-group exclusion.
+//! - Ciphersuite upgrade security ordering, and the exclusion of `0x800e` device groups and legacy-profile groups.
 //! - In-group `kind 462` (`ReInitKeyPackageRequestV1`) and `kind 463`
 //!   (`ReInitKeyPackageOfferV1`) codecs, O(1) offer reuse, incarnation tracking,
 //!   and canonical latest offer retention.
@@ -4349,7 +4349,7 @@ mod tests {
             bytes.extend(1u64.to_be_bytes());
             encode_quic_varint(len as u64, &mut bytes).unwrap();
             bytes.extend(vec![0xab; len]);
-            let padding = 2048 - (bytes.len() + 2) % 2048;
+            let padding = (2048 - (bytes.len() + 2) % 2048) % 2048;
             bytes.extend(u16::try_from(padding).unwrap().to_be_bytes());
             bytes.resize(bytes.len() + padding, 0);
             bytes
@@ -5009,6 +5009,60 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_staged_reinit_keeps_the_groups_other_maintenance() {
+        let (alice, gid) = found_group(&mut [ready_member()], vec![]);
+        let maintenance = alice.storage.maintenance_storage().unwrap();
+        maintenance.delete_group_maintenance(&gid).unwrap();
+        let idle = load_or_default_maintenance(maintenance, &gid).unwrap();
+        let clear_staged_reinit = |state: &GroupMaintenanceState| {
+            let mut staged = state.clone();
+            staged.reinit_request = Some(ReInitRequest {
+                target_ciphersuite: 0x0020,
+                new_group_id: GroupId::new(vec![0x22; 16]),
+                primary_creator_signature_key: vec![0xbb; 32],
+                staged_offers: Vec::new(),
+                last_prepared_epoch: Some(EpochId(3)),
+                requested_at_ms: 100_000,
+            });
+            maintenance.put_group_maintenance(&staged).unwrap();
+            clear_reinit_staging_in_storage(alice.storage.as_ref(), &gid, true, true).unwrap();
+            maintenance.group_maintenance(&gid).unwrap()
+        };
+
+        for keep in [
+            |state: &mut GroupMaintenanceState| state.enrolled_at = Some(Timestamp(1)),
+            |state: &mut GroupMaintenanceState| state.periodic_enrolled = true,
+            |state: &mut GroupMaintenanceState| {
+                state.last_own_leaf_rotation_at = Some(Timestamp(1));
+            },
+            |state: &mut GroupMaintenanceState| {
+                state.next_periodic_rotation_at = Some(Timestamp(1));
+            },
+            |state: &mut GroupMaintenanceState| state.leaf_refresh_due_at = Some(Timestamp(1)),
+            |state: &mut GroupMaintenanceState| {
+                state.post_join_history =
+                    Some(cgka_traits::maintenance::PostJoinHistoryFetch::new(
+                        MessageId::new(vec![0x33; 32]),
+                    ));
+            },
+            |state: &mut GroupMaintenanceState| {
+                state.reinit_auto_upgrade = Some(cgka_traits::maintenance::ReInitAutoUpgrade {
+                    target_ciphersuite: 0x0020,
+                    step: cgka_traits::maintenance::ReInitAutoUpgradeStep::Commit,
+                    due_at: Timestamp(1),
+                    request: None,
+                    undeliverable: None,
+                });
+            },
+        ] {
+            let mut state = idle.clone();
+            keep(&mut state);
+            assert_eq!(clear_staged_reinit(&state), Some(state));
+        }
+        assert_eq!(clear_staged_reinit(&idle), None);
+    }
+
+    #[test]
     fn reinit_tombstone_extracts_authenticated_encrypted_media_v2_blossom_endpoints() {
         use cgka_traits::app_components::{
             BlobStoreEndpointV2, ENCRYPTED_MEDIA_FORMAT_V2, EncryptedMediaPolicyV2,
@@ -5056,23 +5110,40 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut dict = AppDataDictionary::new();
-        dict.insert(
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            encode_encrypted_media_policy_v2(&policy).unwrap(),
-        );
-        let exts = Extensions::<openmls::prelude::GroupContext>::single(
-            Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
-        )
-        .unwrap()
-        .tls_serialize_detached()
-        .unwrap();
+        let endpoints_of = |policy: &EncryptedMediaPolicyV2| {
+            let mut dict = AppDataDictionary::new();
+            dict.insert(
+                GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                encode_encrypted_media_policy_v2(policy).unwrap(),
+            );
+            let exts = Extensions::<openmls::prelude::GroupContext>::single(
+                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+            )
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(exts))
+        };
         assert_eq!(
-            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(exts)),
+            endpoints_of(&policy),
             vec![
                 "https://media-a.example/".to_owned(),
                 "https://media-b.example/sub/".to_owned(),
             ]
+        );
+
+        let blossom_only = EncryptedMediaPolicyV2::new(
+            ENCRYPTED_MEDIA_FORMAT_V2.to_owned(),
+            vec![BLOSSOM_LOCATOR_KIND_V1.to_owned()],
+            [BlobStoreEndpointV2 {
+                locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                base_url: "https://media-a.example/".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            endpoints_of(&blossom_only),
+            vec!["https://media-a.example/".to_owned()]
         );
     }
 }

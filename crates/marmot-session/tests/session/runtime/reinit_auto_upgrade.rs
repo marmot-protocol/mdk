@@ -764,6 +764,22 @@ mod reinit_auto_upgrade {
         assert_eq!(runtime.take_owed_reinit_phase2(), vec![group_id]);
     }
 
+    /// A host that takes an owed Phase 2 has it alone, until it reports that
+    /// the Phase 2 failed.
+    #[tokio::test]
+    async fn a_phase2_a_host_reports_failed_is_owed_again() {
+        let (mut fixture, _, _) = settled_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        let runtime = &mut fixture.alice.runtime;
+        assert_eq!(
+            runtime.take_owed_reinit_phase2(),
+            std::slice::from_ref(&group_id)
+        );
+        assert!(runtime.take_owed_reinit_phase2().is_empty());
+        runtime.reinit_phase2_failed("ratchet_tree_blob_upload_failed");
+        assert_eq!(runtime.take_owed_reinit_phase2(), [group_id]);
+    }
+
     const BOTH_SUITES: [u16; 2] = [DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE];
 
     /// Two admins that both upgrade a group commit their `ReInit`s at the
@@ -1198,6 +1214,125 @@ mod reinit_auto_upgrade {
         assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
     }
 
+    /// Bob answers one request once. When his offer never arrives, only a new
+    /// request, a day later, gets Alice another.
+    #[tokio::test]
+    async fn a_lost_offer_is_asked_for_again_a_day_later() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        let requested = noticed + REINIT_DELAY_SECS;
+        let (to_bob, _) = fixture.exchange_at(requested).await;
+        assert_eq!(to_bob, [KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        fixture.run_at(requested + 60).await;
+        assert_eq!(fixture.bob.take_new().len(), 1, "Bob's offer, lost");
+
+        fixture.alice.runtime = fixture.alice.runtime.with_maintenance_sources(
+            fixture.wall.clone(),
+            fixture.monotonic.clone(),
+            Arc::new(ReInitFixedRandom(REINIT_DELAY_SECS * 1_000 - 1)),
+        );
+        let asked_again = requested + 24 * 60 * 60;
+        let (to_bob, _) = fixture.exchange_at(asked_again - 1).await;
+        assert!(to_bob.is_empty(), "{to_bob:?}");
+        let (to_bob, _) = fixture.exchange_at(asked_again).await;
+        assert_eq!(to_bob, [KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        let (_, to_alice) = fixture.exchange_at(asked_again + 60).await;
+        assert_eq!(to_alice, [KIND_REINIT_KEY_PACKAGE_OFFER]);
+    }
+
+    /// A pass that stopped after recording its request may have sent it, so
+    /// the next one repeats that id and Bob answers at most once.
+    #[tokio::test]
+    async fn a_request_that_may_have_gone_out_is_repeated_under_its_id() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let recorded = cgka_traits::ReInitAutoUpgradeRequest {
+            request_id: "ab".repeat(32),
+            epoch: fixture.alice.runtime.session().epoch(&group_id).unwrap(),
+            sent_at: None,
+        };
+        let mut state = fixture.alice.maintenance(&group_id);
+        state.reinit_auto_upgrade.as_mut().unwrap().request = Some(recorded.clone());
+        let session = fixture.alice.runtime.session();
+        session.put_group_maintenance(&state).unwrap();
+
+        let due = noticed + REINIT_DELAY_SECS;
+        fixture.run_at(due).await;
+        let sent = fixture.alice.schedule(&group_id).unwrap().request;
+        assert_eq!(
+            sent,
+            Some(cgka_traits::ReInitAutoUpgradeRequest {
+                sent_at: Some(Timestamp(due)),
+                ..recorded
+            })
+        );
+    }
+
+    /// Many groups can come due together. Each pass sends one step, so they
+    /// do not all reach the relays at once.
+    #[tokio::test]
+    async fn groups_due_together_take_one_pass_each() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        let session = fixture.alice.runtime.session_mut();
+        let created = session
+            .create_group(group_request("notes", Vec::new()))
+            .await
+            .unwrap();
+        for work in created.effects.publish {
+            if let PublishWork::GroupCreated { pending, .. } = work {
+                session.confirm_published(pending).await.unwrap();
+            }
+        }
+        let groups = [fixture.group_id.clone(), created.group_id];
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let due = noticed + REINIT_DELAY_SECS;
+        let still_due = |fixture: &ReInitFixture| {
+            groups
+                .iter()
+                .filter_map(|group_id| fixture.alice.schedule(group_id))
+                .filter(|schedule| schedule.due_at == Timestamp(due))
+                .count()
+        };
+        assert_eq!(still_due(&fixture), 2);
+        fixture.run_at(due).await;
+        assert_eq!(still_due(&fixture), 1);
+        fixture.run_at(due).await;
+        assert_eq!(still_due(&fixture), 0);
+    }
+
+    /// A group the user is disbanding, or one this device cannot follow any
+    /// more, is not upgraded.
+    #[tokio::test]
+    async fn a_disbanding_or_unrecoverable_group_is_not_upgraded() {
+        use cgka_traits::GroupStorage as _;
+
+        let mut disbanding = ReInitFixture::ready_direct_message().await;
+        let group_id = disbanding.group_id.clone();
+        let session = disbanding.alice.runtime.session_mut();
+        session.send(SendIntent::Disband { group_id }).await.unwrap();
+        disbanding
+            .recheck_at(REINIT_START + REINIT_DELAY_SECS)
+            .await;
+        assert_eq!(disbanding.alice.schedule(&disbanding.group_id), None);
+
+        let mut unrecoverable = ReInitFixture::ready_direct_message().await;
+        let group_id = unrecoverable.group_id.clone();
+        let path = unrecoverable._dir.path().join("alice.sqlite");
+        let storage = SqliteAccountStorage::open_encrypted(path, &unrecoverable.key).unwrap();
+        let mut record = storage.get_group(&group_id).unwrap();
+        record.unrecoverable = true;
+        storage.put_group(&record).unwrap();
+        unrecoverable
+            .recheck_at(REINIT_START + REINIT_DELAY_SECS)
+            .await;
+        assert_eq!(unrecoverable.alice.schedule(&group_id), None);
+    }
+
     /// The countdown is durable: a device restarted mid-countdown keeps its
     /// due time and sends the request then, not a new delay later.
     #[tokio::test]
@@ -1548,6 +1683,36 @@ mod reinit_auto_upgrade {
                 .unwrap(),
             REINIT_PQ_SUITE
         );
+        fixture.run_at(answered + REINIT_DELAY_SECS + 2).await;
+        assert!(
+            !fixture
+                .alice
+                .runtime
+                .maintenance_due(&[])
+                .unwrap()
+                .retry_while_owed,
+            "a finished upgrade lets the device sleep"
+        );
+    }
+
+    /// A Phase 2 that fails, here because the host still holds a prepared one,
+    /// is tried again on the next pass.
+    #[tokio::test]
+    async fn a_failed_phase_2_is_tried_again_on_the_next_pass() {
+        let (mut fixture, tombstone, answered) = settled_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        let runtime = &mut fixture.alice.runtime;
+        let prepared = runtime.prepare_reinit_phase2_reference(&group_id).unwrap();
+        fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
+        let runtime = &fixture.alice.runtime;
+        assert!(runtime.group_record(&tombstone.new_group_id).is_err());
+
+        runtime
+            .abort_prepared_reinit_phase2(prepared, "test")
+            .unwrap();
+        fixture.run_at(answered + REINIT_DELAY_SECS + 2).await;
+        let successor = fixture.alice.runtime.group_record(&tombstone.new_group_id);
+        assert!(successor.is_ok(), "{successor:?}");
     }
 
     /// Answering a peer's `kind 462` ReInit request waits for a randomized
@@ -1596,5 +1761,131 @@ mod reinit_auto_upgrade {
         // At the sampled deadline, Bob sends kind 463.
         let (_, to_alice) = fixture.exchange_at(offer_due.0).await;
         assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+    }
+
+    /// Alice's request `request_id` for offers, sent outside her schedule.
+    async fn send_request(fixture: &mut ReInitFixture, request_id: &str) {
+        let alice = fixture.alice.runtime.session().self_id();
+        let content = cgka_engine::reinit::ReInitKeyPackageRequestV1::new(
+            REINIT_PQ_SUITE,
+            request_id.repeat(64),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let payload = cgka_traits::MarmotAppEvent::new(
+            hex::encode(alice.as_slice()),
+            fixture.wall.now().0,
+            KIND_REINIT_KEY_PACKAGE_REQUEST,
+            Vec::new(),
+            content,
+        )
+        .encode()
+        .unwrap();
+        fixture
+            .alice
+            .runtime
+            .send(SendIntent::AppMessage {
+                group_id: fixture.group_id.clone(),
+                payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap();
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, [KIND_REINIT_KEY_PACKAGE_REQUEST]);
+    }
+
+    /// A repeated request does not push Bob's answer back; a new one starts a
+    /// new wait.
+    #[tokio::test]
+    async fn a_repeated_request_keeps_the_time_its_answer_is_due() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        fixture.recheck_at(REINIT_START).await;
+        fixture.exchange().await;
+        fixture.bob.runtime = fixture.bob.runtime.with_maintenance_sources(
+            fixture.wall.clone(),
+            fixture.monotonic.clone(),
+            Arc::new(ReInitFixedRandom(0)),
+        );
+        for (request_id, asked_at, answer_due) in [("1", 0, 5), ("1", 2, 5), ("2", 3, 8)] {
+            fixture.wall.set(REINIT_START + asked_at);
+            send_request(&mut fixture, request_id).await;
+            assert_eq!(
+                fixture.bob.runtime.maintenance_due(&[]).unwrap().at,
+                Some(Timestamp(REINIT_START + answer_due)),
+                "request {request_id} at {asked_at} s"
+            );
+        }
+    }
+
+    /// Bob cannot send while his own Commit is unpublished. His answer waits
+    /// for it, on the 15-second retry.
+    #[tokio::test]
+    async fn an_answer_due_during_an_unpublished_commit_goes_out_after_it() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        fixture.recheck_at(REINIT_START).await;
+        fixture.exchange().await;
+        send_request(&mut fixture, "1").await;
+        let session = fixture.bob.runtime.session_mut();
+        let update = session
+            .send(SendIntent::SelfUpdate { group_id })
+            .await
+            .unwrap();
+        let Some(PublishWork::GroupEvolution { pending, .. }) =
+            update.publish.into_iter().next()
+        else {
+            panic!("expected Bob's Commit");
+        };
+
+        let (_, to_alice) = fixture.exchange_at(REINIT_START + 60).await;
+        assert!(to_alice.is_empty(), "{to_alice:?}");
+        // A time already past would wake him again at once, in a loop.
+        let due = fixture.bob.runtime.maintenance_due(&[]).unwrap();
+        assert!(due.retry_while_owed);
+        assert!(due.at.is_none_or(|at| at > fixture.wall.now()), "{due:?}");
+        let session = fixture.bob.runtime.session_mut();
+        session.publish_failed(pending).await.unwrap();
+        let (_, to_alice) = fixture.exchange_at(REINIT_START + 61).await;
+        assert_eq!(to_alice, [KIND_REINIT_KEY_PACKAGE_OFFER]);
+    }
+
+    /// A removed member can no longer answer. Its device drops the owed answer
+    /// instead of retrying it every 15 seconds for good.
+    #[tokio::test]
+    async fn an_answer_a_removed_member_owes_is_dropped() {
+        let mut fixture = ReInitFixture::ready_direct_message().await;
+        let group_id = fixture.group_id.clone();
+        fixture.recheck_at(REINIT_START).await;
+        fixture.exchange().await;
+        send_request(&mut fixture, "1").await;
+        let answer_due = fixture.bob.runtime.maintenance_due(&[]).unwrap().at;
+        assert!(answer_due.is_some());
+
+        let bob = fixture.bob.runtime.session().self_id();
+        fixture
+            .alice
+            .runtime
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![bob],
+            })
+            .await
+            .unwrap();
+        fixture.exchange().await;
+        fixture.bob.settle(&group_id).await;
+        assert!(fixture.bob.runtime.group_record(&group_id).unwrap().removed);
+        assert_eq!(
+            fixture.bob.runtime.maintenance_due(&[]).unwrap().at,
+            answer_due
+        );
+
+        let (_, to_alice) = fixture.exchange_at(REINIT_START + 60).await;
+        assert!(to_alice.is_empty(), "{to_alice:?}");
+        // Read before the answer's time, when only its schedule names one.
+        fixture.wall.set(REINIT_START);
+        assert_eq!(fixture.bob.runtime.maintenance_due(&[]).unwrap().at, None);
     }
 }

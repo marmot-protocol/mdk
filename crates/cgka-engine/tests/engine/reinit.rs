@@ -1591,6 +1591,13 @@ fn abandonment_sweep_dismissal_and_welcome_route_separation() {
             .is_some()
     );
     assert!(bob.issued_private_key_packages().unwrap().is_empty());
+    // Another device of this account committed the ReInit, so Phase 2 is its.
+    assert!(matches!(
+        bob.complete_reinit_phase2(&old_gid),
+        Err(EngineError::ReInitAuthorizationFailed(
+            "reinit_phase2_only_primary_creator"
+        ))
+    ));
 
     clock.set(deadline);
     let swept = bob.sweep_expired_reinit_predecessors().unwrap();
@@ -1763,6 +1770,7 @@ fn reinit_deferred_cap_no_eviction_and_hydrate_abandonment_sweep() {
     drop(bob_storage);
     (bob, bob_storage) = open_bob(&bob_db, clock.clone());
     bob.hydrate_stable_groups_from_storage().unwrap();
+    assert!(bob.reinitializing_in_progress(&old_gid).unwrap());
 
     // Deliver 10 distinct external non-`ReInit` Welcomes targeting `new_gid`: the first 8 defer
     // (`IngestOutcome::Buffered`), and the 9th/10th refuse at capacity with
@@ -1883,4 +1891,112 @@ fn reinit_deferred_cap_no_eviction_and_hydrate_abandonment_sweep() {
             .is_none()
     );
     assert!(bob_reopened_storage.list_welcomes().unwrap().is_empty());
+}
+
+/// Bob, a member of `new_gid`, with three invites into it waiting on the
+/// unsettled ReInit of `old_gid` to it. Two of them carry the same Welcome.
+struct WaitingInvites {
+    bob: Engine<SqliteAccountStorage>,
+    storage: SqliteAccountStorage,
+    clock: FixedClock,
+    old_gid: GroupId,
+    waiting_since: u64,
+}
+
+fn waiting_invites() -> WaitingInvites {
+    let waiting_since = SystemWallClock.now().0;
+    let clock = FixedClock::at(waiting_since);
+    let (mut alice, _) = build_client(b"wait-alice", clock.clone());
+    let (mut bob, storage) = build_client(b"wait-bob", clock.clone());
+    let [old_gid, new_gid] = [("Old", 0x71), ("New", 0x72)].map(|(name, route)| {
+        let key_package = bob.fresh_key_package().unwrap();
+        found_and_join(
+            &mut alice,
+            routed_group(name, vec![key_package], [route; 32], "wss://relay.wait"),
+            [&mut bob],
+        )
+    });
+    store_reinit_candidate(
+        &storage,
+        &old_gid,
+        new_gid.clone(),
+        alice.self_id(),
+        sha256_id(b"waiting-candidate"),
+    );
+    drop(bob);
+    let mut bob = reinit_client_builder(b"wait-bob", &storage, clock.clone())
+        .supported_app_components(reinit_components())
+        .build()
+        .unwrap();
+    bob.hydrate_all_stored_groups().unwrap();
+
+    let [first, second] = [0x81, 0x82].map(|tag| {
+        let (mut inviter, _) = build_client(&[tag], clock.clone());
+        let key_package = bob.fresh_key_package().unwrap();
+        external_welcome(
+            &mut inviter,
+            routed_group("Invite", vec![key_package], [tag; 32], "wss://relay.wait"),
+            &new_gid,
+            waiting_since,
+        )
+    });
+    let redelivered = TransportMessage {
+        id: sha256_id(b"redelivered"),
+        ..first.clone()
+    };
+    for invite in [first, redelivered, second] {
+        let outcome = support::raw_inbox::ingest_raw(&mut bob, invite).unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::Buffered { .. }),
+            "{outcome:?}"
+        );
+    }
+    WaitingInvites {
+        bob,
+        storage,
+        clock,
+        old_gid,
+        waiting_since,
+    }
+}
+
+#[test]
+fn an_invite_waiting_on_a_reinit_is_kept_until_its_offer_lifetime_ends() {
+    use cgka_traits::storage::WelcomeStorage as _;
+
+    let WaitingInvites {
+        mut bob,
+        storage,
+        clock,
+        waiting_since,
+        ..
+    } = waiting_invites();
+    for (past_lifetime, still_waiting) in [(0, 3), (1, 0)] {
+        clock.set(waiting_since + REINIT_MAX_OFFER_LIFETIME_SECS + past_lifetime);
+        assert_eq!(bob.reevaluate_pending_reinit_welcomes().unwrap(), 0);
+        assert_eq!(storage.list_welcomes().unwrap().len(), still_waiting);
+    }
+}
+
+/// Once nothing blocks them, invites into a group this device is already in
+/// ask the user to rejoin: once per Welcome, however often it was delivered.
+#[test]
+fn invites_waiting_on_a_reinit_become_one_rejoin_offer_each() {
+    use cgka_traits::storage::WelcomeStorage as _;
+
+    let WaitingInvites {
+        mut bob,
+        storage,
+        old_gid,
+        ..
+    } = waiting_invites();
+    let maintenance = storage.maintenance_storage().unwrap();
+    let mut state = maintenance.group_maintenance(&old_gid).unwrap().unwrap();
+    state.reinit_candidates.clear();
+    maintenance.put_group_maintenance(&state).unwrap();
+
+    assert_eq!(bob.reevaluate_pending_reinit_welcomes().unwrap(), 0);
+    let offers = storage.list_welcomes().unwrap();
+    assert_eq!(offers.len(), 2);
+    assert!(offers.iter().all(|offer| offer.rejoin.is_some()));
 }
