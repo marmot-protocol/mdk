@@ -508,6 +508,19 @@ impl EndedLiveTails {
     }
 }
 
+/// What a paused runner reports each time it goes idle with no lane left.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct PausedIdle {
+    /// Which runner went idle. A reconnect replaces an account's runner, and
+    /// the closing one can still report while the test waits for the next.
+    pub(crate) runner: u64,
+    /// The routes its last successful survey left catching up. A runner
+    /// publishes that status before it picks its lanes and normally reports
+    /// here after picking, so a route listed here was passed over.
+    pub(crate) catching_up: Arc<BTreeSet<TransportReconciliationRoute>>,
+}
+
 struct Signals {
     /// Relays that reconnected since the runner last looked.
     reconnected: Mutex<BTreeSet<String>>,
@@ -531,15 +544,20 @@ struct Signals {
     /// wait while paused with no active lanes, so runtime tests can establish
     /// a deterministic paused-idle barrier without racing admission/survey.
     #[cfg(test)]
-    paused_idle: watch::Sender<u64>,
+    paused_idle: watch::Sender<PausedIdle>,
+    /// This runner's [`PausedIdle::runner`].
+    #[cfg(test)]
+    runner_number: u64,
 }
 
 impl Signals {
     fn new(
         connectivity_restored: Arc<AtomicU64>,
         ended_live_tails: Arc<Mutex<EndedLiveTails>>,
-        #[cfg(test)] paused_idle: watch::Sender<u64>,
+        #[cfg(test)] paused_idle: watch::Sender<PausedIdle>,
     ) -> Self {
+        #[cfg(test)]
+        static RUNNERS_BUILT: AtomicU64 = AtomicU64::new(0);
         Self {
             reconnected: Mutex::default(),
             late_findings: AtomicU64::new(0),
@@ -548,6 +566,8 @@ impl Signals {
             renew_windows: AtomicU64::new(0),
             #[cfg(test)]
             paused_idle,
+            #[cfg(test)]
+            runner_number: RUNNERS_BUILT.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 }
@@ -2317,7 +2337,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Arc::new(AtomicU64::new(0)),
             Arc::default(),
             paused_rx,
-            watch::channel(0).0,
+            watch::channel(PausedIdle::default()).0,
         );
         let handle = RecoveryRunnerHandle {
             paused: Some(paused_tx),
@@ -2344,7 +2364,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         connectivity_restored: Arc<AtomicU64>,
         ended_live_tails: Arc<Mutex<EndedLiveTails>>,
         paused: watch::Receiver<bool>,
-        #[cfg(test)] paused_idle: watch::Sender<u64>,
+        #[cfg(test)] paused_idle: watch::Sender<PausedIdle>,
     ) -> (Self, RecoveryRunnerHandle) {
         let (hints_tx, hints) = watch::channel(PriorityHints::default());
         let (passes_tx, passes) = mpsc::channel(PASS_REQUESTS);
@@ -2749,9 +2769,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
             #[cfg(test)]
             if now_paused && lanes.is_empty() {
-                self.signals
-                    .paused_idle
-                    .send_modify(|count| *count = count.wrapping_add(1));
+                self.signals.paused_idle.send_replace(PausedIdle {
+                    runner: self.signals.runner_number,
+                    catching_up: Arc::clone(&self.known_catching_up),
+                });
             }
 
             let watch_connections = !now_paused

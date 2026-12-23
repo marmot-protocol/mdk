@@ -10129,7 +10129,7 @@ async fn queued_quiet_debt_begin_turn_makes_no_ledger_changes_after_pause() {
     host.begin_turn_gate.hold_from(0);
 
     let (paused_tx, paused_rx) = watch::channel(false);
-    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(0_u64);
+    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(PausedIdle::default());
     let (runner, handle) = RecoveryRunner::waking_on_with_signals(
         Arc::clone(&host),
         policy,
@@ -10277,7 +10277,7 @@ async fn queued_quiet_recheck_begin_turn_makes_no_ledger_changes_after_pause() {
     host.begin_turn_gate.hold_from(0);
 
     let (paused_tx, paused_rx) = watch::channel(false);
-    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(0_u64);
+    let (paused_idle_tx, mut paused_idle_rx) = watch::channel(PausedIdle::default());
     let (runner, handle) = RecoveryRunner::waking_on_with_signals(
         Arc::clone(&host),
         policy,
@@ -10703,7 +10703,7 @@ async fn quiet_lane_observes_session_pause_watch_before_caps_read_and_preempts_s
         Arc::new(AtomicU64::new(0)),
         Arc::default(),
         paused_rx,
-        watch::channel(0).0,
+        watch::channel(PausedIdle::default()).0,
     );
 
     // 1. If the session pause watch flips to `true` before a ready quiet lane
@@ -10815,7 +10815,7 @@ async fn run_preemptible_cancels_before_polling_ready_next_request_when_paused_t
             Arc::new(AtomicU64::new(0)),
             Arc::default(),
             paused_rx,
-            watch::channel(0).0,
+            watch::channel(PausedIdle::default()).0,
         );
         let req = runner.build_lane_request(
             select::PickedWork {

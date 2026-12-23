@@ -10704,7 +10704,7 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     // Give the quiet group history debt while paused before reconnecting so the
     // reopened worker spawns a fresh paused runner with no prior status
     // watermark.
-    let idle_before_paused_reconnect = *paused_idle.borrow_and_update();
+    let closing_runner = paused_idle.borrow_and_update().runner;
     let history_before_paused_reconnect = history_requests.count.load(Ordering::SeqCst);
     let now = crate::unix_now_seconds();
     ledger
@@ -10739,17 +10739,16 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     .await
     .expect("owing quiet chat must appear in account_recovery_status after paused reconnect");
     // The status is published before the runner picks what to fetch, so count
-    // only once it has gone idle again.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while *paused_idle.borrow_and_update() <= idle_before_paused_reconnect {
-            paused_idle
-                .changed()
-                .await
-                .expect("paused_idle watch stays open");
-        }
-    })
+    // only once the reopened runner, not the closing one, has gone idle with
+    // the debt its survey found still owed.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        paused_idle
+            .wait_for(|idle| idle.runner != closing_runner && idle.catching_up.contains(&route)),
+    )
     .await
-    .expect("paused runner must go idle again after the reconnect");
+    .expect("reopened paused runner must go idle still owing the quiet chat")
+    .expect("paused_idle watch stays open");
     assert_eq!(
         history_requests.count.load(Ordering::SeqCst),
         history_before_paused_reconnect,
@@ -10956,7 +10955,7 @@ async fn paused_idle_runner_wakes_on_relay_disconnect_to_update_recovery_status_
             .unwrap()
             .paused
     );
-    let idle_count_before_disconnect = *paused_idle.borrow_and_update();
+    let _ = paused_idle.borrow_and_update();
     let ledger = app.account_storage("alice").unwrap().app_storage();
     let status_mark_before = ledger.recovery_status_mark();
     let history_before_disconnect = observer.history_requests.load(Ordering::SeqCst);
@@ -10978,16 +10977,21 @@ async fn paused_idle_runner_wakes_on_relay_disconnect_to_update_recovery_status_
     })
     .await
     .expect("disconnecting the relay must wake the paused idle runner to update recovery status");
+    // The status is published before the runner picks what to fetch, so count
+    // only once it has gone idle again with the ended tail still owed.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while *paused_idle.borrow_and_update() <= idle_count_before_disconnect {
+        loop {
             paused_idle
                 .changed()
                 .await
                 .expect("paused_idle watch stays open");
+            if paused_idle.borrow_and_update().catching_up.contains(&route) {
+                break;
+            }
         }
     })
     .await
-    .expect("disconnect wake must run a new paused survey cycle and return to paused idle");
+    .expect("disconnect wake must return to paused idle still owing the quiet chat");
     assert_eq!(
         observer.history_requests.load(Ordering::SeqCst),
         history_before_disconnect,

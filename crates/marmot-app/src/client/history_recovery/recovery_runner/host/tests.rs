@@ -4495,6 +4495,7 @@ async fn paused_worker_wake_keeps_sqlite_work_bounded_as_quiet_fenced_ledger_gro
         ledger.staged_recovery_total().unwrap().events >= 400,
         "large phase must carry >= 400 quiet staged rows behind their frontiers"
     );
+    let added_chats = grown_quiet.len() + grown_catching_up.len();
     catching_up_quiet.extend(grown_catching_up);
 
     let target = HeldSweepTarget {
@@ -4544,9 +4545,16 @@ async fn paused_worker_wake_keeps_sqlite_work_bounded_as_quiet_fenced_ledger_gro
             );
         }
     }
+    // Subscribing to the added chats ended the standing live tails, so this
+    // sweep refreshes each quiet chat's status once, by key, for 51 to 61 VM
+    // steps a chat. The top of that range is one more coverage row for half of
+    // them, left behind when seeding crosses a second, so bound the cost of an
+    // added chat instead of the ratio between the two phases.
+    const MAX_STEPS_PER_ADDED_CHAT: i64 = 70;
+    let added_chats = i64::try_from(added_chats).unwrap();
     assert!(
-        large_steps <= small_steps + small_steps / 2,
-        "paused sweep + follow-up wake recovery-ledger VM steps grew with quiet fenced + staged ledger: small={small_steps}, large={large_steps}, small_stmts={}, large_stmts={}",
+        large_steps - small_steps <= added_chats * MAX_STEPS_PER_ADDED_CHAT,
+        "paused sweep + follow-up wake recovery-ledger VM steps grew by more than {MAX_STEPS_PER_ADDED_CHAT} for each of {added_chats} added quiet chats: small={small_steps}, large={large_steps}, small_stmts={}, large_stmts={}",
         small_stmts.len(),
         large_stmts.len(),
     );

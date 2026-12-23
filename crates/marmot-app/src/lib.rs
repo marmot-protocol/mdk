@@ -842,7 +842,8 @@ pub(crate) struct MarmotAppInner {
     #[cfg(test)]
     pub(crate) notification_dispatches: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    pub(crate) recovery_runner_paused_idle: tokio::sync::watch::Sender<u64>,
+    pub(crate) recovery_runner_paused_idle:
+        tokio::sync::watch::Sender<client::history_recovery::recovery_runner::PausedIdle>,
     pub(crate) root: PathBuf,
     /// Present for exclusive-root entry points. Every clone shares this cell,
     /// so the root remains exclusively owned until all database-capable app and
@@ -2476,7 +2477,7 @@ impl MarmotApp {
                 #[cfg(test)]
                 notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
-                recovery_runner_paused_idle: tokio::sync::watch::channel(0).0,
+                recovery_runner_paused_idle: tokio::sync::watch::channel(Default::default()).0,
                 root: root_path,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
