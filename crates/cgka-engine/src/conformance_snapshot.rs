@@ -354,10 +354,6 @@ fn codepoints<T: Copy + Into<u16>>(values: &[T]) -> Vec<u16> {
     values.iter().copied().map(Into::into).collect()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the snapshot reports the stored record as it is; OpenMLS state loads through the gate"
-)]
 pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     engine: &crate::Engine<S>,
     group_id: &GroupId,
@@ -463,7 +459,7 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
         })
         .unwrap_or_default();
 
-    let group = storage.get_group(group_id)?;
+    let group = engine.live_group_record(group_id)?;
     let mut admin_identities_hex = crate::app_components::admins_of_group(&mls_group)?
         .into_iter()
         .map(hex::encode)
