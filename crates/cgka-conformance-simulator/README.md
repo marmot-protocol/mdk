@@ -684,9 +684,9 @@ The main public types, for writing tests against the crate:
   acknowledgement, without compiling mutation switches into production. The selector sentinels run directly against
   `cgka_engine::convergence::{select_canonical_branch, is_branch_eligible}` paired with reference-model checks;
   lifecycle sentinels run through the executable `LifecycleModel`; and publication acknowledgement runs
-  through `EngineHarnessSubject` against real SQLite-backed clients. A standalone scheduled `cargo-mutants`
-  workflow is defined in `.github/workflows/sanitizers-nightly.yml` (not yet cited as active assurance evidence until
-  verified green).
+  through `EngineHarnessSubject` against real SQLite-backed clients. Separately, a nightly `cargo-mutants`
+  workflow (`.github/workflows/sanitizers-nightly.yml`) mutates selected production files;
+  [`MUTATION_MATRIX.md`](MUTATION_MATRIX.md) says what a green run is evidence for.
 - `route_assurance` — machine-readable inventory of every production decision route and its independent model,
   mutation, and campaign ownership. Partial coverage and gaps stay explicit, and a green campaign cannot silently close
   a recorded counterexample. The human mirror is [`CONVERGENCE_ROUTE_MATRIX.md`](CONVERGENCE_ROUTE_MATRIX.md).

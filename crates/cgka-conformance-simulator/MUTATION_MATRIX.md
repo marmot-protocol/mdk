@@ -6,10 +6,14 @@ acknowledgement transitions, or executable `LifecycleModel`
 transitions against single-rule semantic mutants over minimal deterministic
 witnesses. `tests/convergence_verification/mutation_adequacy.rs` requires every
 row to change the adopted observation and keeps this table aligned with the
-executable catalog. `.github/workflows/sanitizers-nightly.yml` defines a
-standalone scheduled/dispatched `cargo-mutants` workflow for pure production
-decision modules, which is not yet cited as active assurance evidence until
-verified green.
+executable catalog.
+
+Separately, `.github/workflows/sanitizers-nightly.yml` runs `cargo-mutants`
+every night on the production files its matrix lists, branch selection
+(`convergence.rs`) and recovery coverage among them. It fails when no test
+notices a mutant, unless `scripts/accepted_mutants.json` lists that mutant with
+a reason. A green run is assurance evidence for the listed files only, and it
+gates neither PRs nor release candidates.
 
 | Mutation id | Changed rule | Primary killing layer | Production-shaped sentinel |
 | --- | --- | --- | --- |

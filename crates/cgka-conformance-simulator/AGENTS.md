@@ -179,9 +179,9 @@ command matrix beside durable evidence.
 - **`src/lifecycle_model.rs`** — bounded Rust mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
 - **`src/mutation_adequacy.rs`** — Surviving single-rule semantic sentinels calling real `cgka_engine::convergence`,
   `EngineHarnessSubject`, or `LifecycleModel`. Production code is never compiled with a mutation feature.
-  `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`. (A standalone scheduled
-  sanitizers/`cargo-mutants` workflow is defined in `.github/workflows/sanitizers-nightly.yml` and not yet cited as
-  active assurance evidence.)
+  `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`. The separate nightly
+  `cargo-mutants` workflow (`.github/workflows/sanitizers-nightly.yml`) is evidence only for the production files it
+  mutates; when it reports a missed mutant, add a test, or an entry with a reason in `scripts/accepted_mutants.json`.
 - **`src/route_assurance.rs`** — Ownership for every production convergence decision route plus reopenable claim
   records. Source-marker and `CONVERGENCE_ROUTE_MATRIX.md` drift tests force review when a route changes. Records
   evidence only; never participates in selection.

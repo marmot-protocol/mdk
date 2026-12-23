@@ -4,10 +4,10 @@
 //! selectors, `EngineHarnessSubject` outbound acknowledgement state, or the
 //! executable `LifecycleModel`) against a single-rule semantic
 //! mutant over a minimal input and checks that the adopted observation
-//! differs. Production code is never compiled with a mutation feature; a
-//! standalone scheduled `cargo-mutants` workflow is defined in
-//! `.github/workflows/sanitizers-nightly.yml` (not yet cited as active
-//! assurance evidence until verified green).
+//! differs. Production code is never compiled with a mutation feature; the
+//! nightly `cargo-mutants` workflow
+//! (`.github/workflows/sanitizers-nightly.yml`) mutates selected production
+//! files separately.
 
 use cgka_engine::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, is_branch_eligible, select_canonical_branch,
