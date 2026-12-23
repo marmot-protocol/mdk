@@ -135,9 +135,8 @@ impl<S: StorageProvider> Engine<S> {
         )?;
         self.validate_staged_membership(&mls_group, &group_id, staged_commit)?;
         let parsed_kps = vec![parsed_kp];
-        crate::capability_manager::check_key_package_profiles(
-            self.storage.as_ref(),
-            &group_id,
+        crate::capability_manager::check_key_packages_carry_profile(
+            existing.protocol_profile,
             &parsed_kps,
         )?;
 

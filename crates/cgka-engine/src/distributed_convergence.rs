@@ -583,6 +583,7 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         storage: &S,
         group_id: &GroupId,
+        epoch: EpochId,
     ) -> Result<(), cgka_traits::error::EngineError> {
         let policy = self
             .convergence_policy_for_group_on_storage(storage, group_id)
@@ -594,6 +595,7 @@ impl<S: StorageProvider> Engine<S> {
         retain_current_group_epoch_snapshot(
             storage,
             group_id,
+            epoch.0,
             policy.convergence.max_rewind_commits,
         )
         .map_err(cgka_traits::error::EngineError::Storage)

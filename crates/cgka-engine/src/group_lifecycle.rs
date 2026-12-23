@@ -1401,7 +1401,8 @@ impl<S: StorageProvider> Engine<S> {
                                 EngineError::Backend("founding add lost its pending commit".into())
                             })?;
                             crate::capability_manager::check_added_leaf_profiles(
-                                storage, &group_id, staged,
+                                group_record.protocol_profile,
+                                staged,
                             )?;
                         }
                         let tx_provider =
@@ -1516,9 +1517,8 @@ impl<S: StorageProvider> Engine<S> {
                             until,
                         )?;
                     }
-                    crate::capability_manager::check_key_package_profiles(
-                        storage,
-                        &group_id,
+                    crate::capability_manager::check_key_packages_carry_profile(
+                        group_record.protocol_profile,
                         &parsed_kps,
                     )?;
                     crate::capability_manager::check_own_leaf(
@@ -1526,7 +1526,11 @@ impl<S: StorageProvider> Engine<S> {
                         self.identity.self_id(),
                         mls_group.ciphersuite(),
                     )?;
-                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
+                    self.retain_current_epoch_snapshot_on_storage(
+                        storage,
+                        &group_id,
+                        canonical_epoch,
+                    )?;
                     Ok(canonical_epoch)
                 })?;
 
@@ -4177,7 +4181,11 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
             }
 
-            self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
+            self.retain_current_epoch_snapshot_on_storage(
+                storage,
+                &group_id,
+                EpochId(mls_group.epoch().as_u64()),
+            )?;
 
             let reopen_refused_rows_at_or_above = discarded
                 .filter(|group| group.removed)

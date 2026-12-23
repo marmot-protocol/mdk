@@ -113,17 +113,12 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
     let failed = laptop
         .engine
         .converge_stored_openmls_messages_at(&gid, clock.now().monotonic_ms);
-    // The old wrapper has no operation prefix; this serialization error can
-    // occur only after our exact target merge poisons the record. Probe-only
-    // native loads and profile reads preceded it; probes skip this writer.
+    // The trigger poisons `cgka_groups` only after our exact target merge
+    // writes `GroupContext`. Probe-only native loads and profile reads preceded
+    // it; probes skip `update_group_record_from_replay`.
     assert!(
-        matches!(&failed,Err(OpenMlsProjectionError::Replay(reason)) if reason.starts_with("serialization failure:"))
-            || matches!(&failed,Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("record replayed device-roster departures:")),
-        "fault must reach the apply-only roster record lookup"
-    );
-    assert!(
-        matches!(&failed,Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("record replayed device-roster departures:")),
-        "roster backend read must remain infrastructure"
+        matches!(&failed, Err(OpenMlsProjectionError::Storage(reason)) if reason.starts_with("load post-replay record:")),
+        "post-merge record read fault must remain infrastructure, got {failed:?}"
     );
     assert!(
         protocol_rows(&sql) == before,

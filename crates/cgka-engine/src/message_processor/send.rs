@@ -759,7 +759,10 @@ impl<S: StorageProvider> Engine<S> {
                 &recovery_sources,
                 &parsed_kps,
             )?;
-            crate::capability_manager::check_key_package_profiles(storage, &group_id, &parsed_kps)?;
+            crate::capability_manager::check_key_packages_carry_profile(
+                existing.protocol_profile,
+                &parsed_kps,
+            )?;
             // Update the Marmot record with the projected post-merge member
             // list — `members()` walks this list (and `feature_status` counts the
             // pending commit's added leaves), and users expect the API to
