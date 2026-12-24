@@ -1701,6 +1701,9 @@ async fn run_app_runtime_account_worker(
     // Keep the writer through transport preparation. The initial live drain
     // then runs as a normal catch-up on the worker scheduler.
     let published = publish_before_unit(&client);
+    // Reopen the read-state unit before startup sync/recovery writes state
+    // (`activate_startup_transport`, `prepare_startup_recovery`, frozen drain).
+    client.open_read_state_unit();
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
@@ -6088,6 +6091,67 @@ async fn run_account_worker_catch_up_slice(
 /// its own group's hydration.
 const STARTUP_HYDRATION_BATCH_SIZE: usize = 4;
 
+/// Immediate read-state publishes at the start of startup hydration so the
+/// first chat-list batches become readable as soon as they hydrate (mdk#4851).
+const STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES: usize = 2;
+
+/// Minimum spacing between background read-state rebuilds once the eager
+/// startup hydration batches have published (mdk#4851). Commands, emitted
+/// events, and pipeline completion still publish immediately.
+const STARTUP_HYDRATION_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Decides when the startup hydration loop publishes `ReadState` after
+/// background hydration batches so large accounts do not pay an O(N) rebuild
+/// after every four-group batch (mdk#4851).
+struct StartupHydrationPublishCadence {
+    batches_completed: usize,
+    next_publish_at: TokioInstant,
+    batch_only_dirty: bool,
+}
+
+impl StartupHydrationPublishCadence {
+    fn new(now: TokioInstant) -> Self {
+        Self {
+            batches_completed: 0,
+            next_publish_at: now + STARTUP_HYDRATION_PUBLISH_INTERVAL,
+            batch_only_dirty: false,
+        }
+    }
+
+    fn note_batch_completed(&mut self, published: bool, now: TokioInstant) {
+        self.batches_completed = self.batches_completed.saturating_add(1);
+        if published {
+            self.note_published(now);
+        } else {
+            self.batch_only_dirty = true;
+        }
+    }
+
+    fn note_published(&mut self, now: TokioInstant) {
+        self.batch_only_dirty = false;
+        self.next_publish_at = now + STARTUP_HYDRATION_PUBLISH_INTERVAL;
+    }
+
+    fn force_immediate(&mut self) {
+        self.batch_only_dirty = false;
+    }
+
+    fn should_publish_now(&self, now: TokioInstant) -> bool {
+        !self.batch_only_dirty
+            || self.batches_completed <= STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES
+            || now >= self.next_publish_at
+    }
+
+    /// Flush deferred hydration-batch publishes before long async work that
+    /// holds `&mut AppClient` while host reads answer from `ReadState`.
+    fn flush_before_work(&mut self, client: &AppClient) {
+        if self.batch_only_dirty {
+            client.publish_pending_read_state();
+            self.note_published(TokioInstant::now());
+        }
+    }
+}
+
 /// Legacy rows promoted per steady-state maintenance tick. Keep this much
 /// smaller than the storage API's hard maximum so a message-heavy account
 /// remains responsive and shutdown never waits on a history-sized batch.
@@ -6327,18 +6391,28 @@ async fn run_startup_hydration_pipeline(
     let batch_delay = startup_hydration_batch_test_delay(app);
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
     let mut pipeline_ok = true;
-    let mut next_batch = TokioInstant::now() + batch_delay;
+    let started_now = TokioInstant::now();
+    let mut publish_cadence = StartupHydrationPublishCadence::new(started_now);
+    let mut next_batch = started_now + batch_delay;
     let mut turns = 0usize;
     let mut wakeups = shared.local_submission_wakeups.subscribe();
-    let mut next_submission = Some(TokioInstant::now());
+    let mut next_submission = Some(started_now);
     let gate = shared.local_submission_gate(account_id_hex);
     let mut attachment_controls = shared.attachment_cancellations.subscribe();
-    let mut next_attachment = TokioInstant::now();
+    let mut next_attachment = started_now;
     loop {
         if client.device_unlinked() {
             return StartupHydrationOutcome::DeviceUnlinked;
         }
-        client.publish_pending_read_state();
+        let now = TokioInstant::now();
+        if publish_cadence.should_publish_now(now) {
+            let had_batch_dirty = publish_cadence.batch_only_dirty;
+            let unit_open = client.read_state_unit_is_open();
+            client.publish_pending_read_state();
+            if had_batch_dirty || unit_open {
+                publish_cadence.note_published(TokioInstant::now());
+            }
+        }
         fanout_tail_runs.adopt(client);
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
@@ -6402,11 +6476,13 @@ async fn run_startup_hydration_pipeline(
                 return StartupHydrationOutcome::Shutdown { explicit: stop.is_ok() };
             }
             Some(ended) = fanout_tail_runs.next(), if !force_batch && fanout_tail_runs.is_running() => {
+                publish_cadence.force_immediate();
                 client.open_read_state_unit();
                 fanout_tail_runs.settle(client, ended);
                 continue;
             }
             Some(done) = media_http_rx.recv(), if !force_batch => {
+                publish_cadence.force_immediate();
                 settle_startup_media(client, done, shared, media_http, publish).await;
                 next_attachment = TokioInstant::now();
                 continue;
@@ -6414,6 +6490,7 @@ async fn run_startup_hydration_pipeline(
             _ = std::future::ready(()), if !force_batch && next_foreground.is_some() => {
                 let (index, activate) = next_foreground.expect("ready foreground command");
                 if !activate {
+                    publish_cadence.force_immediate();
                     client.open_read_state_unit();
                     let DeferredStartupCommand::Command(command) = deferred.remove(index) else {
                         unreachable!("foreground command index");
@@ -6439,6 +6516,7 @@ async fn run_startup_hydration_pipeline(
                 let Some(command) = command else {
                     return StartupHydrationOutcome::Shutdown { explicit: false };
                 };
+                publish_cadence.force_immediate();
                 client.open_read_state_unit();
                 handle_startup_hydration_command(
                     client, command, deferred, publish, shared,
@@ -6465,6 +6543,7 @@ async fn run_startup_hydration_pipeline(
                     }
                     true
                 } else {
+                    publish_cadence.flush_before_work(client);
                     client.open_read_state_unit();
                     context.commands.took_submission_turn();
                     let retry = crate::client::boxed(|| {
@@ -6508,8 +6587,9 @@ async fn run_startup_hydration_pipeline(
             }
             _ = tokio::time::sleep_until(next_batch) => false,
         };
-        client.open_read_state_unit();
         if activate {
+            publish_cadence.flush_before_work(client);
+            client.open_read_state_unit();
             tokio::select! {
                 biased;
                 _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
@@ -6529,6 +6609,7 @@ async fn run_startup_hydration_pipeline(
             }
             continue;
         }
+        client.open_read_state_unit();
         let progress = match client
             .runtime
             .hydrate_next_groups(&hydration_order, STARTUP_HYDRATION_BATCH_SIZE)
@@ -6546,9 +6627,19 @@ async fn run_startup_hydration_pipeline(
         };
         // Project recovery and quarantine events without retrying unrelated
         // retained fanouts, even if a foreground send activated transport.
-        if let Ok(summary) = client.drain_hydrated_session_events().await {
+        let summary = client.drain_hydrated_session_events().await;
+        // Close the unit while leaving `dirty.all` set: if `publish.summary`
+        // emits an event, `emit(Emit::Quiescent)` publishes all hydrated groups
+        // first and clears the dirty mark; otherwise the mark waits for the
+        // cadence gate before triggering a full background rebuild (mdk#4851).
+        client.close_read_state_unit();
+        let published_before = client.published_read_state().map(|state| state.version);
+        if let Ok(summary) = summary {
             publish.summary(client, &summary);
         }
+        let published_after = client.published_read_state().map(|state| state.version);
+        publish_cadence
+            .note_batch_completed(published_after != published_before, TokioInstant::now());
         if progress.remaining == 0 {
             break;
         }
@@ -6570,6 +6661,8 @@ async fn run_startup_hydration_pipeline(
     // Live group state is readable now; finish the projection repairs that
     // the deferred open deliberately skipped.
     finish_deferred_hydration_reconciliation(client);
+    client.mark_read_state_dirty();
+    client.close_read_state_unit();
     client.publish_read_state();
     StartupHydrationOutcome::Completed
 }
@@ -13009,6 +13102,60 @@ mod tests {
             .expect("the worker acknowledges the hydration request")
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn startup_hydration_publish_cadence_publishes_eager_batches_then_throttles() {
+        let start = TokioInstant::now();
+        let mut cadence = StartupHydrationPublishCadence::new(start);
+
+        // Before any batch, non-batch turns are never throttled.
+        assert!(cadence.should_publish_now(start));
+
+        // Eager prefix batches publish immediately without waiting for the interval.
+        for batch in 1..=STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES {
+            let now = start + Duration::from_millis(batch as u64);
+            cadence.note_batch_completed(false, now);
+            assert!(
+                cadence.should_publish_now(now),
+                "eager batch {batch} must publish immediately"
+            );
+            cadence.note_published(now);
+        }
+
+        // Later batches inside the publish interval defer full rebuilds until the
+        // interval elapses.
+        let mid = start + Duration::from_millis(50);
+        cadence.note_batch_completed(false, mid);
+        assert!(
+            !cadence.should_publish_now(mid),
+            "post-eager batch within publish interval must defer"
+        );
+        let due = start
+            + Duration::from_millis(STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES as u64)
+            + STARTUP_HYDRATION_PUBLISH_INTERVAL;
+        assert!(
+            cadence.should_publish_now(due),
+            "batch must publish once the interval elapses"
+        );
+        cadence.note_published(due);
+
+        // An event-triggered publish during a batch clears pending deferral and
+        // starts a fresh interval; a command forces an immediate publish.
+        let event_at = due + Duration::from_millis(10);
+        cadence.note_batch_completed(true, event_at);
+        assert!(!cadence.batch_only_dirty);
+        let after_event = event_at + Duration::from_millis(10);
+        cadence.note_batch_completed(false, after_event);
+        assert!(
+            !cadence.should_publish_now(after_event),
+            "event-triggered publish must reset the throttle interval"
+        );
+        cadence.force_immediate();
+        assert!(
+            cadence.should_publish_now(after_event),
+            "commands must force an immediate publish"
+        );
     }
 
     // Paused time pins the production retry deadlines without wall-clock sleeps.

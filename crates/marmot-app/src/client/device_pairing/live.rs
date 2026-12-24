@@ -2470,6 +2470,7 @@ impl AppClient {
         self.forget_group_local(&removal.group_id).await?;
         self.linked_devices_changed = true;
         self.sync_device_tag_group()?;
+        self.mark_read_state_dirty();
         if removal.link_failed {
             match self.device_pairing.new_device.as_mut() {
                 Some(link) if matches!(link.outcome, Some(NewDeviceOutcome::Linked)) => {
