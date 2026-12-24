@@ -28,6 +28,11 @@ Use `submit_tagged_sticker` with the pack coordinate, shortcode, and plaintext
 SHA-256 in a `StickerRefFfi`, plus any context tags. MDK checks the reference
 against the account's sticker catalog and builds the `sticker` tag.
 
+Use `submit_tagged_poll` for a poll, with the inputs of `create_tagged_poll`
+plus a client token. The [poll limits](POLLS.md) apply at admission, so an invalid
+question, option, deadline, or context tag leaves the token unused. The question,
+options, poll type, deadline, and tags are all part of the request.
+
 `send_custom_event_with_client_token` admits an app-defined event the same way. Use it
 for an answer or a control sent to an agent (kind 1202), so that retrying a token after
 a restart does not send an interrupt twice. A 1202 has no timeline row, so it gets

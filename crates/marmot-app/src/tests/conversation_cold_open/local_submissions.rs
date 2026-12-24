@@ -1952,6 +1952,94 @@ async fn tagged_text_and_tagged_edit_are_crash_safe_by_token() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// An invalid poll leaves its token unused, and an admitted token stays bound
+/// to every poll field, so a retry can never stand in for a different poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_submission_validates_first_and_binds_every_field_to_its_token() {
+    use cgka_traits::PollType::{MultipleChoice, SingleChoice};
+
+    let h = History::new(0).await;
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let ends_at = Some(crate::unix_now_seconds() + 3_600);
+    let context = vec![tag("effect", "party")];
+    let submit = |question: &str, options: &[&str], poll_type, ends_at, tags: &[Vec<String>]| {
+        runtime.submit_tagged_poll(
+            "alice",
+            &h.group,
+            question.into(),
+            options.iter().map(|label| (*label).into()).collect(),
+            poll_type,
+            ends_at,
+            tags.to_vec(),
+            "poll-token".into(),
+        )
+    };
+    let drinks = &["Tea", "Coffee"][..];
+
+    for (refused, reason) in [
+        (
+            submit("Drink?", &["Tea"], SingleChoice, None, &[]).await,
+            "poll must contain between 2 and 10 options",
+        ),
+        (
+            submit("Drink?", drinks, SingleChoice, Some(1), &[]).await,
+            "poll deadline is invalid or exceeds the maximum lifetime",
+        ),
+        (
+            submit(
+                "Drink?",
+                drinks,
+                SingleChoice,
+                None,
+                &[tag("polltype", "multiplechoice")],
+            )
+            .await,
+            "poll context cannot override poll fields",
+        ),
+    ] {
+        assert!(
+            matches!(&refused, Err(AppError::InvalidAppMessagePayload(detail)) if detail == reason),
+            "expected {reason:?}, got {refused:?}"
+        );
+        assert_eq!(
+            runtime
+                .local_send_status("alice", &h.group, "poll-token")
+                .unwrap(),
+            None
+        );
+    }
+
+    let sent = submit("Drink?", drinks, SingleChoice, ends_at, &context)
+        .await
+        .unwrap();
+    for changed in [
+        submit("Snack?", drinks, SingleChoice, ends_at, &context).await,
+        submit(
+            "Drink?",
+            &["Coffee", "Tea"],
+            SingleChoice,
+            ends_at,
+            &context,
+        )
+        .await,
+        submit("Drink?", drinks, MultipleChoice, ends_at, &context).await,
+        submit("Drink?", drinks, SingleChoice, None, &context).await,
+        submit("Drink?", drinks, SingleChoice, ends_at, &[]).await,
+    ] {
+        assert!(
+            matches!(&changed, Err(AppError::InvalidAppMessagePayload(detail)) if detail.contains("another submission")),
+            "expected a changed request, got {changed:?}"
+        );
+    }
+    assert_eq!(
+        submit("Drink?", drinks, SingleChoice, ends_at, &context)
+            .await
+            .unwrap(),
+        sent
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_event_submission_is_crash_safe_by_token() {
     let h = History::new(0).await;

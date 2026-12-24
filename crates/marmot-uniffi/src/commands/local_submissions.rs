@@ -247,6 +247,39 @@ impl Marmot {
             .into())
     }
 
+    /// Durably admit a poll with context tags under [`Marmot::create_tagged_poll`]'s rules.
+    /// The original fields, tags and token recover the same poll after restart.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
+    pub async fn submit_tagged_poll(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        question: String,
+        options: Vec<String>,
+        poll_type: PollTypeFfi,
+        ends_at: Option<u64>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_tagged_poll(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                question,
+                options,
+                poll_type.into(),
+                ends_at,
+                tags,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
     /// Durably admit an app-defined event under [`Marmot::send_custom_event`]'s
     /// rules, such as an answer or a control for an agent (kind 1202). The
     /// same token after a restart returns the same event and sends nothing.

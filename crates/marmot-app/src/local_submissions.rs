@@ -103,8 +103,16 @@ pub(crate) fn retained_event(
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum LocalTypedSend {
-    Thread { parent_message_id: String },
+    Thread {
+        parent_message_id: String,
+    },
     Sticker(crate::AppStickerRef),
+    /// The question is the request's `content`.
+    Poll {
+        options: Vec<String>,
+        poll_type: cgka_traits::PollType,
+        ends_at: Option<u64>,
+    },
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -191,6 +199,17 @@ impl LocalMessageRequest {
                 },
                 LocalTypedSend::Sticker(sticker_ref) => AppMessageIntent::Sticker {
                     sticker_ref: sticker_ref.clone(),
+                    message_tags: self.tags.clone(),
+                },
+                LocalTypedSend::Poll {
+                    options,
+                    poll_type,
+                    ends_at,
+                } => AppMessageIntent::Poll {
+                    question: self.content.clone(),
+                    options: options.clone(),
+                    poll_type: *poll_type,
+                    ends_at: *ends_at,
                     message_tags: self.tags.clone(),
                 },
             }

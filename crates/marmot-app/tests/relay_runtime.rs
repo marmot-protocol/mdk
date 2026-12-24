@@ -4073,6 +4073,31 @@ async fn tagged_poll_sticker_peer() {
             .unwrap()
             .is_none()
     );
+    let poll_token = "durable-poll-token";
+    let submit_poll = async |runtime: &MarmotAppRuntime| {
+        runtime
+            .submit_tagged_poll(
+                a,
+                &group,
+                "Snack?".into(),
+                vec!["Cake".into(), "Fruit".into()],
+                cgka_traits::PollType::SingleChoice,
+                None,
+                tags.clone(),
+                poll_token.into(),
+            )
+            .await
+            .unwrap()
+    };
+    let sent_poll = timeout(Duration::from_secs(5), submit_poll(&runtime))
+        .await
+        .expect("poll admission waited for relay publication");
+    let pending = runtime
+        .timeline_message(a, &group_hex, &sent_poll.message_id_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.client_token.as_deref(), Some(poll_token));
+    assert_eq!(pending.poll.unwrap().question, "Snack?");
     drop(bob_timeline);
     runtime.shutdown_and_close().await.unwrap();
     gate.release();
@@ -4093,17 +4118,39 @@ async fn tagged_poll_sticker_peer() {
             message_id_hex: sent.message_id_hex.clone()
         })
     );
+    assert_eq!(
+        runtime.local_send_status(a, &group, poll_token).unwrap(),
+        Some(marmot_app::LocalSendStatus::Queued {
+            message_id_hex: sent_poll.message_id_hex.clone()
+        })
+    );
     runtime.start().await.unwrap();
     let replay = runtime
         .submit_tagged_sticker(a, &group, sticker.clone(), tags.clone(), token.into())
         .await
         .unwrap();
     assert_eq!(replay, sent);
+    assert_eq!(submit_poll(&runtime).await, sent_poll);
+    // The peer may receive the backlog in any order.
+    let mut undelivered = vec![sticker_id, &sent_poll.message_id_hex];
     wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::MessageReceived(m)
-            if &m.account_id_hex == b && m.message.message_id_hex == *sticker_id)
+        if let MarmotAppEvent::MessageReceived(m) = event
+            && &m.account_id_hex == b
+        {
+            undelivered.retain(|id| **id != m.message.message_id_hex);
+        }
+        undelivered.is_empty()
     })
     .await;
+    let peer = runtime
+        .timeline_message(b, &group_hex, &sent_poll.message_id_hex)
+        .unwrap()
+        .unwrap();
+    for tag in &tags {
+        assert!(peer.tags.contains(tag));
+    }
+    assert_eq!(peer.poll.unwrap().question, "Snack?");
+    assert_sender_only_token(&runtime, a, b, &group_hex, &sent_poll);
     let peer = runtime
         .timeline_message(b, &group_hex, sticker_id)
         .unwrap()
