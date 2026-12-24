@@ -284,11 +284,13 @@ fn openmls_values(
     tx: &rusqlite::Connection,
     mls_group_key: &[u8],
 ) -> StorageResult<Vec<OpenMlsValueSnapshot>> {
+    // Unary `+` keeps SQLite on `idx_openmls_values_group` instead of scanning
+    // the primary key across every group to avoid sorting a single group's rows.
     let mut stmt = tx
         .prepare_cached(
             "SELECT label, storage_key, group_key, value FROM openmls_values
              WHERE provider_version = ?1 AND group_key = ?2
-             ORDER BY storage_key",
+             ORDER BY +storage_key",
         )
         .storage()?;
     stmt.query_map(

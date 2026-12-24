@@ -1790,3 +1790,256 @@ fn attachment_acquisition_timeline_triggers_avoid_full_scans() {
         "timeline invalidation trigger VM work must stay constant as group aa grows 16x"
     );
 }
+
+/// Capturing a group snapshot must read `openmls_values` through the group
+/// index rather than scanning the primary key across every group in the
+/// account, while preserving `storage_key` order (mdk#4850).
+#[test]
+fn snapshot_openmls_values_query_work() {
+    use crate::base::test_support::sample_group;
+    use crate::protocol::openmls_storage::mls_group_key;
+    use openmls_traits::storage::CURRENT_VERSION;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let target_group = GroupId::new(vec![0xaa; 4]);
+    let target_mls_key = mls_group_key(&target_group).unwrap();
+    // Labels sort `a < m < z` while storage keys sort `k1 < k2 < k3`, so
+    // reading `idx_openmls_values_group (provider_version, group_key, label)`
+    // without preserving `storage_key` order would reorder these rows.
+    let target_rows: [(&[u8], &[u8], &[u8]); 3] = [
+        (b"z-label", b"snap-k1", b"val-1"),
+        (b"a-label", b"snap-k2", b"val-2"),
+        (b"m-label", b"snap-k3", b"val-3"),
+    ];
+
+    let mut previous = None;
+    let mut previous_blob: Option<Vec<u8>> = None;
+    for unrelated_groups in [16_i64, 256_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store
+            .put_group(&sample_group(target_group.clone(), 1, 1))
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            for (label, storage_key, value) in target_rows {
+                conn.execute(
+                    "INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![CURRENT_VERSION, label, storage_key, &target_mls_key, value],
+                )
+                .unwrap();
+            }
+            // Seed 16 OpenMLS values per unrelated group (256 vs 4,096 rows)
+            // without running ANALYZE, matching production.
+            conn.execute(
+                "WITH RECURSIVE
+                     g(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM g WHERE i < ?1),
+                     k(j) AS (VALUES(1) UNION ALL SELECT j + 1 FROM k WHERE j < 16)
+                 INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value)
+                 SELECT ?2, CAST('lbl' AS BLOB),
+                     CAST(printf('other-%06d-%02d', g.i, k.j) AS BLOB),
+                     CAST(printf('grp-%06d', g.i) AS BLOB),
+                     x'01'
+                 FROM g, k",
+                rusqlite::params![unrelated_groups, CURRENT_VERSION],
+            )
+            .unwrap();
+        }
+
+        let (_, steps) = measure(&store, || {
+            store
+                .create_group_state_snapshot(&target_group, "snap-1")
+                .unwrap();
+        });
+
+        let blob: Vec<u8> = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT snapshot FROM cgka_group_snapshots WHERE group_id = ?1 AND name = 'snap-1'",
+                [target_group.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Verify exact byte-order of `storage_key` entries inside the encoded
+        // snapshot (`snap-k1` < `snap-k2` < `snap-k3`, not label order).
+        let pos = |needle: &[u8]| {
+            blob.windows(needle.len())
+                .position(|w| w == needle)
+                .expect("snapshot blob must contain storage_key")
+        };
+        assert!(
+            pos(b"snap-k1") < pos(b"snap-k2") && pos(b"snap-k2") < pos(b"snap-k3"),
+            "snapshot must keep openmls_values ordered by storage_key"
+        );
+        if let Some(ref prev_blob) = previous_blob {
+            assert_eq!(
+                &blob, prev_blob,
+                "snapshot contents must be identical regardless of unrelated groups"
+            );
+        } else {
+            previous_blob = Some(blob);
+        }
+
+        assert!(
+            steps < 1_000,
+            "snapshot openmls_values work must stay small (unrelated_groups={unrelated_groups}, steps={steps})"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(
+                steps, prev,
+                "snapshot openmls_values work must not grow with unrelated groups"
+            );
+        }
+    }
+}
+
+/// Listing group-scoped transport fanouts must seek the group index and skip
+/// Welcome rows (`group_id IS NULL`), while preserving `insert_order` (mdk#4850).
+#[test]
+fn list_group_transport_fanouts_query_work() {
+    use crate::base::test_support::{gid, mid, sample_group};
+    use cgka_traits::maintenance::{
+        DurableTransportFanout, TransportFanoutAttemptState, TransportFanoutTarget,
+    };
+    use cgka_traits::storage::MaintenanceStorage;
+    use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+    use cgka_traits::types::MemberId;
+    use cgka_traits::{Timestamp, TransportEndpoint, TransportPublishTarget};
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let group_a = gid(0x01);
+    let group_b = gid(0x02);
+    let make_group_fanout = |id: u8, group_id: GroupId| DurableTransportFanout {
+        id: mid(id),
+        group_id: Some(group_id.clone()),
+        evolution_id: None,
+        exact_message: TransportMessage {
+            id: mid(id),
+            payload: vec![id],
+            timestamp: Timestamp(100),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: vec![id; 32],
+            },
+        },
+        pow_message: None,
+        target: TransportPublishTarget::Group {
+            group_id,
+            transport_group_id: vec![id; 32],
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        },
+        targets: vec![TransportFanoutTarget {
+            endpoint: TransportEndpoint("wss://relay.example".into()),
+            state: TransportFanoutAttemptState::Accepted,
+            attempt_count: 1,
+            last_attempt_at: Some(Timestamp(105)),
+            failure_code: None,
+        }],
+        required_acks: 1,
+        evolution_confirmed: false,
+        possible_exposure: false,
+        created_at: Timestamp(100),
+        bounded_until: Some(Timestamp(200)),
+    };
+    let template_welcome = DurableTransportFanout {
+        id: mid(0xff),
+        group_id: None,
+        evolution_id: None,
+        exact_message: TransportMessage {
+            id: mid(0xff),
+            payload: vec![0xff],
+            timestamp: Timestamp(100),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".into()),
+            envelope: TransportEnvelope::Welcome {
+                recipient: MemberId::new(vec![0x09; 32]),
+            },
+        },
+        pow_message: None,
+        target: TransportPublishTarget::Inbox {
+            recipient: MemberId::new(vec![0x09; 32]),
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        },
+        targets: vec![TransportFanoutTarget {
+            endpoint: TransportEndpoint("wss://relay.example".into()),
+            state: TransportFanoutAttemptState::Accepted,
+            attempt_count: 1,
+            last_attempt_at: Some(Timestamp(105)),
+            failure_code: None,
+        }],
+        required_acks: 1,
+        evolution_confirmed: false,
+        possible_exposure: false,
+        created_at: Timestamp(100),
+        bounded_until: Some(Timestamp(200)),
+    };
+
+    let mut previous = None;
+    for welcome_count in [256_i64, 4_096_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store
+            .put_group(&sample_group(group_a.clone(), 1, 1))
+            .unwrap();
+        store
+            .put_group(&sample_group(group_b.clone(), 1, 1))
+            .unwrap();
+        // Seed one Welcome template via the public API to obtain valid encoded
+        // `record` and `schedule` blobs, then clone it for `welcome_count` rows
+        // (no ANALYZE, matching production).
+        store.put_transport_fanout(&template_welcome).unwrap();
+        let (welcome_record, welcome_schedule): (Vec<u8>, Vec<u8>) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT record, schedule FROM cgka_transport_fanout WHERE id = ?1",
+                [template_welcome.id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        store.delete_transport_fanout(&template_welcome.id).unwrap();
+
+        // Insert group fanouts with interleaved `group_id` (`group_b`, then
+        // `group_a`, then `group_b`) so index order on `(group_id, insert_order)`
+        // differs from `insert_order`.
+        store
+            .put_transport_fanout(&make_group_fanout(1, group_b.clone()))
+            .unwrap();
+        store
+            .put_transport_fanout(&make_group_fanout(2, group_a.clone()))
+            .unwrap();
+        store
+            .put_transport_fanout(&make_group_fanout(3, group_b.clone()))
+            .unwrap();
+
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < ?1)
+                 INSERT INTO cgka_transport_fanout (id, group_id, insert_order, record, schedule)
+                 SELECT CAST(printf('w%031x', x) AS BLOB), NULL, 100 + x, ?2, ?3 FROM n",
+                rusqlite::params![welcome_count, &welcome_record, &welcome_schedule],
+            )
+            .unwrap();
+
+        let (fanouts, steps) = measure(&store, || store.list_group_transport_fanouts().unwrap());
+        let ids: Vec<_> = fanouts.iter().map(|fanout| fanout.id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![mid(1), mid(2), mid(3)],
+            "group transport fanouts must exclude Welcome rows and stay in insert_order"
+        );
+        assert!(
+            steps < 1_000,
+            "list_group_transport_fanouts work must stay small (welcome_count={welcome_count}, steps={steps})"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(
+                steps, prev,
+                "list_group_transport_fanouts work must not grow with Welcome rows"
+            );
+        }
+    }
+}

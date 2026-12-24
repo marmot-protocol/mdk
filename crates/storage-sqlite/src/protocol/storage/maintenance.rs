@@ -257,9 +257,12 @@ impl MaintenanceStorage for SqliteAccountStorage {
     }
 
     fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
+        // `group_id` is a BLOB foreign key to `cgka_groups(id)`, so `>= x''`
+        // seeks past NULL Welcome rows in `cgka_transport_fanout_group_idx`,
+        // and `+insert_order` keeps SQLite off the full `insert_order` scan.
         self.list_records(
             "SELECT record FROM cgka_transport_fanout
-                 WHERE group_id IS NOT NULL ORDER BY insert_order",
+                 WHERE group_id >= x'' ORDER BY +insert_order",
             [],
             decode_transport_fanout,
         )
