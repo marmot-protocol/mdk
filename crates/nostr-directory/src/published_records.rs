@@ -285,12 +285,14 @@ pub(crate) struct DirectorySelection<T> {
     pub(crate) rejected_future: bool,
 }
 
+/// Oldest first, and on a tie the higher event id first, so the last version of
+/// a replaceable event is the one NIP-01 keeps.
 pub fn sort_directory_records(records: &mut [RelayEventRecord]) {
     records.sort_by(|a, b| {
         a.event
             .created_at
             .cmp(&b.event.created_at)
-            .then_with(|| a.event.id.cmp(&b.event.id))
+            .then_with(|| b.event.id.cmp(&a.event.id))
     });
 }
 
@@ -665,8 +667,6 @@ pub fn relay_list_status_from_records(
 ) -> AccountRelayListStatus {
     sort_directory_records(&mut records);
     let mut status = AccountRelayListStatus::empty();
-    let mut seen_nip65 = false;
-    let mut seen_inbox = false;
     for record in records {
         if record.event.pubkey != account_id_hex {
             continue;
@@ -675,17 +675,8 @@ pub fn relay_list_status_from_records(
             continue;
         };
         match record.event.kind {
-            KIND_NIP65_RELAY_LIST if !seen_nip65 || state.created_at > status.nip65.created_at => {
-                status.nip65 = state;
-                seen_nip65 = true;
-            }
-            KIND_MARMOT_INBOX_RELAY_LIST
-                if !seen_inbox || state.created_at > status.inbox.created_at =>
-            {
-                status.inbox = state;
-                seen_inbox = true;
-            }
-            KIND_NIP65_RELAY_LIST | KIND_MARMOT_INBOX_RELAY_LIST => {}
+            KIND_NIP65_RELAY_LIST => status.nip65 = state,
+            KIND_MARMOT_INBOX_RELAY_LIST => status.inbox = state,
             _ => continue,
         }
         push_unique_strings(

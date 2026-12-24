@@ -936,6 +936,66 @@ mod tests {
         }
     }
 
+    /// One of two versions of a replaceable event signed in the same second.
+    fn same_second_version(
+        kind: u64,
+        id: &str,
+        tags: Vec<Vec<String>>,
+        content: &str,
+    ) -> RelayEventRecord {
+        RelayEventRecord {
+            endpoints: vec![TransportEndpoint("wss://relay.example".to_owned())],
+            event: NostrTransportEvent {
+                id: id.repeat(64),
+                pubkey: "11".repeat(32),
+                created_at: 1_700_000_000,
+                kind,
+                tags,
+                content: content.to_owned(),
+                sig: None,
+            },
+        }
+    }
+
+    /// A follow edit republishes the list this returns, so the version other
+    /// clients dropped would replace the one they show.
+    #[test]
+    fn a_same_second_follow_list_tie_keeps_the_lower_id_in_either_order() {
+        let follow = |account: &str| vec![vec!["p".to_owned(), account.repeat(32)]];
+        let kept = same_second_version(KIND_NOSTR_CONTACT_LIST, "0", follow("aa"), "kept");
+        let dropped = same_second_version(KIND_NOSTR_CONTACT_LIST, "f", follow("bb"), "dropped");
+
+        for records in [vec![kept.clone(), dropped.clone()], vec![dropped, kept]] {
+            let current = latest_current_follow_list_from_records(
+                &"11".repeat(32),
+                records,
+                DirectoryFreshness::at(1_700_000_000, std::time::Duration::ZERO),
+            )
+            .value
+            .expect("the account has a follow list");
+
+            assert_eq!(current.follow_list.follows, vec!["aa".repeat(32)]);
+            assert_eq!(current.content, "kept");
+        }
+    }
+
+    #[test]
+    fn a_same_second_profile_tie_keeps_the_lower_id_in_either_order() {
+        let kept = same_second_version(KIND_NOSTR_METADATA, "0", Vec::new(), r#"{"name":"kept"}"#);
+        let dropped = same_second_version(
+            KIND_NOSTR_METADATA,
+            "f",
+            Vec::new(),
+            r#"{"name":"dropped"}"#,
+        );
+
+        for records in [vec![kept.clone(), dropped.clone()], vec![dropped, kept]] {
+            let profiles = latest_profiles_from_records(records);
+
+            assert_eq!(profiles[&"11".repeat(32)].name.as_deref(), Some("kept"));
+        }
+    }
+
     #[test]
     fn legacy_flattened_extra_banner_promotes_to_typed_field() {
         // Before `banner` was typed, serde's flattened `extra` map wrote it at
