@@ -2525,9 +2525,8 @@ pub(crate) fn observe_event(
     outer_transport_at: Option<u64>,
     allow_loopback_http: bool,
 ) -> Option<ReceivedMessage> {
-    if let Some(projection) = group_projection
-        && let Some(group_id) = event_group_id(event)
-    {
+    if let Some(projection) = group_projection {
+        let group_id = event_group_id(event);
         let confirmation = match event {
             GroupEvent::GroupCreated { .. } => GroupConfirmationProjection::Accepted,
             GroupEvent::GroupJoined {
@@ -2658,7 +2657,7 @@ pub(crate) fn host_group_event(event: &GroupEvent) -> GroupEvent {
     }
 }
 
-pub(crate) fn event_group_id(event: &GroupEvent) -> Option<&GroupId> {
+pub(crate) fn event_group_id(event: &GroupEvent) -> &GroupId {
     match event {
         GroupEvent::LocalGroupCopyTerminated { group_id, .. }
         | GroupEvent::LocalGroupCopyRestored { group_id }
@@ -2678,7 +2677,7 @@ pub(crate) fn event_group_id(event: &GroupEvent) -> Option<&GroupId> {
         | GroupEvent::GroupUnrecoverable { group_id, .. }
         | GroupEvent::PendingCommitRecovered { group_id, .. }
         | GroupEvent::GroupHydrationQuarantined { group_id, .. }
-        | GroupEvent::GroupHydrationRecovered { group_id, .. } => Some(group_id),
+        | GroupEvent::GroupHydrationRecovered { group_id, .. } => group_id,
     }
 }
 

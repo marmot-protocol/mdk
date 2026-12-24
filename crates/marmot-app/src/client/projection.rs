@@ -312,9 +312,7 @@ impl AppClient {
         batch_start_frontier: Option<u64>,
     ) -> Result<Option<bool>, AppError> {
         self.note_sibling_chat_gap_event(event);
-        let Some(group_id) = event_group_id(event) else {
-            return Ok(None);
-        };
+        let group_id = event_group_id(event);
         // A device group is never projected, whatever its events say. Its
         // join settles whether it is one.
         let projected = self.state.groups.contains(group_id);
