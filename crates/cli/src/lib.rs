@@ -712,7 +712,6 @@ async fn execute_inner(
         Command::CreateIdentity => {
             commands::account::identity_create_command(
                 &app,
-                runtime_info,
                 relay,
                 cli.daemon_default_account_relays,
                 cli.daemon_discovery_relays,
@@ -746,7 +745,6 @@ async fn execute_inner(
             } else {
                 commands::account::identity_login_command(
                     &app,
-                    runtime_info,
                     identity,
                     import_nsec.take(),
                     nsec_stdin,
@@ -768,10 +766,12 @@ async fn execute_inner(
                 &app,
                 command,
                 runtime_info,
-                account_flag,
-                relay,
-                cli.daemon_default_account_relays,
-                cli.daemon_discovery_relays,
+                commands::account::AccountCommandContext {
+                    account_flag,
+                    relay,
+                    daemon_default_account_relays: cli.daemon_default_account_relays,
+                    daemon_discovery_relays: cli.daemon_discovery_relays,
+                },
                 import_nsec.take(),
                 import_bunker.take(),
             )
