@@ -158,7 +158,7 @@ impl RelayChecks {
 
     /// Arm, update, or clear the local wakeup timer for the earliest active
     /// warning snooze expiry or 12-hour hysteresis threshold crossing.
-    pub(super) fn sync_local_wakeup(&mut self, earliest_wakeup_unix: Option<u64>) {
+    pub(super) fn sync_local_wakeup(&mut self, earliest_wakeup_unix: Option<u64>, now_unix: u64) {
         match earliest_wakeup_unix {
             None => {
                 self.local_wakeup_unix = None;
@@ -169,8 +169,7 @@ impl RelayChecks {
                 {
                     return;
                 }
-                let now = crate::unix_now_seconds();
-                let delay = Duration::from_secs(wakeup_unix.saturating_sub(now).max(1));
+                let delay = Duration::from_secs(wakeup_unix.saturating_sub(now_unix).max(1));
                 self.local_wakeup_unix = Some(wakeup_unix);
                 self.local_wakeup_sleep =
                     Some(Box::pin(tokio::time::sleep_until(Instant::now() + delay)));

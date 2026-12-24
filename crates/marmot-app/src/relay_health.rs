@@ -1730,7 +1730,7 @@ impl crate::MarmotApp {
             lists,
             &merged_snapshot,
             &dismissals,
-            crate::unix_now_seconds(),
+            self.wall_now_seconds(),
         )
         .0
     }
@@ -1780,7 +1780,7 @@ impl crate::MarmotApp {
             &lists,
             &merged_snapshot,
             &dismissals,
-            crate::unix_now_seconds(),
+            self.wall_now_seconds(),
         );
         if let Some(cache) = &cache {
             if !stale_dismissals.is_empty() {
@@ -1887,7 +1887,7 @@ impl crate::MarmotApp {
         if warning.severity == RelayWarningSeverity::Critical {
             return Err(crate::AppError::RelayWarningNotDismissible);
         }
-        let now = crate::unix_now_seconds();
+        let now = self.wall_now_seconds();
         let record = RelayWarningDismissalRecord {
             warning_kind: kind.as_storage_str().to_owned(),
             affected_relays_fingerprint: warning.affected_relays_fingerprint.clone(),

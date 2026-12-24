@@ -12809,8 +12809,8 @@ fn publish_relay_health_change(
             publish_relay_check_state(relay_check_state, client, relay_checks);
         }
     }
-    let next_local_wakeup_unix = raw_health.next_local_wakeup_unix(client.wall_now_seconds());
-    relay_checks.sync_local_wakeup(next_local_wakeup_unix);
+    let now_unix = client.wall_now_seconds();
+    relay_checks.sync_local_wakeup(raw_health.next_local_wakeup_unix(now_unix), now_unix);
     let health = raw_health.announced();
     if announced.as_ref() == Some(&health) {
         return true;
