@@ -644,7 +644,7 @@ fn hold_back_unsaved(summary: &mut SyncSummary, unsaved: &HashSet<String>) -> Sy
             unsaved_group(&message.group_id)
         }),
         events: take(&mut summary.events, |event| {
-            event_group_id(event).is_some_and(unsaved_group)
+            unsaved_group(event_group_id(event))
         }),
         projection_updates: take(&mut summary.projection_updates, |update| {
             unsaved.contains(&update.group_id_hex)
@@ -666,16 +666,15 @@ fn defer_event_projection(
     summary: &mut SyncSummary,
     host_may_see_group: impl Fn(&GroupId) -> bool,
 ) -> bool {
-    if projected
-        || !event_group_id(event).is_some_and(|group_id| deferred_groups.contains(group_id))
-    {
+    let group_id = event_group_id(event);
+    if projected || !deferred_groups.contains(group_id) {
         return false;
     }
     if !matches!(
         event,
         cgka_traits::engine::GroupEvent::MessageReceived { .. }
             | cgka_traits::engine::GroupEvent::GroupJoined { .. }
-    ) && event_group_id(event).is_some_and(host_may_see_group)
+    ) && host_may_see_group(group_id)
     {
         summary.events.push(crate::groups::host_group_event(event));
     }
@@ -2565,7 +2564,7 @@ impl AppClient {
             && effects.failed_app_messages.is_empty()
             && !effects.events.iter().any(|event| {
                 if let Some(dg) = device_group
-                    && crate::groups::event_group_id(event) == Some(dg)
+                    && event_group_id(event) == dg
                 {
                     return true;
                 }
@@ -2856,17 +2855,16 @@ impl AppClient {
                 .iter()
                 .enumerate()
                 .any(|(idx, event)| {
+                    let event_group = event_group_id(event);
                     !pending
                         .progress
                         .events
                         .get(idx)
                         .is_some_and(|progress| progress.completed)
-                        && event_group_id(event).is_some_and(|event_group| {
-                            event_group == group_id
-                                || lineage
-                                    .iter()
-                                    .any(|hop| hop == &hex::encode(event_group.as_slice()))
-                        })
+                        && (event_group == group_id
+                            || lineage
+                                .iter()
+                                .any(|hop| hop == &hex::encode(event_group.as_slice())))
                 })
         })
     }
@@ -2925,7 +2923,7 @@ impl AppClient {
                 .effects
                 .events
                 .iter()
-                .any(|event| event_group_id(event) == Some(&group_id))
+                .any(|event| event_group_id(event) == &group_id)
         {
             return false;
         }
@@ -2994,7 +2992,7 @@ impl AppClient {
                 .retain(|message| &message.group_id != group_id);
             summary
                 .events
-                .retain(|event| crate::groups::event_group_id(event) != Some(group_id));
+                .retain(|event| event_group_id(event) != group_id);
             summary
                 .projection_updates
                 .retain(|update| update.group_id_hex != group_hex);
@@ -3029,14 +3027,14 @@ impl AppClient {
                 .zip(std::mem::take(&mut pending.progress.events))
                 .enumerate()
             {
-                if event_group_id(&event) != Some(group_id) {
+                if event_group_id(&event) != group_id {
                     row_cursor += usize::from(index < pending.progress.system_row_cursor);
                     kept_progress.push(progress);
                 }
             }
             std::sync::Arc::make_mut(&mut pending.effects)
                 .events
-                .retain(|event| event_group_id(event) != Some(group_id));
+                .retain(|event| event_group_id(event) != group_id);
             pending.progress.events = kept_progress;
             pending.progress.system_row_cursor = row_cursor;
             if let Some(frontiers) = &mut pending.progress.frontiers {
@@ -3052,7 +3050,7 @@ impl AppClient {
                 .retain(|message| &message.group_id != group_id);
             retained_summary
                 .events
-                .retain(|event| event_group_id(event) != Some(group_id));
+                .retain(|event| event_group_id(event) != group_id);
             retained_summary
                 .projection_updates
                 .retain(|update| update.group_id_hex != hex::encode(group_id.as_slice()));
@@ -5467,9 +5465,7 @@ impl AppClient {
         let mut frontiers = HashMap::new();
         let mut seen_group_ids = HashSet::new();
         for event in &effects.events {
-            let Some(group_id) = event_group_id(event) else {
-                continue;
-            };
+            let group_id = event_group_id(event);
             let group_id_hex = hex::encode(group_id.as_slice());
             if !seen_group_ids.insert(group_id_hex.clone()) {
                 continue;
@@ -5491,9 +5487,7 @@ impl AppClient {
         source_message_id_hex: &str,
         source_received_at: u64,
     ) -> Result<bool, AppError> {
-        let Some(group_id) = event_group_id(event) else {
-            return Ok(false);
-        };
+        let group_id = event_group_id(event);
         if super::group_is_terminal(&self.runtime, group_id) {
             return Ok(false);
         }
@@ -5548,9 +5542,7 @@ impl AppClient {
         event: &cgka_traits::engine::GroupEvent,
         frontier: u64,
     ) -> Result<bool, AppError> {
-        let Some(group_id) = event_group_id(event) else {
-            return Ok(false);
-        };
+        let group_id = event_group_id(event);
         let group_id_hex = hex::encode(group_id.as_slice());
         if self
             .pending_local_group_deletion_frontier_clears
@@ -6596,10 +6588,9 @@ impl AppClient {
             // envelope. Skip the optional skew diagnostic without an explicit
             // origin mapping; never read fallible storage just to emit a warning.
             let event_outer_transport_at = None;
-            let batch_start_frontier = event_group_id(event)
-                .and_then(|group_id| {
-                    local_group_deletion_frontiers.get(&hex::encode(group_id.as_slice()))
-                })
+            let group_id = event_group_id(event);
+            let batch_start_frontier = local_group_deletion_frontiers
+                .get(&hex::encode(group_id.as_slice()))
                 .copied();
             let crosses_frontier = if let Some(crosses) = event_progress.crosses_frontier {
                 crosses
@@ -6632,11 +6623,10 @@ impl AppClient {
                     &self.state.groups,
                     &self.stale_projection_groups,
                 );
-                let previous_group = event_group_id(event)
-                    .filter(|_| !plain_message)
-                    .and_then(|group_id| self.state_group_record(group_id));
-                let group_metadata = event_group_id(event)
-                    .and_then(|group_id| self.runtime.group_record(group_id).ok());
+                let previous_group = (!plain_message)
+                    .then(|| self.state_group_record(group_id))
+                    .flatten();
+                let group_metadata = self.runtime.group_record(group_id).ok();
                 // A Welcome and terminal commit can be released together before
                 // this app has ever projected the group. There are no retained
                 // display components to load, and terminal MLS state is gone.
@@ -6645,28 +6635,19 @@ impl AppClient {
                         group.disbanded.is_some() || group.reinitialized.is_some()
                     })
                     && previous_group.is_none()
-                    && match event_group_id(event) {
-                        Some(group_id) => self
-                            .app
-                            .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
-                            .is_none(),
-                        None => false,
-                    };
+                    && self
+                        .app
+                        .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
+                        .is_none();
                 let group_projection = if terminal_without_projection || plain_message {
                     None
-                } else if let Some(group_id) = event_group_id(event)
-                    && (drained || self.skips_quarantined_group_reads(group_id))
-                {
+                } else if drained || self.skips_quarantined_group_reads(group_id) {
                     // A quarantined group's components are unreadable until it
                     // rehydrates. A strict read would retain this batch at the
                     // head of the account queue and stall every receive.
                     self.event_group_projection_best_effort(group_id, group_metadata.as_ref())
                 } else {
-                    event_group_id(event)
-                        .map(|group_id| {
-                            self.event_group_projection(group_id, group_metadata.as_ref())
-                        })
-                        .transpose()?
+                    Some(self.event_group_projection(group_id, group_metadata.as_ref())?)
                 };
                 let projection_started = drained.then(Instant::now);
                 let observed_message = observe_event(
@@ -6684,10 +6665,7 @@ impl AppClient {
                 // policy lookup was incomplete, including on initial join)
                 // keeps taking the full projection, its messages included,
                 // until one succeeds and refreshes its record (mdk#3805).
-                if !plain_message
-                    && let Some(group_id) = event_group_id(event)
-                    && self.state.groups.contains(group_id)
-                {
+                if !plain_message && self.state.groups.contains(group_id) {
                     if group_projection
                         .as_ref()
                         .is_some_and(|projection| !projection.admin_policy_incomplete)
@@ -6735,12 +6713,10 @@ impl AppClient {
                     previous_group.as_ref(),
                     reinit_origin.as_ref(),
                 )?;
-                let updated_group = event_group_id(event)
-                    .filter(|_| !plain_message)
-                    .and_then(|group_id| self.state_group_record(group_id));
-                if previous_group != updated_group
-                    && let Some(group_id) = event_group_id(event)
-                {
+                let updated_group = (!plain_message)
+                    .then(|| self.state_group_record(group_id))
+                    .flatten();
+                if previous_group != updated_group {
                     self.mark_group_projection_dirty(group_id);
                 }
                 self.audit_observed_group_event(
@@ -7596,7 +7572,7 @@ mod runtime_group_subscription_refresh_tests {
             buffered
                 .events
                 .iter()
-                .all(|event| crate::groups::event_group_id(event) != Some(&forgotten))
+                .all(|event| crate::groups::event_group_id(event) != &forgotten)
         );
         assert!(
             buffered

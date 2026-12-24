@@ -36,10 +36,9 @@ fn bobs_chat(event: &MarmotAppEvent, bob_id: &str) -> Option<String> {
         MarmotAppEvent::ProjectionUpdated(update) if update.account_id_hex == bob_id => {
             Some(update.update.group_id_hex.clone())
         }
-        MarmotAppEvent::GroupEvent(update) if update.account_id_hex == bob_id => {
-            crate::groups::event_group_id(&update.event)
-                .map(|group_id| hex::encode(group_id.as_slice()))
-        }
+        MarmotAppEvent::GroupEvent(update) if update.account_id_hex == bob_id => Some(hex::encode(
+            crate::groups::event_group_id(&update.event).as_slice(),
+        )),
         _ => None,
     }
 }
