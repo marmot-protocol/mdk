@@ -1150,8 +1150,8 @@ fn welcome_scan_filters_rows() {
     let (tracked_ids, reads) = measure(&storage, || alice.tracked_outbound_welcome_ids().unwrap());
     assert_eq!(
         reads,
-        (2, 502),
-        "tracking must exclude non-target states in storage"
+        (2, 2),
+        "tracking must exclude chat messages and non-target states in storage"
     );
     assert_eq!(
         tracked_ids,
@@ -1164,9 +1164,29 @@ fn welcome_scan_filters_rows() {
     let (index, reads) = measure(&storage, || alice.welcome_delivery_index().unwrap());
     assert_eq!(
         reads,
-        (2, 502),
-        "combined discovery must scan each live group once"
+        (2, 2),
+        "combined discovery must scan each live group once, without its chat messages"
     );
+    assert_eq!(index.outstanding, expected);
+    assert_eq!(index.tracked_ids, tracked_ids);
+
+    // Storage cannot judge a row whose content is pending (-1) or unclassified
+    // (4), so the engine still reads it: here one chat message of each and a
+    // pending Welcome.
+    let hex_id = |id: &MessageId| hex::encode(id.as_slice());
+    storage
+        .execute_batch_for_test(&format!(
+            "UPDATE cgka_messages SET openmls_content = -1, openmls_epoch = NULL
+                 WHERE id IN (x'{}', x'{}');
+             UPDATE cgka_messages SET openmls_content = 4, openmls_epoch = NULL
+                 WHERE id = x'{}';",
+            hex_id(&MessageId::new(b"processed-application-1".to_vec())),
+            hex_id(&welcomes[0].id),
+            hex_id(&MessageId::new(b"processed-application-2".to_vec())),
+        ))
+        .unwrap();
+    let (index, reads) = measure(&storage, || alice.welcome_delivery_index().unwrap());
+    assert_eq!(reads, (2, 4), "unjudged rows must still reach the engine");
     assert_eq!(index.outstanding, expected);
     assert_eq!(index.tracked_ids, tracked_ids);
 }
