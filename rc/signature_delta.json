@@ -4,6 +4,12 @@
   "baseline_version": "0.24.0",
   "c_abi": {
     "breaking": [
+      "changed C signature `marmot_create_identity`",
+      "changed C signature `marmot_create_identity_with_initial_profile`",
+      "changed C signature `marmot_create_identity_with_profile`",
+      "changed C signature `marmot_login`",
+      "changed C signature `marmot_login_recovering_incomplete_setup`",
+      "changed C signature `marmot_nip46_login`",
       "changed C type `MarmotAccountRelayHealth`",
       "changed C type `MarmotAccountRelayWarning`",
       "changed C type `MarmotAppGroupMlsState`",
@@ -16,6 +22,21 @@
     ],
     "functions": {
       "added": [
+        {
+          "name": "marmot_account_selected_relays_only",
+          "signature": "MarmotStatus marmot_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, bool *out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_account_setup_destination_list_free",
+          "signature": "void marmot_account_setup_destination_list_free(struct MarmotAccountSetupDestinationList *list);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_account_setup_destinations",
+          "signature": "MarmotStatus marmot_account_setup_destinations(const struct MarmotClient *client, const char *account_ref, const char *const *declared_relays, uintptr_t declared_relays_len, const char *const *selected_relays, uintptr_t selected_relays_len, uint8_t selected_relays_only, struct MarmotAccountSetupDestinationList **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
         {
           "name": "marmot_apply_relay_repair",
           "signature": "MarmotStatus marmot_apply_relay_repair(const struct MarmotClient *client, const char *account_ref, const struct MarmotRelayRepairProposal *proposal, struct MarmotRelayRepairApplyOutcome **out);",
@@ -67,6 +88,11 @@
           "source": "crates/marmot-c/abi.json"
         },
         {
+          "name": "marmot_set_account_selected_relays_only",
+          "signature": "MarmotStatus marmot_set_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, uint8_t selected_relays_only);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
           "name": "marmot_set_chat_notification_mode",
           "signature": "MarmotStatus marmot_set_chat_notification_mode(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint32_t mode, struct MarmotChatNotificationSettings **out);",
           "source": "crates/marmot-c/abi.json"
@@ -77,11 +103,56 @@
           "source": "crates/marmot-c/abi.json"
         }
       ],
-      "changed": [],
+      "changed": [
+        {
+          "after": "MarmotStatus marmot_create_identity(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
+          "before": "MarmotStatus marmot_create_identity(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
+          "name": "marmot_create_identity",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_create_identity_with_initial_profile(const struct MarmotClient *client, const struct MarmotUserProfileMetadata *profile, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotIdentityCreationResult **out);",
+          "before": "MarmotStatus marmot_create_identity_with_initial_profile(const struct MarmotClient *client, const struct MarmotUserProfileMetadata *profile, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotIdentityCreationResult **out);",
+          "name": "marmot_create_identity_with_initial_profile",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_create_identity_with_profile(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotIdentityCreationResult **out);",
+          "before": "MarmotStatus marmot_create_identity_with_profile(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotIdentityCreationResult **out);",
+          "name": "marmot_create_identity_with_profile",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
+          "before": "MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
+          "name": "marmot_login",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_login_recovering_incomplete_setup(const struct MarmotClient *client, const char *nsec, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, uint8_t acknowledge_possible_key_package_orphan, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
+          "before": "MarmotStatus marmot_login_recovering_incomplete_setup(const struct MarmotClient *client, const char *nsec, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, uint8_t acknowledge_possible_key_package_orphan, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
+          "name": "marmot_login_recovering_incomplete_setup",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_nip46_login(const struct MarmotClient *client, const struct MarmotNip46Session *session, const char *const *default_relays, uintptr_t default_len, const char *const *bootstrap_relays, uintptr_t bootstrap_len, const char *const *inbox_relays, uintptr_t inbox_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
+          "before": "MarmotStatus marmot_nip46_login(const struct MarmotClient *client, const struct MarmotNip46Session *session, const char *const *default_relays, uintptr_t default_len, const char *const *bootstrap_relays, uintptr_t bootstrap_len, const char *const *inbox_relays, uintptr_t inbox_len, struct MarmotAccountSummary **out);",
+          "name": "marmot_nip46_login",
+          "source": "crates/marmot-c/abi.json"
+        }
+      ],
       "removed": []
     },
     "types": {
       "added": [
+        {
+          "definition": "typedef struct MarmotAccountSetupDestination {{ char *endpoint; bool declared; bool selected; bool public_indexer; } MarmotAccountSetupDestination;",
+          "name": "MarmotAccountSetupDestination"
+        },
+        {
+          "definition": "typedef struct MarmotAccountSetupDestinationList {{ struct MarmotAccountSetupDestination *items; uintptr_t len; } MarmotAccountSetupDestinationList;",
+          "name": "MarmotAccountSetupDestinationList"
+        },
         {
           "definition": "typedef enum MarmotChatNotificationMode {{ MARMOT_CHAT_NOTIFICATION_MODE_ALL, MARMOT_CHAT_NOTIFICATION_MODE_DIRECT_MENTIONS_ONLY, } MarmotChatNotificationMode;",
           "name": "MarmotChatNotificationMode"
@@ -296,21 +367,39 @@
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.25.0",
-  "target_sha": "d56fdc9ae8eea76ea4926dce15a8bc7fd13858af",
+  "target_sha": "ee399ff72e3ca9bd56a06cac1515eab2fd69df6b",
   "uniffi": {
     "breaking": [
+      "changed UniFFI signature `Marmot::create_identity`",
+      "changed UniFFI signature `Marmot::create_identity_with_initial_profile`",
+      "changed UniFFI signature `Marmot::create_identity_with_profile`",
+      "changed UniFFI signature `Marmot::login`",
+      "changed UniFFI signature `Marmot::login_external_signer`",
+      "changed UniFFI signature `Marmot::login_recovering_incomplete_setup`",
+      "changed UniFFI signature `Marmot::nip46_login`",
       "changed UniFFI type `AccountRelayHealthFfi`",
       "changed UniFFI type `AccountRelayWarningFfi`",
       "changed UniFFI type `AppGroupMlsStateFfi`",
       "changed UniFFI type `ChatNotificationSettingsFfi`",
       "changed UniFFI type `MarmotKitError`",
       "changed UniFFI type `Nip46ErrorFfi`",
+      "changed UniFFI type `OnboardingOptionsFfi`",
       "changed UniFFI type `RelayHealthRowFfi`",
       "changed UniFFI type `RelayRepairActionFfi`",
       "changed UniFFI type `RelayWarningKindFfi`"
     ],
     "functions": {
       "added": [
+        {
+          "name": "Marmot::account_selected_relays_only",
+          "signature": "pub fn account_selected_relays_only( &self, account_ref: String, ) -> Result<bool, MarmotKitError>",
+          "source": "src/commands/account.rs#L239"
+        },
+        {
+          "name": "Marmot::account_setup_destinations",
+          "signature": "pub fn account_setup_destinations( &self, account_ref: Option<String>, declared_relays: Vec<String>, selected_relays: Vec<String>, selected_relays_only: bool, ) -> Result<Vec<conversions::AccountSetupDestinationFfi>, MarmotKitError>",
+          "source": "src/commands/account.rs#L217"
+        },
         {
           "name": "Marmot::apply_relay_repair",
           "signature": "pub async fn apply_relay_repair( &self, account_ref: String, proposal: conversions::RelayRepairProposalFfi, ) -> Result<conversions::RelayRepairApplyOutcomeFfi, MarmotKitError>",
@@ -334,12 +423,17 @@
         {
           "name": "Marmot::nip46_replace",
           "signature": "pub async fn nip46_replace( &self, current: Arc<Nip46SessionFfi>, replacement: Arc<Nip46SessionFfi>, ) -> Result<(), MarmotKitError>",
-          "source": "src/nip46.rs#L327"
+          "source": "src/nip46.rs#L333"
         },
         {
           "name": "Marmot::propose_relay_repair",
           "signature": "pub async fn propose_relay_repair( &self, account_ref: String, scope: conversions::RelayRepairScopeFfi, ) -> Result<conversions::RelayRepairProposalFfi, MarmotKitError>",
           "source": "src/commands/relay.rs#L148"
+        },
+        {
+          "name": "Marmot::set_account_selected_relays_only",
+          "signature": "pub fn set_account_selected_relays_only( &self, account_ref: String, selected_relays_only: bool, ) -> Result<(), MarmotKitError>",
+          "source": "src/commands/account.rs#L251"
         },
         {
           "name": "Marmot::set_chat_notification_mode",
@@ -357,11 +451,58 @@
           "source": "src/subscriptions.rs#L397"
         }
       ],
-      "changed": [],
+      "changed": [
+        {
+          "after": "pub async fn create_identity( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "before": "pub async fn create_identity( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "name": "Marmot::create_identity",
+          "source": "src/commands/account.rs#L127"
+        },
+        {
+          "after": "pub async fn create_identity_with_initial_profile( &self, profile: UserProfileMetadataFfi, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
+          "before": "pub async fn create_identity_with_initial_profile( &self, profile: UserProfileMetadataFfi, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
+          "name": "Marmot::create_identity_with_initial_profile",
+          "source": "src/commands/account.rs#L189"
+        },
+        {
+          "after": "pub async fn create_identity_with_profile( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
+          "before": "pub async fn create_identity_with_profile( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
+          "name": "Marmot::create_identity_with_profile",
+          "source": "src/commands/account.rs#L158"
+        },
+        {
+          "after": "pub async fn login( &self, identity: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "before": "pub async fn login( &self, identity: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "name": "Marmot::login",
+          "source": "src/commands/account.rs#L287"
+        },
+        {
+          "after": "pub async fn login_external_signer( &self, public_key: String, signer: std::sync::Arc<dyn ExternalAccountSignerFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "before": "pub async fn login_external_signer( &self, public_key: String, signer: std::sync::Arc<dyn ExternalAccountSignerFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "name": "Marmot::login_external_signer",
+          "source": "src/commands/account.rs#L403"
+        },
+        {
+          "after": "pub async fn login_recovering_incomplete_setup( &self, nsec: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, acknowledge_possible_key_package_orphan: bool, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "before": "pub async fn login_recovering_incomplete_setup( &self, nsec: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, acknowledge_possible_key_package_orphan: bool, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "name": "Marmot::login_recovering_incomplete_setup",
+          "source": "src/commands/account.rs#L349"
+        },
+        {
+          "after": "pub async fn nip46_login( &self, session: Arc<Nip46SessionFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "before": "pub async fn nip46_login( &self, session: Arc<Nip46SessionFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
+          "name": "Marmot::nip46_login",
+          "source": "src/nip46.rs#L278"
+        }
+      ],
       "removed": []
     },
     "types": {
       "added": [
+        {
+          "definition": "pub struct AccountSetupDestinationFfi {{ pub endpoint: String, pub declared: bool, pub selected: bool, pub public_indexer: bool,}",
+          "name": "AccountSetupDestinationFfi"
+        },
         {
           "definition": "pub enum ChatNotificationModeFfi {{ All, DirectMentionsOnly,}",
           "name": "ChatNotificationModeFfi"
@@ -445,6 +586,11 @@
           "after": "pub enum Nip46ErrorFfi {{ #[error(\"invalid NIP-46 configuration or protocol response\")] Invalid, #[error(\"invalid proxy configuration\")] ProxyConfig, #[error(\"remote signer unavailable\")] Unavailable, #[error(\"remote signer request publication failed\")] RelayPublish, #[error(\"remote signer rejected the request\")] Rejected, #[error(\"remote signer identity or signed event mismatch\")] Mismatch, #[error(\"remote signer request timed out\")] Timeout, #[error(\"remote signer request cancelled\")] Cancelled, #[error(\"remote signer session logged out\")] LoggedOut, #[error(\"remote signer does not support the method\")] Unsupported, #[error(\"remote signer permissions require approval\")] PermissionApprovalRequired, #[error(\"remote signer credential storage failed\")] Storage, #[error(\"local NIP-46 request queue full\")] Busy, #[error(\"remote signer disconnected\")] Disconnected, #[error(\"remote signer request not found\")] RequestNotFound, #[error(\"account already has a different NIP-46 pairing\")] AccountBound, #[error(\"NIP-46 client key already in use\")] ClientKeyInUse,}",
           "before": "pub enum Nip46ErrorFfi {{ #[error(\"invalid NIP-46 configuration or protocol response\")] Invalid, #[error(\"invalid proxy configuration\")] ProxyConfig, #[error(\"remote signer unavailable\")] Unavailable, #[error(\"remote signer request publication failed\")] RelayPublish, #[error(\"remote signer rejected the request\")] Rejected, #[error(\"remote signer identity or signed event mismatch\")] Mismatch, #[error(\"remote signer request timed out\")] Timeout, #[error(\"remote signer request cancelled\")] Cancelled, #[error(\"remote signer session logged out\")] LoggedOut, #[error(\"remote signer does not support the method\")] Unsupported, #[error(\"remote signer permissions require approval\")] PermissionApprovalRequired, #[error(\"remote signer credential storage failed\")] Storage, #[error(\"remote signer is busy\")] Busy, #[error(\"remote signer disconnected\")] Disconnected, #[error(\"remote signer request not found\")] RequestNotFound,}",
           "name": "Nip46ErrorFfi"
+        },
+        {
+          "after": "pub struct OnboardingOptionsFfi {{ pub default_relays: Vec<String>, pub discovery_relays: Vec<String>, #[uniffi(default = [])] pub inbox_relays: Vec<String>, #[uniffi(default = false)] pub create_missing_inbox_list: bool, #[uniffi(default = false)] pub pass_device_notice_when_none_found: bool, #[uniffi(default = false)] pub selected_relays_only: bool,}",
+          "before": "pub struct OnboardingOptionsFfi {{ pub default_relays: Vec<String>, pub discovery_relays: Vec<String>, #[uniffi(default = [])] pub inbox_relays: Vec<String>, #[uniffi(default = false)] pub create_missing_inbox_list: bool, #[uniffi(default = false)] pub pass_device_notice_when_none_found: bool,}",
+          "name": "OnboardingOptionsFfi"
         },
         {
           "after": "pub struct RelayHealthRowFfi {{ pub url: String, pub roles: Vec<RelayRoleFfi>, pub state: RelayHealthStateFfi, pub fault: Option<RelayHealthFaultFfi>, pub liveness: RelayStatusFfi, pub checked_at_unix: Option<u64>, pub checking: bool, pub last_healthy_unix: Option<u64>, pub unhealthy_since_unix: Option<u64>, pub consecutive_failures: u32, pub capabilities: RelayCapabilitiesSummaryFfi,}",

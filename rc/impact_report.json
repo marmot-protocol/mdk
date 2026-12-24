@@ -49,6 +49,7 @@
       "- `wn messages send --text-stdin` reads the message text from stdin, so a program can send text without putting it in",
       "  the command's arguments, where other users of the machine can read it.",
       "- `MarmotAppRuntime::subscribe_notification_events` opts in to `NotificationSubscriptionEvent` (`Notification` and `DrainedThrough { catch_up_id }`) via `recv_event`. Hosts can release push wake locks as soon as their catch-up batch resolves. `subscribe_notifications` keeps delivering notification candidates alone (`#3863`).",
+      "- `selected_relays_only` keeps an account's setup, later relay-list and profile edits, and relay repair off the deployment's public indexers. It is saved with the account, and only `MarmotApp::set_account_selected_relays_only` lifts it. Publishing or rotating a restricted account's KeyPackage while its relay lists are not known locally fails with `MissingRelayLists` instead of asking, or publishing, the app's relays. `MarmotApp::account_setup_destinations` previews the relays setup may contact (#4671).",
       "- Use `nip46_replace` to switch an existing pairing. `Nip46Error::AccountBound` and `ClientKeyInUse` distinguish local conflicts from queue saturation (`Busy`).",
       "- `marmot_catch_up_accounts_with_id` runs catch-up and writes the ID used by drain markers (`#3863`).",
       "- `marmot_subscribe_notification_events` opts in to catch-up drain markers alongside notification candidates. Read with `marmot_notifications_subscription_next_event` and free the result with `marmot_notification_subscription_event_free`. `marmot_subscribe_notifications` keeps delivering notification candidates alone (`#3863`).",
@@ -58,6 +59,7 @@
       "  `MarmotRelayRepairTagDisposition`, `MarmotRelayRepairReason`, `MarmotRelayRepairTagChange`,",
       "  `MarmotRelayRepairEntry`, `MarmotRelayRepairProposal`, `MarmotRelayRepairApplyOutcome`, and",
       "  `MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL` (`142`) (`#4637`).",
+      "- Added `MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY` (`4`), `marmot_account_selected_relays_only`, `marmot_set_account_selected_relays_only`, `marmot_account_setup_destinations` with `MarmotAccountSetupDestination` and `MarmotAccountSetupDestinationList`, and `marmot_account_setup_destination_list_free` (#4671).",
       "- Added `marmot_nip46_replace`, `MARMOT_STATUS_NIP46_ACCOUNT_BOUND` (143), `MARMOT_STATUS_NIP46_CLIENT_KEY_IN_USE` (144), and corresponding `MarmotNip46Error` values. Use matching headers and libraries.",
       "- `Marmot::catch_up_accounts_with_id` runs catch-up and returns the ID used by drain markers (`#3863`).",
       "- `Marmot::subscribe_notification_events` opts in to catch-up drain markers alongside notification candidates via `NotificationsSubscription::next_event`. `Marmot::subscribe_notifications` keeps delivering notification candidates alone (`#3863`).",
@@ -68,9 +70,12 @@
       "  `RelayRepairTagChangeFfi`, `RelayRepairEntryFfi`, `RelayRepairProposalFfi`, `RelayRepairApplyOutcomeFfi`,",
       "  and `MarmotKitError::StaleRelayRepairProposal` for consent-gated 1-tap kind `10050` / `10002` relay repair",
       "  (`#4637`).",
+      "- Let a host keep an account off the deployment's public indexers from before its first setup request (#4671). `create_identity`, `create_identity_with_profile`, `create_identity_with_initial_profile`, `login`, `login_recovering_incomplete_setup`, `login_external_signer` and `nip46_login` take a trailing `selected_relays_only` (default `false`), and `OnboardingOptionsFfi` has the same field. The choice is saved with the account and covers retries, resumed setup, later relay-list and profile edits, and relay repair. `account_selected_relays_only` and `set_account_selected_relays_only` read and change it. A restricted sign-in never publishes relay lists it could not find without approval.",
+      "- Added `account_setup_destinations`, which lists every relay setup may contact and why, without network I/O (#4671).",
       "- Use `Marmot::nip46_replace` to switch pairings. Handle the new `Nip46ErrorFfi` cases `AccountBound` and `ClientKeyInUse` separately from `Busy`.",
       "- Added `SqliteAppStorage::foreign_app_write_epoch` (backed by once-per-transaction `TEMP` triggers updating durable `app_chat_list_write_epoch` and per-connection `temp._mdk_own_chat_list_write_epoch`, plus the `PRAGMA data_version` fallback for unattributed writers) so protocol-only engine commits leave warmed chat-list projections intact while foreign app-table writes from sibling `SqliteAccountStorage` connections or independent MDK processes always invalidate them (`#4517`).",
       "- Added `SqliteAppStorage::save_account_projection_delta_and_refresh_dirty_chat_list_rows` and `SqliteAppStorage::sync_chat_list_row` for dirty-only projection checkpoints and ready-unread reuse (`#4517`).",
+      "- `SqliteAppStorage::arm_due_recovery_probes_for_routes` so scoped recovery surveys (`HeldFramesOnly` / paused maintenance) can arm due broken-unit probes for held routes without writing probe state for quiet groups.",
       "- Added `SqliteSharedStorage::{get_relay_nip11, get_relay_nip11_many, upsert_relay_nip11, note_learned_relay_limits, prune_expired_relay_nip11}` and supporting public types (`CachedRelayNip11`, `CachedRelayNip11Document`, `RelayNip11Status`, `LearnedRelayLimits`, `LearnedRelayMaxEventBytes`, `LearnedRelayMinPowDifficulty`) with bounded display metadata, 512-entry capacity eviction, and privacy-safe `Debug` redaction (`Part of #4637`).",
       "- Added `HydrationMessages` and `MessageStorage::load_group_hydration_messages` (with a single-scan `list_messages` trait default) so indexed storage backends can hydrate a group with one bounded snapshot read instead of an unfiltered `EpochId(0)` scan (`#4517`)."
     ],
@@ -86,6 +91,7 @@
       "- Added `AppError::StaleRelayRepairProposal` to `marmot_app::AppError` (`#4637`).",
       "- Added SQLite account migration `0267_mobile_push_gossip_resilience` (persisted push join-window jitter draw, bounded announce retry metadata, and `group_push_repair_asks` / `group_push_repair_replies` tables); older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`) because downgrading across schema migrations is unsupported (`#4666`).",
       "- Extended `storage_sqlite::AccountGroupPushGossipState` with `join_window_jitter_draw`, `announce_retry_count`, and `announce_retry_after_ms`, and updated `SqliteAppStorage::push_gossip_timing_pending` to take `now_ms: i64` (`#4666`).",
+      "- `transport_nostr::DirectoryFetchOutcome` gains `stalled_endpoints: Vec<TransportEndpoint>`. Callers constructing struct literals or destructuring `DirectoryFetchOutcome` exhaustively must initialize or ignore the new field (for example with `stalled_endpoints: Vec::new()` or `..Default::default()`) (#4884).",
       "- Added account-database schema migration `0265_reinit_dismissed_chat_list_scope` (`account_groups.reinit_dismissed`), advancing the schema version to 265; older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`).",
       "- `cgka-traits`: removed the deprecated `StaleReason` variants (`AlreadySeen`, `NotForThisClient`, `UnknownGroup`, `OwnEcho`, `SelfEvicted`, `Quarantined`) and `GROUP_ENCRYPTED_MEDIA_COMPONENT*` aliases.",
       "- `cgka-engine` / `marmot-session` / `marmot-app` / `cgka-conformance-simulator`: retired the `pq-ciphersuites-experimental` Cargo feature; post-quantum ciphersuites are now built unconditionally in `cgka-engine` (classical-only runtime policies remain configurable via `EngineBuilder::supported_ciphersuites`).",
@@ -99,10 +105,12 @@
       "- `send_message_draft` and `submit_message_draft` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes (in addition to filename, media type, and order), returning `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.",
       "- `CatchUpAccountsSummary` now includes `catch_up_id: u64`.",
       "- Added `AppGroupEncryptionStatus` (`Unavailable`, `Classical`, `PostQuantum`; default `Unavailable`) and `AppGroupMlsState.encryption_status` (defaulting to `Unavailable` when omitted in JSON) to expose MDK's engine-derived encryption classification for active groups, returning `Unavailable` for terminal records (removed, disbanded, or reinitialized) or missing/unrecognized live MLS ciphersuites (`#4504`).",
+      "- `AccountSetupRequest` and `OnboardingOptions` have a new `selected_relays_only` field, and `MarmotAppRuntime::nip46_login` takes it as a new last argument (#4671). `false` keeps the previous behavior.",
       "- `marmot_send_message_draft` and `marmot_send_message_draft_with_client_token` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes, failing with `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.",
       "- Added `MarmotGroupEncryptionStatus` (`Unavailable`, `Classical`, `PostQuantum`) and appended `encryption_status` to `MarmotAppGroupMlsState`, changing its C struct layout and that of the types that embed it (`#4504`). Regenerate `marmot.h` and use the matching library.",
       "- Appended inline `capabilities` (`MarmotRelayCapabilitiesSummary`, with `MarmotRelayNip11Status`) to `MarmotRelayHealthRow` (freed deeply by `marmot_account_relay_health_free`) and appended `MARMOT_RELAY_WARNING_KIND_RELAY_EVENT_LIMIT_TOO_SMALL`, `MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_RESTRICTS_SENDERS`, and `MARMOT_RELAY_WARNING_KIND_RELAY_REQUIRES_HIGH_POW` to `MarmotRelayWarningKind`; regenerate `marmot.h` and pair matching headers and libraries (`#4637`).",
       "- Appended persisted reachability fields to `MarmotRelayHealthRow`, warning metrics, `dismissed`, `affected_relays_fingerprint`, and `dismissed_until_unix` to `MarmotAccountRelayWarning`, inline `has_active_highest_severity` / `active_highest_severity` to `MarmotAccountRelayHealth`, `MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE` (141) to `MarmotStatus`, three variants to `MarmotRelayRepairAction`, and six variants to `MarmotRelayWarningKind`, changing those C struct layouts (`#4637`). Regenerate `marmot.h` and use the matching library.",
+      "- `marmot_create_identity`, `marmot_create_identity_with_profile`, `marmot_create_identity_with_initial_profile`, `marmot_login`, `marmot_login_recovering_incomplete_setup` and `marmot_nip46_login` take a new `uint8_t selected_relays_only` before `out` (#4671). Pass `0` to keep the previous behavior, or `1` to keep the account off public indexers. Regenerate `marmot.h` and pair matching headers and libraries.",
       "- `Marmot::send_message_draft` and `Marmot::send_message_draft_with_client_token` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes, failing with `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.",
       "- Added `GroupEncryptionStatusFfi` (`Unavailable`, `Classical`, `PostQuantum`) and `AppGroupMlsStateFfi.encryption_status` to expose MDK's derived encryption status for active groups (returning `PostQuantum` for newly created post-quantum chats and active post-quantum successors, `Classical` for active classical chats, and `Unavailable` for terminal records or missing live MLS state) (`#4504`). Regenerate Swift/Kotlin bindings and pair them with the matching native library.",
       "- Appended `capabilities: RelayCapabilitiesSummaryFfi` (with `RelayNip11StatusFfi`) to `RelayHealthRowFfi` and appended `RelayEventLimitTooSmall`, `InboxRelayRestrictsSenders`, and `RelayRequiresHighPow` to `RelayWarningKindFfi` (`#4637`).",
@@ -126,6 +134,7 @@
       "- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows now project as `AttachmentTransferState::Failed` with `policy_block_reason: None` instead of `PolicyBlocked(SizeLimit)` (with no dedicated size failure reason on `Failed`), and exhausted automatic-history size-capped or untrusted-host rows now project as `AttachmentTransferState::RetryExhausted` (`policy_block_reason: None`) instead of `PolicyBlocked(SizeLimit)` or `PolicyBlocked(UntrustedHost)` (`#4661`).",
       "- `PushRegistrationShareOutcome::pending_groups` no longer counts a group whose invitation is unanswered (`#4672`).",
       "- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows now project as `MARMOT_ATTACHMENT_TRANSFER_STATE_FAILED` with `has_policy_block_reason = false` instead of `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT`), and exhausted automatic-history size-capped or untrusted-host rows now project as `MARMOT_ATTACHMENT_TRANSFER_STATE_RETRY_EXHAUSTED` (`has_policy_block_reason = false`) instead of `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT` or `MARMOT_POLICY_BLOCK_REASON_UNTRUSTED_HOST`) (`#4661`).",
+      "- `open_conversation_window` now returns `ConversationWindowClosed` when the window or runtime closes while the first snapshot is still being converted, for example on account removal. It previously returned a subscription whose window had already closed (`#4625`).",
       "- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows now project as `AttachmentTransferStateFfi::Failed` with `policy_block_reason: None` instead of `PolicyBlocked(SizeLimit)` (with no dedicated size failure reason on `Failed`), and exhausted automatic-history size-capped or untrusted-host rows now project as `AttachmentTransferStateFfi::RetryExhausted` (`policy_block_reason: None`) instead of `PolicyBlocked(SizeLimit)` or `PolicyBlocked(UntrustedHost)` (`#4661`).",
       "- Fresh account databases now apply the checked-in `baseline.sql` schema through migration `0264` instead of `0227`, skipping 37 post-baseline migrations on first open while leaving existing databases and final schema state unchanged (`#2758`).",
       "- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows (`explicit_request = 1` or `size_blocked_max >= MAX_RETAINED_FILE_ATTACHMENT_BYTES`) now project as `AttachmentTransferState::Failed` with `policy_block_reason: None` instead of `PolicyBlocked(SizeLimit)` (with no dedicated size failure reason on `Failed`), and exhausted automatic-history size-capped or untrusted-host rows now project as `AttachmentTransferState::RetryExhausted` (`policy_block_reason: None`) instead of `PolicyBlocked(SizeLimit)` or `PolicyBlocked(UntrustedHost)` (`#4661`).",
@@ -143,6 +152,7 @@
       "- Allow v5 `welcome_unwrapped` records with `result: \"validated\"` to carry `key_package_event_ref: null` when a valid Welcome targets an unpublished ReInit KeyPackage or a rotated-away KeyPackage publication, preventing the v5 audit recorder from dropping them as `recording_capture_loss` (`#4518`).",
       "- Made push token announce and repair gossip resilient to short-lived mobile sessions and restarts: per-group subscription readiness isolates healthy groups from unrelated unreachable relays, join-window progress and randomized jitter draws persist across short sessions with tighter mobile catch-up/settle defaults, responder repair asks and 24-hour rate-limit state survive runtime restarts and `Frozen` NSE wakes, and unresponded post-join kind `447` announces retry with bounded backoff until a peer repair reply arrives (`#4666`).",
       "- Fan out `kind 446` push notification triggers across both stored token `relay_hint`s (prioritized first) and the push server's `kind 10050` NIP-17 inbox relays (with opportunistic bounded background `kind 10050` discovery), and add short bounded off-lane retries with exponential backoff and freshness expiry for transient publish failures without blocking sends or retrying permanent or unlinked errors (`#4668`).",
+      "- Stop multi-member relay-list fallback in `nostr-directory` from re-dialing discovery relays that already stalled or timed out during the batch fetch, eliminating repeated settle-grace delays when one discovery relay is unresponsive (#4884).",
       "- Honor NIP-11 `limitation.max_content_length` and exclude `auth_required` relays from unauthenticated Welcome size admission across preflight and publish checks.",
       "- Trigger a paced refresh-only `kind 10050` inbox-route lookup when a Welcome publish fails across all cached recipient relays so stale inbox lists recover without discarding existing routes.",
       "- A signer that ignores `switch_relays` no longer holds a verified connection open until the request times out.",
@@ -150,24 +160,34 @@
       "- Reject signed Nostr events with an event ID or public key longer or shorter than 32 bytes during verification. KeyPackage references can still be 48 bytes.",
       "- Keep unstitched reinitialized chats visible in `Chats`/`Archived` until their successor group stitches or the user explicitly dismisses the `NotReceived` notice (migration `0265` adds `account_groups.reinit_dismissed`, backfills dismissed tombstones, and clears premature kind-1210 `group_reinitialized` rows from `app_events`; a one-shot `reinit_unstitched_divider_cleanup` cache pass cleans matching `message_timeline` cache rows on open).",
       "- Defer projecting the kind-1210 `group_reinitialized` system divider until `G_old -> G_new` continuity actually stitches, with durable same-session retry and reopen reconciliation, so awaiting chats never display contradictory \"was upgraded\" and \"is upgrading\" states at the same time.",
+      "- A group that still uses the legacy account-proof format (`0xf2f1`) no longer starts the post-quantum upgrade. The",
+      "  upgrade ended the old chat and then could not create the new one. Upgrade requests, offers and ReInit Commits for such",
+      "  a group are now refused.",
       "- The simulator's property coverage matrix now lists the post-quantum tests for varied delivery, multi-device convergence, and restart equivalence.",
       "- Queue unsettled `Invite` and empty-forwarded `AddOwnAccountDevices` sends cleanly into `queued_outbound_intents` in a single engine admission pass, re-evaluate live Policy A for resumed durable `Inline` invite-plan batches, upgrade drained queued intents to out-of-band `0xF2E1` ratchet-tree delivery at drain time, and apply bounded in-memory per-process exponential backoff (pausing follow-up queued intents in that group for up to ~75 s + jitter across 5 attempts while keeping inbound convergence live) with durable retirement (`ratchet_tree_blob_upload_failed`) if Blossom upload remains unavailable without explicit relay room for inline fallback.",
       "- A group member can now apply a removal commit that arrived before the leave proposal it references. The engine retries the commit when the proposal arrives.",
+      "- After concurrent commits, a client comparing the resulting branches in slices no longer re-reads and re-hashes all retained group state on every slice. In a 50-member race this cut the group's CPU time by about a quarter.",
       "- `wnd` subscriptions (`messages subscribe`, `message timeline subscribe`, `chats subscribe`, `groups subscribe-state`)",
       "  and `users search` no longer fail with \"unknown account\" in a home whose account is stored under a label instead of",
       "  its account id, as homes made by another host are.",
       "- Batch conversation window identity hydration in `MarmotApp::conversation_window_presentation` using chunked per-store `O(stores * ceil(ids / 900))` profile-summary reads (`Directory::profile_summaries_for_account_ids_with_handles` / `DirectoryProfileSummary`) instead of per-identity directory entry lookups, eliminating `identities x stores` SQL fan-out, discarding unused `extra` profile metadata per chunk to bound peak memory, ensuring corrupt non-profile directory columns (follow tables, relay lists, key-package evidence) no longer fail conversation presentation hydration, and recording privacy-safe phase timing diagnostics (`#1967`).",
       "- Eliminated remaining account-worker missed wakes across `post_join`, `key_package_catch_up`, and `session_maintenance` by reconciling schedule signals after pre-`select!` admission seams, waking `PostJoin` for joins published through `applied_summary` and ratchet-tree settlement, re-reading maintenance due times after local submissions / retained projection retries / onboarding and relay-list replication transitions, reading the watchdog wall clock before `try_maintenance_due`, keeping fractional-second epoch-gap holds aligned with their rounded wall deadline, and preserving earlier plans on transient due-read errors (`#2923`, `#3265`).",
+      "- Kept open-time secondary KeyPackage maintenance behind `marmot-session`'s 5\u201325 second consumption-replacement jitter when a Welcome consumes the current `0x0020` KeyPackage during startup catch-up, while preserving immediate explicit publication and urgent replacements (`#4462`).",
+      "- Kept incomplete own-slot sign-in retries within one hour even at maximum jitter (`50\u201360` minutes instead of `60\u201370` minutes) for both scheduled and host-initiated checks (`#4462`).",
       "- Trust the validated deployment `profile_image_endpoint` origin (such as `https://blossom.primal.net` in `MarmotDeployment::white_noise()`) for automatic `RemoteImage` avatar acquisition under `AutoFetchHostPolicy::TrustedServersOnly`, while keeping group attachment host policy separate and preserving network, sender-audience, pending-invitation, block-list, and cross-origin redirect restrictions (`#4530`).",
       "- Replace the fixed 1,000 ms `ReadStateNotReady` retry sleep during `open_conversation_window` with a capped exponential backoff (15 ms to 250 ms, governed by the caller's deadline, cancellation, shutdown, or account reset) and use atomic read-or-refresh conversation snapshots (`conversation_account_snapshot_or_refresh`) in `Reader::read_local` to eliminate concurrent-ingest re-dirty races (`#4624`).",
+      "- Gate background `RecoveryRunner` sweeps, periodic NIP-77 re-checks, epoch-gap return visits, timed probes, and background storage-maintenance jobs (`ContentBackfill`, `LegacyPromotion`, `Housekeeping`) under `pause_maintenance()` while keeping live-frame fence unblocking and explicit foreground repair active, and offload heavy synchronous MLS/SQLite ingest, convergence, recovery, and storage-maintenance turns off multi-threaded Tokio async workers with cooperative batch pacing (`#4625`).",
       "- Project explicit and 900 MiB hard-ceiling attachment size failures as `AttachmentTransferState::Failed` (`policy_block_reason: None`) instead of `PolicyBlocked(SizeLimit)`, allow `MarmotAppRuntime::request_explicit_attachment` to promote automatic size-cap refusals while keeping hard-ceiling failures terminal until deliberate `Retry`, preserve automatic `SizeLimit` classification when a sibling locator returns missing (`404`/`410`), and report the enforced transfer limit (rather than untrusted `Content-Length`) on file-download size-limit failures (`#4661`).",
       "- Record and schedule an owed push token snapshot when adding a linked sibling device to an existing chat (`add_sibling_to_chat`), restoring prior owed state on refusal or relay rejection, so newly linked devices receive current peer push tokens promptly instead of waiting for a slow repair cycle (`#4667`).",
       "- Re-queue and re-share a monotonic `marmot-push-v1` token (clearing any stale local v1 retirement tombstone) when a non-`0xf2e3` leaf joins a coexistence group after v1 retirement without firing `MemberAdded` (`#4667`).",
       "- Reuse a healthy, unconsumed `CursorPersistence::Frozen` startup transport activation and drain for the first post-startup `CatchUp` (`collect_notifications_after_wake()` / `catch_up_accounts()`) instead of tearing down and reinstalling relay subscriptions and draining a second time, while keeping fresh activation and drain on subsequent wakes of a reused runtime (`#4669`).",
       "- Persist `AutomaticFetchPolicy`, pause active automatic attachment work, and resume eligible `UntrustedHost`-parked rows atomically inside `SqliteAppStorage::set_automatic_fetch_policy`, holding the `attachment_permissions` lock across the storage transaction and publishing the bumped runtime revocation epoch only after the transaction commits so rolled-back writes keep live leases valid, stale worker passes cannot lease resumed rows, and concurrent settlement cannot miss a paused-claim refund (`#4714`).",
       "- Heal pre-upgrade automatic attachment rows stranded in `PolicyBlocked(UntrustedHost)` (including with stale `permission_paused = 1`) at each worker start when the account is already configured for `AllowSenderLocators`, while leaving exhausted automatic-history rows in `RetryExhausted` (`#4714`).",
+      "- `NotificationUpdate.is_from_self` is now true for a message from any account signed in on this device, not only the receiving one. When two of a user's accounts share a chat, a message sent as one no longer alerts the other. After the sending account signs out here, its messages alert again (`#4866`).",
+      "- A conversation opened while its account worker is busy no longer stays unable to send for as long as the worker keeps a queue. The window waits only 50 ms for each request before it shows stored messages, and the worker used to throw away the live state it could have given a request it reached later than that. The window now gets it.",
       "- Distinguish automatic size-cap refusals (`MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` with `MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT`, promotable via `marmot_request_explicit_attachment`) from explicit or 900 MiB hard-ceiling size failures (`MARMOT_ATTACHMENT_TRANSFER_STATE_FAILED` with `has_policy_block_reason = false`, preserved across reopen and not restarted by `marmot_request_explicit_attachment`) (`#4661`).",
       "- Prevent an attempt in flight when the account switches to `MARMOT_AUTO_FETCH_HOST_POLICY_ALLOW_SENDER_LOCATORS` from stranding in `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_UNTRUSTED_HOST`) or losing its fourth automatic-history claim refund into `MARMOT_ATTACHMENT_TRANSFER_STATE_RETRY_EXHAUSTED`, skip exhausted automatic-history rows when resuming untrusted-host blocks, and heal pre-upgrade stranded rows at each worker start for accounts already allowing sender locators (`#4714`).",
+      "- Offload `ConversationWindowSubscription` snapshot conversion (`ConversationConversionCache::convert`) and cache close off `marmotkit-rt` async worker threads onto Tokio's blocking pool during `open_conversation_window` and window commands (`#4625`).",
       "- Distinguish automatic size-cap refusals (`AttachmentTransferStateFfi::PolicyBlocked` with `PolicyBlockReasonFfi::SizeLimit`, promotable via `request_explicit_attachment`) from explicit or 900 MiB hard-ceiling size failures (`AttachmentTransferStateFfi::Failed` with `policy_block_reason: None`, preserved across reopen and not restarted by `request_explicit_attachment`) (`#4661`).",
       "- Prevent an attempt in flight when the account switches to `AllowSenderLocators` from stranding in `PolicyBlocked(UntrustedHost)` or losing its fourth automatic-history claim refund into `RetryExhausted`, skip exhausted automatic-history rows when resuming `UntrustedHost` blocks, and heal pre-upgrade stranded `UntrustedHost` rows at each worker start for accounts already using `AllowSenderLocators` (`#4714`).",
       "- Avoided unnecessary ReInit stitch full-timeline rebuilds (`reproject_stitched_chain_if_needed_tx`), per-row `content_reports` scans during timeline rebuilds (`reports::refresh_chain`), cross-chain preview scans, and whole-account chat-list rebuilds on ordinary delta checkpoints and ReInit stitches (`#4517`).",
@@ -176,6 +196,7 @@
       "- Distinguish automatic attachment size-cap policy blocks (`explicit_request = 0`, `state = 4`, remaining retry budget, and `0 <= size_blocked_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES`, projected as `AttachmentTransferState::PolicyBlocked` with `PolicyBlockReason::SizeLimit`) from explicit or hard-ceiling size failures (`Failed` with `policy_block_reason: None`), allow `promote_attachment_demand` / `request_explicit_attachment` to promote automatic size-cap blocks while refusing hard-ceiling failures, requeue claimed automatic attempts whose `transfer_limit` was raised mid-flight, and prevent automatic transfer-cap increases from readmitting explicit, hard-ceiling, completed, storage-blocked, or exhausted rows (`#4661`).",
       "- Prevent in-flight automatic attachments from stranding in `PolicyBlocked(UntrustedHost)` or losing their fourth automatic-history claim refund into `RetryExhausted` across `AllowSenderLocators` switches by making `SqliteAppStorage::set_automatic_fetch_policy` atomically persist the policy, pause active automatic attachment work, and resume eligible `UntrustedHost` rows in one transaction, and by checking host policy, retry budgets, `body_completed`, and `retry_not_before` (while clearing stale `permission_paused` on state-4 parks) in `block_attachment_untrusted_host` (`#4714`).",
       "- Skip exhausted automatic-history rows (`acquisition_attempts >= 4` or `network_attempts >= 64`) in `SqliteAppStorage::resume_untrusted_host_attachments` while clearing stale `permission_paused` on re-admitted rows (`#4714`).",
+      "- Loading a group's messages at startup no longer makes SQLite recompile every cached query on the account connection, so an account with many groups becomes ready sooner (`#4849`).",
       "- Bumped the `timeline` cache schema from version 1 to version 2 (`timeline_v2.sql`) with an in-place v1-to-v2 trigger swap in `SqliteAppStorage::install_caches` (no full `message_timeline` row rebuild on upgrade). `attachment_acquisition_source_INSERT` and `attachment_acquisition_source_UPDATE` now check `chat_attachment_history_source` and `reaction_attachment_history_source` in separate correlated `NOT EXISTS` subqueries so SQLite uses indexed primary-key lookups instead of scanning `message_timeline` and `app_events` through the `UNION ALL` view `attachment_history_source`, eliminating multi-minute stalls during ReInit lineage rebuilds, fork rewinds, and media message upserts (#4623). Because this cache bump does not add a numbered account schema migration, downgrading an upgraded database to an older dev, RC, or CLI build at the same numbered schema causes that older build to rebuild `message_timeline` at open (re-running the slow v1 triggers and, for messages whose `app_events.tags_json` no longer decodes under `DamagedTagRecovery::TreatAsEmpty`, losing materialized media, reply links, and modifier-edge targets while also deleting already-downloaded attachment files via the `attachment_acquisition` -> `retained_attachment_bytes` / `media_file_refs` `ON DELETE CASCADE` -> `media_files` last-ref trigger cascade); stable v0.24.0 at an earlier numbered schema still refuses the database with `UnsupportedSchemaVersion`."
     ],
     "Removed": [
@@ -1518,13 +1539,168 @@
       "release_impact": "none",
       "sha": "d56fdc9ae",
       "subject": "ci: isolate multi-process PQ journeys and lower baseline app-catalog catch-up parallelism (#4864)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "4e8a9386d",
+      "subject": "Let account setup stay off public indexers (#4824)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "651d2c28b",
+      "subject": "Check UniFFI exports, subscription polling and cancellation outcomes (#4800)"
+    },
+    {
+      "release_impact": null,
+      "sha": "86757a69e",
+      "subject": "ci: run the shared convergence suite once per RC and report every failure (#4868)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2995cc991",
+      "subject": "test(transport-nostr): replace real-time waits with event-driven and FIFO checks (#4869)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "fefb054de",
+      "subject": "test(marmot-app): replace real-time sleeps in push_announce tests with test_push_now_ms (#4870)"
+    },
+    {
+      "release_impact": null,
+      "sha": "f18a7214e",
+      "subject": "perf(cgka-engine): read retained group state once per sliced replay (#4871)"
+    },
+    {
+      "release_impact": null,
+      "sha": "8aee6bb22",
+      "subject": "test(simulator): stop 50-member app cases from racing on real-time timers (#4872)"
+    },
+    {
+      "release_impact": null,
+      "sha": "d33b5fc34",
+      "subject": "ci: run the policy-override app journeys in Canary (#4873)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "55cb8d912",
+      "subject": "refactor(cgka-engine): burn down 4 disallowed_methods escapes by passing known group state (#4874)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "e7bf5c05f",
+      "subject": "refactor(marmot-session): borrow ReInitAutoUpgrade mutably to drop result_large_err escapes (#4877)"
+    },
+    {
+      "release_impact": null,
+      "sha": "3bcdc3d91",
+      "subject": "ci(sanitizers-nightly): make the ASan and TSan jobs finish and report real failures (#4875)"
+    },
+    {
+      "release_impact": null,
+      "sha": "e5426246f",
+      "subject": "ci: compile the RC upgrade driver whenever the C bindings change (#4876)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "86119804b",
+      "subject": "fix(marmot-app): preserve startup secondary KeyPackage jitter and cap incomplete own-slot sign-in retries at one hour (#4881)"
+    },
+    {
+      "release_impact": null,
+      "sha": "8be0dbe0d",
+      "subject": "test(cgka-engine): cover the security checks no test noticed breaking (#4885)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "f8b933e68",
+      "subject": "Wait for invites in simulator app journeys instead of accepting once (#4879)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b3808a82f",
+      "subject": "Replace Stateright in the lifecycle simulator to catch stalled loops (#4863)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b86f1cc1d",
+      "subject": "Trim CLI dependencies for color and Unicode categories (#4861)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "ada7b1b02",
+      "subject": "Replace sonar-stickers with marmot-app\u2019s own sticker validation (#4865)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "1a6eb0d20",
+      "subject": "perf(marmot-app,marmot-session,marmot-uniffi,storage-sqlite,transport-nostr-adapter): pause background work and offload blocking turns (#4744)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b8a442592",
+      "subject": "Require every offline attachment and the expected relay telemetry (#4735)"
+    },
+    {
+      "release_impact": null,
+      "sha": "fb176158f",
+      "subject": "Refuse the post-quantum upgrade for legacy groups (#4889)"
+    },
+    {
+      "release_impact": null,
+      "sha": "6b6c1a3db",
+      "subject": "Test the post-quantum upgrade's failure, retry and refusal paths (#4890)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "73d092e0c",
+      "subject": "Stop your own message from alerting your other accounts (#4887)"
+    },
+    {
+      "release_impact": null,
+      "sha": "bb6f1d836",
+      "subject": "Keep a late answer for a conversation window that is opening (#4892)"
+    },
+    {
+      "release_impact": null,
+      "sha": "53bcac38a",
+      "subject": "Fail the nightly mutation job only on unaccepted misses (#4891)"
+    },
+    {
+      "release_impact": null,
+      "sha": "b855063f4",
+      "subject": "Say what the nightly mutation run is evidence for (#4893)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "c6ef49399",
+      "subject": "refactor(cgka-engine): burn down 2 disallowed_methods escapes (#4895)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "c1729d756",
+      "subject": "refactor(marmot-observability): cfg-gate export-only fields to drop dead_code escapes (#4896)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "01047b211",
+      "subject": "fix(transport-nostr,nostr-directory): skip stalled relays on single-author fallback (#4884) (#4899)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "36cb232f4",
+      "subject": "refactor(marmot-observability,nostr-directory,marmot-app): unify HttpClientBuilder to construct ClientBuilder internally (#4882) (#4900)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "ee399ff72",
+      "subject": "Keep cached SQLite statements when startup loads groups (#4894)"
     }
   ],
   "computed_impact": "minor",
   "impact": "minor",
   "layers": {
     "changelog_fragments": {
-      "fragment_count": 77,
+      "fragment_count": 90,
       "impact": "minor",
       "sections": [
         "Breaking changes",
@@ -1537,17 +1713,17 @@
     },
     "commit_trailers": {
       "impact": "minor",
-      "minor_count": 17,
-      "missing_count": 2,
-      "patch_count": 26,
-      "total_commits": 264
+      "minor_count": 19,
+      "missing_count": 14,
+      "patch_count": 30,
+      "total_commits": 295
     },
     "mechanical_abi": {
-      "c_additive_count": 28,
-      "c_breaking_count": 9,
+      "c_additive_count": 34,
+      "c_breaking_count": 15,
       "impact": "minor",
-      "uniffi_additive_count": 22,
-      "uniffi_breaking_count": 9
+      "uniffi_additive_count": 26,
+      "uniffi_breaking_count": 17
     },
     "storage_migrations": {
       "code_changed": true,
@@ -1652,12 +1828,12 @@
   },
   "schema": 1,
   "target_base_version": "0.25.0",
-  "target_sha": "d56fdc9ae8eea76ea4926dce15a8bc7fd13858af",
+  "target_sha": "ee399ff72e3ca9bd56a06cac1515eab2fd69df6b",
   "triggers": [
-    "UniFFI breaking ABI changes (9): changed UniFFI type `AccountRelayHealthFfi`, changed UniFFI type `AccountRelayWarningFfi`, changed UniFFI type `AppGroupMlsStateFfi`, changed UniFFI type `ChatNotificationSettingsFfi`, changed UniFFI type `MarmotKitError`",
-    "C ABI breaking changes (9): changed C type `MarmotAccountRelayHealth`, changed C type `MarmotAccountRelayWarning`, changed C type `MarmotAppGroupMlsState`, changed C type `MarmotChatNotificationSettings`, changed C type `MarmotNip46Error`",
+    "UniFFI breaking ABI changes (17): changed UniFFI signature `Marmot::create_identity`, changed UniFFI signature `Marmot::create_identity_with_initial_profile`, changed UniFFI signature `Marmot::create_identity_with_profile`, changed UniFFI signature `Marmot::login`, changed UniFFI signature `Marmot::login_external_signer`",
+    "C ABI breaking changes (15): changed C signature `marmot_create_identity`, changed C signature `marmot_create_identity_with_initial_profile`, changed C signature `marmot_create_identity_with_profile`, changed C signature `marmot_login`, changed C signature `marmot_login_recovering_incomplete_setup`",
     "SQLite storage migrations (94): migrations.rs, migrations.rs, 0011_chat_list_avatar_url.rs, 0072_chat_list_pages.rs, 0073_message_draft_revisions.rs",
     "Pending changelog.d fragment contains `### Breaking changes`",
-    "Commit trailer `Release-Impact: minor` (17): ffbfe8f85 (feat(app,bindings): expose active group encryption status (#4516)), 3cb8a00c0 (Keep the local relay and property generators out of production builds (#4575)), cb1103ec5 (Remove 47,645 lines of dead code, v4 schemas, and fixture bloat (#4534))"
+    "Commit trailer `Release-Impact: minor` (19): ffbfe8f85 (feat(app,bindings): expose active group encryption status (#4516)), 3cb8a00c0 (Keep the local relay and property generators out of production builds (#4575)), cb1103ec5 (Remove 47,645 lines of dead code, v4 schemas, and fixture bloat (#4534))"
   ]
 }
