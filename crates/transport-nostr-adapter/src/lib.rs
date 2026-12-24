@@ -2907,7 +2907,7 @@ impl ReplaySupervisor {
                 }
                 VecDeque::from(deliveries)
             };
-            while let Some(delivery) = deliveries.pop_front() {
+            while let Some(item) = deliveries.pop_front() {
                 let permit = tokio::select! {
                     biased;
                     _ = self.cancellation.cancelled() => return,
@@ -2936,14 +2936,14 @@ impl ReplaySupervisor {
                 // an older arrival. Rejoin the still-owned suffix before any
                 // unstarted handoff; the next range is sorted after all peers
                 // settle. The permit send and this check share the state lock.
-                if coverage.draining_rejoins(&delivery) {
-                    deliveries.push_front(delivery);
+                if coverage.draining_rejoins(&item.delivery) {
+                    deliveries.push_front(item);
                     coverage.restore_draining(deliveries);
                     break;
                 }
                 coverage.releasing_items -= 1;
-                coverage.releasing_bytes -= delivery.message.payload.len();
-                permit.send(delivery);
+                coverage.releasing_bytes -= item.delivery.message.payload.len();
+                permit.send(item.delivery);
             }
         }
     }
@@ -3430,6 +3430,9 @@ struct AccountReplayCoverage {
     deadlines: std::collections::BTreeMap<tokio::time::Instant, Vec<(GroupId, ReplayOwner)>>,
     endpoint_deadlines: HashMap<String, HashMap<RelayIndex, ReplayEndpoint>>,
     source_serial: u64,
+    /// Monotonic arrival sequence for live/untracked group frames so same-second
+    /// live deliveries preserve arrival order instead of sorting by event id.
+    live_seq: u64,
     wake: Arc<tokio::sync::Notify>,
     flushing: bool,
     cancellation: CancellationToken,
@@ -3518,6 +3521,7 @@ impl GroupReplay {
         delivery: TransportDelivery,
         claimed: bool,
         origin: ReplayFrameOrigin,
+        live_seq: Option<u64>,
     ) -> bool {
         let retained = origin == ReplayFrameOrigin::Retained;
         match self.events.entry(id) {
@@ -3532,6 +3536,7 @@ impl GroupReplay {
                     delivery,
                     owners: 1,
                     retained,
+                    live_seq,
                 });
                 true
             }
@@ -3782,6 +3787,26 @@ struct BufferedReplay {
     delivery: TransportDelivery,
     owners: usize,
     retained: bool,
+    /// Arrival sequence for live/untracked frames (`None` for historical or
+    /// retained frames). Ordering by `(timestamp, live_seq, id)` keeps
+    /// same-second history deterministic by id ahead of live arrivals (`None <
+    /// Some`) while preserving live arrival order.
+    live_seq: Option<u64>,
+}
+
+impl BufferedReplay {
+    fn order_key(&self) -> (Timestamp, Option<u64>, &[u8]) {
+        (
+            self.delivery.message.timestamp,
+            self.live_seq,
+            self.delivery.message.id.as_slice(),
+        )
+    }
+}
+
+struct DrainingDelivery {
+    delivery: TransportDelivery,
+    live_seq: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3944,6 +3969,14 @@ impl AccountReplayCoverage {
         coverage.changes.clock = clock;
         coverage.change_sources();
         coverage
+    }
+
+    fn next_live_seq(&mut self) -> u64 {
+        self.live_seq = self
+            .live_seq
+            .checked_add(1)
+            .expect("live arrival sequence exhausted");
+        self.live_seq
     }
 
     fn remember_delivery(&mut self, id: [u8; 32]) {
@@ -4658,6 +4691,7 @@ impl AccountReplayCoverage {
             }
             return Ok(());
         }
+        let live_seq = (!historical && fresh).then(|| self.next_live_seq());
         let group = self
             .groups
             .get_mut(group_id)
@@ -4672,7 +4706,7 @@ impl AccountReplayCoverage {
         } else {
             group.live.insert(id)
         };
-        if claimed && group.buffer_copy(id, delivery, true, ReplayFrameOrigin::Remote) {
+        if claimed && group.buffer_copy(id, delivery, true, ReplayFrameOrigin::Remote, live_seq) {
             self.buffered_items += 1;
             self.buffered_bytes += bytes;
             if fenced {
@@ -4699,7 +4733,7 @@ impl AccountReplayCoverage {
         )
     }
 
-    fn take_ready_deliveries(&mut self) -> Vec<TransportDelivery> {
+    fn take_ready_deliveries(&mut self) -> Vec<DrainingDelivery> {
         self.admit_retained();
         self.queue_owner_batches();
         let ready = self
@@ -4712,47 +4746,67 @@ impl AccountReplayCoverage {
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let mut deliveries = self.outbox.drain(..).collect::<Vec<_>>();
+        let mut deliveries = self
+            .outbox
+            .drain(..)
+            .map(|delivery| DrainingDelivery {
+                delivery,
+                live_seq: None,
+            })
+            .collect::<Vec<_>>();
         let ready_count = deliveries.len();
         self.buffered_items -= ready_count;
         self.buffered_bytes -= deliveries
             .iter()
-            .map(|delivery| delivery.message.payload.len())
+            .map(|item| item.delivery.message.payload.len())
             .sum::<usize>();
         for group_id in ready {
             let group = self.groups.get_mut(&group_id).expect("ready group exists");
             for (_, event) in group.release() {
                 self.buffered_items -= 1;
                 self.buffered_bytes -= event.delivery.message.payload.len();
-                deliveries.push(event.delivery);
+                deliveries.push(DrainingDelivery {
+                    delivery: event.delivery,
+                    live_seq: event.live_seq,
+                });
             }
         }
         deliveries[ready_count..].sort_unstable_by(|a, b| {
-            (a.message.timestamp, a.message.id.as_slice())
-                .cmp(&(b.message.timestamp, b.message.id.as_slice()))
+            (
+                a.delivery.message.timestamp,
+                a.live_seq,
+                a.delivery.message.id.as_slice(),
+            )
+                .cmp(&(
+                    b.delivery.message.timestamp,
+                    b.live_seq,
+                    b.delivery.message.id.as_slice(),
+                ))
                 .then_with(|| {
-                    a.group_id_hint
+                    a.delivery
+                        .group_id_hint
                         .as_ref()
                         .map(|id| id.as_slice())
-                        .cmp(&b.group_id_hint.as_ref().map(|id| id.as_slice()))
+                        .cmp(&b.delivery.group_id_hint.as_ref().map(|id| id.as_slice()))
                 })
         });
-        for delivery in &deliveries {
-            let id = delivery
+        for item in &deliveries {
+            let id = item
+                .delivery
                 .message
                 .id
                 .as_slice()
                 .try_into()
                 .expect("validated Nostr event id");
-            if delivery.group_id_hint.is_some() {
+            if item.delivery.group_id_hint.is_some() {
                 self.remember_delivery(id);
             }
-            self.pin_delivery(id, delivery.group_id_hint.as_ref());
+            self.pin_delivery(id, item.delivery.group_id_hint.as_ref());
         }
         self.releasing_items += deliveries.len();
         self.releasing_bytes += deliveries
             .iter()
-            .map(|delivery| delivery.message.payload.len())
+            .map(|item| item.delivery.message.payload.len())
             .sum::<usize>();
         self.wake_replay();
         deliveries
@@ -4770,8 +4824,9 @@ impl AccountReplayCoverage {
         })
     }
 
-    fn restore_draining(&mut self, deliveries: VecDeque<TransportDelivery>) {
-        for delivery in deliveries {
+    fn restore_draining(&mut self, deliveries: VecDeque<DrainingDelivery>) {
+        for item in deliveries {
+            let delivery = item.delivery;
             let bytes = delivery.message.payload.len();
             self.releasing_items -= 1;
             self.releasing_bytes -= bytes;
@@ -4790,7 +4845,7 @@ impl AccountReplayCoverage {
             let group = self.groups.entry(group_id.clone()).or_default();
             group.restored.insert(id);
             if group.ready_history.insert(id)
-                && group.buffer_copy(id, delivery, true, ReplayFrameOrigin::Remote)
+                && group.buffer_copy(id, delivery, true, ReplayFrameOrigin::Remote, item.live_seq)
             {
                 self.buffered_items += 1;
                 self.buffered_bytes += bytes;

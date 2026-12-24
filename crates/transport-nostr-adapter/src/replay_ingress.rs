@@ -51,12 +51,14 @@ struct ReplayBatchData {
 struct ReplayFrame {
     delivery: TransportDelivery,
     origin: ReplayFrameOrigin,
+    live_seq: Option<u64>,
 }
 
 impl ReplayFrame {
-    fn key(&self) -> (Timestamp, &[u8]) {
+    fn key(&self) -> (Timestamp, Option<u64>, &[u8]) {
         (
             self.delivery.message.timestamp,
+            self.live_seq,
             self.delivery.message.id.as_slice(),
         )
     }
@@ -70,6 +72,65 @@ impl ReplayBatchData {
         }
         if self.deliveries.is_empty() {
             self.deliveries = frames.into();
+            return;
+        }
+        let min_ts = frames[0].delivery.message.timestamp;
+        let max_ts = frames
+            .last()
+            .expect("incoming frame")
+            .delivery
+            .message
+            .timestamp;
+        if self
+            .deliveries
+            .back()
+            .is_none_or(|last| last.delivery.message.timestamp < min_ts)
+        {
+            self.deliveries.extend(frames);
+            return;
+        }
+        if self
+            .deliveries
+            .front()
+            .is_some_and(|first| max_ts < first.delivery.message.timestamp)
+        {
+            self.deliveries.reserve(frames.len());
+            for frame in frames.into_iter().rev() {
+                self.deliveries.push_front(frame);
+            }
+            return;
+        }
+        // Timestamps overlap: deduplicate any id already present in the
+        // overlapping range before comparing keys, since a live copy
+        // (`Some(seq)`) and a retained or replayed copy (`None`) of the same
+        // event carry different tie-break keys.
+        let start = self
+            .deliveries
+            .partition_point(|frame| frame.delivery.message.timestamp < min_ts);
+        let end = self
+            .deliveries
+            .partition_point(|frame| frame.delivery.message.timestamp <= max_ts);
+        let frames = if start < end {
+            let mut existing = HashMap::with_capacity(end - start);
+            for (idx, frame) in self.deliveries.iter().enumerate().take(end).skip(start) {
+                existing.insert(frame.delivery.message.id.clone(), idx);
+            }
+            let mut fresh = Vec::with_capacity(frames.len());
+            for frame in frames {
+                if let Some(&idx) = existing.get(&frame.delivery.message.id) {
+                    if frame.origin == ReplayFrameOrigin::Retained {
+                        self.deliveries[idx].origin = ReplayFrameOrigin::Retained;
+                    }
+                    self.bytes -= frame.delivery.message.payload.len();
+                } else {
+                    fresh.push(frame);
+                }
+            }
+            fresh
+        } else {
+            frames
+        };
+        if frames.is_empty() {
             return;
         }
         if self
@@ -763,7 +824,7 @@ impl AccountReplayCoverage {
             let group = self.groups.entry(group_id.clone()).or_default();
             let claimed = group.live.insert(id);
             let bytes = delivery.message.payload.len();
-            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Retained) {
+            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Retained, None) {
                 self.buffered_items += 1;
                 self.buffered_bytes += bytes;
             }
@@ -825,18 +886,10 @@ impl AccountReplayCoverage {
                     } else {
                         ReplayFrameOrigin::Remote
                     },
+                    live_seq: event.live_seq,
                 });
             }
-            deliveries.sort_unstable_by(|a, b| {
-                (
-                    a.delivery.message.timestamp,
-                    a.delivery.message.id.as_slice(),
-                )
-                    .cmp(&(
-                        b.delivery.message.timestamp,
-                        b.delivery.message.id.as_slice(),
-                    ))
-            });
+            deliveries.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
             let mut data = ingress
                 .take_queued(&group_id)
                 .unwrap_or_else(|| ReplayBatchData {
@@ -1907,5 +1960,131 @@ mod tests {
         assert_eq!(coverage.fence_held_since(0), None, "nothing held");
         assert!(!coverage.admission_pending());
         assert!(state.replay_losses.pending.lock().unwrap().is_empty());
+    }
+
+    fn delivery_with_id(timestamp: u64, id_byte: u8, subscription: &str) -> TransportDelivery {
+        let mut frame = delivery(id_byte, subscription);
+        frame.message.timestamp = Timestamp(timestamp);
+        frame
+    }
+
+    /// Same-second live and untracked deliveries preserve arrival order through
+    /// `GroupReplay`, `queue_owner_batches`, and `ReplayBatchData::merge` even
+    /// when a later event has a lexicographically smaller id, while same-second
+    /// historical frames keep deterministic `(timestamp, id)` ordering ahead of
+    /// live arrivals and retained duplicates upgrade without duplicating.
+    #[tokio::test]
+    async fn same_second_live_frames_preserve_arrival_order() {
+        let state = AdapterState::default();
+        let shared = Arc::new(ReplayIngressState::default());
+        shared.queue.lock().unwrap().consumer = Some(1);
+        let (mut coverage, id) = coverage(&state, shared.clone());
+        let (tx, _rx) = mpsc::channel(4);
+
+        // 1. Same-second history arrives newest/largest-id first; must still
+        //    release in deterministic ascending id order.
+        coverage.stage_history(RelayIndex(0), delivery_with_id(100, 0xFE, &id), &tx);
+        coverage.stage_history(RelayIndex(0), delivery_with_id(100, 0x02, &id), &tx);
+        coverage.record_eose(&id, RelayIndex(0));
+
+        // 2. Two same-second live frames arrive back-to-back with the second
+        //    having a smaller id than the first, coalescing before drain.
+        coverage
+            .stage_delivery(
+                delivery_with_id(100, 0xF0, &id),
+                Some(RelayIndex(0)),
+                ReplayInput::Live,
+                &tx,
+            )
+            .unwrap();
+        coverage
+            .stage_delivery(
+                delivery_with_id(100, 0x10, &id),
+                Some(RelayIndex(0)),
+                ReplayInput::Live,
+                &tx,
+            )
+            .unwrap();
+        // Also an untracked (e.g. local-publish) frame after them in the same second.
+        coverage
+            .stage_delivery(
+                delivery_with_id(100, 0x05, "local-publish"),
+                None,
+                ReplayInput::Untracked,
+                &tx,
+            )
+            .unwrap();
+
+        let (state, mut ingress) = install(state, shared, coverage);
+        let mut batch = ready(&mut ingress).await;
+        let expected_ids = [0x02u8, 0xFE, 0xF0, 0x10, 0x05];
+        for expected in expected_ids {
+            assert_eq!(
+                batch.delivery().unwrap().message.id.as_slice(),
+                &[expected; 32],
+                "history sorts by id ahead of live arrivals, which keep arrival order"
+            );
+            batch.acknowledge().await;
+        }
+        assert!(batch.delivery().is_none());
+        drop(batch);
+
+        // 3. Queue a live frame (id 0xEE) into ingress.ready, then reopen
+        //    history with a same-second historical frame (0xDD), a retained
+        //    duplicate of the queued live frame (0xEE), and a second live
+        //    frame (0x01) so ReplayBatchData::merge combines all of them.
+        {
+            let mut guard = state.write().await;
+            let coverage = guard
+                .account_replay_coverage
+                .get_mut(&ingress.account)
+                .unwrap();
+            coverage
+                .stage_delivery(
+                    delivery_with_id(200, 0xEE, &id),
+                    Some(RelayIndex(0)),
+                    ReplayInput::Live,
+                    &tx,
+                )
+                .unwrap();
+            coverage.queue_owner_batches();
+            assert_eq!(ingress.shared.held(), (1, 1));
+
+            coverage
+                .restart_request(&id, RelayIndex(0), ReplayStart::Connection)
+                .unwrap();
+            coverage.stage_history(RelayIndex(0), delivery_with_id(200, 0xDD, &id), &tx);
+            coverage.record_eose(&id, RelayIndex(0));
+            ingress.shared.retain(delivery_with_id(200, 0xEE, &id));
+            coverage.admit_retained();
+            coverage
+                .stage_delivery(
+                    delivery_with_id(200, 0x01, &id),
+                    Some(RelayIndex(0)),
+                    ReplayInput::Live,
+                    &tx,
+                )
+                .unwrap();
+            coverage.queue_owner_batches();
+            // 0xEE deduplicated (upgraded to Retained), leaving 3 distinct frames.
+            assert_eq!(ingress.shared.held(), (3, 3));
+            assert!(matches!(
+                coverage.native_ids.get(&[0xEE; 32]),
+                Some(ReplayFrameOrigin::Retained)
+            ));
+        }
+
+        let mut merged = ready(&mut ingress).await;
+        for expected in [0xDDu8, 0xEE, 0x01] {
+            assert_eq!(
+                merged.delivery().unwrap().message.id.as_slice(),
+                &[expected; 32],
+                "merge must keep same-second history first, preserve live order, and deduplicate retained aliases"
+            );
+            merged.acknowledge().await;
+        }
+        assert!(merged.delivery().is_none());
+        assert_eq!(ingress.shared.held(), (0, 0));
+        assert!(no_loss(&state).await);
     }
 }
