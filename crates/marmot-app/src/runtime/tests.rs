@@ -10267,6 +10267,169 @@ async fn import_waiting_for_removal_stops_when_shutdown_begins() {
     let _ = runtime.shutdown_and_close().await;
 }
 
+type VaultHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Runs a hook the next time the account home asks the vault about an account
+/// id. Deleting an account asks after the caches are evicted and before the
+/// account directory is renamed.
+struct HookedSecretStore {
+    store: marmot_account::LocalFileSecretStore,
+    hook: VaultHook,
+}
+
+impl marmot_account::AccountSecretStore for HookedSecretStore {
+    fn has_secret_for_label(&self, label: &str) -> marmot_account::AccountHomeResult<bool> {
+        self.store.has_secret_for_label(label)
+    }
+    fn has_secret_for_account_id(
+        &self,
+        account_id_hex: &str,
+    ) -> marmot_account::AccountHomeResult<bool> {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.store.has_secret_for_account_id(account_id_hex)
+    }
+    fn write_secret(
+        &self,
+        account: &AccountSummary,
+        keys: &nostr::prelude::Keys,
+    ) -> marmot_account::AccountHomeResult<()> {
+        self.store.write_secret(account, keys)
+    }
+    fn load_secret(
+        &self,
+        account: &AccountSummary,
+    ) -> marmot_account::AccountHomeResult<nostr::prelude::Keys> {
+        self.store.load_secret(account)
+    }
+    fn remove_secret(&self, account: &AccountSummary) -> marmot_account::AccountHomeResult<()> {
+        self.store.remove_secret(account)
+    }
+}
+
+/// A read that starts while an account is being deleted, after its caches were
+/// evicted, must not reopen the database that is about to go. The handle would
+/// stay cached under the label, and an account added there again would save to
+/// a deleted file. Covers removal, the reset of an unfinished setup, and both
+/// rollbacks of a failed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_during_account_deletion_never_reopens_the_deleted_database() {
+    #[derive(Clone, Copy, Debug)]
+    enum Deletion {
+        Remove,
+        ResetIncompleteSetup,
+        RollBackSetup,
+        RollBackImport,
+    }
+
+    for deletion in [
+        Deletion::Remove,
+        Deletion::ResetIncompleteSetup,
+        Deletion::RollBackSetup,
+        Deletion::RollBackImport,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let hook = VaultHook::default();
+        let home = AccountHome::open_with_secret_store(
+            root.path(),
+            Arc::new(HookedSecretStore {
+                store: marmot_account::LocalFileSecretStore::new(root.path()),
+                hook: hook.clone(),
+            }),
+        );
+        let app = MarmotApp::with_relays_and_account_home(root.path(), vec![], home.clone());
+        let runtime = app.runtime();
+        let accounts = runtime.accounts();
+        let secret = nostr::prelude::Keys::generate()
+            .secret_key()
+            .to_secret_hex();
+        let account = match deletion {
+            Deletion::RollBackImport => home
+                .import_nostr_account_idempotent(&secret)
+                .unwrap()
+                .account()
+                .clone(),
+            _ => home.import_nostr_account(&secret).unwrap(),
+        };
+        if matches!(deletion, Deletion::ResetIncompleteSetup) {
+            crate::tests::account_database_from_an_older_build(&app, &account.label);
+            app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
+                .unwrap();
+        }
+        app.expired_ratchet_tree_invites(&account.label).unwrap();
+        assert!(app.account_storage_cached_for_test(&account.label));
+
+        let (started, read) = std::sync::mpsc::channel();
+        *hook.lock().unwrap() = Some(Box::new({
+            let (app, label) = (app.clone(), account.label.clone());
+            move || {
+                assert!(!app.account_storage_cached_for_test(&label), "evicted");
+                let lock = crate::sqlcipher::database_open_lock(&app.account_storage_path(&label));
+                let read = std::thread::spawn(move || app.expired_ratchet_tree_invites(&label));
+                // Go on once the read is over, or waits on the lock the
+                // deletion holds: then the lock has three owners.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !read.is_finished() && Arc::strong_count(&lock) < 3 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the read neither finished nor reached the database lock"
+                    );
+                    std::thread::yield_now();
+                }
+                started.send(read).unwrap();
+            }
+        }));
+        match deletion {
+            Deletion::Remove => accounts.remove_account(&account.label).await.unwrap(),
+            Deletion::ResetIncompleteSetup => runtime
+                .reset_incomplete_account_setup(&secret, true)
+                .await
+                .unwrap(),
+            Deletion::RollBackSetup => assert!(matches!(
+                accounts.rollback_account_after_setup_failure::<()>(
+                    &account.label,
+                    AppError::MissingDefaultRelays
+                ),
+                Err(AppError::MissingDefaultRelays)
+            )),
+            Deletion::RollBackImport => assert!(matches!(
+                accounts.rollback_import_after_setup_failure::<()>(
+                    &account,
+                    AppError::MissingDefaultRelays
+                ),
+                Err(AppError::MissingDefaultRelays)
+            )),
+        }
+        let read = read
+            .try_recv()
+            .expect("the deletion asked the vault")
+            .join()
+            .unwrap();
+
+        home.import_nostr_account(&secret).unwrap();
+        runtime
+            .set_local_notifications_enabled(&account.label, false)
+            .unwrap();
+        let saved = MarmotApp::with_relays(root.path(), vec![])
+            .notification_settings(&account.label)
+            .unwrap();
+        assert!(
+            !saved.local_notifications_enabled,
+            "{deletion:?}: the account added again saved to the deleted database"
+        );
+        assert!(
+            matches!(
+                read,
+                Err(AppError::AccountHome(AccountHomeError::UnknownAccount(_)))
+            ),
+            "{deletion:?}: {read:?}"
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
 /// Continuous broadcast traffic must not starve block-list refreshes on
 /// `subscribe_timeline_messages` or chat mute expiry on
 /// `subscribe_chat_list` (mdk#3801).
