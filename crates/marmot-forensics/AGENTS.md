@@ -39,7 +39,7 @@ Shared JSONL forensic audit schema for Marmot incident capture.
   digests, lengths, counts, and typed outcomes only. Never add decrypted content, cleartext group values, full account
   or member identities, bearer/upload tokens, auth headers, private keys, ciphertext, or raw MLS bytes.
 - Opt-in app audit sessions record v5 JSONL only. Keep `schema/audit-log-event.v5.schema.json`, the Rust
-  types/semantic validator, `sample_audit_event_kinds`, and `tests/audit_v5.rs` in lockstep, including all 56 typed
+  types/semantic validator, `sample_audit_event_kinds`, and `tests/audit_v5.rs` in lockstep, including all 57 typed
   operational kinds and Welcome evidence. A new field on an operational kind needs a `sample_audit_event_kinds` entry
   that populates it (`v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows` validates every sample
   against both the v5 JSON Schema and `v5::Record::from_json`), and a new string field needs an explicit `protect`

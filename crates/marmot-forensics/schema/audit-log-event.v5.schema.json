@@ -2820,6 +2820,9 @@
           "$ref": "#/$defs/OperationalEvent_recovery_runner_raced"
         },
         {
+          "$ref": "#/$defs/OperationalEvent_recovery_runner_held"
+        },
+        {
           "$ref": "#/$defs/OperationalEvent_recovery_runner_changed"
         },
         {
@@ -5673,6 +5676,40 @@
           "minimum": 1
         },
         "window_secs": {
+          "$ref": "#/$defs/Operational_u64"
+        },
+        "record_context": {
+          "$ref": "#/$defs/Operational_auditEventContext"
+        }
+      }
+    },
+    "OperationalEvent_recovery_runner_held": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "obligation_ref",
+        "held_frames",
+        "oldest_age_secs"
+      ],
+      "properties": {
+        "type": {
+          "const": "recovery_runner_held"
+        },
+        "obligation_ref": {
+          "$ref": "#/$defs/OperationalDiagnosticRef"
+        },
+        "endpoint_ref": {
+          "$ref": "#/$defs/EndpointRef"
+        },
+        "held_frames": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "oldest_age_secs": {
+          "$ref": "#/$defs/Operational_u64"
+        },
+        "cooldown_until_secs": {
           "$ref": "#/$defs/Operational_u64"
         },
         "record_context": {

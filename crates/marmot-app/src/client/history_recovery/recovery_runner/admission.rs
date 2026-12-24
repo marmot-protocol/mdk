@@ -2201,7 +2201,7 @@ mod tests {
         plan_with_pending_fences(turn, policy, held, scope_in, &BTreeSet::new(), admission)
     }
     use crate::client::history_recovery::recovery_runner::tails::LiveTailRead;
-    use crate::client::history_recovery::recovery_runner::{EMPTY_ROUTES, epoch_gap, select};
+    use crate::client::history_recovery::recovery_runner::{NO_HELD_FRAMES, epoch_gap, select};
     use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
     use cgka_traits::{
         MemberId, MessageId, TransportDelivery, TransportDeliveryPlane, TransportDeliverySource,
@@ -2292,7 +2292,7 @@ mod tests {
             now: NOW,
             tails: &StaticTails(NOW),
             live_counts: std::slice::from_ref(count),
-            live_held_frames: &EMPTY_ROUTES,
+            live_held_frames: &NO_HELD_FRAMES,
             audit: &|_, _| {},
             audits: false,
             repair_until: None,
@@ -2863,7 +2863,7 @@ mod tests {
         };
 
         let tails = NoTails;
-        let empty_held = BTreeSet::new();
+        let empty_held = BTreeMap::new();
         let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
 
         // 1. Retained route with future `goal_until = Some(now + 900)`:
@@ -2978,7 +2978,7 @@ mod tests {
             goal_until: None,
         }];
         let tails = NoTails;
-        let empty_held = BTreeSet::new();
+        let empty_held = BTreeMap::new();
         let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
 
         {
@@ -3183,7 +3183,7 @@ mod tests {
             .unwrap();
         }
         let tails = StaticTails(NOW);
-        let empty_held = BTreeSet::new();
+        let empty_held = BTreeMap::new();
         let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
         let policy = RecoveryRunnerPolicy::default();
         let turn = DebtTurn {

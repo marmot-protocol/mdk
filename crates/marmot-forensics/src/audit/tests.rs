@@ -1005,6 +1005,13 @@ fn sample_v5_only_kinds() -> Vec<AuditEventKind> {
             raced: 9,
             window_secs: 61,
         },
+        AuditEventKind::RecoveryRunnerHeld {
+            obligation_id: "0c".repeat(16),
+            relay_url: Some("wss://relay.example".into()),
+            held_frames: 3,
+            oldest_age_secs: 95,
+            cooldown_until_secs: Some(1_700_003_600),
+        },
         AuditEventKind::RecoveryRunnerChanged {
             change: RecoveryRunnerChange::Broken,
             route_kind: Some(RecoveryRunnerRoute::Group),
@@ -2022,7 +2029,7 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
             assert!(uncovered.insert(tag, fields).is_none());
         }
     }
-    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 56);
+    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 57);
     uncovered
         .get_mut("ingest_entry")
         .unwrap()

@@ -21,7 +21,7 @@ use super::super::RecoveryRunnerPolicy;
 use super::super::admission::{Admission, Stalled};
 use super::super::host::SpawnedRunner;
 use super::super::tails::OwedBound;
-use super::super::{DebtTurn, EMPTY_ROUTES, RunnerRoute, select};
+use super::super::{DebtTurn, NO_HELD_FRAMES, RunnerRoute, select};
 use crate::client::AppClient;
 use crate::{AppError, FullHistoryRepairIncompleteReason as Reason, unix_now_seconds};
 use storage_sqlite::{
@@ -887,7 +887,7 @@ fn repair_turn<'a>(
         now,
         tails,
         live_counts: &[],
-        live_held_frames: &EMPTY_ROUTES,
+        live_held_frames: &NO_HELD_FRAMES,
         audit: &|_, _| {},
         audits: false,
         repair_until,

@@ -5,7 +5,8 @@
 //! (`subscription_eose_repaired`), and the recovery runner's rows: its account
 //! breaker (`recovery_runner_paused`), each quantum it settles
 //! (`recovery_runner_fetched`), the begins it abandons
-//! (`recovery_runner_raced`) and its unit and route state changes
+//! (`recovery_runner_raced`), the live frames it keeps waiting
+//! (`recovery_runner_held`) and its unit and route state changes
 //! (`recovery_runner_changed`).
 //!
 //! Each enum mirrors a name the recovery code already uses, so a reader can
@@ -1009,6 +1010,20 @@ mod tests {
             raced: 4,
             window_secs: 75,
         };
+        let held = AuditEventKind::RecoveryRunnerHeld {
+            obligation_id: "0c".repeat(16),
+            relay_url: Some("wss://relay.example".into()),
+            held_frames: 2,
+            oldest_age_secs: 40,
+            cooldown_until_secs: Some(1_700_003_600),
+        };
+        let released = AuditEventKind::RecoveryRunnerHeld {
+            obligation_id: "0c".repeat(16),
+            relay_url: None,
+            held_frames: 7,
+            oldest_age_secs: 65,
+            cooldown_until_secs: None,
+        };
         let notice = AuditEventKind::RecoveryNeedChanged {
             cause: RecoveryObligationCause::UnprovenHistory,
             change: RecoveryNeedChange::NoticeShown,
@@ -1022,9 +1037,11 @@ mod tests {
             fetched(),
             raced,
             changed(RecoveryRunnerChange::Broken),
+            held,
+            released,
             notice,
         ]);
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 6);
         let mut refs = std::collections::BTreeSet::new();
         for line in &lines {
             let value = checked_row(line);
@@ -1041,6 +1058,12 @@ mod tests {
         let fetched: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(fetched["event"]["end"], "timed_out");
         assert_eq!(fetched["event"]["endpoint_ref"].as_str().unwrap().len(), 64);
+        // The receiver checks rows against this schema, so it refuses a hold of
+        // no frames as the strict writer does.
+        let mut empty_hold: serde_json::Value = serde_json::from_str(&lines[3]).unwrap();
+        assert_eq!(empty_hold["event"]["type"], "recovery_runner_held");
+        empty_hold["event"]["held_frames"] = 0.into();
+        assert!(!V5_VALIDATOR.is_valid(&empty_hold));
     }
 
     #[test]
@@ -1076,6 +1099,20 @@ mod tests {
             obligation_id: "0c".repeat(16),
             raced: 0,
             window_secs: 0,
+        };
+        let empty_hold = AuditEventKind::RecoveryRunnerHeld {
+            obligation_id: "0c".repeat(16),
+            relay_url: Some("wss://relay.example".into()),
+            held_frames: 0,
+            oldest_age_secs: 1,
+            cooldown_until_secs: None,
+        };
+        let cooling_release = AuditEventKind::RecoveryRunnerHeld {
+            obligation_id: "0c".repeat(16),
+            relay_url: None,
+            held_frames: 1,
+            oldest_age_secs: 1,
+            cooldown_until_secs: Some(1),
         };
         // A re-arm carries no break reason or park; a suspension names no
         // relay; a remainder needs its range; an aggregate counts its units.
@@ -1118,6 +1155,8 @@ mod tests {
             swept_recheck,
             best_effort_probe,
             empty_race,
+            empty_hold,
+            cooling_release,
             rearmed_with_reason,
             suspended_on_relay,
             remainder_without_range,

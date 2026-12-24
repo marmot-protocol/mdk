@@ -1134,7 +1134,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   Every debt turn first prunes the ledger to the retention floor (once per hour of floor movement per process), so a
   capture older than the window fences nothing. A wake-collection (`CursorPersistence::Frozen`) process's runner
   admits and answers fences, skips background epoch-gap visits, and fetches only for every route of a group that
-  currently has a buffered live frame held behind a fence in the adapter (`ReplayAdmissionStatus::held_frame_routes`,
+  currently has a buffered live frame held behind a fence in the adapter (`ReplayAdmissionStatus::held_frames`,
   waking on `fence_held_generation` changes as well as `fence_ticket` changes; quiet groups sharing an armed batched
   live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
@@ -1215,9 +1215,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   sink (`WorkerTurn::audit`). The runner's other v5 rows (`recovery_runner/audit.rs`) go through the same hook
   (`WorkerTurn::audit`, `DebtTurn::audit`, which take the MLS group a row is about): one `recovery_runner_fetched` per
   quantum that began, one `recovery_runner_changed` per unit or route transition, raced begins coalesced per route
-  (`audit::Races`). Never write one per survey, idle step or catching-up flip, never await to write one, and keep
-  audit-only storage reads infallible for the runner (a failed read loses the row, not the step). Logs carry
-  aggregates only.
+  (`audit::Races`), and held live frames once per transition (`audit::Holds`). Never write one per survey, idle step or
+  catching-up flip, never await to write one, and keep audit-only storage reads infallible for the runner (a failed
+  read loses the row, not the step). Logs carry aggregates only.
 - The configured audit OTLP/HTTP sender is `marmot-observability`'s `src/audit_otlp_sender.rs`, which hosts name as
   `marmot_app::audit_otlp_sender`. It accepts an owned local-delivery batch,
   checks the prepared destination, preserves each original v5 JSON body inside the restricted OTLP JSON envelope,
