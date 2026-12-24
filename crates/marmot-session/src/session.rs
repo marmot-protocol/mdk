@@ -1003,23 +1003,6 @@ impl AccountDeviceSession {
             )?)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn stage_key_package_replacement(
-        &mut self,
-        state: &mut KeyPackageLifecycleState,
-        authored_created_at: cgka_traits::Timestamp,
-        refresh_after_secs: u64,
-        targets: Vec<TransportFanoutTarget>,
-    ) -> SessionResult<KeyPackage> {
-        self.stage_key_package_replacement_for(
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            state,
-            authored_created_at,
-            refresh_after_secs,
-            targets,
-        )
-    }
-
     pub fn key_package_advertises_current_capabilities_for(
         &self,
         ciphersuite: u16,
@@ -1033,17 +1016,6 @@ impl AccountDeviceSession {
             )?)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn key_package_advertises_current_capabilities(
-        &self,
-        key_package: &KeyPackage,
-    ) -> SessionResult<bool> {
-        self.key_package_advertises_current_capabilities_for(
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            key_package,
-        )
-    }
-
     pub fn promote_key_package_lifecycle_for(
         &mut self,
         ciphersuite: u16,
@@ -1053,15 +1025,6 @@ impl AccountDeviceSession {
         Ok(self
             .engine
             .promote_key_package_lifecycle_for_ciphersuite_id(retired, state, ciphersuite)?)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn promote_key_package_lifecycle(
-        &mut self,
-        retired: &[KeyPackage],
-        state: &KeyPackageLifecycleState,
-    ) -> SessionResult<()> {
-        self.promote_key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID, retired, state)
     }
 
     pub fn retire_key_package_lifecycle_material(
@@ -2337,65 +2300,12 @@ impl AccountDeviceSession {
         Ok(CreateGroupEffects { group_id, effects })
     }
 
-    /// Prepare a chat whose founding Add includes authenticated private sibling KeyPackages.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(
-            dead_code,
-            reason = "only test-support callers call prepare_create_group_with_siblings_and_audit_context on AccountDeviceSession directly"
-        )
-    )]
-    pub async fn prepare_create_group_with_siblings_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        context: AuditEventContext,
-    ) -> SessionResult<CreateGroupEffects> {
-        let no_pow = HashMap::new();
-        self.prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
-            request,
-            optional_app_components,
-            siblings,
-            None,
-            FoundingWelcomeOptions {
-                size_check: welcome_check,
-                pow_targets: &no_pow,
-            },
-            context,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::prepare_create_group_with_siblings_and_audit_context`] allowing
-    /// a pre-allocated `chosen_group_id` and per-recipient NIP-13 PoW targets.
-    pub(crate) async fn prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        welcome_options: FoundingWelcomeOptions<'_>,
-        context: AuditEventContext,
-    ) -> SessionResult<CreateGroupEffects> {
-        self.prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
-            request,
-            None,
-            optional_app_components,
-            siblings,
-            chosen_group_id,
-            welcome_options,
-            context,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::prepare_create_group_with_optional_group_id_and_siblings_and_pow_and_audit_context`]
-    /// creating the founding group under an explicit supported `ciphersuite`.
+    /// Prepare a chat whose founding Add includes authenticated private sibling
+    /// KeyPackages, optionally under a pre-allocated `chosen_group_id` and
+    /// explicit supported `ciphersuite`, with per-recipient NIP-13 PoW targets.
     #[expect(
         clippy::too_many_arguments,
-        reason = "parallel explicit-ciphersuite founding group creation API matching the primary sibling variant"
+        reason = "founding group creation with siblings takes request, ciphersuite, components, siblings, optional group id, welcome options, and audit context"
     )]
     pub(crate) async fn prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
         &mut self,
