@@ -130,17 +130,9 @@ impl CandidateSearch {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct piece of replay context shared down the projection call chain"
-    )]
     pub(super) fn advance<S: StorageProvider>(
         &mut self,
-        storage: &S,
-        rewinds: &Rewinds,
-        group_id: &GroupId,
-        own_commits: &PrevalidatedOwnCommits,
-        profile_policy: ReplayProfilePolicy,
+        ctx: ReplayContext<'_, S>,
         budget: &mut ReplayBudget,
         slice: &mut ReplaySlice<'_>,
     ) -> Result<bool, OpenMlsProjectionError> {
@@ -152,11 +144,11 @@ impl CandidateSearch {
             else {
                 if !self.screened_starting_epoch_proposals && self.seen_paths.len() == 1 {
                     let epoch_proposals = unscreened_legacy_proposals_at_epoch(
-                        storage,
-                        group_id,
+                        ctx.storage,
+                        ctx.group_id,
                         &self.pending_proposals,
                         self.starting_epoch,
-                        profile_policy,
+                        ctx.profile_policy,
                     )?;
                     if !epoch_proposals.is_empty() {
                         if !slice.start_probe() {
@@ -164,12 +156,8 @@ impl CandidateSearch {
                         }
                         self.screened_starting_epoch_proposals = true;
                         screen_standalone_legacy_add_proposals_at_epoch(
-                            storage,
-                            rewinds,
-                            group_id,
+                            ctx,
                             epoch_proposals,
-                            own_commits,
-                            profile_policy,
                             budget,
                             &mut self.invalid_commit_drops,
                         )?;
@@ -213,15 +201,11 @@ impl CandidateSearch {
                         .insert(PendingReplayMessages::new(&self.pending_proposals)?),
                 };
                 let candidate = match probe_candidate_path(
-                    storage,
-                    rewinds,
-                    group_id,
+                    ctx,
                     messages.clone(),
                     &digests,
                     pending_replay,
-                    own_commits,
                     budget,
-                    profile_policy,
                     &mut self.invalid_commit_drops,
                 )? {
                     CandidatePathProbeResult::Materialized(Some(candidate)) => {
@@ -630,16 +614,15 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     state.retained_anchor_epoch = work.source.graph.effective_floor;
     let result =
         with_anchor_speculative!(storage, rewinds, group, &work.source, false, |storage| {
+            let ctx = ReplayContext {
+                storage,
+                rewinds,
+                group_id: group,
+                own_commits: &work.source.graph.own_commits,
+                profile_policy: work.profile_policy,
+            };
             if let Some(search) = &mut work.search {
-                if !search.advance(
-                    storage,
-                    rewinds,
-                    group,
-                    &work.source.graph.own_commits,
-                    work.profile_policy,
-                    &mut work.budget,
-                    slice,
-                )? {
+                if !search.advance(ctx, &mut work.budget, slice)? {
                     return Ok(false);
                 }
                 let mut paths = work.search.take().expect("completed search").finish();
@@ -665,13 +648,9 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                 }
                 work.materialized
                     .extend(materialize_openmls_candidate_paths_budgeted(
-                        storage,
-                        rewinds,
-                        group,
+                        ctx,
                         std::slice::from_ref(&work.replay_paths[work.next_path]),
-                        &work.source.graph.own_commits,
                         &mut work.budget,
-                        work.profile_policy,
                         work.paths
                             .as_mut()
                             .map(|paths| ReplayFeedback::new(&mut paths.invalid_commit_drops))
@@ -848,16 +827,15 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
         },
     };
     let result = with_anchor_speculative!(storage, rewinds, group, &work.source, true, |storage| {
+        let ctx = ReplayContext {
+            storage,
+            rewinds,
+            group_id: group,
+            own_commits: &work.source.graph.own_commits,
+            profile_policy: work.profile_policy,
+        };
         if let Some(search) = &mut work.search {
-            if !search.advance(
-                storage,
-                rewinds,
-                group,
-                &work.source.graph.own_commits,
-                work.profile_policy,
-                &mut work.budget,
-                slice,
-            )? {
+            if !search.advance(ctx, &mut work.budget, slice)? {
                 return Ok(false);
             }
             let paths = work.search.take().expect("completed search").finish();
@@ -875,13 +853,9 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
                 return Ok(false);
             }
             match candidate_path_peel_context(
-                storage,
-                rewinds,
-                group,
+                ctx,
                 &work.ranked[work.next_path],
                 &work.pending_proposals,
-                &work.source.graph.own_commits,
-                work.profile_policy,
                 &mut work.budget,
             ) {
                 Ok(Some(context)) => work.contexts.push(context),

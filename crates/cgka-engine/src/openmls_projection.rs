@@ -1021,6 +1021,24 @@ enum LateApplicationEnrichment {
     FromRetainedAnchors,
 }
 
+/// Immutable replay context shared down the candidate-replay and
+/// canonicalization call chain.
+struct ReplayContext<'a, S> {
+    storage: &'a S,
+    rewinds: &'a Rewinds,
+    group_id: &'a GroupId,
+    own_commits: &'a PrevalidatedOwnCommits,
+    profile_policy: ReplayProfilePolicy,
+}
+
+impl<S> Clone for ReplayContext<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for ReplayContext<'_, S> {}
+
 /// Standalone callers hold no engine session: on a backend without atomic
 /// group savepoints, a replay window whose restore fails keeps its snapshot
 /// for the next open, and nothing refuses the group meanwhile.
@@ -1029,13 +1047,18 @@ pub fn replay_openmls_messages<S: StorageProvider>(
     group_id: &GroupId,
     messages: &[TransportMessage],
 ) -> Result<Vec<OpenMlsReplayObservation>, OpenMlsProjectionError> {
-    replay_openmls_messages_prevalidated_output_inner(
+    let rewinds = Rewinds::default();
+    let own_commits = PrevalidatedOwnCommits::default();
+    let ctx = ReplayContext {
         storage,
-        &Rewinds::default(),
+        rewinds: &rewinds,
         group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
+    replay_openmls_messages_prevalidated_output_inner(
+        ctx,
         messages,
-        &PrevalidatedOwnCommits::default(),
-        ReplayProfilePolicy::default(),
         None,
         LateApplicationEnrichment::FromRetainedAnchors,
     )
@@ -1051,52 +1074,47 @@ fn replay_openmls_messages_prevalidated_output<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
-    replay_openmls_messages_prevalidated_output_inner(
+    let ctx = ReplayContext {
         storage,
         rewinds,
         group_id,
-        messages,
         own_commits,
         profile_policy,
+    };
+    replay_openmls_messages_prevalidated_output_inner(
+        ctx,
+        messages,
         None,
         LateApplicationEnrichment::Skip,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a distinct piece of replay context shared down the projection call chain"
-)]
 fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     messages: &[TransportMessage],
-    own_commits: &PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
     feedback: Option<&mut ReplayFeedback<'_>>,
     late_enrichment: LateApplicationEnrichment,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let output = crate::snapshot_guard::contained_speculative!(
-        storage,
-        rewinds,
-        group_id,
+        ctx.storage,
+        ctx.rewinds,
+        ctx.group_id,
         RewindSite::Replay,
-        &replay_snapshot_suffix(group_id, messages),
+        &replay_snapshot_suffix(ctx.group_id, messages),
         |storage| {
             let mut output = replay_openmls_messages_window(
                 storage,
-                group_id,
+                ctx.group_id,
                 messages,
-                own_commits,
-                profile_policy,
+                ctx.own_commits,
+                ctx.profile_policy,
                 feedback,
             )
             .map_err(ReplayWindowError)?;
             if late_enrichment == LateApplicationEnrichment::FromRetainedAnchors {
                 enrich_late_observations_in_active_window(
                     storage,
-                    group_id,
+                    ctx.group_id,
                     &mut output.observations,
                 )
                 .map_err(ReplayWindowError)?;
@@ -1188,31 +1206,28 @@ pub fn materialize_openmls_candidate_paths<S: StorageProvider>(
     group_id: &GroupId,
     paths: &[OpenMlsCandidatePath],
 ) -> Result<Vec<OpenMlsMaterializedCandidate>, OpenMlsProjectionError> {
-    materialize_openmls_candidate_paths_budgeted(
+    let rewinds = Rewinds::default();
+    let own_commits = PrevalidatedOwnCommits::default();
+    let ctx = ReplayContext {
         storage,
-        &Rewinds::default(),
+        rewinds: &rewinds,
         group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
+    materialize_openmls_candidate_paths_budgeted(
+        ctx,
         paths,
-        &PrevalidatedOwnCommits::default(),
         &mut ReplayBudget::unlimited(),
-        ReplayProfilePolicy::default(),
         None,
         LateApplicationEnrichment::FromRetainedAnchors,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a distinct piece of replay context shared down the projection call chain"
-)]
 fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     paths: &[OpenMlsCandidatePath],
-    own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
-    profile_policy: ReplayProfilePolicy,
     mut feedback: Option<&mut ReplayFeedback<'_>>,
     late_enrichment: LateApplicationEnrichment,
 ) -> Result<Vec<OpenMlsMaterializedCandidate>, OpenMlsProjectionError> {
@@ -1227,12 +1242,8 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
         #[cfg(test)]
         let probe_started = crate::engine::SystemMonotonicClock::default();
         let replay = replay_openmls_messages_prevalidated_output_inner(
-            storage,
-            rewinds,
-            group_id,
+            ctx,
             &path.messages,
-            own_commits,
-            profile_policy,
             feedback.as_deref_mut(),
             late_enrichment,
         );
@@ -1316,16 +1327,21 @@ pub fn canonicalize_openmls_batch<S: StorageProvider>(
     batch: OpenMlsCanonicalizationBatch,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
     let mut replay_budget = ReplayBudget::unlimited();
-    canonicalize_openmls_batch_prevalidated(
+    let rewinds = Rewinds::default();
+    let own_commits = PrevalidatedOwnCommits::default();
+    let ctx = ReplayContext {
         storage,
-        &Rewinds::default(),
+        rewinds: &rewinds,
         group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
+    canonicalize_openmls_batch_prevalidated(
+        ctx,
         SharedSeenBatch {
             batch,
             shared_seen_message_ids: None,
         },
-        &PrevalidatedOwnCommits::default(),
-        ReplayProfilePolicy::default(),
         true,
         &mut replay_budget,
     )
@@ -1339,17 +1355,9 @@ struct SharedSeenBatch {
     shared_seen_message_ids: Option<std::sync::Arc<BTreeSet<String>>>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a distinct piece of replay context shared down the projection call chain"
-)]
 fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     batch: SharedSeenBatch,
-    own_commits: &PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
     admit_app_witnesses: bool,
     replay_budget: &mut ReplayBudget,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
@@ -1359,18 +1367,14 @@ fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
     )?;
     let mut rejected_proposals = Vec::new();
     let materialized = materialize_openmls_candidate_paths_budgeted(
-        storage,
-        rewinds,
-        group_id,
+        ctx,
         &candidate_paths,
-        own_commits,
         replay_budget,
-        profile_policy,
         Some(&mut ReplayFeedback::new(&mut rejected_proposals)),
         LateApplicationEnrichment::Skip,
     )?;
     let mut result = canonicalize_openmls_batch_with_materialized(
-        group_id,
+        ctx.group_id,
         batch,
         materialized,
         admit_app_witnesses,
@@ -2462,15 +2466,18 @@ fn canonicalize_stored_openmls_messages_from_current<S: StorageProvider>(
         },
         ReplayBudget::new,
     );
-    let path_result = match build_stored_openmls_candidate_paths(
+    let ctx = ReplayContext {
         storage,
         rewinds,
         group_id,
+        own_commits: &work.own_commits,
+        profile_policy: work.profile_policy,
+    };
+    let path_result = match build_stored_openmls_candidate_paths(
+        ctx,
         work.commit_messages,
         &work.pending_messages,
         work.replay_start_epoch,
-        &work.own_commits,
-        work.profile_policy,
         &mut replay_budget,
     ) {
         Ok(result) => result,
@@ -2519,12 +2526,8 @@ fn canonicalize_stored_openmls_messages_from_current<S: StorageProvider>(
         )?
     } else {
         canonicalize_openmls_batch_prevalidated(
-            storage,
-            rewinds,
-            group_id,
+            ctx,
             batch,
-            &work.own_commits,
-            work.profile_policy,
             work.admit_app_witnesses,
             &mut replay_budget,
         )?
@@ -2852,15 +2855,18 @@ fn candidate_branch_peel_contexts_from_current<S: StorageProvider>(
     max_contexts: usize,
 ) -> Result<CandidateBranchPeelEnumeration, CandidateBranchPeelFailure> {
     let mut budget = ReplayBudget::for_pass(inputs.commit_messages.len(), max_rewind_commits);
-    let path_result = match build_stored_openmls_candidate_paths(
+    let ctx = ReplayContext {
         storage,
         rewinds,
         group_id,
+        own_commits: &inputs.own_commits,
+        profile_policy,
+    };
+    let path_result = match build_stored_openmls_candidate_paths(
+        ctx,
         inputs.commit_messages,
         &inputs.pending_messages,
         inputs.replay_start_epoch,
-        &inputs.own_commits,
-        profile_policy,
         &mut budget,
     ) {
         Ok(result) => result,
@@ -2906,16 +2912,7 @@ fn candidate_branch_peel_contexts_from_current<S: StorageProvider>(
     // `OpenMlsMaterializedCandidate` and into every canonicalization result, so
     // this pays a bounded second replay to keep secrets out of those types.
     for path in ranked.into_iter().take(max_contexts) {
-        match candidate_path_peel_context(
-            storage,
-            rewinds,
-            group_id,
-            path,
-            &pending_proposals,
-            &inputs.own_commits,
-            profile_policy,
-            &mut budget,
-        ) {
+        match candidate_path_peel_context(ctx, path, &pending_proposals, &mut budget) {
             Ok(Some(context)) => contexts.push(context),
             Ok(None) => {}
             Err(err @ OpenMlsProjectionError::ReplayBudgetExceeded) => {
@@ -2982,18 +2979,10 @@ fn candidate_branch_enumeration_halt_reason(err: &OpenMlsProjectionError) -> &'s
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same shared-context argument set as build_stored_openmls_candidate_paths"
-)]
 fn candidate_path_peel_context<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     path: &OpenMlsCandidatePath,
     pending_proposals: &[TransportMessage],
-    own_commits: &PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
     budget: &mut ReplayBudget,
 ) -> Result<Option<CandidateBranchPeelContext>, OpenMlsProjectionError> {
     let replay_paths = candidate_paths_with_pending_replay_messages(
@@ -3009,18 +2998,18 @@ fn candidate_path_peel_context<S: StorageProvider>(
     // path can start at the live epoch, and its replay then runs on live
     // state with no outer guard.
     let captured = crate::snapshot_guard::contained_speculative!(
-        storage,
-        rewinds,
-        group_id,
+        ctx.storage,
+        ctx.rewinds,
+        ctx.group_id,
         RewindSite::Replay,
-        &replay_snapshot_suffix(group_id, &replay_path.messages),
+        &replay_snapshot_suffix(ctx.group_id, &replay_path.messages),
         |storage| {
             capture_candidate_tip_context(
                 storage,
-                group_id,
+                ctx.group_id,
                 &replay_path.messages,
-                own_commits,
-                profile_policy,
+                ctx.own_commits,
+                ctx.profile_policy,
             )
             .map_err(ReplayWindowError)
         }
@@ -3099,31 +3088,15 @@ fn capture_candidate_tip_context<S: StorageProvider>(
     }))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the last two arguments carry independent replay context; a struct would only relocate them"
-)]
 fn build_stored_openmls_candidate_paths<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     commits: Vec<StoredCommitMessage>,
     pending_messages: &[TransportMessage],
     starting_epoch: u64,
-    own_commits: &PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
     budget: &mut ReplayBudget,
 ) -> Result<StoredOpenMlsCandidatePathResult, OpenMlsProjectionError> {
     let mut search = resumable::CandidateSearch::new(commits, pending_messages, starting_epoch)?;
-    let complete = search.advance(
-        storage,
-        rewinds,
-        group_id,
-        own_commits,
-        profile_policy,
-        budget,
-        &mut resumable::ReplaySlice::unlimited(),
-    )?;
+    let complete = search.advance(ctx, budget, &mut resumable::ReplaySlice::unlimited())?;
     debug_assert!(complete);
     Ok(search.finish())
 }
@@ -3193,16 +3166,20 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     continue;
                 }
 
-                let candidate = match probe_candidate_path(
+                let rewinds = Rewinds::default();
+                let ctx = ReplayContext {
                     storage,
-                    &Rewinds::default(),
+                    rewinds: &rewinds,
                     group_id,
+                    own_commits,
+                    profile_policy,
+                };
+                let candidate = match probe_candidate_path(
+                    ctx,
                     messages.clone(),
                     &digests,
                     &PendingReplayMessages::new(&pending_proposals)?,
-                    own_commits,
                     budget,
-                    profile_policy,
                     &mut invalid_commit_drops,
                 )? {
                     CandidatePathProbeResult::Materialized(Some(candidate)) => {
@@ -3276,13 +3253,17 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
             profile_policy,
         )?;
         if !epoch_proposals.is_empty() {
-            screen_standalone_legacy_add_proposals_at_epoch(
+            let rewinds = Rewinds::default();
+            let ctx = ReplayContext {
                 storage,
-                &Rewinds::default(),
+                rewinds: &rewinds,
                 group_id,
-                epoch_proposals,
                 own_commits,
                 profile_policy,
+            };
+            screen_standalone_legacy_add_proposals_at_epoch(
+                ctx,
+                epoch_proposals,
                 budget,
                 &mut invalid_commit_drops,
             )?;
@@ -3390,17 +3371,9 @@ fn unscreened_legacy_proposals_at_epoch<S: StorageProvider>(
     Ok(epoch_proposals)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a distinct piece of replay context shared down the projection call chain"
-)]
 fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     mut epoch_proposals: Vec<TransportMessage>,
-    own_commits: &PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
     budget: &mut ReplayBudget,
     rejected_proposals: &mut Vec<DroppedMessage>,
 ) -> Result<(), OpenMlsProjectionError> {
@@ -3411,19 +3384,19 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
     budget.consume()?;
     let mut collected = Vec::new();
     crate::snapshot_guard::contained_speculative!(
-        storage,
-        rewinds,
-        group_id,
+        ctx.storage,
+        ctx.rewinds,
+        ctx.group_id,
         RewindSite::Replay,
-        &replay_snapshot_suffix(group_id, &epoch_proposals),
+        &replay_snapshot_suffix(ctx.group_id, &epoch_proposals),
         |storage| {
             for proposal in &epoch_proposals {
                 match process_openmls_messages_inner(
                     storage,
-                    group_id,
+                    ctx.group_id,
                     std::slice::from_ref(proposal),
-                    own_commits,
-                    profile_policy,
+                    ctx.own_commits,
+                    ctx.profile_policy,
                     None,
                     Some(&mut ReplayFeedback::new(&mut collected)),
                 ) {
@@ -3445,20 +3418,12 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same shared-context argument set as build_stored_openmls_candidate_paths"
-)]
 fn probe_candidate_path<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
+    ctx: ReplayContext<'_, S>,
     messages: Vec<TransportMessage>,
     digests: &[[u8; 32]],
     pending: &PendingReplayMessages,
-    own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
-    profile_policy: ReplayProfilePolicy,
     rejected_proposals: &mut Vec<DroppedMessage>,
 ) -> Result<CandidatePathProbeResult, OpenMlsProjectionError> {
     let path = OpenMlsCandidatePath {
@@ -3468,13 +3433,9 @@ fn probe_candidate_path<S: StorageProvider>(
     let replay_paths = [pending.fold_into(&path)?];
     let mut feedback = ReplayFeedback::new(rejected_proposals);
     match materialize_openmls_candidate_paths_budgeted(
-        storage,
-        rewinds,
-        group_id,
+        ctx,
         &replay_paths,
-        own_commits,
         budget,
-        profile_policy,
         Some(&mut feedback),
         LateApplicationEnrichment::Skip,
     ) {

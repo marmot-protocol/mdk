@@ -286,16 +286,21 @@ fn probe_path(
         })
         .collect();
     let mut budget = super::ReplayBudget::for_pass(commits.len(), V1_MAX_REWIND_COMMITS);
-    super::probe_candidate_path(
+    let rewinds = crate::snapshot_guard::Rewinds::default();
+    let own_commits = super::PrevalidatedOwnCommits::default();
+    let ctx = super::ReplayContext {
         storage,
-        &crate::snapshot_guard::Rewinds::default(),
+        rewinds: &rewinds,
         group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
+    super::probe_candidate_path(
+        ctx,
         commits.to_vec(),
         &digests,
         &super::PendingReplayMessages::new(pending_proposals).unwrap(),
-        &super::PrevalidatedOwnCommits::default(),
         &mut budget,
-        ReplayProfilePolicy::default(),
         &mut Vec::new(),
     )
     .unwrap()
@@ -437,18 +442,23 @@ fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
         .unwrap()
         .message_digest;
     let mut rejected = Vec::new();
+    let rewinds = crate::snapshot_guard::Rewinds::default();
+    let own_commits = super::PrevalidatedOwnCommits::default();
+    let ctx = super::ReplayContext {
+        storage: &bob_storage,
+        rewinds: &rewinds,
+        group_id: &group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy {
+            reject_legacy_group_additions: true,
+        },
+    };
     let probe = super::probe_candidate_path(
-        &bob_storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
+        ctx,
         vec![commit],
         &[digest],
         &super::PendingReplayMessages::new(&[msg]).unwrap(),
-        &super::PrevalidatedOwnCommits::default(),
         &mut super::ReplayBudget::for_pass(1, V1_MAX_REWIND_COMMITS),
-        ReplayProfilePolicy {
-            reject_legacy_group_additions: true,
-        },
         &mut rejected,
     )
     .unwrap();
@@ -818,15 +828,19 @@ fn resumable_search_matches_original_bfs_without_repeating_probes() {
         )
         .unwrap();
         let mut budget = super::ReplayBudget::for_pass(messages.len(), 64);
+        let rewinds = crate::snapshot_guard::Rewinds::default();
+        let ctx = super::ReplayContext {
+            storage: &storage,
+            rewinds: &rewinds,
+            group_id: &group_id,
+            own_commits: &inputs.own_commits,
+            profile_policy: ReplayProfilePolicy::default(),
+        };
         loop {
             let consumed = budget.consumed;
             let done = search
                 .advance(
-                    &storage,
-                    &crate::snapshot_guard::Rewinds::default(),
-                    &group_id,
-                    &inputs.own_commits,
-                    ReplayProfilePolicy::default(),
+                    ctx,
                     &mut budget,
                     &mut super::ReplaySlice::new(&StoppedClock, Duration::MAX, limit),
                 )
@@ -1295,15 +1309,19 @@ fn candidate_reconstruction_measurement() {
             let inputs = graph_inputs(&storage, &group_id, 0);
             let mut budget = super::ReplayBudget::for_pass(messages.len(), 64);
             let start = std::time::Instant::now();
+            let rewinds = crate::snapshot_guard::Rewinds::default();
+            let ctx = super::ReplayContext {
+                storage: &storage,
+                rewinds: &rewinds,
+                group_id: &group_id,
+                own_commits: &inputs.own_commits,
+                profile_policy: ReplayProfilePolicy::default(),
+            };
             let result = super::build_stored_openmls_candidate_paths(
-                &storage,
-                &crate::snapshot_guard::Rewinds::default(),
-                &group_id,
+                ctx,
                 inputs.commit_messages.clone(),
                 &inputs.pending_messages,
                 inputs.replay_start_epoch,
-                &inputs.own_commits,
-                ReplayProfilePolicy::default(),
                 &mut budget,
             )
             .unwrap();
@@ -1336,11 +1354,7 @@ fn candidate_reconstruction_measurement() {
                 let start = std::time::Instant::now();
                 let complete = search
                     .advance(
-                        &storage,
-                        &crate::snapshot_guard::Rewinds::default(),
-                        &group_id,
-                        &inputs.own_commits,
-                        ReplayProfilePolicy::default(),
+                        ctx,
                         &mut sliced_budget,
                         &mut super::ReplaySlice::new(
                             &clock,
@@ -2701,15 +2715,19 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     }
     let inputs = graph_inputs(&storage, &group_id, 0);
     let mut budget = super::ReplayBudget::for_pass(messages.len(), V1_MAX_REWIND_COMMITS);
+    let rewinds = crate::snapshot_guard::Rewinds::default();
+    let ctx = super::ReplayContext {
+        storage: &storage,
+        rewinds: &rewinds,
+        group_id: &group_id,
+        own_commits: &inputs.own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
     let paths = super::build_stored_openmls_candidate_paths(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
+        ctx,
         inputs.commit_messages,
         &inputs.pending_messages,
         inputs.replay_start_epoch,
-        &inputs.own_commits,
-        ReplayProfilePolicy::default(),
         &mut budget,
     )
     .unwrap();
@@ -2731,16 +2749,7 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
         .execute_batch("ALTER TABLE openmls_values RENAME TO openmls_values_hidden;")
         .unwrap();
     let consumed = budget.consumed;
-    let failed = super::candidate_path_peel_context(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        path,
-        &pending,
-        &inputs.own_commits,
-        ReplayProfilePolicy::default(),
-        &mut budget,
-    );
+    let failed = super::candidate_path_peel_context(ctx, path, &pending, &mut budget);
     assert!(
         matches!(&failed, Err(super::OpenMlsProjectionError::Storage(detail))
             if detail.contains("openmls_values")),
@@ -2758,18 +2767,9 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     );
     assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
     assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
-    let context = super::candidate_path_peel_context(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        path,
-        &pending,
-        &inputs.own_commits,
-        ReplayProfilePolicy::default(),
-        &mut budget,
-    )
-    .unwrap()
-    .expect("the same genuine path is readable once storage recovers");
+    let context = super::candidate_path_peel_context(ctx, path, &pending, &mut budget)
+        .unwrap()
+        .expect("the same genuine path is readable once storage recovers");
     assert_eq!(context.tip_epoch, 2);
     assert!(replay_state(&storage, &group_id) == before);
     assert_eq!(
@@ -3009,16 +3009,21 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
     // Candidate probe drops the forbidden-AAD proposal individually while still materializing the commit.
     let mut budget = super::ReplayBudget::for_pass(1, V1_MAX_REWIND_COMMITS);
     let mut rejected_proposals = Vec::new();
+    let rewinds = crate::snapshot_guard::Rewinds::default();
+    let own_commits = super::PrevalidatedOwnCommits::default();
+    let ctx = super::ReplayContext {
+        storage: &bob_storage,
+        rewinds: &rewinds,
+        group_id: &group_id,
+        own_commits: &own_commits,
+        profile_policy: ReplayProfilePolicy::default(),
+    };
     let probe = super::probe_candidate_path(
-        &bob_storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
+        ctx,
         vec![honest_msg.clone()],
         &[honest_digest],
         &super::PendingReplayMessages::new(std::slice::from_ref(&forbidden_msg)).unwrap(),
-        &super::PrevalidatedOwnCommits::default(),
         &mut budget,
-        ReplayProfilePolicy::default(),
         &mut rejected_proposals,
     )
     .unwrap();
