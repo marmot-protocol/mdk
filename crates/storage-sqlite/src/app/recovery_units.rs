@@ -1432,36 +1432,49 @@ fn recheck_due_tx(
     from_seconds: Option<u64>,
     overdue_cutoff_seconds: Option<u64>,
 ) -> StorageResult<()> {
-    let (kind, id) = match route.map(TransportReconciliationRoute::storage_key) {
-        Some((kind, id)) => (Some(kind), Some(id)),
-        None => (None, None),
-    };
-    conn.execute_cached(
-        "UPDATE account_recovery_units SET
-          recheck_position_seconds = CASE
-            WHEN ?4 IS NULL THEN NULL
-            WHEN recheck_completed_at_seconds IS NOT NULL
-             AND ?5 IS NOT NULL
-             AND recheck_completed_at_seconds <= ?5 THEN NULL
-            WHEN recheck_position_seconds IS NOT NULL THEN MIN(recheck_position_seconds, ?4)
-            WHEN recheck_completed_at_seconds IS NOT NULL THEN ?4
-            ELSE NULL END,
-          recheck_completed_at_seconds = CASE
-            WHEN ?4 IS NULL THEN NULL
-            WHEN recheck_completed_at_seconds IS NOT NULL
-             AND ?5 IS NOT NULL
-             AND recheck_completed_at_seconds <= ?5 THEN NULL
-            ELSE recheck_completed_at_seconds END,
-          recheck_revision = recheck_revision + 1
-         WHERE (?1 IS NULL OR (route_kind = ?1 AND route_id = ?2)) AND (?3 IS NULL OR relay = ?3)",
-        params![
-            kind,
-            id,
-            relay,
-            from_seconds.map(integer).transpose()?,
-            overdue_cutoff_seconds.map(integer).transpose()?,
-        ],
-    )
+    macro_rules! recheck_due_sql {
+        ($where:literal) => {
+            concat!(
+                "UPDATE account_recovery_units SET
+                  recheck_position_seconds = CASE
+                    WHEN ?1 IS NULL THEN NULL
+                    WHEN recheck_completed_at_seconds IS NOT NULL
+                     AND ?2 IS NOT NULL
+                     AND recheck_completed_at_seconds <= ?2 THEN NULL
+                    WHEN recheck_position_seconds IS NOT NULL THEN MIN(recheck_position_seconds, ?1)
+                    WHEN recheck_completed_at_seconds IS NOT NULL THEN ?1
+                    ELSE NULL END,
+                  recheck_completed_at_seconds = CASE
+                    WHEN ?1 IS NULL THEN NULL
+                    WHEN recheck_completed_at_seconds IS NOT NULL
+                     AND ?2 IS NOT NULL
+                     AND recheck_completed_at_seconds <= ?2 THEN NULL
+                    ELSE recheck_completed_at_seconds END,
+                  recheck_revision = recheck_revision + 1",
+                $where
+            )
+        };
+    }
+    let from = from_seconds.map(integer).transpose()?;
+    let overdue = overdue_cutoff_seconds.map(integer).transpose()?;
+    // Dispatch by optional filter shape so route- and unit-scoped updates seek
+    // the `(route_kind, route_id, relay)` primary key instead of scanning the
+    // whole table.
+    match (route.map(TransportReconciliationRoute::storage_key), relay) {
+        (Some((kind, id)), Some(relay)) => conn.execute_cached(
+            recheck_due_sql!(" WHERE route_kind = ?3 AND route_id = ?4 AND relay = ?5"),
+            params![from, overdue, kind, id, relay],
+        ),
+        (Some((kind, id)), None) => conn.execute_cached(
+            recheck_due_sql!(" WHERE route_kind = ?3 AND route_id = ?4"),
+            params![from, overdue, kind, id],
+        ),
+        (None, Some(relay)) => conn.execute_cached(
+            recheck_due_sql!(" WHERE relay = ?3"),
+            params![from, overdue, relay],
+        ),
+        (None, None) => conn.execute_cached(recheck_due_sql!(""), params![from, overdue]),
+    }
     .storage()?;
     Ok(())
 }
