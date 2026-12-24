@@ -340,6 +340,18 @@ pub struct RecoveryRelayHealth {
     pub caps_fetched_at_seconds: Option<u64>,
 }
 
+impl RecoveryRelayHealth {
+    /// When the attempt that set the current cooldown failed.
+    pub fn cooled_at(&self, policy: &RecoveryUnitPolicy) -> Option<u64> {
+        let (_, until) = self.cooldown?;
+        Some(until.saturating_sub(doubling(
+            policy.cooldown_base_seconds,
+            self.cooldown_step.saturating_sub(1),
+            policy.cooldown_cap_seconds,
+        )))
+    }
+}
+
 /// What the account spent in the rolling hour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryAccountUsage {

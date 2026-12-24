@@ -1361,6 +1361,8 @@ struct TestHost {
     closed: OnceLock<Account>,
     /// The relay pool's connection generations, by relay.
     connections: watch::Sender<BTreeMap<String, u64>>,
+    /// When the relay pool last heard from each relay on a live REQ.
+    heard: watch::Sender<BTreeMap<String, u64>>,
     /// Audit rows the runner's turns recorded, each with its group.
     audited: Mutex<Vec<(Option<Vec<u8>>, AuditEventKind)>>,
     /// What the last survey found catching up.
@@ -1465,6 +1467,7 @@ impl TestHost {
             audits: AtomicBool::new(true),
             closed: OnceLock::new(),
             connections: watch::channel(BTreeMap::new()).0,
+            heard: watch::channel(BTreeMap::new()).0,
             audited: Mutex::default(),
             catching_up: Mutex::default(),
             track_live_fences: AtomicBool::new(false),
@@ -1531,6 +1534,14 @@ impl TestHost {
     fn connect(&self, relay: &str) {
         self.connections.send_modify(|open| {
             *open.entry(relay.to_owned()).or_default() += 1;
+        });
+    }
+
+    /// The pool's `relay` serves a live REQ now.
+    fn hear(&self, relay: &str) {
+        let now = self.clock.now();
+        self.heard.send_modify(|heard| {
+            heard.insert(relay.to_owned(), now);
         });
     }
 
@@ -1851,6 +1862,10 @@ impl RunnerHost for TestHost {
 
     fn relay_connections(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
         Some(self.connections.subscribe())
+    }
+
+    fn relays_heard(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
+        Some(self.heard.subscribe())
     }
 
     fn surveyed(&self, catching_up: Arc<BTreeSet<Route>>) {
@@ -3355,6 +3370,178 @@ async fn a_failed_startup_probe_waits_for_a_new_signal_and_keeps_the_backoff() {
     account.assert_recovered(RELAY);
 }
 
+/// Within one session, a cooling relay that serves live events again is asked
+/// for the history a group's live frames wait on, and they go out in order
+/// (mdk#4908). The spawned runner sleeps on the cooldown until then.
+#[tokio::test(start_paused = true)]
+async fn a_cooling_relay_heard_on_a_live_request_is_tried_again_soon() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(every([1; 32], t0 - HOUR, t0, 20 * 60))
+        .build();
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    host.connect(RELAY);
+    host.hear(RELAY);
+    let policy = account.cool_relay(&route, t0);
+    host.set_capture(vec![route.clone()], t0 - HOUR, t0);
+    host.set_held_frames(BTreeSet::from([route.clone()]));
+    let (mut stepped, _handle) = runner(&host, policy);
+    // The first look's probe is spent; what the relay served up to the failed
+    // attempt earns nothing.
+    relay.set_reachable(false);
+    assert_eq!(ran(stepped.step().await).outcome, Outcome::Unreachable);
+    let failed_at = clock.now();
+    host.hear(RELAY);
+    clock.advance(policy.heard_retry_seconds);
+    assert_eq!(
+        idle(stepped.step().await),
+        account.health(RELAY).cooldown.map(|(_, until)| until)
+    );
+    clock.advance(1);
+
+    relay.set_reachable(true);
+    host.hear(&format!("{RELAY}/"));
+    assert!(clock.now() < account.health(RELAY).cooldown.unwrap().1);
+    assert!(clock.now() > failed_at);
+    assert!(!host.fences().await.is_empty(), "live frames wait");
+    assert_eq!(ran(stepped.step().await).outcome, Outcome::Advanced);
+    account.assert_recovered(RELAY);
+    let _ = run_until_idle(&mut stepped, 10).await;
+    assert_eq!(account.admitted_events(), 3);
+    let admitted = account.admitted();
+    assert!(admitted.is_sorted(), "oldest first: {admitted:?}");
+    assert!(host.fences().await.is_empty(), "then live frames go out");
+}
+
+/// A sleeping runner hears the relay itself; no wake or reconnect helps it.
+#[tokio::test(start_paused = true)]
+async fn a_sleeping_runner_wakes_when_a_cooling_relay_is_heard() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let policy = account.cool_relay(&route, t0);
+    let (runner, handle) = runner(&host, policy);
+    let task = runner.spawn();
+    wait_until("the first survey", WAIT, || host.debt_turns() > 0).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let turns = host.debt_turns();
+    clock.advance(policy.heard_retry_seconds);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.debt_turns(), turns, "it sleeps on the cooldown");
+
+    host.hear(OTHER_RELAY);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.debt_turns(), turns, "another relay is no news");
+
+    host.hear(RELAY);
+    wait_until("the retry", WAIT, || {
+        account.health(RELAY).cooldown.is_none()
+    })
+    .await;
+    assert!(relay.requests() > 0);
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// A relay that keeps serving live events but no history is tried once per
+/// `heard_retry_seconds`, and its backoff keeps growing meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_heard_relay_that_serves_no_history_is_tried_at_a_bounded_rate() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    relay.set_reachable(false);
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let policy = account.cool_relay(&route, t0);
+    let step = account.health(RELAY).cooldown_step;
+    let (mut runner, _handle) = runner(&host, policy);
+    let retries = 3;
+    let mut attempts = 0;
+    for _ in 0..retries * policy.heard_retry_seconds / 10 {
+        clock.advance(10);
+        host.hear(RELAY);
+        if let Step::Ran(ran) = runner.step().await {
+            assert_eq!(ran.outcome, Outcome::Unreachable);
+            attempts += 1;
+        }
+    }
+    assert_eq!(attempts, retries);
+    assert_eq!(
+        account.health(RELAY).cooldown_step,
+        step + u32::try_from(retries).unwrap()
+    );
+
+    // It goes silent: the full cooldown applies again.
+    clock.advance(policy.heard_retry_seconds);
+    let (_, until) = account.health(RELAY).cooldown.unwrap();
+    assert_eq!(idle(runner.step().await), Some(until));
+}
+
+/// A refusal leaves the cooldown as it was, but still restarts the wait: the
+/// relay's other units do not follow one after another.
+#[tokio::test(start_paused = true)]
+async fn a_heard_relay_that_refuses_history_is_not_asked_by_every_unit_in_turn() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .refusing_inbox()
+        .build();
+    let host = account.live_route_host(&clock, &[&Route::Inbox, &route], &relay, t0 - HOUR, t0);
+    let policy = account.cool_relay(&route, t0);
+    let (mut runner, _handle) = runner(&host, policy);
+    clock.advance(policy.heard_retry_seconds);
+    host.hear(RELAY);
+    let refused = ran(runner.step().await);
+    assert_eq!(refused.key.route, Route::Inbox);
+    assert_eq!(refused.outcome, Outcome::Refused);
+    assert_eq!(account.health(RELAY).cooldown, Some((t0, t0 + HOUR)));
+
+    clock.advance(1);
+    host.hear(RELAY);
+    let retry = clock.now() - 1 + policy.heard_retry_seconds;
+    assert_eq!(idle(runner.step().await), Some(retry));
+    clock.advance(retry - clock.now());
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    account.assert_recovered(RELAY);
+}
+
+/// A relay that says it is rate limiting gets its whole cooldown, live events
+/// or not, also when it was unreachable before.
+#[tokio::test(start_paused = true)]
+async fn hearing_a_relay_does_not_cut_a_rate_limit_short() {
+    for unreachable_before in [false, true] {
+        let (account, clock, t0, route) = group_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true))
+            .rate_limiting()
+            .build();
+        let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+        let mut policy = test_policy();
+        policy.unit.cooldown_base_seconds = HOUR;
+        if unreachable_before {
+            account.cool_relay(&route, t0);
+        }
+        let (mut first, _handle) = runner(&host, policy);
+        clock.advance(policy.heard_retry_seconds);
+        host.hear(RELAY);
+        assert_eq!(ran(first.step().await).outcome, Outcome::RateLimited);
+        let until = clock.now() + HOUR;
+        assert_eq!(account.health(RELAY).cooldown.unwrap().1, until);
+
+        for _ in 0..2 {
+            clock.advance(policy.heard_retry_seconds);
+            host.hear(RELAY);
+            assert_eq!(idle(first.step().await), Some(until));
+        }
+
+        if !unreachable_before {
+            // A new runner has only the stored streak to tell by.
+            drop(first);
+            let (mut restarted, _handle) = runner(&host, policy);
+            clock.advance(policy.heard_retry_seconds);
+            host.hear(RELAY);
+            assert_eq!(idle(restarted.step().await), Some(until));
+        }
+    }
+}
+
 /// A relay that owes no history but only a due re-check is probed too, as
 /// after a reconnect.
 #[tokio::test(start_paused = true)]
@@ -3591,6 +3778,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         surveyed_routes: None,
         probe_due: None,
         epoch_gap_groups: BTreeSet::new(),
+        unreachable_at: BTreeMap::new(),
     };
     let select::PickMany::Units {
         units: mut picked, ..
