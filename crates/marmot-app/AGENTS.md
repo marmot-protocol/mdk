@@ -1205,7 +1205,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   pool's connection generations (`NostrSdkRelayClient::relay_connections`), diffed at each step, and an unknown caps
   read (`None`) is never evidence. A relay that connected before a runner's first look counts as reconnected only if
   the first survey that meets it finds a cooldown an earlier session stored (`note_stored_cooldowns`, mdk#4908), so a
-  restart probes it once and a cooldown that starts later in the session waits. Window hints come from the live
+  restart probes it once and a cooldown that starts later in the session waits. A cooling relay that has served a
+  live REQ since its last failed attempt (`NostrSdkRelayClient::relays_heard`) is tried again no
+  sooner than `RUNNER_HEARD_RETRY_SECS` after that attempt, whatever its stored backoff (`note_heard_relays`); every such attempt restarts that wait whatever its
+  outcome, live traffic never resets the backoff, and it does not cut a rate limit's cooldown short (after a restart only
+  the stored streak tells the two apart, `RelaySurveyHealth::unreachable_at`). Window hints come from the live
   conversation captures (`open_conversation_groups`). The breaker's pauses and late findings are process counters
   (`recovery_runner_counts`) carried only by the v5 `recovery_runner_paused` row, written through the turn's audit
   sink (`WorkerTurn::audit`). The runner's other v5 rows (`recovery_runner/audit.rs`) go through the same hook

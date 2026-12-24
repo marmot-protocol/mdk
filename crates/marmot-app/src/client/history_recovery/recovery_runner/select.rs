@@ -118,6 +118,9 @@ pub(super) struct Survey {
     /// Groups with an active unresolved epoch gap, excluded from multi-`#h`
     /// quiet-sweep batching.
     pub(super) epoch_gap_groups: BTreeSet<Vec<u8>>,
+    /// Each unreachable, cooling relay a surveyed unit waits on, and when the
+    /// attempt that set its cooldown failed.
+    pub(super) unreachable_at: BTreeMap<String, u64>,
 }
 
 /// One picked unit plus optional quiet-sweep batch peers on the same relay.
@@ -187,6 +190,14 @@ pub(super) struct Memory {
     /// 5-second reconnect flaps cannot re-arm a spent probe or reset
     /// exponential backoff before a recovery attempt actually answers.
     reconnect_probes: BTreeMap<String, (u64, bool)>,
+    /// The second each cooling relay heard from since its last failed attempt
+    /// may be tried again, as of the last survey ([`Self::note_heard`]).
+    heard_retries: BTreeMap<String, u64>,
+    /// When each relay's last such attempt ended, whatever its outcome.
+    heard_retried_at: BTreeMap<String, u64>,
+    /// Relays whose last outcome was a rate limit. Hearing from one is no
+    /// reason to ask again sooner.
+    rate_limited: BTreeSet<String>,
     /// Relays that rejected multi-`#h` filtering (e.g. non-rate-limit
     /// `CLOSED`), suppressing batched REQs across that relay until the
     /// cooldown expires.
@@ -202,6 +213,67 @@ pub(super) struct Memory {
 pub(super) const BATCH_SATURATION_COOLDOWN_SECS: u64 = 10 * 60;
 
 impl Memory {
+    /// Set when each of the `unreachable` relays (cooling, with the second its
+    /// last attempt failed) that was `heard` from after its last attempt may be
+    /// tried again: `wait` after that attempt. Returns the silent ones, each
+    /// with the second to hear from it after.
+    pub(super) fn note_heard(
+        &mut self,
+        unreachable: &BTreeMap<String, u64>,
+        heard: &BTreeMap<String, u64>,
+        wait: u64,
+    ) -> BTreeMap<String, u64> {
+        self.heard_retries.clear();
+        let mut silent = BTreeMap::new();
+        for (relay, &failed_at) in unreachable {
+            if self.rate_limited.contains(relay) {
+                continue;
+            }
+            let tried_at = self
+                .heard_retried_at
+                .get(relay)
+                .map_or(failed_at, |&at| at.max(failed_at));
+            if heard.get(relay) > Some(&tried_at) {
+                self.heard_retries
+                    .insert(relay.clone(), tried_at.saturating_add(wait));
+            } else {
+                silent.insert(relay.clone(), tried_at);
+            }
+        }
+        silent
+    }
+
+    /// Whether `candidate` passes its relay's active cooldown only because the
+    /// relay was heard from again.
+    pub(super) fn is_heard_retry(&self, candidate: &Candidate) -> bool {
+        let relay = &candidate.key.relay;
+        self.heard_retries.contains_key(relay)
+            && candidate
+                .relay_cooldown
+                .is_some_and(|(since, _)| !self.probe_armed(relay, since))
+    }
+
+    /// An attempt a heard relay earned ended at `now`: the next one waits
+    /// again, for the relay's other units too.
+    pub(super) fn heard_retry_spent(&mut self, relay: &str, now: u64) {
+        self.heard_retries.remove(relay);
+        self.heard_retried_at.insert(relay.to_owned(), now);
+    }
+
+    pub(super) fn note_rate_limit(&mut self, relay: &str, outcome: RecoveryUnitOutcome) {
+        match outcome {
+            RecoveryUnitOutcome::RateLimited => {
+                self.rate_limited.insert(relay.to_owned());
+            }
+            RecoveryUnitOutcome::Advanced
+            | RecoveryUnitOutcome::NoProgress
+            | RecoveryUnitOutcome::Unreachable => {
+                self.rate_limited.remove(relay);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn new_round(&mut self) {
         self.served.clear();
         self.rechecks_served.clear();
@@ -303,26 +375,35 @@ impl Memory {
         }
     }
 
-    /// The outage spell's `cooldown_since` if `candidate` holds an armed
-    /// reconnect probe for its relay's active cooldown.
+    /// Whether an armed reconnect probe covers the outage spell that began at
+    /// `since`.
+    fn probe_armed(&self, relay: &str, since: u64) -> bool {
+        self.reconnect_probes.get(relay) == Some(&(since, true))
+    }
+
+    /// The outage spell's `cooldown_since` if `candidate`, once it is due, may
+    /// be tried despite its relay's active cooldown: on an armed reconnect
+    /// probe, or because the relay was heard from again.
     pub(super) fn probe_since(&self, candidate: &Candidate) -> Option<u64> {
+        let relay = &candidate.key.relay;
         candidate
             .relay_cooldown
             .map(|(since, _)| since)
             .filter(|&since| {
-                matches!(
-                    self.reconnect_probes.get(&candidate.key.relay),
-                    Some(&(armed_since, true)) if armed_since == since
-                )
+                self.probe_armed(relay, since) || self.heard_retries.contains_key(relay)
             })
     }
 
     /// Effective cooldown due second for `candidate` (`0` when no cooldown is
     /// active or an armed reconnect probe bypasses it).
     pub(super) fn cooldown_due(&self, candidate: &Candidate) -> u64 {
+        let relay = &candidate.key.relay;
         match candidate.relay_cooldown {
-            Some(_) if self.probe_since(candidate).is_some() => 0,
-            Some((_, until)) => until,
+            Some((since, _)) if self.probe_armed(relay, since) => 0,
+            Some((_, until)) => self
+                .heard_retries
+                .get(relay)
+                .map_or(until, |&retry| retry.min(until)),
             None => 0,
         }
     }
@@ -449,6 +530,9 @@ pub(super) struct RelaySurveyHealth {
     pub(super) unreachable_streak: u32,
     /// Active cooldown `(since, until)` with `until > now`.
     pub(super) cooldown: Option<(u64, u64)>,
+    /// When the attempt that set it failed, if unreachable results did. A rate
+    /// limit's cooldown has none.
+    pub(super) unreachable_at: Option<u64>,
 }
 
 impl RelaySurveyHealth {
@@ -465,6 +549,7 @@ pub(super) fn relay_health(
     app: &SqliteAppStorage,
     seen: &mut BTreeMap<String, RelaySurveyHealth>,
     relay: &str,
+    policy: &RecoveryUnitPolicy,
     now: u64,
 ) -> StorageResult<RelaySurveyHealth> {
     if let Some(health) = seen.get(relay) {
@@ -472,9 +557,15 @@ pub(super) fn relay_health(
     }
     let health = app
         .recovery_relay_health(relay)?
-        .map(|health| RelaySurveyHealth {
-            unreachable_streak: health.unreachable_streak,
-            cooldown: health.cooldown.filter(|&(_, until)| until > now),
+        .map(|health| {
+            let cooldown = health.cooldown.filter(|&(_, until)| until > now);
+            RelaySurveyHealth {
+                unreachable_streak: health.unreachable_streak,
+                cooldown,
+                unreachable_at: cooldown
+                    .filter(|_| health.unreachable_streak >= policy.cooldown_after_unreachable)
+                    .and_then(|_| health.cooled_at(policy)),
+            }
         })
         .unwrap_or_default();
     seen.insert(relay.to_owned(), health);
@@ -1017,6 +1108,7 @@ pub(super) fn survey_with_pre_armed<'t>(
             surveyed_routes,
             probe_due: None,
             epoch_gap_groups: BTreeSet::new(),
+            unreachable_at: BTreeMap::new(),
         });
     }
     let paused_until = app
@@ -1136,7 +1228,7 @@ pub(super) fn survey_with_pre_armed<'t>(
                 (unit.next_attempt_at_seconds, parked, parked && !unit.probe)
             }
         };
-        let health = relay_health(app, &mut relay_healths, &key.relay, now)?;
+        let health = relay_health(app, &mut relay_healths, &key.relay, &policy.unit, now)?;
         let given_up = route
             .group_id
             .as_deref()
@@ -1296,6 +1388,10 @@ pub(super) fn survey_with_pre_armed<'t>(
         surveyed_routes,
         probe_due,
         epoch_gap_groups: BTreeSet::new(),
+        unreachable_at: relay_healths
+            .into_iter()
+            .filter_map(|(relay, health)| Some((relay, health.unreachable_at?)))
+            .collect(),
     })
 }
 
@@ -1707,7 +1803,7 @@ fn plan_unit(
     if app
         .recovery_account_paused_until(&policy.unit, now)?
         .is_some_and(|until| until > now)
-        || relay_health(app, &mut BTreeMap::new(), &key.relay, now)?
+        || relay_health(app, &mut BTreeMap::new(), &key.relay, &policy.unit, now)?
             .blocks_attempt(allow_cooldown_probe_since)
     {
         return Ok(None);

@@ -381,6 +381,13 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     fn relay_connections(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
         None
     }
+    /// When each relay of the account's pool last served a live REQ
+    /// (`NostrSdkRelayClient::relays_heard`). `None` while the account has no
+    /// pool.
+    fn relays_heard(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
+        None
+    }
+
     /// Whether the account's relay plane has begun shutting down. Its
     /// teardown drops the requests in flight, which then read as unreachable
     /// relays, and it runs alongside the worker's runner stop.
@@ -599,6 +606,51 @@ impl Connections {
         };
         if open.feed.changed().await.is_err() {
             *connections = None;
+        }
+    }
+}
+
+/// When the relay pool last heard from each relay, and the cooling relays the
+/// runner waits to hear from.
+struct Heard {
+    feed: watch::Receiver<BTreeMap<String, u64>>,
+    /// Each cooling relay the last survey found silent since the attempt that
+    /// failed at this second.
+    silent: BTreeMap<String, u64>,
+}
+
+impl Heard {
+    /// The feed's current seconds, by canonical relay.
+    fn latest(&mut self) -> BTreeMap<String, u64> {
+        let mut latest = BTreeMap::new();
+        for (relay, &at) in &*self.feed.borrow_and_update() {
+            let heard = latest
+                .entry(transport_nostr::canonical_relay(relay))
+                .or_insert(at);
+            *heard = at.max(*heard);
+        }
+        latest
+    }
+
+    /// Resolves once a silent relay is heard from, and then not again before
+    /// the next survey; or never once its pool is gone.
+    async fn spoke(heard: &mut Option<Self>) {
+        loop {
+            let Some(open) = heard.as_mut().filter(|open| !open.silent.is_empty()) else {
+                return std::future::pending().await;
+            };
+            let latest = open.latest();
+            if open
+                .silent
+                .iter()
+                .any(|(relay, failed_at)| latest.get(relay) > Some(failed_at))
+            {
+                open.silent.clear();
+                return;
+            }
+            if open.feed.changed().await.is_err() {
+                *heard = None;
+            }
         }
     }
 }
@@ -833,6 +885,9 @@ pub(crate) struct RecoveryRunner<H> {
     /// Relays that had already connected at the first look at the pool and that
     /// no survey has met yet ([`Self::note_stored_cooldowns`]).
     first_connected: BTreeSet<String>,
+    /// The relay pool's feed of when it heard from each relay, once the host
+    /// has a pool.
+    heard: Option<Heard>,
     /// The account breaker's pause last reported, so each pause logs once.
     reported_pause: Option<u64>,
     /// Routes that were in a survey's held scope while catching up, so the next
@@ -926,6 +981,9 @@ struct LaneMeta {
     /// capped at 1 concurrent relay lane.
     groups: Vec<Vec<u8>>,
     probe_since: Option<u64>,
+    /// Picked because its cooling relay was heard again, not on a reconnect
+    /// probe.
+    heard_retry: bool,
     connectivity_gen: u64,
 }
 
@@ -2401,6 +2459,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             reconnect_failures: 0,
             connections: None,
             first_connected: BTreeSet::new(),
+            heard: None,
             reported_pause: None,
             paused_catching_up_held: BTreeSet::new(),
             known_catching_up: Arc::new(BTreeSet::new()),
@@ -2528,6 +2587,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             relay: work.primary.key.relay.clone(),
             groups,
             probe_since,
+            heard_retry: self.memory.is_heard_retry(&work.primary),
             connectivity_gen: self.seen_connectivity_restored,
         };
         LaneRequest {
@@ -2562,7 +2622,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 );
             }
         }
-        if outcome.probe_spent && outcome.meta.connectivity_gen == self.seen_connectivity_restored {
+        if outcome.meta.heard_retry {
+            if outcome.probe_spent {
+                let now = self.host.now_seconds();
+                self.memory.heard_retry_spent(&outcome.meta.relay, now);
+            }
+        } else if outcome.probe_spent
+            && outcome.meta.connectivity_gen == self.seen_connectivity_restored
+        {
             self.memory
                 .spend_reconnect_probe(&outcome.meta.relay, outcome.meta.probe_since);
         }
@@ -2574,6 +2641,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 let now = self.host.now_seconds();
                 let mut any_answered_outcome = None;
                 for unit in settled {
+                    // A best-effort result never moves the stored cooldown.
+                    if !unit.candidate.best_effort {
+                        self.memory
+                            .note_rate_limit(&outcome.meta.relay, unit.outcome);
+                    }
                     if let Some(report) = &unit.report {
                         self.refresh_staged_group(&unit.candidate, report);
                     }
@@ -2825,6 +2897,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     }
                 }
                 () = Connections::published(&mut self.connections), if watch_connections => {}
+                () = Heard::spoke(&mut self.heard), if watch_connections => {}
                 () = sleep_for(sleep) => {}
             }
         }
@@ -3192,6 +3265,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     .retain(|candidate| hints.held.contains(&candidate.key.route));
             }
         }
+        self.note_heard_relays(&survey);
         let stored_cooldowns = self.note_stored_cooldowns(&survey);
         Ok(PreparedPick {
             survey,
@@ -3810,6 +3884,30 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if !moved.is_empty() {
             self.reconnected().extend(moved);
         }
+    }
+
+    /// Let each cooling relay `survey` met that has served a live REQ since its
+    /// last attempt failed be tried again soon, and wait to hear from the rest
+    /// (mdk#4908). Every attempt restarts the wait, whatever its outcome, and
+    /// settles as any other, so a relay that serves live events but no history
+    /// is tried no more often than [`policy::RUNNER_HEARD_RETRY_SECS`] allows.
+    fn note_heard_relays(&mut self, survey: &select::Survey) {
+        if self.heard.is_none() {
+            self.heard = self.host.relays_heard().map(|feed| Heard {
+                feed,
+                silent: BTreeMap::new(),
+            });
+        }
+        let Some(heard) = self.heard.as_mut() else {
+            self.memory
+                .note_heard(&BTreeMap::new(), &BTreeMap::new(), 0);
+            return;
+        };
+        heard.silent = self.memory.note_heard(
+            &survey.unreachable_at,
+            &heard.latest(),
+            self.policy.heard_retry_seconds,
+        );
     }
 
     /// Add to the reconnects each relay that had connected by the first look

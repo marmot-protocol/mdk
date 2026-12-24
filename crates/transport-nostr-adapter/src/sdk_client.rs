@@ -608,6 +608,9 @@ struct SdkNotificationFrontier {
     /// Each monitored relay's latest connection seen opening, by URL
     /// ([`NostrSdkRelayClient::relay_connections`]).
     connections: watch::Sender<BTreeMap<String, u64>>,
+    /// When each monitored relay last served a live REQ, by URL
+    /// ([`NostrSdkRelayClient::relays_heard`]).
+    heard: watch::Sender<BTreeMap<String, u64>>,
     observations: Arc<RelayObservations>,
     loss: watch::Sender<Option<NostrNotificationLoss>>,
     /// Floors of this client's REQs, read at receiver lag. Never held across an await.
@@ -891,6 +894,7 @@ impl SdkNotificationFrontier {
             sender,
             cutovers: watch::channel(reader).0,
             connections: watch::channel(BTreeMap::new()).0,
+            heard: watch::channel(BTreeMap::new()).0,
             observations: Arc::new(RelayObservations {
                 changes: liveness,
                 state: StdMutex::new(ObservationState::default()),
@@ -1080,8 +1084,21 @@ impl SdkNotificationFrontier {
             entry.monitor.abort();
         }
         self.observations.detach(endpoint);
-        self.connections
-            .send_if_modified(|open| open.remove(&endpoint.to_string()).is_some());
+        self.forget_feeds(endpoint);
+    }
+
+    fn forget_feeds(&self, url: &RelayUrl) {
+        for feed in [&self.connections, &self.heard] {
+            feed.send_if_modified(|relays| relays.remove(&url.to_string()).is_some());
+        }
+    }
+
+    /// `url` just served a live REQ. Published at most once a second, so a busy
+    /// relay wakes no consumer per event.
+    fn note_heard(&self, url: &RelayUrl) {
+        let now = crate::unix_now_seconds();
+        self.heard
+            .send_if_modified(|heard| heard.insert(url.to_string(), now) != Some(now));
     }
 
     fn release_receive(&self, relay: &Relay) {
@@ -1089,8 +1106,7 @@ impl SdkNotificationFrontier {
         if let Some(entry) = state.relays.remove(relay.url()) {
             entry.monitor.abort();
         }
-        self.connections
-            .send_if_modified(|open| open.remove(&relay.url().to_string()).is_some());
+        self.forget_feeds(relay.url());
         self.observations.attach(
             relay,
             RelayMonitorAttach::Replaced,
@@ -1218,10 +1234,21 @@ impl SdkNotificationFrontier {
                                 subscription_id,
                                 event,
                             },
-                            RelayNotification::Message { message } => ClientNotification::Message {
-                                relay_url: monitor_url.clone(),
-                                message,
-                            },
+                            RelayNotification::Message { message } => {
+                                // Every frame arrives as a message, a repeated
+                                // event included.
+                                if matches!(
+                                    message.as_ref(),
+                                    RelayMessage::Event { .. }
+                                        | RelayMessage::EndOfStoredEvents { .. }
+                                ) {
+                                    frontier.note_heard(&monitor_url);
+                                }
+                                ClientNotification::Message {
+                                    relay_url: monitor_url.clone(),
+                                    message,
+                                }
+                            }
                             _ => continue,
                         };
                         let _ = frontier.sender.send(NostrSdkNotification::Payload {
@@ -2279,6 +2306,15 @@ impl NostrSdkRelayClient {
     #[doc(hidden)]
     pub fn relay_connections(&self) -> watch::Receiver<BTreeMap<String, u64>> {
         self.frontier.connections.subscribe()
+    }
+
+    /// The wall-clock second each relay of this pool last served a live REQ of
+    /// this transport: sent an event on it, or its EOSE. A relay that only
+    /// connected, sent a notice or closed a REQ is not in it, and one-shot
+    /// fetches never count.
+    #[doc(hidden)]
+    pub fn relays_heard(&self) -> watch::Receiver<BTreeMap<String, u64>> {
+        self.frontier.heard.subscribe()
     }
 
     /// Receive transport payloads and replay boundaries in each relay's order.
@@ -6380,6 +6416,66 @@ mod tests {
         .await
         .expect("a watch receiver retains neither the client nor its monitors");
         assert!(frontier.upgrade().is_none());
+    }
+
+    /// Only a frame of a live REQ counts as hearing from a relay.
+    #[tokio::test]
+    async fn a_relay_is_heard_when_it_serves_a_live_request() {
+        for frame in ["EOSE", "EVENT"] {
+            let mut wire = ReplayWire::new().await;
+            let (sdk, url, _) = connected_feed(&wire).await;
+            let mut heard = sdk.relays_heard();
+            let mut frames = sdk.notifications();
+            let floor = crate::unix_now_seconds();
+            let account = Keys::generate().public_key();
+            let live = inbox_subscription(
+                MemberId::new(account.to_bytes().to_vec()),
+                wire.endpoint.clone(),
+                None,
+                SubscriptionAttempt::INITIAL,
+            );
+            sdk.subscribe(live.clone()).await.unwrap();
+            wire.recv_kind("REQ").await;
+            wire.send(serde_json::json!(["EOSE", "someone else's"]))
+                .await;
+            wire.send(serde_json::json!(["NOTICE", "still here"])).await;
+            // The monitor notes a frame before it passes it on, so nothing up
+            // to the notice counted.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(NotificationUpdate::Notification(NostrSdkNotification::Payload {
+                        notification: ClientNotification::Message { message, .. },
+                        ..
+                    })) = frames.next().await
+                        && matches!(message.as_ref(), RelayMessage::Notice(text) if text == "still here")
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the monitor passes the notice on");
+            assert!(!heard.has_changed().unwrap());
+            let id = live.subscription_id();
+            wire.send(if frame == "EOSE" {
+                serde_json::json!(["EOSE", id])
+            } else {
+                let event = EventBuilder::new(Kind::GiftWrap, "live")
+                    .tag(Tag::public_key(account))
+                    .finalize(&Keys::generate())
+                    .unwrap();
+                serde_json::json!(["EVENT", id, event])
+            })
+            .await;
+            timeout(Duration::from_secs(5), heard.changed())
+                .await
+                .unwrap_or_else(|_| panic!("a live {frame} is heard"))
+                .unwrap();
+            assert!(heard.borrow_and_update()[&url.to_string()] >= floor);
+            sdk.frontier.detach(&url);
+            assert!(heard.borrow().is_empty());
+            sdk.shutdown().await;
+        }
     }
 
     #[tokio::test]
