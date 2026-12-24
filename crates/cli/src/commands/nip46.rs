@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::args::{Nip46Command, Nip46PairArgs};
-use crate::commands::account::{apply_global_relay_defaults, map_account_setup_error};
+use crate::commands::account::{
+    AccountCommandContext, apply_global_relay_defaults, map_account_setup_error,
+};
 use crate::{
     CommandOutput, ImportBunkerUri, WnError, npub_for_account_id, relay_endpoints,
     relay_lists_json, resolve_account, terminal_safe_json_display, terminal_safe_text,
@@ -153,22 +155,15 @@ fn stderr_pairing_offer_callback() -> PairingOfferCallback<'static> {
     Box::new(|uri| Box::pin(async move { write_pairing_offer_to_stderr(&uri) }))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per NIP-46 CLI flag and daemon default"
-)]
 pub(crate) async fn nip46_command(
     account_home: &AccountHome,
     app: &MarmotApp,
     command: Nip46Command,
-    account_flag: Option<String>,
-    relay: Option<String>,
-    daemon_default_account_relays: Vec<String>,
-    daemon_discovery_relays: Vec<String>,
+    context: AccountCommandContext,
     import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
     if let Nip46Command::Status { account } = command {
-        return nip46_status_command(account_home, account_flag, account);
+        return nip46_status_command(account_home, context.account_flag, account);
     }
     let runtime = app.runtime();
     let result = nip46_command_with_runtime(
@@ -176,10 +171,7 @@ pub(crate) async fn nip46_command(
         app,
         &runtime,
         command,
-        account_flag,
-        relay,
-        daemon_default_account_relays,
-        daemon_discovery_relays,
+        context,
         import_bunker,
         stderr_pairing_offer_callback(),
     )
@@ -188,19 +180,12 @@ pub(crate) async fn nip46_command(
     result
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per NIP-46 CLI flag and daemon default"
-)]
 pub(crate) async fn nip46_command_with_runtime<'a>(
     account_home: &AccountHome,
     app: &MarmotApp,
     runtime: &MarmotAppRuntime,
     command: Nip46Command,
-    account_flag: Option<String>,
-    relay: Option<String>,
-    daemon_default_account_relays: Vec<String>,
-    daemon_discovery_relays: Vec<String>,
+    context: AccountCommandContext,
     import_bunker: Option<ImportBunkerUri>,
     on_pairing_offer: PairingOfferCallback<'a>,
 ) -> Result<CommandOutput, WnError> {
@@ -218,11 +203,11 @@ pub(crate) async fn nip46_command_with_runtime<'a>(
                 Nip46LoginOptions {
                     command: "accounts nip46 login",
                     pair,
-                    relay: login_relay.or(relay),
+                    relay: login_relay.or(context.relay),
                     default_relays,
                     bootstrap_relays,
-                    daemon_default_account_relays,
-                    daemon_discovery_relays,
+                    daemon_default_account_relays: context.daemon_default_account_relays,
+                    daemon_discovery_relays: context.daemon_discovery_relays,
                 },
                 import_bunker,
                 on_pairing_offer,
@@ -230,15 +215,14 @@ pub(crate) async fn nip46_command_with_runtime<'a>(
             .await
         }
         Nip46Command::Register { account, pair } => {
-            let mut fallback_relays = daemon_default_account_relays;
-            if let Some(relay) = relay {
+            let mut fallback_relays = context.daemon_default_account_relays;
+            if let Some(relay) = context.relay {
                 fallback_relays.push(relay);
             }
             nip46_register_with_runtime(
                 account_home,
                 runtime,
-                account_flag,
-                account,
+                account.or(context.account_flag),
                 pair,
                 fallback_relays,
                 import_bunker,
@@ -247,10 +231,10 @@ pub(crate) async fn nip46_command_with_runtime<'a>(
             .await
         }
         Nip46Command::Status { account } => {
-            nip46_status_command(account_home, account_flag, account)
+            nip46_status_command(account_home, context.account_flag, account)
         }
         Nip46Command::Remove { account } => {
-            nip46_remove_with_runtime(account_home, runtime, account_flag, account).await
+            nip46_remove_with_runtime(account_home, runtime, context.account_flag, account).await
         }
     }
 }
@@ -339,14 +323,9 @@ pub(crate) async fn nip46_login_with_runtime<'a>(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per NIP-46 register CLI flag"
-)]
-pub(crate) async fn nip46_register_with_runtime<'a>(
+async fn nip46_register_with_runtime<'a>(
     account_home: &AccountHome,
     runtime: &MarmotAppRuntime,
-    account_flag: Option<String>,
     target_account: Option<String>,
     pair: Nip46PairArgs,
     fallback_signer_relays: Vec<String>,
@@ -354,7 +333,7 @@ pub(crate) async fn nip46_register_with_runtime<'a>(
     on_pairing_offer: PairingOfferCallback<'a>,
 ) -> Result<CommandOutput, WnError> {
     validate_nip46_pair_flags("accounts nip46 register", &pair)?;
-    let account = resolve_account(account_home, target_account.or(account_flag))?;
+    let account = resolve_account(account_home, target_account)?;
     if !account.external_signing {
         return Err(WnError::Nip46RequiresExternalAccount(
             account.account_id_hex,

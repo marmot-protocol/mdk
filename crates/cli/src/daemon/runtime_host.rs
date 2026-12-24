@@ -307,10 +307,12 @@ async fn dispatch_hosted_nip46_pairing<'a>(
                 &app,
                 runtime,
                 command,
-                cli.account.clone(),
-                cli.relay.clone(),
-                defaults.default_account_relays.clone(),
-                defaults.discovery_relays.clone(),
+                crate::commands::account::AccountCommandContext {
+                    account_flag: cli.account.clone(),
+                    relay: cli.relay.clone(),
+                    daemon_default_account_relays: defaults.default_account_relays.clone(),
+                    daemon_discovery_relays: defaults.discovery_relays.clone(),
+                },
                 import_bunker,
                 on_pairing_offer,
             )

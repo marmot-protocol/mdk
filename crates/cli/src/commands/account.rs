@@ -16,9 +16,21 @@ use crate::{
     terminal_safe_json_display, terminal_safe_text, validate_materialized_secret_identity,
 };
 
+pub(crate) struct AccountCommandContext {
+    pub(crate) account_flag: Option<String>,
+    pub(crate) relay: Option<String>,
+    pub(crate) daemon_default_account_relays: Vec<String>,
+    pub(crate) daemon_discovery_relays: Vec<String>,
+}
+
+struct AccountRelayFlags {
+    relay: Option<String>,
+    default_relays: Vec<String>,
+    bootstrap_relays: Vec<String>,
+}
+
 pub(crate) async fn identity_create_command(
     app: &MarmotApp,
-    runtime_info: CliRuntimeInfo,
     relay: Option<String>,
     default_relays: Vec<String>,
     bootstrap_relays: Vec<String>,
@@ -27,21 +39,20 @@ pub(crate) async fn identity_create_command(
         app,
         None,
         None,
-        default_relays,
-        bootstrap_relays,
+        AccountRelayFlags {
+            relay,
+            default_relays,
+            bootstrap_relays,
+        },
         false,
         true,
         false,
-        runtime_info,
-        relay,
     )
     .await
 }
 
-#[expect(clippy::too_many_arguments, reason = "one argument per login CLI flag")]
 pub(crate) async fn identity_login_command(
     app: &MarmotApp,
-    runtime_info: CliRuntimeInfo,
     identity: Option<String>,
     import_nsec: Option<ImportNsec>,
     nsec_stdin: bool,
@@ -57,13 +68,14 @@ pub(crate) async fn identity_login_command(
         app,
         identity,
         import_nsec,
-        default_relays,
-        bootstrap_relays,
+        AccountRelayFlags {
+            relay,
+            default_relays,
+            bootstrap_relays,
+        },
         true,
         true,
         nsec_stdin,
-        runtime_info,
-        relay,
     )
     .await
 }
@@ -163,43 +175,44 @@ pub(crate) fn export_nsec_command(_pubkey: String) -> Result<CommandOutput, WnEr
     Err(WnError::PrivateKeyExportDisabled)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per create or import CLI flag"
-)]
-pub(crate) async fn create_or_import_account_command(
+async fn create_or_import_account_command(
     app: &MarmotApp,
     identity: Option<String>,
     import_nsec: Option<ImportNsec>,
-    mut default_relays: Vec<String>,
-    mut bootstrap_relays: Vec<String>,
+    mut relays: AccountRelayFlags,
     publish_missing_relay_lists: bool,
     publish_initial_key_package: bool,
     nsec_stdin: bool,
-    _runtime_info: CliRuntimeInfo,
-    relay: Option<String>,
 ) -> Result<CommandOutput, WnError> {
     validate_materialized_secret_identity("account create", &identity, nsec_stdin)?;
-    let global_relay_defaults =
-        apply_global_relay_defaults(&mut default_relays, &mut bootstrap_relays, relay);
+    let global_relay_defaults = apply_global_relay_defaults(
+        &mut relays.default_relays,
+        &mut relays.bootstrap_relays,
+        relays.relay,
+    );
     let imports_private_key = import_nsec.is_some();
     let creates_new_private_key = identity.is_none() && import_nsec.is_none();
     let adds_public_account = identity.is_some() && import_nsec.is_none();
-    if creates_new_private_key && default_relays.is_empty() {
+    if creates_new_private_key && relays.default_relays.is_empty() {
         return Err(WnError::MissingRelay);
     }
-    if imports_private_key && default_relays.is_empty() && bootstrap_relays.is_empty() {
+    if imports_private_key && relays.default_relays.is_empty() && relays.bootstrap_relays.is_empty()
+    {
         return Err(WnError::MissingRelay);
     }
-    if adds_public_account && bootstrap_relays.is_empty() && default_relays.is_empty() {
+    if adds_public_account && relays.bootstrap_relays.is_empty() && relays.default_relays.is_empty()
+    {
         return Err(WnError::MissingRelay);
     }
-    if adds_public_account && !default_relays.is_empty() && !global_relay_defaults.default_relays {
+    if adds_public_account
+        && !relays.default_relays.is_empty()
+        && !global_relay_defaults.default_relays
+    {
         return Err(WnError::PublicAccountCannotSign);
     }
 
-    let default_relays = relay_endpoints(default_relays)?;
-    let bootstrap_relays = relay_endpoints(bootstrap_relays)?;
+    let default_relays = relay_endpoints(relays.default_relays)?;
+    let bootstrap_relays = relay_endpoints(relays.bootstrap_relays)?;
     let discovery_relays = bootstrap_relays.clone();
     let runtime = app.runtime();
     let setup = runtime
@@ -272,19 +285,12 @@ fn missing_relay_list_status(missing: Vec<MissingRelayListKind>) -> AccountRelay
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per account CLI flag and daemon default"
-)]
 pub(crate) async fn account_command(
     account_home: &AccountHome,
     app: &MarmotApp,
     command: AccountCommand,
     runtime_info: CliRuntimeInfo,
-    account_flag: Option<String>,
-    relay: Option<String>,
-    daemon_default_account_relays: Vec<String>,
-    daemon_discovery_relays: Vec<String>,
+    context: AccountCommandContext,
     import_nsec: Option<ImportNsec>,
     import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
@@ -300,19 +306,20 @@ pub(crate) async fn account_command(
                 app,
                 identity,
                 import_nsec,
-                default_relays,
-                bootstrap_relays,
+                AccountRelayFlags {
+                    relay: context.relay,
+                    default_relays,
+                    bootstrap_relays,
+                },
                 publish_missing_relay_lists,
                 false,
                 nsec_stdin,
-                runtime_info,
-                relay,
             )
             .await
         }
         AccountCommand::List => accounts_list_output(account_home, app),
         AccountCommand::Status { account } => {
-            let account = resolve_account(account_home, account.or(account_flag))?;
+            let account = resolve_account(account_home, account.or(context.account_flag))?;
             if !account.can_sign() {
                 let relay_lists = app
                     .directory()
@@ -340,7 +347,8 @@ pub(crate) async fn account_command(
             account,
             bootstrap_relays,
         } => {
-            let account_id = account_selector_or_default(account_home, account, account_flag)?;
+            let account_id =
+                account_selector_or_default(account_home, account, context.account_flag)?;
             let relay_lists = relay_list_status_for_account_id(
                 app,
                 &account_id,
@@ -361,10 +369,7 @@ pub(crate) async fn account_command(
                 account_home,
                 app,
                 command,
-                account_flag,
-                relay,
-                daemon_default_account_relays,
-                daemon_discovery_relays,
+                context,
                 import_bunker,
             )
             .await
