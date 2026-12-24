@@ -976,10 +976,17 @@ pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
 /// file and tightens a pre-existing file to 0600 before truncating and writing.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let mut file = open_private_for_write(path, OpenOptions::new().write(true))?;
-    file.set_len(0)?;
+    let mut file = open_private_truncate(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Open `path` for writing, creating it 0600; verifies it is a regular file
+/// and tightens a pre-existing file to 0600 before truncating it.
+pub fn open_private_truncate(path: &Path) -> io::Result<std::fs::File> {
+    let file = open_private_for_write(path, OpenOptions::new().write(true))?;
+    file.set_len(0)?;
+    Ok(file)
 }
 
 /// Open `path` for appending, creating it 0600; verifies it is a regular file
@@ -1001,6 +1008,15 @@ fn open_private_for_write(path: &Path, options: &mut OpenOptions) -> io::Result<
 pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    set_private_file_mode(&mut options);
+    options.open(path)
+}
+
+/// Create `path` 0600 for reading and writing, failing with `AlreadyExists`
+/// if it exists.
+pub fn create_new_private_read_write(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
     set_private_file_mode(&mut options);
     options.open(path)
 }
@@ -1536,6 +1552,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn create_new_private_read_write_writes_reads_back_and_rejects_existing() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire.bin");
+        let mut file = create_new_private_read_write(&path).unwrap();
+        file.write_all(b"checkpoint-bytes").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"checkpoint-bytes");
+        drop(file);
+
+        let err = create_new_private_read_write(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn open_private_truncate_creates_and_truncates_existing_contents() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.bin");
+        open_private_truncate(&path)
+            .unwrap()
+            .write_all(b"longer-initial-content")
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"longer-initial-content");
+
+        let mut reopened = open_private_truncate(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        reopened.write_all(b"short").unwrap();
+        drop(reopened);
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+    }
+
     // Same contract on flock and LockFileEx: a second holder (another open
     // file, as another process would have) is refused without waiting, and
     // dropping the owner releases the lease.
@@ -1582,9 +1635,10 @@ mod unix_tests {
     }
 
     #[track_caller]
-    fn private_file_errors(path: &Path, contents: &[u8]) -> [io::Error; 4] {
+    fn private_file_errors(path: &Path, contents: &[u8]) -> [io::Error; 5] {
         [
             write_private(path, contents).unwrap_err(),
+            open_private_truncate(path).unwrap_err(),
             open_private_append(path).unwrap_err(),
             ensure_private_file(path).unwrap_err(),
             tighten_existing_private_file(path).unwrap_err(),
@@ -1618,6 +1672,25 @@ mod unix_tests {
         // An existing permissive file is tightened and truncated.
         write_permissive(&path, b"a longer, older secret");
         write_private(&path, b"new").unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn open_private_truncate_creates_or_tightens_and_truncates() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.bin");
+        drop(open_private_truncate(&path).unwrap());
+        assert_eq!(mode_of(&path), 0o600);
+
+        write_permissive(&path, b"a longer, older progress record");
+        let mut file = open_private_truncate(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        file.write_all(b"new").unwrap();
+        drop(file);
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
@@ -1733,6 +1806,41 @@ mod unix_tests {
         assert_eq!(mode_of(&path), 0o600);
         let err = create_new_private(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn create_new_private_read_write_creates_owner_only_and_rejects_existing_and_symlinks() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire");
+        let mut file = create_new_private_read_write(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        file.write_all(b"wire-data").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, b"wire-data");
+        drop(file);
+
+        let err = create_new_private_read_write(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("wire-link");
+        write_permissive(&target, b"unchanged");
+        symlink(&target, &link).unwrap();
+        let err = create_new_private_read_write(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
+        assert_eq!(mode_of(&target), 0o644);
+
+        let missing_target = dir.path().join("missing.txt");
+        let dangling = dir.path().join("dangling-link");
+        symlink(&missing_target, &dangling).unwrap();
+        let err = create_new_private_read_write(&dangling).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!missing_target.exists());
     }
 
     #[test]

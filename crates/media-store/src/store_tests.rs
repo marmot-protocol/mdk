@@ -179,11 +179,15 @@ fn media_directories_and_files_are_private_at_creation() {
     use std::os::unix::fs::PermissionsExt;
     let (harness, store) = fixture();
     let id = published(&harness, &store, 0, b"private");
+    let checkpoint = harness.catalog.checkpoint(1);
+    assert!(store.checkpoint_append(&checkpoint, 0, b"wire").unwrap());
+    let (wire_id, _) = checkpoint.current().unwrap().unwrap();
     let mode =
         |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&harness.root()), 0o700);
     assert_eq!(mode(store.path(&id).parent().unwrap()), 0o700);
     assert_eq!(mode(&store.path(&id)), 0o600);
+    assert_eq!(mode(&store.wire_path(&wire_id)), 0o600);
 }
 
 #[test]

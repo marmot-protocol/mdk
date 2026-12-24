@@ -1,13 +1,13 @@
 //! Bounded corpus replay and killable subprocess multi-worker mutating fuzz runner.
 
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use fs_private::{create_dir_all_private, set_private_file_mode, write_private};
+use fs_private::{create_dir_all_private, open_private_truncate, write_private};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -403,15 +403,7 @@ pub fn run_replay_one_bounded(
 /// 16-byte progress file in a single write syscall.
 pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> Result<(), String> {
     ensure_private_parent(path)?;
-    let mut opts = OpenOptions::new();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "one 16-byte write per progress step, without fs_private::write_private's fsync; set_private_file_mode creates it 0600"
-    )]
-    opts.write(true).create(true).truncate(true);
-    set_private_file_mode(&mut opts);
-    let mut file = opts
-        .open(path)
+    let mut file = open_private_truncate(path)
         .map_err(|err| format!("open worker progress file {}: {err}", path.display()))?;
     write_progress_record(&mut file, started, completed, path)
 }
@@ -765,14 +757,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     ensure_private_parent(&spec.progress_path)?;
     ensure_private_parent(&spec.result_path)?;
 
-    let mut progress_opts = OpenOptions::new();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
-    )]
-    progress_opts.write(true).create(true).truncate(true);
-    set_private_file_mode(&mut progress_opts);
-    let mut progress_file = progress_opts.open(&spec.progress_path).map_err(|err| {
+    let mut progress_file = open_private_truncate(&spec.progress_path).map_err(|err| {
         format!(
             "open private progress file {}: {err}",
             spec.progress_path.display()
@@ -810,14 +795,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
         let file = match inflight_file.as_mut() {
             Some(file) => file,
             None => {
-                let mut inflight_opts = OpenOptions::new();
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
-                )]
-                inflight_opts.write(true).create(true).truncate(true);
-                set_private_file_mode(&mut inflight_opts);
-                let opened = inflight_opts.open(&spec.inflight_path).map_err(|err| {
+                let opened = open_private_truncate(&spec.inflight_path).map_err(|err| {
                     format!(
                         "open private inflight file {}: {err}",
                         spec.inflight_path.display()
