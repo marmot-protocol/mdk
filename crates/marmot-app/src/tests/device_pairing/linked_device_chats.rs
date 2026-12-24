@@ -4213,7 +4213,7 @@ fn private_package_with_lifetime(
             AppDataDictionaryExtension::new(dictionary),
         ))
         .unwrap();
-    let now = crate::unix_now_seconds();
+    let now = issuer.client.wall_now_seconds();
     let bundle = MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(extensions)
@@ -4656,18 +4656,22 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let issuer = laptop.slot_hex();
     let template = issued_chat_package(&laptop, &phone);
-    // A KeyPackage that lives a few seconds. The laptop is away until it has
-    // expired, and discards its keys then, so the Welcome for it can never
-    // open.
-    let now = clock.wall_secs();
-    let not_after = now + 4;
+    // OpenMLS validates KeyPackage lifetimes against the OS clock, while MDK's
+    // expiry/discard checks read `clock`. Give the KeyPackage generous
+    // real-time headroom past setup (well under the 1 h heartbeat interval),
+    // then advance `clock` past `not_after` so the laptop discards its keys
+    // and the Welcome for it can never open.
+    let wall = clock.wall_secs();
+    let os_now = crate::unix_now_seconds();
+    let not_before = wall.min(os_now).saturating_sub(60);
+    let not_after = wall.max(os_now) + 600;
     let short_lived = private_package_with_lifetime(
         &laptop,
         &phone,
         &group,
         &template,
         true,
-        (now - 60, not_after),
+        (not_before, not_after),
     );
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
     storage
@@ -4679,7 +4683,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         laptop_leaves(&phone, &laptop, &chat, &group),
         [Some(not_after)]
     );
-    clock.advance_secs(5);
+    clock.advance_secs(not_after.saturating_sub(clock.wall_secs()) + 1);
     laptop.client.sibling_key_package_upkeep(&[]).await;
     deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
     laptop.client.run_due_maintenance().await.unwrap();
@@ -4714,12 +4718,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         .unwrap();
     let first = activity.last_active_at.unwrap();
     storage
-        .note_device_active(
-            &issuer,
-            activity.linked_at,
-            first + 3600,
-            crate::unix_now_seconds(),
-        )
+        .note_device_active(&issuer, activity.linked_at, first + 3600, clock.wall_secs())
         .unwrap();
     send_heartbeat(&relay, &mut laptop, &mut phone, &group).await;
     tokio::time::timeout(CONVERGENCE_DEADLINE, async {
