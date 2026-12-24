@@ -1745,17 +1745,22 @@ impl crate::MarmotApp {
         label: &str,
         checks: &CheckSnapshot,
     ) -> Result<AccountRelayHealth, crate::AppError> {
-        self.account_relay_health_with_list_presence(label, checks)
+        self.account_relay_health_with_list_presence(label, checks, self.wall_now_seconds())
             .map(|(health, _, _)| health)
     }
 
     /// Like [`Self::account_relay_health`], also returning whether the
     /// account's inbox and NIP-65 lists are known so the worker can prune
     /// obsolete in-memory check observations consistently with SQLite.
+    ///
+    /// The answer is as of `now_unix`. Pass the same value to
+    /// [`AccountRelayHealth::next_local_wakeup_unix`]: with a later one, a
+    /// threshold crossed in between is in neither the answer nor the wakeup.
     pub(crate) fn account_relay_health_with_list_presence(
         &self,
         label: &str,
         checks: &CheckSnapshot,
+        now_unix: u64,
     ) -> Result<(AccountRelayHealth, bool, bool), crate::AppError> {
         // Load persisted observations and dismissals in one consistent SQLite
         // snapshot BEFORE reading relay lists so neither a concurrent relay-list
@@ -1776,12 +1781,8 @@ impl crate::MarmotApp {
         let inbox_known = lists.inbox.created_at > 0 || !lists.inbox.relays.is_empty();
         let nip65_known = lists.nip65.created_at > 0 || !lists.nip65.relays.is_empty();
         let merged_snapshot = merge_check_snapshot(&observation_records, checks);
-        let (health, stale_dismissals) = self.project_relay_health(
-            &lists,
-            &merged_snapshot,
-            &dismissals,
-            self.wall_now_seconds(),
-        );
+        let (health, stale_dismissals) =
+            self.project_relay_health(&lists, &merged_snapshot, &dismissals, now_unix);
         if let Some(cache) = &cache {
             if !stale_dismissals.is_empty() {
                 let stale_records = stale_dismissals
@@ -3374,6 +3375,64 @@ mod tests {
             ]
         );
         assert_eq!(at_13h.next_local_wakeup_unix(t_13h), None);
+    }
+
+    /// An outage that crosses 12 hours after the caller read the clock is not
+    /// in the answer, so its crossing must still be the next wakeup. Judging
+    /// the answer by a second clock read would leave the two out of step.
+    #[test]
+    fn stored_outage_is_judged_at_the_callers_time_not_a_later_clock_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let clock = crate::ManualSessionClock::from_system_now();
+        let crossing = clock.wall_secs();
+        let dead = "wss://dead.example".to_owned();
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            dead.clone(),
+            crate::MarmotAppConfig::default(),
+        )
+        .with_session_clock_for_test(clock);
+        let mut lists = AccountRelayListStatus::empty();
+        lists.inbox.created_at = crossing;
+        lists.inbox.relays = vec![dead.clone()];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &lists)
+            .unwrap();
+        app.directory_cache_for_account(&account)
+            .unwrap()
+            .upsert_relay_health_observations(&[RelayHealthObservationRecord {
+                relay_url: dead,
+                probe_kind: "inbox".into(),
+                last_healthy_unix: None,
+                first_unhealthy_unix: Some(crossing - PERSISTENT_UNREACHABLE_MIN_SECS),
+                consecutive_failures: 2,
+                last_state: "suspected".into(),
+                last_fault: Some("unreachable".into()),
+                checked_at_unix: crossing - 60,
+            }])
+            .unwrap();
+
+        // Whether the outage is announced, and the next wakeup, as of `now`.
+        let as_of = |now| {
+            let (health, _, _) = app
+                .account_relay_health_with_list_presence(
+                    &account.label,
+                    &CheckSnapshot::default(),
+                    now,
+                )
+                .unwrap();
+            let announced = health
+                .warnings
+                .iter()
+                .any(|w| w.kind == AllInboxRelaysUnreachable);
+            (announced, health.next_local_wakeup_unix(now))
+        };
+        assert_eq!(as_of(crossing - 1), (false, Some(crossing)));
+        assert_eq!(as_of(crossing), (true, None));
     }
 
     /// Snoozing `SingleInboxRelay` for relay A, adding relay B (resolving the

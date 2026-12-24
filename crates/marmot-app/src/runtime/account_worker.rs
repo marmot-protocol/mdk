@@ -12768,9 +12768,11 @@ fn publish_relay_health_change(
     announced: &mut Option<crate::AccountRelayHealth>,
 ) -> bool {
     let checks = relay_check_state.borrow().clone();
+    // One moment for the answer and its next wakeup.
+    let now_unix = client.wall_now_seconds();
     let (raw_health, inbox_known, nip65_known) = match client
         .app
-        .account_relay_health_with_list_presence(account_label, &checks)
+        .account_relay_health_with_list_presence(account_label, &checks, now_unix)
     {
         Ok(result) => result,
         Err(error) => {
@@ -12809,7 +12811,6 @@ fn publish_relay_health_change(
             publish_relay_check_state(relay_check_state, client, relay_checks);
         }
     }
-    let now_unix = client.wall_now_seconds();
     relay_checks.sync_local_wakeup(raw_health.next_local_wakeup_unix(now_unix), now_unix);
     let health = raw_health.announced();
     if announced.as_ref() == Some(&health) {
