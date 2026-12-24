@@ -11,7 +11,8 @@ use nostr_sdk::prelude::RelayUrl;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-const MAX_RELAY_ENDPOINTS_PER_ROUTE: usize = 16;
+/// Most relays one read, subscription or publish addresses.
+pub const MAX_RELAY_ENDPOINTS_PER_ROUTE: usize = 16;
 const RETIRED_RELAY_HOSTS: &[&str] = &["relay.nostr.band"];
 
 /// The policy decision for one caller-supplied Nostr relay endpoint.

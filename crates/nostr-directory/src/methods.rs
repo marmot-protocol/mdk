@@ -21,6 +21,7 @@ use super::Directory;
 use super::observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, ObservedUnit};
 use super::resources::DirectoryResources;
 use crate::ids::parse_account_id_hex;
+use crate::member_key_packages::ListedRelayRead;
 use crate::published_records::{
     AccountKeyPackageSlots, KEY_PACKAGE_READ_PAGE,
     account_key_package_slots_from_records_with_secondary, fresh_or_cached_key_package,
@@ -206,8 +207,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut complete = first.complete;
         if !outbox_relays.is_empty() {
             match self
-                .relay_plane
-                .fetch_directory_events_with_completion(
+                .fetch_listed_relays(
+                    ListedRelayRead::Complete,
                     outbox_relays,
                     relay_list_queries(account_id_hex.clone()),
                 )
@@ -516,8 +517,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             ]));
         }
         let outcome = self
-            .relay_plane
-            .fetch_directory_events_with_completion(
+            .fetch_listed_relays(
+                ListedRelayRead::Complete,
                 source_relays.clone(),
                 key_package_queries(vec![account_id_hex.to_owned()]),
             )

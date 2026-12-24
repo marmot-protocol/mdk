@@ -454,8 +454,9 @@ impl<R: DirectoryResources> Directory<R> {
         searched: &[TransportEndpoint],
         discovery: &[TransportEndpoint],
     ) -> (Vec<TransportEndpoint>, Vec<TransportEndpoint>) {
-        // Primary routes already crossed the maintained 16-endpoint admission
-        // gate. Recovery only adds eight distinct safe configured routes.
+        // A primary read past its relay limit is incomplete, which stops
+        // recovery before it proves deletions on these routes. Recovery only
+        // adds eight distinct safe configured routes.
         let searched = self.relay_plane.retain_safe_discovered_endpoints(
             searched.to_vec(),
             "KeyPackage recovery searched routes",
