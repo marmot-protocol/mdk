@@ -1203,8 +1203,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `replace` records only inbox drops, and a group left with no route is forgotten, not retired. A relay the routes
   carry again reopens only its `RouteGone` spans; do not re-arm units on a route add. Reconnects come from the relay
   pool's connection generations (`NostrSdkRelayClient::relay_connections`), diffed at each step, and an unknown caps
-  read (`None`) is never evidence. Window hints come from the live conversation captures
-  (`open_conversation_groups`). The breaker's pauses and late findings are process counters
+  read (`None`) is never evidence. A relay that connected before a runner's first look counts as reconnected only if
+  the first survey that meets it finds a cooldown an earlier session stored (`note_stored_cooldowns`, mdk#4908), so a
+  restart probes it once and a cooldown that starts later in the session waits. Window hints come from the live
+  conversation captures (`open_conversation_groups`). The breaker's pauses and late findings are process counters
   (`recovery_runner_counts`) carried only by the v5 `recovery_runner_paused` row, written through the turn's audit
   sink (`WorkerTurn::audit`). The runner's other v5 rows (`recovery_runner/audit.rs`) go through the same hook
   (`WorkerTurn::audit`, `DebtTurn::audit`, which take the MLS group a row is about): one `recovery_runner_fetched` per
