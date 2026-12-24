@@ -28,6 +28,7 @@ struct AdminSignOut {
     alice_app: MarmotApp,
     runtime: MarmotAppRuntime,
     bob: AppClient,
+    bob_clock: ManualSessionClock,
     bob_cursor: usize,
     alice_cursor: usize,
     alice_id: String,
@@ -54,7 +55,9 @@ impl AdminSignOut {
             .unwrap()
             .account_id_hex;
         let alice_app = app_at(&alice_dir, relay.clone());
-        let bob_app = app_at(&bob_dir, relay.clone());
+        let bob_clock = ManualSessionClock::from_system_now();
+        let bob_app =
+            app_at(&bob_dir, relay.clone()).with_session_clock_for_test(bob_clock.clone());
         let mut bob = bob_app.client("bob").await.unwrap();
         let mut alice = alice_app.client("alice").await.unwrap();
         let (creator, invitee, invitee_id) = if alice_admin {
@@ -133,6 +136,7 @@ impl AdminSignOut {
             alice_app,
             runtime,
             bob,
+            bob_clock,
             bob_cursor,
             alice_cursor,
             alice_id,
@@ -165,7 +169,7 @@ impl AdminSignOut {
             .scheduled_self_remove_auto_commit_delay_ms(&self.chat)
             .unwrap()
         {
-            tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+            self.bob_clock.advance_ms(delay + 1);
         }
         let effects = self
             .bob

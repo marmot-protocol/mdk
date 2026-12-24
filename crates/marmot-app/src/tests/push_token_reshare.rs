@@ -242,16 +242,20 @@ impl Fixture {
 
     /// The fixture whose devices wait `ms` for a group's Commits to settle,
     /// so a Commit received from a peer holds back this device's own.
-    pub(super) async fn with_settlement_quiescence_ms(ms: u64) -> Self {
-        Self::with_app(|dir, relay| {
+    pub(super) async fn with_settlement_quiescence_ms(ms: u64) -> (Self, ManualSessionClock) {
+        let clock = ManualSessionClock::from_system_now();
+        let app_clock = clock.clone();
+        let fixture = Self::with_app(|dir, relay| {
             MarmotApp::with_relay_and_config(
                 dir.path(),
                 RELAY,
                 push_v1_config().with_dev_settlement_quiescence_ms(ms),
             )
             .with_test_relay_client(relay)
+            .with_session_clock_for_test(app_clock)
         })
-        .await
+        .await;
+        (fixture, clock)
     }
 
     /// The fixture whose devices put a ratchet tree too large for an inline

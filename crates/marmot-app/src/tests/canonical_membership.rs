@@ -119,6 +119,7 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Classical pin: the token cleanup this checks is push v1's; a `0x0020`
     // group is push-v2-only (#4236).
+    let clock = ManualSessionClock::from_system_now();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
@@ -127,7 +128,8 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone());
     for peer in [&bob_account, &carol_account] {
         remember_test_member_inbox(&app, &peer.account_id_hex, "wss://relay.example");
     }
@@ -195,7 +197,7 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
         .scheduled_self_remove_auto_commit_delay_ms(&group)
         .unwrap()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+    clock.advance_ms(delay + 1);
     alice.retry_group_convergence(&group).await.unwrap();
 
     let mut batch = marmot_session::AccountDeviceEffects::default();
@@ -532,7 +534,8 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
         .import_account("bob", &secret)
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
+    let clock = ManualSessionClock::from_system_now();
+    let app = app_at(&dir, relay.clone()).with_session_clock_for_test(clock.clone());
     let sibling_app = app_at(&sibling_dir, relay.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let mut bob_client = app.client("bob").await.unwrap();
@@ -641,7 +644,7 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
         .scheduled_self_remove_auto_commit_delay_ms(&group)
         .unwrap()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+    clock.advance_ms(delay + 1);
     if profile_command {
         alice
             .update_group_profile(&group, Some("after departure"), None)
@@ -1762,6 +1765,7 @@ async fn welcome_failed_after_convergence_reaches_the_host_once() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
@@ -1769,7 +1773,8 @@ async fn welcome_failed_after_convergence_reaches_the_host_once() {
             .with_dev_settlement_quiescence_ms(QUIESCENCE_MS)
             .with_dev_scheduled_convergence_delay_ms(0),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone());
     let mut alice = Device::create(&home, &app, "alice").await;
     let mut bob = Device::create(&home, &app, "bob").await;
     let carol = Device::create(&home, &app, "carol").await;
@@ -1807,7 +1812,7 @@ async fn welcome_failed_after_convergence_reaches_the_host_once() {
     );
 
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
+    clock.advance_ms(QUIESCENCE_MS + 1);
     alice.client.retry_group_convergence(&group).await.unwrap();
     assert!(
         !alice

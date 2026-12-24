@@ -20158,6 +20158,7 @@ fn joined_removal_groups(
 
 fn settle_removal(
     relay: &ScriptedPushRelayClient,
+    clock: &ManualSessionClock,
     bob_client: &mut AppClient,
     group_id: &GroupId,
 ) -> impl std::future::Future<Output = ()> {
@@ -20169,20 +20170,17 @@ fn settle_removal(
         while bob_client.admit_native_turn(None).await.unwrap() {}
         // The scheduled-convergence path the account worker drives. This is the
         // field case: the removal was adopted through convergence, not inline.
-        // Adoption cannot freeze until the settlement quiescence window closes, so
-        // poll it the way the runtime's own convergence tests do.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !bob_client.runtime.group_record(group_id).unwrap().removed {
-            bob_client
-                .advance_convergence_after_runtime_sync(group_id)
-                .await
-                .unwrap();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "convergence did not adopt the removal commit within the deadline"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // Advance the manual convergence clock past the pinned v1 settlement
+        // quiescence window so adoption freezes immediately.
+        clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
+        bob_client
+            .advance_convergence_after_runtime_sync(group_id)
+            .await
+            .unwrap();
+        assert!(
+            bob_client.runtime.group_record(group_id).unwrap().removed,
+            "convergence must adopt the removal commit once the quiescence window closes"
+        );
     })
 }
 
@@ -20200,6 +20198,8 @@ fn settle_removal(
 async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
     let dir = tempfile::tempdir().unwrap();
     let (_home, bob, relay, app) = alice_and_bob(&dir);
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
     let (mut alice, mut bob_client, removed_group, kept_group) =
@@ -20209,7 +20209,7 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    settle_removal(&relay, &mut bob_client, &removed_group).await;
+    settle_removal(&relay, &clock, &mut bob_client, &removed_group).await;
 
     let subscriptions_before_reopen = group_subscriptions(&relay, &removed_group);
     drop(bob_client);
@@ -20262,6 +20262,8 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
 async fn a_committed_leave_stops_routing_the_group_across_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let (_home, bob, relay, app) = alice_and_bob(&dir);
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
     let (mut alice, mut bob_client, group_id) =
@@ -20270,21 +20272,24 @@ async fn a_committed_leave_stops_routing_the_group_across_a_reopen() {
     // Bob publishes the SelfRemove proposal; the admin auto-commits it; bob
     // folds that commit through convergence and realizes his own departure.
     bob_client.leave_group(&group_id).await.unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client.runtime.group_record(&group_id).unwrap().removed {
-        alice.sync().await.unwrap();
-        alice.retry_group_convergence(&group_id).await.unwrap();
-        bob_client.sync().await.unwrap();
-        bob_client
-            .advance_convergence_after_runtime_sync(&group_id)
-            .await
-            .unwrap();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "bob's leave was never committed and realized within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    alice.sync().await.unwrap();
+    let delay = alice
+        .runtime
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("alice schedules an auto-commit for bob's SelfRemove");
+    clock.advance_ms(delay + 1);
+    alice.retry_group_convergence(&group_id).await.unwrap();
+    bob_client.sync().await.unwrap();
+    clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
+    bob_client
+        .advance_convergence_after_runtime_sync(&group_id)
+        .await
+        .unwrap();
+    assert!(
+        bob_client.runtime.group_record(&group_id).unwrap().removed,
+        "bob's leave must be committed and realized once the quiescence window closes"
+    );
     assert_eq!(
         app.stored_group_self_membership("bob", &hex::encode(group_id.as_slice()))
             .unwrap(),
@@ -20361,6 +20366,8 @@ async fn a_pending_leave_request_keeps_its_group_route_across_a_reopen() {
 async fn an_admin_removal_clears_the_removed_devices_group_routes() {
     let dir = tempfile::tempdir().unwrap();
     let (_home, bob, relay, app) = alice_and_bob(&dir);
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     // One shared plane so alice's publishes fan out into bob's routes.
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
@@ -20377,7 +20384,7 @@ async fn an_admin_removal_clears_the_removed_devices_group_routes() {
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    settle_removal(&relay, &mut bob_client, &removed_group).await;
+    settle_removal(&relay, &clock, &mut bob_client, &removed_group).await;
 
     assert_eq!(
         installed_group_routes(&bob_client, &removed_group),
@@ -20423,6 +20430,8 @@ async fn an_admin_removal_clears_the_removed_devices_group_routes() {
 async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_group() {
     let dir = tempfile::tempdir().unwrap();
     let (_home, bob, relay, app) = alice_and_bob(&dir);
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
     let (mut alice, mut bob_client, removed_group, kept_group) =
@@ -20432,7 +20441,7 @@ async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_grou
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    settle_removal(&relay, &mut bob_client, &removed_group).await;
+    settle_removal(&relay, &clock, &mut bob_client, &removed_group).await;
     assert_eq!(
         installed_group_routes(&bob_client, &removed_group),
         0,
@@ -20473,6 +20482,8 @@ async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_grou
 async fn a_removed_device_fails_a_composer_send_before_projecting_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let (_home, bob, relay, app) = alice_and_bob(&dir);
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
     let (mut alice, mut bob_client, group_id) =
@@ -20483,7 +20494,7 @@ async fn a_removed_device_fails_a_composer_send_before_projecting_a_row() {
         .remove_members(&group_id, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    settle_removal(&relay, &mut bob_client, &group_id).await;
+    settle_removal(&relay, &clock, &mut bob_client, &group_id).await;
 
     let mut optimistic_projection_count = 0usize;
     let error = bob_client
