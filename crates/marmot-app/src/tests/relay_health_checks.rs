@@ -1275,14 +1275,17 @@ async fn expired_snooze_emits_relay_health_changed_without_probe_or_list_edit() 
     // Configure ONLY a policy-refused NIP-65 relay (zero probeable targets,
     // no inbox list -> Nip65RelaysNotAllowed Warning) and keep the periodic
     // check interval at its 6-hour production default so only the snooze
-    // expiry timer can wake the worker.
+    // expiry timer can wake the worker. The session clock stands still until
+    // the test moves it, so the snooze outlasts any startup.
+    let clock = crate::ManualSessionClock::from_system_now();
     let app = crate::MarmotApp::with_relay_and_config(
         dir.path(),
         closed_port(),
         crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    )
+    .with_session_clock_for_test(clock.clone());
     let mut lists = crate::AccountRelayListStatus::empty();
-    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.created_at = clock.wall_secs();
     lists.nip65.relays = vec!["ws://plain.example".to_owned()];
     lists.nip65.write_relays = lists.nip65.relays.clone();
     lists.refresh();
@@ -1301,8 +1304,8 @@ async fn expired_snooze_emits_relay_health_changed_without_probe_or_list_edit() 
         .iter()
         .find(|w| w.kind == RelayWarningKind::Nip65RelaysNotAllowed)
         .expect("Nip65RelaysNotAllowed warning present");
-    let now = crate::unix_now_seconds();
-    let expires_at = now + 4;
+    let now = clock.wall_secs();
+    let expires_at = now + 1;
     app.directory_cache_for_account(&account)
         .unwrap()
         .put_relay_warning_dismissal(&nostr_directory::RelayWarningDismissalRecord {
@@ -1321,9 +1324,10 @@ async fn expired_snooze_emits_relay_health_changed_without_probe_or_list_edit() 
         .await
         .unwrap();
 
-    // Confirm the warning starts snoozed, drain startup events, then wait
-    // strictly for `RelayHealthChanged` with NO manual reads, list edits, or
-    // probes in between.
+    // Take the worker's first answer, confirm the warning starts snoozed, let
+    // the snooze run out, then wait strictly for `RelayHealthChanged` with NO
+    // manual reads, list edits, or probes in between.
+    next_health_change(&mut events, &account.account_id_hex).await;
     let before_expiry = runtime.account_relay_health(&account.label).await.unwrap();
     assert_eq!(before_expiry.active_highest_severity, None);
     assert!(
@@ -1335,6 +1339,7 @@ async fn expired_snooze_emits_relay_health_changed_without_probe_or_list_edit() 
                 && w.dismissed_until_unix == Some(expires_at))
     );
     while events.try_recv().is_ok() {}
+    clock.advance_secs(1);
 
     timeout(
         Duration::from_secs(10),
@@ -1499,12 +1504,15 @@ async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe(
         .unwrap();
 
     // External signer + default 6-hour periodic interval -> no startup check
-    // and no periodic probe fires during this test.
+    // and no periodic probe fires during this test. The session clock stands
+    // still until the test moves it, so the threshold outlasts any startup.
+    let clock = crate::ManualSessionClock::from_system_now();
     let app = crate::MarmotApp::with_relay_and_config(
         dir.path(),
         closed_port(),
         crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-    );
+    )
+    .with_session_clock_for_test(clock.clone());
     app.register_external_signer(
         &account.account_id_hex,
         super::TestExternalAccountSigner::new(keys),
@@ -1513,16 +1521,16 @@ async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe(
     .unwrap();
     let dead_inbox = closed_port();
     let mut lists = crate::AccountRelayListStatus::empty();
-    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.created_at = clock.wall_secs();
     lists.inbox.relays = vec![dead_inbox.clone()];
     lists.refresh();
     app.directory()
         .remember_directory_relay_lists(&account.account_id_hex, &lists)
         .unwrap();
 
-    // Seed 2 corroborated failures whose 12-hour threshold arrives in 4 seconds.
-    let now = crate::unix_now_seconds();
-    let since = now.saturating_sub(12 * 60 * 60 - 4);
+    // Seed 2 corroborated failures whose 12-hour threshold arrives in 1 second.
+    let now = clock.wall_secs();
+    let since = now.saturating_sub(12 * 60 * 60 - 1);
     let checked = since + 6 * 60 * 60;
     app.directory_cache_for_account(&account)
         .unwrap()
@@ -1545,6 +1553,7 @@ async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe(
         .await
         .unwrap();
 
+    next_health_change(&mut events, &account.account_id_hex).await;
     let before = runtime.account_relay_health(&account.label).await.unwrap();
     assert!(
         before
@@ -1554,6 +1563,7 @@ async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe(
         "must not fire before 12h elapsed"
     );
     while events.try_recv().is_ok() {}
+    clock.advance_secs(1);
 
     timeout(
         Duration::from_secs(12),
