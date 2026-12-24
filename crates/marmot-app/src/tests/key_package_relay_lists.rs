@@ -250,17 +250,71 @@ async fn key_package_publish_never_asks_app_relays_about_a_restricted_account() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricting_an_account_during_the_lookup_stops_its_first_relay_lists() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct GatedLookupFetcher {
+        inner: transport_nostr::NostrSdkDirectoryRelayFetcher,
+        gated: AtomicBool,
+        lookup_entered: Arc<tokio::sync::Notify>,
+        release_lookup: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl transport_nostr::DirectoryRelayFetcher for GatedLookupFetcher {
+        async fn fetch_directory_events(
+            &self,
+            request: transport_nostr::DirectoryFetchRequest,
+        ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+            self.inner.fetch_directory_events(request).await
+        }
+
+        async fn fetch_directory_events_with_completion(
+            &self,
+            request: transport_nostr::DirectoryFetchRequest,
+        ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+            if !self.gated.swap(true, Ordering::SeqCst) {
+                self.lookup_entered.notify_one();
+                self.release_lookup.notified().await;
+            }
+            self.inner
+                .fetch_directory_events_with_completion(request)
+                .await
+        }
+    }
+
     let (_relay, relay_url) = mock_relay().await;
     let secret = nostr::prelude::Keys::generate()
         .secret_key()
         .to_secret_hex();
-    let (_directory, app, label) = import_offline(&secret, &relay_url);
+    let (_directory, mut app, label) = import_offline(&secret, &relay_url);
+    let lookup_entered = Arc::new(tokio::sync::Notify::new());
+    let release_lookup = Arc::new(tokio::sync::Notify::new());
+    let fetcher = Arc::new(GatedLookupFetcher {
+        inner: transport_nostr::NostrSdkDirectoryRelayFetcher::standalone(),
+        gated: AtomicBool::new(false),
+        lookup_entered: Arc::clone(&lookup_entered),
+        release_lookup: Arc::clone(&release_lookup),
+    });
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            Arc::new(transport_nostr_adapter::NostrSdkRelayClient::multi_account()),
+            fetcher,
+            true,
+        );
     let mut client = app.client(&label).await.unwrap();
 
+    // Hold the real relay lookup in flight until the account is restricted so
+    // the post-lookup restriction check is always exercised deterministically.
     let publish = client.publish_key_package();
     tokio::pin!(publish);
-    assert!(futures::poll!(publish.as_mut()).is_pending());
+    tokio::select! {
+        result = &mut publish => panic!("publish finished before entering relay-list lookup: {result:?}"),
+        () = lookup_entered.notified() => {}
+    }
     app.set_account_selected_relays_only(&label, true).unwrap();
+    release_lookup.notify_one();
     let error = publish.await.unwrap_err();
     assert!(
         matches!(error, AppError::MissingRelayLists(ref kinds) if kinds.len() == 2),
