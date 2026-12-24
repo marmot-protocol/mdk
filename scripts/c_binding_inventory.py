@@ -103,13 +103,14 @@ def definitions(src: str, *, commands: bool, inputs: set[str]):
 def inventory(crate: Path, generated_src: Path | None = None) -> dict:
     abi = json.loads((crate / 'abi.json').read_text())
     include = tomllib.loads((crate / 'cbindgen.toml').read_text())['export']['include']
-    errors = [f'unclassified abi.json section: {key}' for key in sorted(abi.keys() - {'functions', 'types'})]
+    errors = [f'unclassified abi.json section: {key}'
+              for key in sorted(abi.keys() - {'constants', 'functions', 'types'})]
     for section in ('functions', 'types'):
         if not abi.get(section):
             errors.append(f'empty or missing abi.json {section}')
     functions = abi.get('functions', {})
     types = abi.get('types', {})
-    constants = {name for name in include if name.startswith('MARMOT_')}
+    constants = abi.get('constants', {}).keys()
     keys = functions.keys() | types.keys() | constants
     type_names = {key.split()[-1] for key in types}
     referenced = set(include) - constants

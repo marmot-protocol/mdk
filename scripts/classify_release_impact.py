@@ -30,6 +30,7 @@ Before `1.0.0`, MDK treats `0.<minor>.0` as the breaking-compatibility line
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 import subprocess
@@ -313,6 +314,7 @@ def extract_c_surface(root: Path, sha: str) -> tuple[dict[str, dict[str, str]], 
 def _update_c_abi(root: Path, action: str) -> None:
     header = (root / C_HEADER_PATH).read_text(encoding="utf-8")
     abi = {
+        "constants": {match[1]: match[0] for match in re.finditer(r"(?m)^#define (\w+) .+$", header)},
         "functions": {key: export.signature for key, export in check_binding_docs.c_exports_in(header).items()},
         "types": extract_c_types_in(header),
     }
@@ -324,6 +326,41 @@ def _update_c_abi(root: Path, action: str) -> None:
         path.write_text(expected, encoding="utf-8")
     elif not path.is_file() or path.read_text(encoding="utf-8") != expected:
         raise ClassificationError(f"{C_ABI_PATH} differs from the generated header; run `just c-abi-write`")
+
+
+def diff_c_abi(root: Path, baseline_ref: str, target_ref: str) -> list[str]:
+    """Diff each C declaration in the inventories at two refs, one member or parameter per line.
+
+    Declarations pair up by name, so moving or documenting one is not a change.
+    """
+    inventories = []
+    for ref in (baseline_ref, target_ref):
+        inventory = _read_file_at(root, ref, C_ABI_PATH)
+        if inventory is None:
+            raise ClassificationError(f"no {C_ABI_PATH} at {ref}")
+        inventories.append(json.loads(inventory))
+    # Early inventories left constants out, which does not mean that the header had none.
+    if any("constants" not in abi for abi in inventories):
+        print(f"note: constants are not compared; {baseline_ref} or {target_ref} does not record them", file=sys.stderr)
+        for abi in inventories:
+            abi["constants"] = {}
+
+    def members(declaration: str) -> list[str]:
+        # The inventory doubles the opening brace of a type.
+        return re.sub(r"([{;,])\{? ", r"\1\n  ", declaration).splitlines()
+
+    base, target = inventories
+    lines: list[str] = []
+    for section in ("constants", "types", "functions"):
+        for name in sorted(base[section].keys() | target[section].keys()):
+            lines += difflib.unified_diff(
+                members(base[section].get(name, "")),
+                members(target[section].get(name, "")),
+                f"{baseline_ref}/{name}",
+                f"{target_ref}/{name}",
+                lineterm="",
+            )
+    return lines
 
 
 def diff_callables(
@@ -815,7 +852,11 @@ def render_release_notes(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root")
-    parser.add_argument("--c-abi", choices=("check", "write"), help="check or write the C ABI inventory from the generated header")
+    parser.add_argument(
+        "--c-abi",
+        choices=("check", "write", "diff"),
+        help="check or write the C ABI inventory from the generated header, or diff the inventories at --baseline-ref and --target-ref",
+    )
     parser.add_argument("--baseline-ref", help="stable baseline tag or commit (default: latest reachable vX.Y.Z tag)")
     parser.add_argument("--target-ref", default="HEAD", help="target commit or ref (default: HEAD)")
     parser.add_argument("--override-impact", choices=("patch", "minor"), help="explicitly override patch/minor impact")
@@ -826,6 +867,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.c_abi == "diff":
+            if not args.baseline_ref:
+                parser.error("--c-abi diff requires --baseline-ref")
+            sys.stdout.writelines(f"{line}\n" for line in diff_c_abi(args.root, args.baseline_ref, args.target_ref))
+            return 0
         if args.c_abi:
             _update_c_abi(args.root, args.c_abi)
             return 0

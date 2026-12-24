@@ -17,9 +17,10 @@ class BindingInventory(unittest.TestCase):
         self.out.mkdir(parents=True)
         (self.crate / 'cbindgen.toml').write_text('[export]\ninclude = []\n')
 
-    def report(self, rust, functions, types):
+    def report(self, rust, functions, types, constants=()):
         (self.src / 'lib.rs').write_text(rust)
-        abi = {'functions': {f: f'void {f}(void);' for f in functions}, 'types': types}
+        abi = {'constants': {c: f'#define {c} 1' for c in constants},
+               'functions': {f: f'void {f}(void);' for f in functions}, 'types': types}
         (self.crate / 'abi.json').write_text(json.dumps(abi))
         return inventory(self.crate, self.out)
 
@@ -120,12 +121,13 @@ impl crate::memory::CFree for MarmotWords {
         ])
 
     def test_fixed_enum_alias_and_exported_constant_are_separate_declarations(self):
-        (self.crate / 'cbindgen.toml').write_text('[export]\ninclude = ["MARMOT_FLAG"]\n')
         report = self.report('''#[repr(i32)] pub enum MarmotStatus { Ok = 0 }
 pub const MARMOT_FLAG: u32 = 1;
+pub const MARMOT_UNRECORDED: u32 = 2;
 #[unsafe(no_mangle)] pub extern "C" fn marmot_close() {}
-''', ['marmot_close'], {'enum MarmotStatus': 'enum MarmotStatus { MARMOT_STATUS_OK = 0 };'})
-        self.assertEqual(report['errors'], ['typedef MarmotStatus: missing from ABI inventory'])
+''', ['marmot_close'], {'enum MarmotStatus': 'enum MarmotStatus { MARMOT_STATUS_OK = 0 };'}, ['MARMOT_FLAG'])
+        self.assertEqual(report['errors'], ['MARMOT_UNRECORDED: missing from ABI inventory',
+                                            'typedef MarmotStatus: missing from ABI inventory'])
         self.assertEqual(report['declarations']['MARMOT_FLAG']['kind'], 'constant')
         self.assertEqual(report['declarations']['enum MarmotStatus']['policies'], ['fixed discriminants'])
 

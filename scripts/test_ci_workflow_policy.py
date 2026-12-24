@@ -574,6 +574,64 @@ class MergeGatePolicyTests(unittest.TestCase):
         self.assertIn("run: python3 scripts/rc-upgrade/test_rc_upgrade.py", step)
         self.assertNotIn("if:", step)
 
+    def test_c_job_compares_checked_declarations_with_the_pr_base(self):
+        # The comparison reads abi.json, so this commit's copy must be checked and the base commit fetched.
+        jobs = re.split(r"\n  ([\w-]+):\n", (ROOT / ".github/workflows/ci.yml").read_text())
+        before, step = jobs[jobs.index("c-smoke") + 1].split("      - name: Compare C declarations\n", 1)
+        self.assertIn("fetch-depth: 2", before)
+        self.assertIn("python3 scripts/classify_release_impact.py --c-abi check", before)
+        step = step.split("\n      - name:", 1)[0]
+        self.assertIn("if: github.event_name == 'pull_request'", step)
+        self.assertIn("BASE_SHA: ${{ needs.changes.outputs.pr_base }}", step)
+
+    def test_c_abi_comparison_publishes_a_state_only_for_a_readable_base(self):
+        # `C ABI PR notice` reads the state from the artifact name and links the diff inside it.
+        script = workflow_step("ci.yml", "Compare C declarations")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, runner_temp = Path(tmp) / "repo", Path(tmp) / "runner"
+            runner_temp.mkdir()
+            shutil.copytree(ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("test*", "__pycache__"))
+            inventory = repo / "crates/marmot-c/abi.json"
+            inventory.parent.mkdir(parents=True)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                     "-c", "commit.gpgsign=false", *args],
+                    check=True, capture_output=True, text=True, timeout=10,
+                ).stdout.strip()
+
+            def commit(signature):
+                inventory.write_text(json.dumps(
+                    {"constants": {}, "functions": {"marmot_ping": signature}, "types": {}}))
+                git("add", "crates")
+                git("commit", "--allow-empty", "-m", signature)
+                return git("rev-parse", "HEAD")
+
+            git("init")
+            base = commit("void marmot_ping(void);")
+            same = commit("void marmot_ping(void);")
+            retyped = commit("bool marmot_ping(void);")
+            for base_sha, merge_sha, state, patch in (
+                (base, same, "unchanged", "No C declaration changes."),
+                (base, retyped, "changed", "+bool marmot_ping(void);"),
+                ("0" * 40, retyped, None, None),
+                ("", retyped, None, None),
+            ):
+                with self.subTest(base=base_sha, state=state):
+                    output = runner_temp / "output"
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-c", script], cwd=repo, capture_output=True, text=True, timeout=30,
+                        env={**os.environ, "BASE_SHA": base_sha, "GITHUB_SHA": merge_sha,
+                             "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(output),
+                             "GITHUB_STEP_SUMMARY": str(runner_temp / "summary")},
+                    )
+                    self.assertEqual(result.returncode == 0, state is not None, result.stderr)
+                    self.assertEqual(output.read_text(), f"state={state}\n" if state else "")
+                    if patch:
+                        self.assertIn(patch, (runner_temp / "c-abi.diff").read_text().splitlines())
+
     def test_read_tree_state_blocks_red_or_malformed_and_defaults_green_when_absent(self):
         script = workflow_step("ci.yml", "Read tree state")
         labels_script = workflow_step("ci.yml", "Check CI opt-in labels")
@@ -695,12 +753,8 @@ class MergeGatePolicyTests(unittest.TestCase):
         self.assertIn("run: just android-check", android_job)
         self.assertIn("cargo check --locked --target aarch64-linux-android -p marmot-uniffi", justfile)
         self.assertIn("aarch64-linux-android26-clang", justfile)
-        # Honor the Canary pin except when checking out the other side of a PR ABI diff.
-        abi_base = workflow.split("      - name: Check out exact PR base for C ABI comparison\n", 1)[1]
-        abi_base = abi_base.split("\n      - name:", 1)[0]
-        self.assertIn("if: github.event_name == 'pull_request'", abi_base)
-        self.assertIn("ref: ${{ needs.changes.outputs.pr_base }}", abi_base)
-        checkouts = workflow.count("uses: actions/checkout@") - abi_base.count("uses: actions/checkout@")
+        # Every checkout honors the Canary pin.
+        checkouts = workflow.count("uses: actions/checkout@")
         pinned = workflow.count("ref: ${{ inputs.source_sha }}")
         self.assertEqual(checkouts, pinned)
         self.assertGreater(checkouts, 0)
