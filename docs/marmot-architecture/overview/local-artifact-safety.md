@@ -45,11 +45,12 @@ mdk#357, mdk#367, mdk#396).
 
 ## The helpers
 
-`crates/fs-private` owns the shared implementations: `write_private`, `open_private_append`, `create_new_private`,
-`ensure_private_file`, `tighten_existing_private_file`, `ensure_private_db_files` (SQLite databases only),
-`create_dir_all_private`, `create_missing_dirs_private`, `set_private_file_mode`, `parse_octal_mode`,
-`bind_unix_listener_private`, and `rename_noreplace_with_lock`. `create_dir_all_private` tightens an existing leaf to
-0700; `create_missing_dirs_private` creates only the missing directories and leaves existing ones as found.
+`crates/fs-private` owns the shared implementations: `write_private`, `open_private_truncate`, `open_private_append`,
+`create_new_private`, `create_new_private_read_write`, `ensure_private_file`, `tighten_existing_private_file`,
+`ensure_private_db_files` (SQLite databases only), `create_dir_all_private`, `create_missing_dirs_private`,
+`set_private_file_mode`, `parse_octal_mode`, `bind_unix_listener_private`, and `rename_noreplace_with_lock`.
+`create_dir_all_private` tightens an existing leaf to 0700; `create_missing_dirs_private` creates only the missing
+directories and leaves existing ones as found.
 
 **Coverage rule:** new code that creates a local file, socket, or database calls these helpers (or proves equivalent
 restrictive-by-construction posture with an on-disk mode test) instead of re-deriving umask/chmod/PRAGMA ordering.
