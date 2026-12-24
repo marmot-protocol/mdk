@@ -1352,3 +1352,209 @@ async fn account_reads_during_a_reconnect_answer_as_hydrated_groups() {
         "A showed the reopened client before its drain"
     );
 }
+
+#[test]
+fn startup_hydration_publish_cadence_publishes_eager_batches_then_throttles() {
+    let start = TokioInstant::now();
+    let mut cadence = StartupHydrationPublishCadence::new(start);
+
+    // Before any batch, non-batch turns are never throttled.
+    assert!(cadence.should_publish_now(start));
+
+    // Eager prefix batches publish immediately without waiting for the interval.
+    for batch in 1..=STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES {
+        let now = start + Duration::from_millis(batch as u64);
+        cadence.note_batch_completed(false, now);
+        assert!(
+            cadence.should_publish_now(now),
+            "eager batch {batch} must publish immediately"
+        );
+        cadence.note_published(now);
+    }
+
+    // Later batches inside the publish interval defer full rebuilds until the
+    // interval elapses.
+    let mid = start + Duration::from_millis(50);
+    cadence.note_batch_completed(false, mid);
+    assert!(
+        !cadence.should_publish_now(mid),
+        "post-eager batch within publish interval must defer"
+    );
+    let due = start
+        + Duration::from_millis(STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES as u64)
+        + STARTUP_HYDRATION_PUBLISH_INTERVAL;
+    assert!(
+        cadence.should_publish_now(due),
+        "batch must publish once the interval elapses"
+    );
+    cadence.note_published(due);
+
+    // An event-triggered publish during a batch clears pending deferral and
+    // starts a fresh interval; a command forces an immediate publish.
+    let event_at = due + Duration::from_millis(10);
+    cadence.note_batch_completed(true, event_at);
+    assert!(!cadence.batch_only_dirty);
+    let after_event = event_at + Duration::from_millis(10);
+    cadence.note_batch_completed(false, after_event);
+    assert!(
+        !cadence.should_publish_now(after_event),
+        "event-triggered publish must reset the throttle interval"
+    );
+    cadence.force_immediate();
+    assert!(
+        cadence.should_publish_now(after_event),
+        "commands must force an immediate publish"
+    );
+}
+
+/// Startup hydration publishes the first batches immediately so the top chats
+/// become readable early, then throttles intermediate read-state rebuilds
+/// rather than rebuilding the full map after every four-group batch, while
+/// still publishing before any event emitted during a throttled batch and
+/// reaching the full hydrated final state (mdk#4851).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_hydration_throttles_background_read_state_publishes() {
+    const GROUP_COUNT: usize = STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST * 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let groups = {
+        let mut client = fixture.client("alice").await.unwrap();
+        let mut ids = Vec::with_capacity(GROUP_COUNT);
+        for _ in 0..GROUP_COUNT {
+            ids.push(empty_group(&mut client, "group").await);
+        }
+        ids
+    };
+
+    // 1. With no commands and N = 32 groups (8 batches of 4), full rebuilds
+    // during loading must stay well below N / 4 while reaching the exact same
+    // hydrated final state.
+    let runtime = crate::MarmotAppRuntime::new(
+        MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone()),
+    );
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    let finished = published_read_state(&runtime).await;
+    assert!(
+        finished.awaiting_hydration(&groups).is_empty(),
+        "every group must be hydrated when startup completes"
+    );
+    assert_eq!(finished.groups.len(), GROUP_COUNT);
+    let batch_count = GROUP_COUNT / STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST;
+    // Initial publish (1) + eager batches (2) + final publish (1) = 4 under
+    // fast local hydration, allowing headroom for a slow CI runner while still
+    // strictly rejecting per-batch O(N/4) rebuilds (>= batch_count + 1).
+    assert!(
+        finished.version < batch_count as u64,
+        "expected throttled read-state versions (< {batch_count}), got {}",
+        finished.version
+    );
+    runtime.shutdown().await;
+
+    // 2. First batch becomes readable immediately before later batches finish.
+    let paced_runtime = crate::MarmotAppRuntime::new(
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise().with_dev_startup_hydration_batch_delay_ms(400),
+        )
+        .with_test_relay_client(relay.clone()),
+    );
+    paced_runtime.reconcile_accounts().await.unwrap();
+    let mut published = read_state_receiver(&paced_runtime).await;
+    let first_batch = timeout(
+        Duration::from_secs(10),
+        published.wait_for(|state| {
+            let remaining = state.awaiting_hydration(&groups).len();
+            remaining > 0 && remaining <= GROUP_COUNT - STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST
+        }),
+    )
+    .await
+    .expect("first startup hydration batch must publish immediately before later batches finish")
+    .unwrap()
+    .clone();
+    assert!(
+        !first_batch.awaiting_hydration(&groups).is_empty(),
+        "first batch published while later groups were still awaiting hydration"
+    );
+    paced_runtime.shutdown().await;
+
+    // 3. An event emitted from a post-eager (throttled) batch still publishes
+    // the hydrated group into ReadState before delivering the host event.
+    let hydration_order: Vec<GroupId> = fixture
+        .chat_list("alice", true)
+        .unwrap()
+        .into_iter()
+        .map(|row| GroupId::new(hex::decode(row.group_id_hex).unwrap()))
+        .collect();
+    let throttled_target = hydration_order
+        [STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST * STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES]
+        .clone();
+    {
+        let mut client = fixture.client("alice").await.unwrap();
+        client
+            .runtime
+            .session_mut()
+            .send(cgka_traits::engine::SendIntent::SelfUpdate {
+                group_id: throttled_target.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    fixture
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .execute_batch_for_test("DELETE FROM cgka_group_evolutions;")
+        .unwrap();
+    let event_runtime = crate::MarmotAppRuntime::new(
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise().with_dev_startup_hydration_batch_delay_ms(50),
+        )
+        .with_test_relay_client(relay),
+    );
+    let mut events = event_runtime.subscribe();
+    event_runtime.reconcile_accounts().await.unwrap();
+    let published = read_state_receiver(&event_runtime).await;
+    let recovered_group = timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::GroupEvent(event)) => {
+                    if let cgka_traits::engine::GroupEvent::PendingCommitRecovered {
+                        group_id,
+                        ..
+                    } = event.event
+                    {
+                        break group_id;
+                    }
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before PendingCommitRecovered")
+                }
+            }
+        }
+    })
+    .await
+    .expect("throttled batch must emit PendingCommitRecovered");
+    assert_eq!(recovered_group, throttled_target);
+    assert!(
+        published
+            .borrow()
+            .awaiting_hydration(std::slice::from_ref(&recovered_group))
+            .is_empty(),
+        "ReadState must already show the recovered group hydrated when its event arrives"
+    );
+    event_runtime.shutdown().await;
+}
