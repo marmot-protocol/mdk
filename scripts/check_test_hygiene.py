@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check bare Rust test attributes, live Blossom test configs, and missing functions in CI exact filters."""
+"""Check bare Rust test attributes, databases on a NamedTempFile, live Blossom test configs, and missing functions in
+CI exact filters."""
 
 import re
 import subprocess
@@ -10,11 +11,14 @@ from check_test_timing_ratchet import brace_pairs, child_modules, strip_comments
 
 ROOT = Path(__file__).resolve().parents[1]
 BARE_ATTRIBUTE = re.compile(r"(?m)^[^\S\n]*#\s*\[\s*(should_panic|ignore)\s*\]")
+SHARED_TEMP_FILE = re.compile(r"\b(NamedTempFile)\s*::\s*new\s*\(")
 FUNCTION = re.compile(r"\bfn\s+(?:r#)?([A-Za-z_]\w*)\s*(?:\(|<)")
 EXACT_FILTER = re.compile(r'test\(\s*=\s*"?((?:[A-Za-z_]\w*::)*([A-Za-z_]\w*))"?\s*\)')
 REMEDY = {
     "should_panic": 'add an expected message: #[should_panic(expected = "...")]',
     "ignore": 'add a reason that names how to run it: #[ignore = "..."]',
+    "NamedTempFile": "use a new path in a tempfile::tempdir(): a database opened on this file leaves its .salt, -wal "
+    "and -shm files behind, and the app re-keys the empty file as an old database",
 }
 WHITE_NOISE_CONFIG = re.compile(r"\bMarmotAppConfig\s*::\s*white_noise\s*\(\s*\)")
 LOOPBACK_BLOB_ENABLE = re.compile(
@@ -147,7 +151,7 @@ def check(root: Path) -> list[str]:
         text = strip_comments_and_strings(raw)
         rust[path] = (raw, text)
         names.update(FUNCTION.findall(text))
-        for match in BARE_ATTRIBUTE.finditer(text):
+        for match in (*BARE_ATTRIBUTE.finditer(text), *SHARED_TEMP_FILE.finditer(text)):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(f"{path}:{line}: {REMEDY[match[1]]}")
 
