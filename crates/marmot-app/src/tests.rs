@@ -71,6 +71,7 @@ mod sign_ins;
 mod small_state;
 mod stack_headroom;
 mod suspension_close;
+mod unchanged_groups;
 mod unreachable_group_relays;
 mod user_blocks;
 pub(crate) mod welcome_routes;
@@ -24493,10 +24494,14 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
 
         // A group still marked as requiring encrypted media warms through the
         // per-epoch secret cache without any authoritative component load.
-        for _ in 0..2 {
+        // Once settled, an unchanged group is skipped (mdk#4833); this test
+        // forgets that to reach the checks behind it.
+        client.group_facts.unsettle_media(&group_id);
+        for (warmed, skipped_settled) in [(1, 0), (0, 1)] {
             let stats = client.cache_current_encrypted_media_epoch_secrets();
             assert_eq!(stats.groups_considered, 1);
-            assert_eq!(stats.warmed, 1);
+            assert_eq!(stats.warmed, warmed);
+            assert_eq!(stats.skipped_settled, skipped_settled);
             assert_eq!(stats.authoritative_checks, 0);
             assert_eq!(stats.skipped_unchanged_epoch, 0);
             assert_eq!(stats.failures, 0);
@@ -24505,6 +24510,7 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
         // A projection saying "not required" is only a hint: with no confirmed
         // negative on record the pass re-checks the authoritative component.
         client.state.groups[0].encrypted_media = crate::AppGroupEncryptedMediaComponent::disabled();
+        client.group_facts.unsettle_media(&group_id);
         let stats = client.cache_current_encrypted_media_epoch_secrets();
         assert_eq!(stats.authoritative_checks, 1);
         assert_eq!(stats.skipped_unchanged_epoch, 0);
@@ -24521,6 +24527,7 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
         client
             .encrypted_media_not_required_epochs
             .insert(group_id_hex.clone(), epoch.0);
+        client.group_facts.unsettle_media(&group_id);
         let stats = client.cache_current_encrypted_media_epoch_secrets();
         assert_eq!(stats.groups_considered, 1);
         assert_eq!(stats.skipped_unchanged_epoch, 1);
@@ -24540,6 +24547,7 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
             advanced.0 > epoch.0,
             "a profile commit must advance the epoch"
         );
+        client.group_facts.unsettle_media(&group_id);
         let stats = client.cache_current_encrypted_media_epoch_secrets();
         assert_eq!(stats.groups_considered, 1);
         assert_eq!(stats.warmed, 1);
@@ -24550,6 +24558,7 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
         // the authoritative re-check exists for), the stale map entry from the
         // OLD epoch must not suppress the re-check.
         client.state.groups[0].encrypted_media = crate::AppGroupEncryptedMediaComponent::disabled();
+        client.group_facts.unsettle_media(&group_id);
         let stats = client.cache_current_encrypted_media_epoch_secrets();
         assert_eq!(stats.authoritative_checks, 1);
         assert_eq!(stats.skipped_unchanged_epoch, 0);
@@ -24600,8 +24609,9 @@ async fn encrypted_media_warm_skips_a_declined_invite() {
     let [group_id] = joined.as_slice() else {
         panic!("expected one invite, got {joined:?}");
     };
+    // The sync warmed the invite's secret already.
     let stats = bob_client.cache_current_encrypted_media_epoch_secrets();
-    assert_eq!((stats.warmed, stats.failures), (1, 0), "{stats:?}");
+    assert_eq!(stats.skipped_settled, 1, "{stats:?}");
 
     bob_client.decline_group_invite(group_id).await.unwrap();
     let mut cursor = relay.published_events.lock().unwrap().len();

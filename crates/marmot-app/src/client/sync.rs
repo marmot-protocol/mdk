@@ -5151,6 +5151,9 @@ impl AppClient {
         if self.is_group_forgotten(group_id)? {
             return Ok(ScheduledConvergencePassOutcome::default());
         }
+        // `observe` below may record a message that refers to a media secret,
+        // and a pass that then fails never reaches the effects handler.
+        self.group_facts.unsettle_media(group_id);
         self.conversation_captures
             .retain(|capture| capture.strong_count() > 0);
         let conversation_captures = self.conversation_captures.clone();
@@ -5705,6 +5708,9 @@ impl AppClient {
             origin_commit_id: None,
             moderation_grant,
         };
+        // Unconditional: storage counts a reference from more messages than
+        // `retains_encrypted_media` accepts.
+        self.group_facts.unsettle_media(&message.group_id);
         // The engine's retained-anchor read can require a separate database
         // savepoint. Resolve it before taking the app write transaction, then
         // commit the available key together with its source slots.

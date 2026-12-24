@@ -1604,6 +1604,7 @@ impl AppClient {
         }
         let mut updates = Vec::new();
         for published in &effects.published_app_messages {
+            self.group_facts.unsettle_media(&published.group_id);
             let group_id_hex = hex::encode(published.group_id.as_slice());
             let source_message_id_hex = hex::encode(published.message_id.as_slice());
             let finalized = self.account_storage().and_then(|storage| {

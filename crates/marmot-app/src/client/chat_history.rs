@@ -225,6 +225,8 @@ impl AppClient {
                 return Err(AppError::DeviceGroupRefused("history_bundle_lineage"));
             }
         }
+        self.group_facts
+            .unsettle_media(&GroupId::new(hex::decode(group_id_hex)?));
         let (imported, update, linked) = self.app.import_account_app_events(
             &self.state.label,
             group_id_hex,

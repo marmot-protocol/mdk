@@ -117,10 +117,14 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
 
     let bundles = alice.dev_export_chat_history(&chat).unwrap();
     assert_eq!(bundles.len(), 1);
+    bob.cache_current_encrypted_media_epoch_secrets();
+    assert!(bob.group_facts.media_settled(&chat));
     let update = bob
         .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundles[0])
         .unwrap()
         .expect("the history is new");
+    // An imported message may refer to a media secret not stored (mdk#4833).
+    assert!(!bob.group_facts.media_settled(&chat));
     assert_eq!(update.chat_list_row.unwrap().unread_count, live_unread);
     let imported = storage
         .timeline_message(&chat_hex, &first)

@@ -92,7 +92,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   account-projection loads; cheap per-group probes are acceptable): the encrypted-media epoch-secret warm pass
   skips authoritative (`MlsGroup::load`) component re-checks at an unchanged group epoch
   (`encrypted_media_not_required_epochs`, mdk#1380) and skips copies that have ended (mdk#2701), and the sync checkpoint skips its second
-  `refresh_group_routes` when the drained prefix carried zero deliveries and clean routes.
+  `refresh_group_routes` when the drained prefix carried zero deliveries and clean routes. Both passes take a group's
+  epoch and ended state from `client/group_facts.rs`, which rereads its record only when its change stamp moved
+  (mdk#4833); the route pass still compares every group's in-memory routes. The warm pass also skips a group it settled.
+  Media-secret rows do not move the stamp, so a path that records a message referring to an epoch's media secret calls
+  `unsettle_media` for its group.
 - Keep app-defined custom events on the `AppMessageIntent::Custom` path in `src/messages/intents.rs`: kind, tags, and
   content pass through unchanged, except NIP-22 comments (kind 1111 with a lowercase `k` tag whose value parses as
   `u64`, or a lowercase `e` tag: `cgka_traits::is_nip22_comment`) gain missing mention `p` tags. Match existing `p`

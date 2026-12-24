@@ -88,6 +88,7 @@ pub(crate) mod device_pairing;
 mod device_removal;
 mod device_renames;
 pub(crate) mod device_security;
+mod group_facts;
 mod history_delivery;
 pub(crate) mod history_imports;
 pub(crate) use backup_writer::BackupPassOutcome;
@@ -1757,6 +1758,9 @@ pub struct AppClient {
     /// entries are recorded only on successful lookups so transient failures
     /// keep re-checking on the next pass.
     pub(crate) encrypted_media_not_required_epochs: HashMap<String, u64>,
+    /// What each group's engine record said while the group is unchanged, so
+    /// one group's message reads no other group's record (mdk#4833).
+    pub(crate) group_facts: group_facts::GroupFactsCache,
     /// Count of checkpoint route recomputations actually executed (mdk#1380
     /// harness observability: an idle catch-up pass must skip the second
     /// per-sync `refresh_group_routes` because no delivery or drained effect
@@ -5361,6 +5365,8 @@ impl AppClient {
             self.clear_pending_group_projection(group_hex);
             self.encrypted_media_not_required_epochs.remove(group_hex);
         }
+        self.group_facts
+            .retain(|group_id| !chain_ids.contains(group_id));
         self.clear_pending_chain_projections(&chain_hex, changed);
         self.pending_welcome_delivery_events
             .retain(|event| !chain_hex.contains(&event.group_id_hex));
@@ -7009,6 +7015,9 @@ impl AppClient {
                     published.authority,
                 )
             });
+            if published.is_some() {
+                self.group_facts.unsettle_media(group_id);
+            }
             if should_project_locally {
                 let projection = self.with_app_storage_tx(|this| {
                     let update = this.record_local_app_event_projection(
@@ -9237,28 +9246,39 @@ impl AppClient {
         ))
     }
 
+    /// Store the current epoch's secret if it is missing. Returns whether the
+    /// group is settled: its secret is stored, or refused because the epoch is
+    /// retired, so a later pass could store nothing more for this epoch.
     fn remember_current_encrypted_media_secret(
         &self,
         group_id: &GroupId,
-        record: &cgka_traits::Group,
-    ) -> Result<(), AppError> {
+        facts: group_facts::RecordFacts,
+    ) -> Result<bool, AppError> {
         // Exporting the secret loads the full MLS group state, so skip it when
         // the current epoch's secret is already cached. The record epoch can
         // trail a staged commit by one epoch; that window is covered by the
         // live-export fallback in `encrypted_media_secret_for_epoch`.
-        let component_id = Self::encrypted_media_component_id(record.protocol_profile);
+        // A retired epoch's secret is refused until a message refers to it;
+        // every path that records one unsettles the group.
         if self
-            .cached_encrypted_media_epoch_secret(group_id, component_id, record.epoch.0)?
+            .cached_encrypted_media_epoch_secret(group_id, facts.media_component_id, facts.epoch)?
             .is_some()
+            || !self
+                .app_storage()?
+                .encrypted_media_epoch_secret_may_be_served(
+                    &hex::encode(group_id.as_slice()),
+                    facts.epoch,
+                )?
         {
-            return Ok(());
+            return Ok(true);
         }
         let (epoch, secret) = self.runtime.exporter_secret_with_epoch(
             group_id,
             GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY,
             32,
         )?;
-        self.remember_encrypted_media_epoch_secret(group_id, epoch.0, secret.as_ref())
+        self.remember_encrypted_media_epoch_secret(group_id, epoch.0, secret.as_ref())?;
+        Ok(epoch.0 == facts.epoch)
     }
 
     /// Persist an already-resolved received source key. Resolve any live or
@@ -9363,6 +9383,8 @@ pub(crate) struct EncryptedMediaWarmStats {
     /// disbanded or replaced): no later epoch will need its secret, and a
     /// removed copy can no longer export one (mdk#2701).
     pub(crate) skipped_terminal: usize,
+    /// Groups skipped because nothing changed since a pass settled them.
+    pub(crate) skipped_settled: usize,
     /// Groups whose current-epoch secret was cached this pass.
     pub(crate) warmed: usize,
     /// Groups skipped after a transient lookup/warm failure (retried next
@@ -9386,6 +9408,8 @@ impl AppClient {
             .collect();
         self.encrypted_media_not_required_epochs
             .retain(|group_id_hex, _| live.contains(group_id_hex.as_str()));
+        self.group_facts
+            .retain(|group_id| self.state.groups.contains(group_id));
         let unhydrated: HashSet<GroupId> =
             self.runtime.unhydrated_group_ids().into_iter().collect();
         for group in &self.state.groups {
@@ -9404,8 +9428,8 @@ impl AppClient {
             if unhydrated.contains(&group_id) {
                 continue;
             }
-            let record = match self.runtime.group_record(&group_id) {
-                Ok(record) => record,
+            let facts = match self.group_facts.read(&self.runtime, &group_id) {
+                Ok(facts) => facts,
                 Err(error) => {
                     // Transient read failure: leave the group unconfirmed so a
                     // later pass retries it.
@@ -9416,8 +9440,12 @@ impl AppClient {
                     continue;
                 }
             };
-            if record.is_terminal() {
+            if facts.ended {
                 stats.skipped_terminal += 1;
+                continue;
+            }
+            if self.group_facts.media_settled(&group_id) {
+                stats.skipped_settled += 1;
                 continue;
             }
             // The projected component is a positive-only fast path: `true`
@@ -9430,12 +9458,13 @@ impl AppClient {
             // always advances the group epoch, so a confirmed-negative entry
             // keyed on the current engine epoch skips the re-check (mdk#1380).
             if !group.encrypted_media.required {
-                let epoch = record.epoch.0;
+                let epoch = facts.epoch;
                 if self
                     .encrypted_media_not_required_epochs
                     .get(&group.group_id_hex)
                     .is_some_and(|confirmed| *confirmed == epoch)
                 {
+                    self.group_facts.settle_media(&group_id);
                     stats.skipped_unchanged_epoch += 1;
                     continue;
                 }
@@ -9450,6 +9479,7 @@ impl AppClient {
                 if !component.required {
                     self.encrypted_media_not_required_epochs
                         .insert(group.group_id_hex.clone(), epoch);
+                    self.group_facts.settle_media(&group_id);
                     continue;
                 }
                 // Authoritative required: drop any stale confirmation so the
@@ -9457,11 +9487,17 @@ impl AppClient {
                 self.encrypted_media_not_required_epochs
                     .remove(&group.group_id_hex);
             }
-            if let Err(error) = self.remember_current_encrypted_media_secret(&group_id, &record) {
-                warn_current_encrypted_media_secret_skipped(&error);
-                stats.failures += 1;
-            } else {
-                stats.warmed += 1;
+            match self.remember_current_encrypted_media_secret(&group_id, facts) {
+                Ok(settled) => {
+                    if settled {
+                        self.group_facts.settle_media(&group_id);
+                    }
+                    stats.warmed += 1;
+                }
+                Err(error) => {
+                    warn_current_encrypted_media_secret_skipped(&error);
+                    stats.failures += 1;
+                }
             }
         }
         stats
@@ -9572,10 +9608,10 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            let Ok(record) = self.runtime.group_record(&group_id) else {
+            let Ok(facts) = self.group_facts.read(&self.runtime, &group_id) else {
                 continue;
             };
-            if record.is_terminal() || !group.has_expired_prior_nostr_routes(record.epoch.0) {
+            if facts.ended || !group.has_expired_prior_nostr_routes(facts.epoch) {
                 continue;
             }
             if !self
@@ -9583,7 +9619,7 @@ impl AppClient {
                 .has_pending_convergence_inputs(&group_id)
                 .unwrap_or(true)
             {
-                to_prune.push((group_id, record.epoch.0));
+                to_prune.push((group_id, facts.epoch));
             }
         }
         for (group_id, epoch) in to_prune {
@@ -9606,8 +9642,8 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            let terminal = match self.runtime.group_record(&group_id) {
-                Ok(record) => record.is_terminal(),
+            let terminal = match self.group_facts.read(&self.runtime, &group_id) {
+                Ok(facts) => facts.ended,
                 Err(error)
                     if matches!(
                         error.as_engine_error(),
@@ -9960,6 +9996,7 @@ impl AppClient {
             groups_considered = stats.groups_considered,
             skipped_unchanged_epoch = stats.skipped_unchanged_epoch,
             skipped_terminal = stats.skipped_terminal,
+            skipped_settled = stats.skipped_settled,
             authoritative_checks = stats.authoritative_checks,
             warmed = stats.warmed,
             failures = stats.failures,
