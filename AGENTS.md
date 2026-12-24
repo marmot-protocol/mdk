@@ -241,6 +241,10 @@ just dependents-nextest                                                        #
   Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
   `just android-check`, `just flake-stress`, targeted nextest filters, and `review-local`) unlocked — never wrap them in
   a manual `flock` or chain extra commands under the verify lock, or concurrent sessions on shared machines will stall.
+  On Linux, `just dependents-nextest`, `just simulator-smoke` and `just flake-stress` run their tests with `TMPDIR` in
+  a private directory in `/dev/shm` when 8 GB of memory is free, delete it afterwards and print what the tests left in
+  it (`MDK_TEST_TMPDIR=0` turns this off, `MDK_TEST_TMPDIR=<dir>` uses another place). A direct `cargo nextest run`
+  keeps your own `TMPDIR`.
   On macOS dev hosts with Homebrew OpenSSL installed, exporting `OPENSSL_NO_VENDOR=1` and
   `OPENSSL_DIR="$(brew --prefix openssl@3)"` skips the serial ~40s vendored `openssl-src` build in dev/test worktrees
   (mirroring `flake.nix` on Linux while keeping CI and release builds vendored).
