@@ -582,14 +582,27 @@ impl SqliteAppStorage {
         let mut usage = RecoveryStagedUsage::default();
         for route in routes {
             let (kind, id) = route.storage_key();
-            let (events, bytes): (i64, i64) = conn
-                .query_row_cached(
-                    "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_recovery_staged
-                     WHERE route_kind = ?1 AND route_id = ?2 AND (?3 IS NULL OR relay = ?3)",
-                    params![kind, id, relay],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .storage()?;
+            // Dispatch on `relay` so relay-scoped counts seek
+            // `account_recovery_staged_relay(route_kind, route_id, relay)`
+            // instead of scanning every relay staged for the route.
+            let (events, bytes): (i64, i64) = match relay {
+                Some(relay) => conn
+                    .query_row_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_recovery_staged
+                         WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+                        params![kind, id, relay],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .storage()?,
+                None => conn
+                    .query_row_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_recovery_staged
+                         WHERE route_kind = ?1 AND route_id = ?2",
+                        params![kind, id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .storage()?,
+            };
             usage.events = usage.events.saturating_add(i64_to_u64(events)?);
             usage.bytes = usage.bytes.saturating_add(i64_to_u64(bytes)?);
         }

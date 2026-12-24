@@ -812,15 +812,35 @@ impl MessageStorage for SqliteAccountStorage {
         limit: usize,
     ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>> {
         let conn = self.lock()?;
-        let mut stmt=conn.prepare_cached("SELECT record FROM pending_application_authority WHERE (?1 IS NULL OR message_id>?1) ORDER BY message_id LIMIT ?2").storage()?;
-        let rows = stmt
-            .query_map(
-                params![after.map(MessageId::as_slice), limit.min(100) as i64],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+        let limit = limit.min(100) as i64;
+        // Split the optional cursor so SQLite seeks `message_id > ?1` on the
+        // primary key instead of scanning from the first row on every page.
+        let rows = match after {
+            Some(after) => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT record FROM pending_application_authority
+                         WHERE message_id > ?1 ORDER BY message_id LIMIT ?2",
+                    )
+                    .storage()?;
+                stmt.query_map(params![after.as_slice(), limit], |r| r.get::<_, Vec<u8>>(0))
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?
+            }
+            None => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT record FROM pending_application_authority
+                         ORDER BY message_id LIMIT ?1",
+                    )
+                    .storage()?;
+                stmt.query_map(params![limit], |r| r.get::<_, Vec<u8>>(0))
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?
+            }
+        };
         rows.iter().map(|r| deserialize(r)).collect()
     }
 

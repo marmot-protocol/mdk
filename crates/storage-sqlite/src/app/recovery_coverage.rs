@@ -496,20 +496,33 @@ fn remove_coverage_tx(
 ) -> StorageResult<()> {
     let since = integer(since_seconds)?;
     let until = until_seconds.map(integer).transpose()?;
-    let (kind, id) = route.map_or((None, None), |route| {
-        let (kind, id) = route.storage_key();
-        (Some(kind), Some(id))
-    });
-    let overlapping = crate::app::query_rows::<(i64, Vec<u8>, String, i64, i64, i64, i64)>(
-        conn,
-        "SELECT route_kind, route_id, relay, proof, since_seconds, until_seconds,
+    // Dispatch on `route` so single-route un-covers seek the primary key
+    // `(route_kind, route_id)` instead of walking every route in
+    // `account_recovery_coverage_until`.
+    let overlapping = match route {
+        Some(route) => {
+            let (kind, id) = route.storage_key();
+            crate::app::query_rows::<(i64, Vec<u8>, String, i64, i64, i64, i64)>(
+                conn,
+                "SELECT route_kind, route_id, relay, proof, since_seconds, until_seconds,
+                        recorded_at_seconds
+                 FROM account_recovery_coverage
+                 WHERE route_kind = ?1 AND route_id = ?2
+                   AND until_seconds >= ?3 AND (?4 IS NULL OR since_seconds <= ?4)",
+                params![kind, id, since, until],
+                |row| row.try_into(),
+            )?
+        }
+        None => crate::app::query_rows::<(i64, Vec<u8>, String, i64, i64, i64, i64)>(
+            conn,
+            "SELECT route_kind, route_id, relay, proof, since_seconds, until_seconds,
                     recorded_at_seconds
              FROM account_recovery_coverage
-             WHERE (?1 IS NULL OR (route_kind = ?1 AND route_id = ?2))
-               AND until_seconds >= ?3 AND (?4 IS NULL OR since_seconds <= ?4)",
-        params![kind, id, since, until],
-        |row| row.try_into(),
-    )?;
+             WHERE until_seconds >= ?1 AND (?2 IS NULL OR since_seconds <= ?2)",
+            params![since, until],
+            |row| row.try_into(),
+        )?,
+    };
     for (kind, id, relay, proof, old_since, old_until, recorded) in overlapping {
         if relays.is_some_and(|allowed| !allowed.iter().any(|item| item == &relay)) {
             continue;

@@ -2043,3 +2043,345 @@ fn list_group_transport_fanouts_query_work() {
         }
     }
 }
+
+/// Cursor pagination of `pending_application_authority` must seek directly to
+/// `message_id > ?1` on the primary key rather than scanning from the first
+/// row on every page.
+#[test]
+fn pending_application_authority_batch_query_work() {
+    use crate::base::test_support::{gid, mid, sample_group, sample_message};
+    use cgka_traits::storage::MessageStorage;
+    use cgka_traits::{EpochId, GroupEvent, MemberId, MessageId};
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let group = gid(0x11);
+    let mut previous = None;
+    for total_rows in [64_usize, 1_024_usize] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(group.clone(), 1, 1)).unwrap();
+        // Seed one valid control-message authority row via the public API, then
+        // bulk-insert `total_rows` rows in lexicographic `message_id` order
+        // without ANALYZE.
+        let seed_msg = sample_message(mid(0x01), group.clone(), 1);
+        store.put_message(&seed_msg).unwrap();
+        let seed_payload =
+            cgka_traits::MarmotAppEvent::new("07".repeat(32), 1, 1985, vec![], "payload")
+                .encode()
+                .unwrap();
+        store
+            .put_pending_application_event(&GroupEvent::MessageReceived {
+                group_id: group.clone(),
+                message_id: seed_msg.id.clone(),
+                sender: MemberId::new(vec![0x22; 32]),
+                sender_leaf_index: None,
+                epoch: EpochId(1),
+                payload: seed_payload,
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            })
+            .unwrap();
+        let template_record: Vec<u8> = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT record FROM pending_application_authority WHERE message_id = ?1",
+                [seed_msg.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let make_record = |id: &MessageId| -> Vec<u8> {
+            let mut value: serde_json::Value = serde_json::from_slice(&template_record).unwrap();
+            value["message_id"] = serde_json::to_value(id).unwrap();
+            serde_json::to_vec(&value).unwrap()
+        };
+        let tail_ids: Vec<MessageId> = ((total_rows - 3)..=total_rows)
+            .map(|x| MessageId::new(format!("m{x:031x}").into_bytes()))
+            .collect();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute("DELETE FROM pending_application_authority", [])
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < ?1)
+                 INSERT INTO pending_application_authority (message_id, group_id, record)
+                 SELECT CAST(printf('m%031x', x) AS BLOB), ?2, ?3 FROM n",
+                rusqlite::params![(total_rows - 4) as i64, group.as_slice(), &template_record],
+            )
+            .unwrap();
+            for id in &tail_ids {
+                conn.execute(
+                    "INSERT INTO pending_application_authority (message_id, group_id, record)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id.as_slice(), group.as_slice(), make_record(id)],
+                )
+                .unwrap();
+            }
+        }
+
+        let first_page = store.pending_application_authority_batch(None, 4).unwrap();
+        assert_eq!(first_page.len(), 4);
+        let cursor = MessageId::new(format!("m{:031x}", total_rows - 4).into_bytes());
+        let (batch, steps) = measure(&store, || {
+            store
+                .pending_application_authority_batch(Some(&cursor), 4)
+                .unwrap()
+        });
+        let returned_ids: Vec<_> = batch.into_iter().map(|entry| entry.message_id).collect();
+        assert_eq!(
+            returned_ids, tail_ids,
+            "cursor pagination must strictly return rows after the cursor in message_id order"
+        );
+        assert!(
+            steps < 500,
+            "pending_application_authority_batch cursor seek must stay small (total_rows={total_rows}, steps={steps})"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(
+                steps, prev,
+                "pending_application_authority_batch cursor work must not grow with earlier rows"
+            );
+        }
+    }
+}
+
+/// Marking recovery re-checks due for a route (or a route+relay unit) must
+/// seek `account_recovery_units` on its primary key instead of scanning every
+/// route and relay in the account.
+#[test]
+fn recovery_recheck_due_query_work() {
+    use crate::TransportReconciliationRoute;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let target_route = TransportReconciliationRoute::Group([0xaa; 32]);
+    let (target_kind, target_id) = target_route.storage_key();
+
+    let mut prev_unit = None;
+    let mut prev_route = None;
+    for unrelated_routes in [16_i64, 256_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO account_recovery_units (route_kind, route_id, relay, recheck_completed_at_seconds)
+                 VALUES (?1, ?2, 'wss://r0.example', 1000), (?1, ?2, 'wss://r1.example', 1000)",
+                rusqlite::params![target_kind, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE
+                     g(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM g WHERE i < ?1),
+                     r(j) AS (VALUES(0) UNION ALL SELECT j + 1 FROM r WHERE j < 3)
+                 INSERT INTO account_recovery_units (route_kind, route_id, relay, recheck_completed_at_seconds)
+                 SELECT 1, CAST(printf('other-route-%020d', g.i) AS BLOB),
+                     printf('wss://r%d.example', r.j), 1000
+                 FROM g, r",
+                rusqlite::params![unrelated_routes],
+            )
+            .unwrap();
+        }
+
+        let app = store.app_storage();
+        let (_, unit_steps) = measure(&store, || {
+            app.make_recovery_recheck_due(&target_route, Some("wss://r0.example"), Some(500))
+                .unwrap();
+        });
+        let (_, route_steps) = measure(&store, || {
+            app.make_recovery_recheck_due(&target_route, None, Some(400))
+                .unwrap();
+        });
+
+        let read_recheck = |relay: &str| -> (Option<i64>, i64) {
+            store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT recheck_position_seconds, recheck_revision
+                     FROM account_recovery_units
+                     WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+                    rusqlite::params![target_kind, target_id, relay],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(read_recheck("wss://r0.example"), (Some(400), 2));
+        assert_eq!(read_recheck("wss://r1.example"), (Some(400), 1));
+        let unrelated_touched: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM account_recovery_units
+                 WHERE route_id != ?1 AND recheck_revision != 0",
+                [target_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrelated_touched, 0);
+
+        assert!(
+            unit_steps < 500 && route_steps < 500,
+            "recheck_due work must stay small (unrelated_routes={unrelated_routes}, unit_steps={unit_steps}, route_steps={route_steps})"
+        );
+        if let Some(prev) = prev_unit.replace(unit_steps) {
+            assert_eq!(
+                unit_steps, prev,
+                "single-unit recheck_due work must not grow with unrelated routes"
+            );
+        }
+        if let Some(prev) = prev_route.replace(route_steps) {
+            assert_eq!(
+                route_steps, prev,
+                "route-scoped recheck_due work must not grow with unrelated routes"
+            );
+        }
+    }
+}
+
+/// Un-covering a single route's recovery coverage must seek
+/// `account_recovery_coverage` by `(route_kind, route_id)` on its primary key
+/// instead of walking every route's coverage through the `until_seconds` index.
+#[test]
+fn recovery_coverage_uncover_query_work() {
+    use crate::TransportReconciliationRoute;
+    use crate::app::recovery_copies::CopyFloorReason;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let target_route = TransportReconciliationRoute::Group([0xbb; 32]);
+    let (target_kind, target_id) = target_route.storage_key();
+
+    let mut previous = None;
+    for unrelated_routes in [16_i64, 256_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO account_recovery_coverage
+                     (route_kind, route_id, relay, proof, since_seconds, until_seconds, recorded_at_seconds)
+                 VALUES (?1, ?2, 'wss://r0.example', 1, 100, 900, 1000)",
+                rusqlite::params![target_kind, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE
+                     g(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM g WHERE i < ?1),
+                     s(j) AS (VALUES(0) UNION ALL SELECT j + 1 FROM s WHERE j < 3)
+                 INSERT INTO account_recovery_coverage
+                     (route_kind, route_id, relay, proof, since_seconds, until_seconds, recorded_at_seconds)
+                 SELECT 1, CAST(printf('other-cov-%022d', g.i) AS BLOB),
+                     'wss://r0.example', 1, 600 + s.j * 100, 650 + s.j * 100, 1000
+                 FROM g, s",
+                rusqlite::params![unrelated_routes],
+            )
+            .unwrap();
+        }
+
+        let app = store.app_storage();
+        let (_, steps) = measure(&store, || {
+            app.uncover_recovery_coverage(
+                std::slice::from_ref(&target_route),
+                500,
+                CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        });
+
+        let target_until: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT until_seconds FROM account_recovery_coverage
+                 WHERE route_kind = ?1 AND route_id = ?2",
+                rusqlite::params![target_kind, target_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(target_until, 499);
+        let unrelated_remaining: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM account_recovery_coverage WHERE route_id != ?1",
+                [target_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrelated_remaining, unrelated_routes * 4);
+
+        assert!(
+            steps < 1_000,
+            "uncover_recovery_coverage work must stay small (unrelated_routes={unrelated_routes}, steps={steps})"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(
+                steps, prev,
+                "uncover_recovery_coverage work must not grow with unrelated routes"
+            );
+        }
+    }
+}
+
+/// Reading relay-scoped staged recovery usage must seek
+/// `account_recovery_staged_relay(route_kind, route_id, relay)` rather than
+/// scanning every other relay's staged events on the route.
+#[test]
+fn staged_recovery_usage_query_work() {
+    use crate::TransportReconciliationRoute;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let target_route = TransportReconciliationRoute::Group([0xcc; 32]);
+    let (target_kind, target_id) = target_route.storage_key();
+
+    let mut previous = None;
+    for other_relay_rows in [32_i64, 512_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO account_recovery_staged
+                     (event_id, route_kind, route_id, relay, created_at_seconds, payload, metadata, format, bytes, staged_at_seconds)
+                 VALUES
+                     (CAST('target-evt-01' AS BLOB), ?1, ?2, 'wss://target.example', 100, x'01', x'01', 1, 120, 1000),
+                     (CAST('target-evt-02' AS BLOB), ?1, ?2, 'wss://target.example', 101, x'01', x'01', 1, 80, 1000)",
+                rusqlite::params![target_kind, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < ?1)
+                 INSERT INTO account_recovery_staged
+                     (event_id, route_kind, route_id, relay, created_at_seconds, payload, metadata, format, bytes, staged_at_seconds)
+                 SELECT CAST(printf('other-evt-%022d', x) AS BLOB),
+                     ?2, ?3, 'wss://other.example', 100 + x, x'01', x'01', 1, 50, 1000
+                 FROM n",
+                rusqlite::params![other_relay_rows, target_kind, target_id],
+            )
+            .unwrap();
+        }
+
+        let app = store.app_storage();
+        let (usage, steps) = measure(&store, || {
+            app.staged_recovery_usage(
+                std::slice::from_ref(&target_route),
+                Some("wss://target.example"),
+            )
+            .unwrap()
+        });
+        assert_eq!(usage.events, 2);
+        assert_eq!(usage.bytes, 200);
+        let all_usage = app
+            .staged_recovery_usage(std::slice::from_ref(&target_route), None)
+            .unwrap();
+        assert_eq!(all_usage.events, 2 + other_relay_rows as u64);
+        assert_eq!(all_usage.bytes, 200 + (other_relay_rows as u64) * 50);
+
+        assert!(
+            steps < 500,
+            "relay-scoped staged_recovery_usage work must stay small (other_relay_rows={other_relay_rows}, steps={steps})"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(
+                steps, prev,
+                "relay-scoped staged_recovery_usage work must not grow with other relays' staged rows"
+            );
+        }
+    }
+}
