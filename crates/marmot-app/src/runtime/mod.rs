@@ -9990,7 +9990,6 @@ impl AccountManager {
                             &account,
                             &request,
                             imports_private_key,
-                            creates_new_private_key,
                             recent_relay_lists,
                             &crate::nip46::Login::default(),
                         )
@@ -10458,7 +10457,7 @@ impl AccountManager {
         )
         .await
         .flatten();
-        self.setup_relay_lists_for_account(account, &request, true, false, recent, login)
+        self.setup_relay_lists_for_account(account, &request, true, recent, login)
             .await
     }
 
@@ -10794,106 +10793,82 @@ impl AccountManager {
         }
     }
 
+    /// Resolve the relay lists of an identity that existed before this setup,
+    /// publishing only those a lookup confirms are missing. A new identity
+    /// publishes its first lists in `setup_generated_account_bootstrap`.
     async fn setup_relay_lists_for_account(
         &self,
         account: &AccountSummary,
         request: &AccountSetupRequest,
         imports_private_key: bool,
-        creates_new_private_key: bool,
         recent_relay_lists: Option<AccountRelayListStatus>,
         login: &crate::nip46::Login,
     ) -> Result<AccountRelayListStatus, AppError> {
         if account.can_sign() {
-            if creates_new_private_key && request.default_relays.is_empty() {
-                return Err(AppError::MissingDefaultRelays);
-            }
-            if imports_private_key
-                && request.default_relays.is_empty()
-                && request.bootstrap_relays.is_empty()
-            {
-                return Err(AppError::MissingDefaultRelays);
-            }
-            // A restricted account looks for its lists first: publishing the
-            // defaults unseen would replace lists it was never shown.
-            if (imports_private_key || request.selected_relays_only)
-                && (!request.default_relays.is_empty() || !request.bootstrap_relays.is_empty())
-            {
-                let bootstrap = AccountRelayListBootstrap::new(
-                    request.default_relays.clone(),
-                    request.bootstrap_relays.clone(),
-                )
-                .with_inbox_relays(request.inbox_relays.clone());
-                let current_status = if let Some(status) = recent_relay_lists {
-                    status
-                } else {
-                    match bounded_advisory_step(
-                        self.shared.observer.performance(),
-                        ACCOUNT_DIRECTORY_PREFLIGHT_WAIT,
-                        "import_relay_list_status",
-                        self.app
-                            .directory()
-                            .resolve_account_relay_list_status_for_account_id(
-                                &account.account_id_hex,
-                                directory_discovery_relays_for_setup(request),
-                            ),
-                    )
-                    .await
-                    {
-                        Some(Ok(status)) => status,
-                        Some(Err(error)) => {
-                            tracing::debug!(
-                                target: "marmot_app::runtime",
-                                method = "setup_relay_lists_for_account",
-                                error_kind = error.privacy_safe_kind(),
-                                "import relay-list discovery failed; refusing to publish defaults"
-                            );
-                            return self
-                                .complete_cached_relay_list_status(&account.label)
-                                .or(Err(AppError::from(error)));
-                        }
-                        None => {
-                            return self
-                                .complete_cached_relay_list_status(&account.label)
-                                .map_err(|_| {
-                                    AppError::RelayDirectory(
-                                        "relay-list discovery timed out".to_owned(),
-                                    )
-                                });
-                        }
-                    }
-                };
-                if current_status.complete {
-                    Ok(current_status)
-                } else if !request.publish_missing_relay_lists || request.default_relays.is_empty()
-                {
-                    Err(AppError::MissingRelayLists(current_status.missing.clone()))
-                } else {
-                    self.mark_bootstrap_publication_started(&account.label)?;
-                    login.phase("publishing_relay_lists");
-                    let status = self
-                        .app
-                        .publish_missing_account_relay_lists_from_status(
-                            &account.label,
-                            bootstrap,
-                            current_status,
-                        )
-                        .await?;
-                    self.mark_bootstrap_publication_confirmed(&account.label)?;
-                    Ok(status)
-                }
-            } else {
-                // Keep validation ahead of the durable publication-intent
-                // marker; the private publisher repeats these guards at its
-                // own boundary before it can be reused independently.
-                if request.default_relays.is_empty() && request.bootstrap_relays.is_empty() {
-                    return self.app.account_relay_list_status(&account.label);
-                }
-                if request.default_relays.is_empty() {
+            if request.default_relays.is_empty() && request.bootstrap_relays.is_empty() {
+                if imports_private_key {
                     return Err(AppError::MissingDefaultRelays);
                 }
+                return self.app.account_relay_list_status(&account.label);
+            }
+            let bootstrap = AccountRelayListBootstrap::new(
+                request.default_relays.clone(),
+                request.bootstrap_relays.clone(),
+            )
+            .with_inbox_relays(request.inbox_relays.clone());
+            let current_status = if let Some(status) = recent_relay_lists {
+                status
+            } else {
+                match bounded_advisory_step(
+                    self.shared.observer.performance(),
+                    ACCOUNT_DIRECTORY_PREFLIGHT_WAIT,
+                    "import_relay_list_status",
+                    self.app
+                        .directory()
+                        .resolve_account_relay_list_status_for_account_id(
+                            &account.account_id_hex,
+                            directory_discovery_relays_for_setup(request),
+                        ),
+                )
+                .await
+                {
+                    Some(Ok(status)) => status,
+                    Some(Err(error)) => {
+                        tracing::debug!(
+                            target: "marmot_app::runtime",
+                            method = "setup_relay_lists_for_account",
+                            error_kind = error.privacy_safe_kind(),
+                            "import relay-list discovery failed; refusing to publish defaults"
+                        );
+                        return self
+                            .complete_cached_relay_list_status(&account.label)
+                            .or(Err(AppError::from(error)));
+                    }
+                    None => {
+                        return self
+                            .complete_cached_relay_list_status(&account.label)
+                            .map_err(|_| {
+                                AppError::RelayDirectory(
+                                    "relay-list discovery timed out".to_owned(),
+                                )
+                            });
+                    }
+                }
+            };
+            if current_status.complete {
+                Ok(current_status)
+            } else if !request.publish_missing_relay_lists || request.default_relays.is_empty() {
+                Err(AppError::MissingRelayLists(current_status.missing.clone()))
+            } else {
                 self.mark_bootstrap_publication_started(&account.label)?;
+                login.phase("publishing_relay_lists");
                 let status = self
-                    .publish_relay_lists_for_new_account(&account.label, request)
+                    .app
+                    .publish_missing_account_relay_lists_from_status(
+                        &account.label,
+                        bootstrap,
+                        current_status,
+                    )
                     .await?;
                 self.mark_bootstrap_publication_confirmed(&account.label)?;
                 Ok(status)
@@ -10952,29 +10927,6 @@ impl AccountManager {
         } else {
             Err(AppError::MissingRelayLists(status.missing))
         }
-    }
-
-    async fn publish_relay_lists_for_new_account(
-        &self,
-        label: &str,
-        request: &AccountSetupRequest,
-    ) -> Result<AccountRelayListStatus, AppError> {
-        if request.default_relays.is_empty() && request.bootstrap_relays.is_empty() {
-            return self.app.account_relay_list_status(label);
-        }
-        if request.default_relays.is_empty() {
-            return Err(AppError::MissingDefaultRelays);
-        }
-        self.app
-            .publish_account_relay_lists(
-                label,
-                AccountRelayListBootstrap::new(
-                    request.default_relays.clone(),
-                    request.bootstrap_relays.clone(),
-                )
-                .with_inbox_relays(request.inbox_relays.clone()),
-            )
-            .await
     }
 
     async fn publish_initial_key_package_for_account(
