@@ -455,12 +455,20 @@ impl AccountReplayCoverage {
     }
 }
 
+struct CarriedFrame {
+    group: GroupId,
+    delivery: TransportDelivery,
+    held: bool,
+    is_live: bool,
+}
+
 /// The live frames a replaced coverage buffered with no other copy, for the
 /// coverage that replaces it ([`AccountReplayCoverage::take_carried_live`]).
 #[derive(Default)]
 pub(super) struct CarriedLive {
-    /// Each frame with whether its group's fence held it.
-    frames: Vec<(GroupId, TransportDelivery, bool)>,
+    /// Each frame in its prior ordering, with whether its group's fence held
+    /// it and whether it arrived as live (non-historical) input.
+    frames: Vec<CarriedFrame>,
     /// The second each group's fence held from, for groups with a held frame.
     from: HashMap<GroupId, u64>,
     /// The last owner plan the replaced coverage applied.
@@ -487,13 +495,18 @@ impl AccountReplayCoverage {
         let native_ids = &self.native_ids;
         for (group_id, group) in &mut self.groups {
             let from = group.held_from().filter(|_| fencing);
-            let frames = group
+            let mut frames = group
                 .events
                 .iter()
                 .filter(|(id, event)| !event.retained && !native_ids.contains_key(*id))
                 .map(|(id, event)| (*id, from.is_some() && group.holds(event)))
                 .filter(|(id, held)| *held || group.live.contains(id))
                 .collect::<Vec<_>>();
+            frames.sort_unstable_by(|(a_id, _), (b_id, _)| {
+                group.events[a_id]
+                    .order_key()
+                    .cmp(&group.events[b_id].order_key())
+            });
             if let Some(from) = from.filter(|_| frames.iter().any(|(_, held)| *held)) {
                 carried.from.insert(group_id.clone(), from);
             }
@@ -506,9 +519,12 @@ impl AccountReplayCoverage {
                 group.ready_history.remove(&id);
                 self.buffered_items -= 1;
                 self.buffered_bytes -= event.delivery.message.payload.len();
-                carried
-                    .frames
-                    .push((group_id.clone(), event.delivery, held));
+                carried.frames.push(CarriedFrame {
+                    group: group_id.clone(),
+                    delivery: event.delivery,
+                    held,
+                    is_live: event.live_seq.is_some(),
+                });
             }
         }
         carried
@@ -531,19 +547,27 @@ impl AccountReplayCoverage {
         self.fence_plan_ticket = self.fence_plan_ticket.max(carried.plan_ticket);
         self.fence_ticket = self.fence_ticket.max(carried.plan_ticket);
         let mut lost = false;
-        for (group_id, delivery, held) in carried.frames {
+        for frame in carried.frames {
+            let CarriedFrame {
+                group: group_id,
+                delivery,
+                held,
+                is_live,
+            } = frame;
             let bytes = delivery.message.payload.len();
             let (items_available, bytes_available) = self.buffer_available();
             let room = (!held || self.fencing) && items_available != 0 && bytes <= bytes_available;
-            let Some(group) = self.groups.get_mut(&group_id).filter(|_| room) else {
+            if !room || !self.groups.contains_key(&group_id) {
                 lost = true;
                 continue;
-            };
+            }
+            let live_seq = is_live.then(|| self.next_live_seq());
+            let group = self.groups.get_mut(&group_id).expect("checked group");
             let id =
                 <[u8; 32]>::try_from(delivery.message.id.as_slice()).expect("buffered event id");
             let since = delivery.message.timestamp.0;
             let claimed = group.live.insert(id);
-            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Remote) {
+            if group.buffer_copy(id, delivery, claimed, ReplayFrameOrigin::Remote, live_seq) {
                 self.buffered_items += 1;
                 self.buffered_bytes += bytes;
             }
@@ -976,7 +1000,7 @@ mod tests {
         let mut released = coverage
             .take_ready_deliveries()
             .into_iter()
-            .map(group_time)
+            .map(|item| group_time(item.delivery))
             .collect::<Vec<_>>();
         released.sort_unstable_by_key(|(group, at)| (*at, *group));
         released
@@ -1098,8 +1122,8 @@ mod tests {
         coverage.apply_fence_plan(&plan(&coverage, &[(0, 200), (1, 200)]));
         let placed = coverage.take_ready_deliveries();
         assert_eq!(placed.len(), 1, "the frame before the fence goes out");
-        for delivery in &placed {
-            coverage.ack_placement(&delivery.message.id);
+        for item in &placed {
+            coverage.ack_placement(&item.delivery.message.id);
         }
         for &group in groups {
             stage_live(&mut coverage, delivery(group, 400, 9, &id, 1), &tx);
@@ -1313,12 +1337,12 @@ mod tests {
             coverage.record_eose(&fresh, RelayIndex(1));
             coverage.apply_fence_plan(&plan(coverage, &[]));
             let placed = coverage.take_ready_deliveries();
-            for delivery in &placed {
-                coverage.ack_placement(&delivery.message.id);
+            for item in &placed {
+                coverage.ack_placement(&item.delivery.message.id);
             }
             let mut out = placed
                 .iter()
-                .map(|delivery| delivery.message.timestamp.0)
+                .map(|item| item.delivery.message.timestamp.0)
                 .collect::<Vec<_>>();
             out.extend(sent(&mut rx).into_iter().map(|(_, at)| at));
             assert_eq!(out, vec![150], "the fresh REQ replays it once");
@@ -1530,12 +1554,12 @@ mod tests {
             assert!(
                 placed
                     .iter()
-                    .map(|frame| frame.message.timestamp.0)
+                    .map(|frame| frame.delivery.message.timestamp.0)
                     .eq(expected),
                 "{reply:?}: released prefix",
             );
             for frame in placed {
-                coverage.ack_placement(&frame.message.id);
+                coverage.ack_placement(&frame.delivery.message.id);
             }
             assert_eq!(
                 coverage.snapshot().complete(),
@@ -1865,7 +1889,10 @@ mod tests {
         coverage.flushing = true;
         stage_live(&mut coverage, delivery(0, 160, 9, &id, 1), &tx);
         assert!(coverage.draining_rejoins(&outgoing));
-        coverage.restore_draining(VecDeque::from([outgoing]));
+        coverage.restore_draining(VecDeque::from([DrainingDelivery {
+            delivery: outgoing,
+            live_seq: None,
+        }]));
         coverage.flushing = false;
         assert!(
             !coverage.request_groups_placed(&id, true),
@@ -2023,6 +2050,111 @@ mod tests {
             losses2.pending.lock().unwrap().remove(&account()),
             Some(NostrNotificationLossFloor::from_since(Some(SINCE))),
             "replacement EOSE without the owed copy must charge the retired stream's floor"
+        );
+    }
+
+    /// Live frames buffered in the same second keep their arrival order when
+    /// carried across an activation replacement (behind a fence) and when
+    /// released or restored on the non-ingress draining path.
+    #[tokio::test]
+    async fn carried_live_frames_preserve_same_second_arrival_order() {
+        let (mut coverage, id, _) = fenced_coverage(true);
+        let (tx, _rx) = mpsc::channel(8);
+        replay(&mut coverage, &id, &[(0, 150)], &tx);
+        coverage.apply_fence_plan(&plan(&coverage, &[(0, 200)]));
+        for item in coverage.take_ready_deliveries() {
+            coverage.ack_placement(&item.delivery.message.id);
+        }
+
+        // Buffer three same-second live frames with descending event ids behind
+        // the fence so hash-map order or id tie-breaking would scramble them.
+        stage_live(&mut coverage, delivery(0, 300, 0xF0, &id, 1), &tx);
+        stage_live(&mut coverage, delivery(0, 300, 0x80, &id, 1), &tx);
+        stage_live(&mut coverage, delivery(0, 300, 0x10, &id, 1), &tx);
+
+        let carried = coverage.take_carried_live();
+        let (mut fresh, fresh_id, _) = fenced_coverage(true);
+        fresh.restore_carried_live(carried);
+        replay(&mut fresh, &fresh_id, &[], &tx);
+        fresh.apply_fence_plan(&plan(&fresh, &[]));
+
+        let drained = fresh.take_ready_deliveries();
+        let seeds: Vec<u8> = drained
+            .iter()
+            .map(|item| item.delivery.message.id.as_slice()[1])
+            .collect();
+        assert_eq!(
+            seeds,
+            vec![0xF0, 0x80, 0x10],
+            "carried live frames must preserve same-second arrival order after release"
+        );
+
+        // Restoring an unstarted draining suffix while a fourth same-second
+        // live frame arrives must keep all four in arrival order.
+        fresh.flushing = true;
+        stage_live(&mut fresh, delivery(0, 300, 0x05, &fresh_id, 1), &tx);
+        fresh.restore_draining(VecDeque::from(drained));
+        fresh.flushing = false;
+        let redrained = fresh.take_ready_deliveries();
+        let redrained_seeds: Vec<u8> = redrained
+            .iter()
+            .map(|item| item.delivery.message.id.as_slice()[1])
+            .collect();
+        assert_eq!(
+            redrained_seeds,
+            vec![0xF0, 0x80, 0x10, 0x05],
+            "restored draining live frames must preserve arrival order ahead of newer live input"
+        );
+    }
+
+    /// Backpressured untracked group frames queued in the non-ingress outbox
+    /// must keep their arrival order when a tracked live frame forces the
+    /// draining batch to rejoin the group buffer.
+    #[tokio::test]
+    async fn outbox_rejoin_preserves_same_second_untracked_order() {
+        let (mut coverage, id, _) = fenced_coverage(false);
+        let (tx, _rx) = mpsc::channel(1);
+        replay(&mut coverage, &id, &[], &tx);
+        // Fill the channel so untracked group deliveries queue in `outbox`.
+        tx.try_send(delivery(0, 100, 0x01, &id, 1)).unwrap();
+
+        coverage
+            .stage_delivery(
+                delivery(0, 300, 0xF0, "local-publish", 1),
+                None,
+                ReplayInput::Untracked,
+                &tx,
+            )
+            .unwrap();
+        coverage
+            .stage_delivery(
+                delivery(0, 300, 0x80, "local-publish", 1),
+                None,
+                ReplayInput::Untracked,
+                &tx,
+            )
+            .unwrap();
+
+        let drained = coverage.take_ready_deliveries();
+        assert_eq!(drained.len(), 2);
+
+        // A tracked live frame arrives while the drain waits for capacity,
+        // forcing the two outbox frames to rejoin `group.events`.
+        coverage.flushing = true;
+        stage_live(&mut coverage, delivery(0, 300, 0x10, &id, 1), &tx);
+        assert!(coverage.draining_rejoins(&drained[0].delivery));
+        coverage.restore_draining(VecDeque::from(drained));
+        coverage.flushing = false;
+
+        let redrained = coverage.take_ready_deliveries();
+        let seeds: Vec<u8> = redrained
+            .iter()
+            .map(|item| item.delivery.message.id.as_slice()[1])
+            .collect();
+        assert_eq!(
+            seeds,
+            vec![0xF0, 0x80, 0x10],
+            "outbox group frames must keep arrival order after rejoin ahead of later live input"
         );
     }
 }

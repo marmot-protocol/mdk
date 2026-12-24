@@ -174,7 +174,7 @@ impl ReplayRequestView<'_> {
                         .coverage
                         .outbox
                         .iter()
-                        .any(|delivery| delivery.group_id_hint.is_none())
+                        .any(|item| item.delivery.group_id_hint.is_none())
             }
             ReplayScope::Groups(_) => self.coverage.request_groups_placed(self.id, false),
         }
@@ -246,7 +246,7 @@ impl AccountReplayCoverage {
                             && !self
                                 .outbox
                                 .iter()
-                                .any(|delivery| delivery.group_id_hint.as_ref() == Some(group_id))
+                                .any(|item| item.delivery.group_id_hint.as_ref() == Some(group_id))
                     })
                 })
         })
