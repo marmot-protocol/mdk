@@ -124,7 +124,7 @@ impl AppClient {
                 now,
                 tails: &*tails,
                 live_counts: &[],
-                live_held_frames: &super::EMPTY_ROUTES,
+                live_held_frames: &super::NO_HELD_FRAMES,
                 audit: &|_, _| {},
                 audits: false,
                 repair_until: Some(requested),

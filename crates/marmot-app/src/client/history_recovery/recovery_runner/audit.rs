@@ -8,7 +8,8 @@
 //! producers' `unproven_history` notice rows carried), the relay (hashed to `endpoint_ref`),
 //! closed enums and counts. Volume follows real work: one row per quantum
 //! that began, one per unit or route transition, and abandoned begins
-//! coalesced per route ([`Races`]). Surveys and catching-up flips write none.
+//! coalesced per route ([`Races`]). Held live frames write one per transition
+//! ([`Holds`]). Surveys and catching-up flips write none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,10 +23,12 @@ use storage_sqlite::{
     RecoveryRouteRemainder, RecoveryUnit, RecoveryUnitBreak, RecoveryUnitOutcome,
     RecoveryUnitState, SqliteAppStorage, TransportReconciliationRoute,
 };
+use transport_nostr_adapter::HeldFrames;
 use transport_nostr_adapter::compare::CompareEnd;
 use transport_nostr_adapter::sweep::{SweepEnd, SweepRange, UnreachableKind};
 
 use super::quantum::QuantumReport;
+use super::select::Candidate;
 use super::{DebtTurn, RunnerRoute};
 use crate::history_notices::ledger_route_tag;
 
@@ -407,6 +410,83 @@ pub(super) fn suspensions(
         }
     }
     *last = Some(now);
+}
+
+/// One hold the audit has a row for.
+struct OpenHold {
+    /// The most frames a survey found held at once, and the oldest of the hold.
+    held: HeldFrames,
+    /// Each relay the route owed history from at the last survey, and until
+    /// when that relay cools.
+    relays: BTreeMap<String, Option<u64>>,
+}
+
+/// The open holds, per route.
+#[derive(Default)]
+pub(super) struct Holds {
+    open: BTreeMap<TransportReconciliationRoute, OpenHold>,
+}
+
+impl Holds {
+    /// Record what changed since the last survey: a relay a held route newly
+    /// owes, one whose cooldown moved, and a hold that ended.
+    pub(super) fn surveyed(&mut self, turn: &DebtTurn<'_>, candidates: &[Candidate]) {
+        let mut before = std::mem::take(&mut self.open);
+        // A fence holds a group's frames whatever route they came on.
+        let held_groups: BTreeMap<&[u8], HeldFrames> = turn
+            .routes
+            .iter()
+            .filter_map(|route| {
+                let held = turn.live_held_frames.get(&route.route)?;
+                Some((route.group_id.as_deref()?, *held))
+            })
+            .collect();
+        for route in turn.routes {
+            let row = |relay: Option<&str>, held: HeldFrames, cooldown_until_secs| {
+                (turn.audit)(
+                    route.group_id.as_deref(),
+                    AuditEventKind::RecoveryRunnerHeld {
+                        obligation_id: route_tag(&route.route),
+                        relay_url: relay.map(relay_url),
+                        held_frames: held.count as u64,
+                        oldest_age_secs: turn.now.saturating_sub(held.oldest_sent_at),
+                        cooldown_until_secs,
+                    },
+                );
+            };
+            let before = before.remove(&route.route);
+            let of_group = || held_groups.get(route.group_id.as_deref()?);
+            let Some(&held) = turn.live_held_frames.get(&route.route).or_else(of_group) else {
+                if let Some(ended) = before {
+                    row(None, ended.held, None);
+                }
+                continue;
+            };
+            let mut relays = BTreeMap::new();
+            for candidate in candidates {
+                if candidate.key.route != route.route || candidate.best_effort {
+                    continue;
+                }
+                let relay = &candidate.key.relay;
+                let until = candidate.relay_cooldown.map(|(_, until)| until);
+                if before.as_ref().and_then(|hold| hold.relays.get(relay)) != Some(&until) {
+                    row(Some(relay), held, until);
+                }
+                relays.insert(relay.clone(), until);
+            }
+            let held = match &before {
+                Some(hold) => HeldFrames {
+                    count: hold.held.count.max(held.count),
+                    oldest_sent_at: hold.held.oldest_sent_at.min(held.oldest_sent_at),
+                },
+                // No row yet, so its end needs none either.
+                None if relays.is_empty() => continue,
+                None => held,
+            };
+            self.open
+                .insert(route.route.clone(), OpenHold { held, relays });
+        }
+    }
 }
 
 /// Begins abandoned as raced, coalesced per route: a race counts into its

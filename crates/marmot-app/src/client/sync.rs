@@ -10566,7 +10566,10 @@ mod tests {
         fence_live_messages(&client, route).await;
         live().await;
         let observed = client.adapter.replay_admission().await;
-        assert_eq!(observed.held_frame_routes().next(), Some(&route));
+        assert_eq!(
+            observed.held_frames().map(|(route, _)| route).next(),
+            Some(&route)
+        );
         assert!(!observed.pending, "nothing but the fence holds it");
         drop(observed);
         assert!(client.adapter.account_subscription_input().await.settled);
@@ -10619,7 +10622,7 @@ mod tests {
         }
         live().await;
         let observed = client.adapter.replay_admission().await;
-        assert_eq!(observed.held_frame_routes().next().is_some(), fenced);
+        assert_eq!(observed.held_frames().next().is_some(), fenced);
         assert!(observed.pending, "the silent relay still owes its history");
         let held = observed.fence_held_generation();
         drop(observed);

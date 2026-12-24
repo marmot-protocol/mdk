@@ -83,6 +83,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use transport_nostr_adapter::HeldFrames;
 use transport_nostr_adapter::compare::CompareRelay;
 use transport_nostr_adapter::sweep::{RelayCaps, SweepEnd, SweepRelay, SweepRoute};
 
@@ -90,10 +91,11 @@ pub(crate) use admission::{Admission, Admitted, LiveCount, LiveFence};
 pub(crate) use policy::{RecoveryRunnerPolicy, WakeScope};
 pub(crate) use tails::LiveTailRead;
 
-/// Shared empty route set for non-survey `DebtTurn`s (such as per-lane begin
-/// turns and repair window verdicts) that do not inspect held live frames.
+/// Shared empty held frames for non-survey `DebtTurn`s (such as per-lane begin
+/// turns and repair window verdicts) that do not inspect them.
 #[cfg(test)]
-pub(super) static EMPTY_ROUTES: BTreeSet<TransportReconciliationRoute> = BTreeSet::new();
+pub(super) static NO_HELD_FRAMES: BTreeMap<TransportReconciliationRoute, HeldFrames> =
+    BTreeMap::new();
 
 use crate::AppError;
 use crate::runtime::account_worker::recovery_credits::{self, RecoveryCreditPool};
@@ -213,7 +215,7 @@ pub(crate) struct DebtTurn<'a> {
     /// held behind a fence in the transport adapter (empty when no frames are
     /// held or on non-survey turns). Never falls back to armed-but-quiet
     /// batched live REQ fences.
-    pub(crate) live_held_frames: &'a BTreeSet<TransportReconciliationRoute>,
+    pub(crate) live_held_frames: &'a BTreeMap<TransportReconciliationRoute, HeldFrames>,
     /// As [`WorkerTurn::audit`]. The host may still fail the turn after its
     /// closure returns (its fence read), and the runner then runs it again,
     /// so a row is written where what it records is committed or stored,
@@ -1121,6 +1123,9 @@ pub(crate) struct RecoveryRunner<H> {
     /// updates it inside its turn, where it writes the rows for the change,
     /// so a turn that fails after them writes none of them again.
     suspended: Arc<Mutex<Option<BTreeSet<TransportReconciliationRoute>>>>,
+    /// The held live frames the last survey found, for the audit; kept as
+    /// [`Self::suspended`] is.
+    holds: Arc<Mutex<audit::Holds>>,
     /// Last observed `Signals::connectivity_restored` generation.
     seen_connectivity_restored: u64,
     /// Last observed `Signals::renew_windows` generation.
@@ -2822,6 +2827,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             races: Arc::default(),
             unwritten_races: Arc::default(),
             suspended: Arc::default(),
+            holds: Arc::default(),
             seen_connectivity_restored,
             seen_renew_windows: 0,
             paused_held_frame_demand: false,
@@ -3360,6 +3366,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         } = self.admit(pass).await?;
         let policy = self.policy;
         let suspended = Arc::clone(&self.suspended);
+        let holds = Arc::clone(&self.holds);
         let races = Arc::clone(&self.unwritten_races);
         let background = pass.is_none();
         let base_scope = policy.effective_wake_scope(pass);
@@ -3515,6 +3522,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             status_refresh: &status_refresh,
                         }),
                 )?;
+                let mut open_holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
+                if turn.audits {
+                    open_holds.surveyed(turn, &survey.candidates);
+                } else {
+                    *open_holds = audit::Holds::default();
+                }
                 let next_known_catching_up = match &survey.surveyed_routes {
                     None => {
                         if *known_catching_up == survey.catching_up {

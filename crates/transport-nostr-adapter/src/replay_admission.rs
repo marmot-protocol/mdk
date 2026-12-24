@@ -72,6 +72,14 @@ impl ReplayLiveCount {
     }
 }
 
+/// What a fence holds back of one group's live frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldFrames {
+    pub count: usize,
+    /// The oldest one's event time, in Unix seconds, by its sender's clock.
+    pub oldest_sent_at: u64,
+}
+
 /// Which live counts an owner's observation could see as facts: read from the
 /// [`ReplayAdmissionStatus`] its fences were computed from. A fence plan
 /// answers only the counts its ticket covers.
@@ -351,10 +359,11 @@ impl ReplayAdmissionStatus<'_> {
     }
 
     /// The routes of every group that currently has at least one buffered live
-    /// frame held behind a fence, a route once per request that carries it.
+    /// frame held behind a fence, a route once per request that carries it,
+    /// each with what the fence holds of its group.
     /// Unlike [`Self::fenced_routes`], quiet groups that merely share a
     /// batched live REQ's armed fence without any held frame are excluded.
-    pub fn held_frame_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
+    pub fn held_frames(&self) -> impl Iterator<Item = (&[u8; 32], HeldFrames)> {
         self.coverage()
             .into_iter()
             .flat_map(AccountReplayCoverage::held_frame_routes)
