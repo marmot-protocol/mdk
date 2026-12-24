@@ -9090,7 +9090,7 @@ pub(crate) fn fresh_key_package_with_components_in_suite(
     components: Vec<u16>,
     ciphersuite: u16,
 ) -> KeyPackage {
-    let (mut session, _path) = fresh_key_package_session(
+    let (_directory, mut session) = fresh_key_package_session(
         app,
         account,
         false,
@@ -9108,19 +9108,22 @@ async fn fresh_key_package_with_components(
     legacy: bool,
     components: Vec<u16>,
 ) -> KeyPackage {
-    let (mut session, _path) = fresh_key_package_session(app, account, legacy, components, &[]);
+    let (_directory, mut session) =
+        fresh_key_package_session(app, account, legacy, components, &[]);
     session.fresh_key_package().await.unwrap()
 }
 
+/// A session of `account` on a new database in the returned directory, which must outlive it.
 fn fresh_key_package_session(
     app: &MarmotApp,
     account: &AccountSummary,
     legacy: bool,
     components: Vec<u16>,
     ciphersuites: &[u16],
-) -> (AccountDeviceSession, tempfile::TempPath) {
+) -> (tempfile::TempDir, AccountDeviceSession) {
     let signer = app.account_signer_for_summary(account).unwrap();
-    let session_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let directory = tempfile::tempdir().unwrap();
+    let session_path = directory.path().join(SESSION_DB_FILE);
     let keys = app
         .account_home()
         .load_signing_keys(&account.label)
@@ -9129,13 +9132,13 @@ fn fresh_key_package_session(
         .sqlcipher_key(
             &account.label,
             &keys,
-            session_path.as_ref(),
+            &session_path,
             SqlcipherDatabaseKind::Session,
         )
         .unwrap();
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
     let mut config = SessionConfig::new(
-        session_path.to_path_buf(),
+        session_path,
         session_key,
         account_id.as_slice().to_vec(),
         Box::new(NostrMlsPeeler::default()),
@@ -9159,7 +9162,7 @@ fn fresh_key_package_session(
     if legacy {
         config = config.legacy_compatibility_profile();
     }
-    (AccountDeviceSession::open(config).unwrap(), session_path)
+    (directory, AccountDeviceSession::open(config).unwrap())
 }
 
 pub(crate) fn write_key_package_cache(

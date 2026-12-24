@@ -45,6 +45,16 @@ const EXAMPLE: &str = r#"
         self.assertIn("lib.rs:2: add an expected message", errors[0])
         self.assertIn("lib.rs:5: add a reason", errors[1])
 
+    def test_rejects_a_named_temp_file_outside_a_temp_directory(self):
+        self.write("crates/example/tests/sample.rs", """\
+let database = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+let seeded = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+// NamedTempFile::new()
+""")
+        errors = check(self.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("sample.rs:1: use a new path in a tempfile::tempdir()", errors[0])
+
     def test_renamed_function_leaves_an_exact_filter_stale(self):
         self.write("crates/example/tests/sample.rs", "#[test]\nfn old_name() {}\n")
         self.write(".github/workflows/ci.yml", 'run: cargo nextest run -E \'test(= "sample::old_name")\'\n')

@@ -108,6 +108,13 @@ filter = 'package(cgka-conformance-simulator) & binary(app_runtime_journeys) & t
 threads-required = "num-cpus"
 priority = 90
 
+# marmot-app's slowest test also sorts near the end. In name order it runs alone
+# for over a minute after the others have finished, so start it early, but after
+# the tests above that need every worker.
+[[profile.default.overrides]]
+filter = 'package(marmot-app) & test(=tests::thirty_incremental_invites_with_large_directory_cache_converge_without_false_success)'
+priority = 50
+
 # CI profile (`cargo nextest run --profile ci`).
 #
 # Retries are a safety net for transient infrastructure hiccups (mock-relay bind
