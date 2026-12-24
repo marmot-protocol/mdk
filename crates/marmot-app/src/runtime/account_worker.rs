@@ -1701,6 +1701,9 @@ async fn run_app_runtime_account_worker(
     // Keep the writer through transport preparation. The initial live drain
     // then runs as a normal catch-up on the worker scheduler.
     let published = publish_before_unit(&client);
+    // Reopen the read-state unit before startup sync/recovery writes state
+    // (`activate_startup_transport`, `prepare_startup_recovery`, frozen drain).
+    client.open_read_state_unit();
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
@@ -6110,7 +6113,7 @@ impl StartupHydrationPublishCadence {
     fn new(now: TokioInstant) -> Self {
         Self {
             batches_completed: 0,
-            next_publish_at: now,
+            next_publish_at: now + STARTUP_HYDRATION_PUBLISH_INTERVAL,
             batch_only_dirty: false,
         }
     }
@@ -13099,6 +13102,60 @@ mod tests {
             .expect("the worker acknowledges the hydration request")
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn startup_hydration_publish_cadence_publishes_eager_batches_then_throttles() {
+        let start = TokioInstant::now();
+        let mut cadence = StartupHydrationPublishCadence::new(start);
+
+        // Before any batch, non-batch turns are never throttled.
+        assert!(cadence.should_publish_now(start));
+
+        // Eager prefix batches publish immediately without waiting for the interval.
+        for batch in 1..=STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES {
+            let now = start + Duration::from_millis(batch as u64);
+            cadence.note_batch_completed(false, now);
+            assert!(
+                cadence.should_publish_now(now),
+                "eager batch {batch} must publish immediately"
+            );
+            cadence.note_published(now);
+        }
+
+        // Later batches inside the publish interval defer full rebuilds until the
+        // interval elapses.
+        let mid = start + Duration::from_millis(50);
+        cadence.note_batch_completed(false, mid);
+        assert!(
+            !cadence.should_publish_now(mid),
+            "post-eager batch within publish interval must defer"
+        );
+        let due = start
+            + Duration::from_millis(STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES as u64)
+            + STARTUP_HYDRATION_PUBLISH_INTERVAL;
+        assert!(
+            cadence.should_publish_now(due),
+            "batch must publish once the interval elapses"
+        );
+        cadence.note_published(due);
+
+        // An event-triggered publish during a batch clears pending deferral and
+        // starts a fresh interval; a command forces an immediate publish.
+        let event_at = due + Duration::from_millis(10);
+        cadence.note_batch_completed(true, event_at);
+        assert!(!cadence.batch_only_dirty);
+        let after_event = event_at + Duration::from_millis(10);
+        cadence.note_batch_completed(false, after_event);
+        assert!(
+            !cadence.should_publish_now(after_event),
+            "event-triggered publish must reset the throttle interval"
+        );
+        cadence.force_immediate();
+        assert!(
+            cadence.should_publish_now(after_event),
+            "commands must force an immediate publish"
+        );
     }
 
     // Paused time pins the production retry deadlines without wall-clock sleeps.

@@ -1353,60 +1353,6 @@ async fn account_reads_during_a_reconnect_answer_as_hydrated_groups() {
     );
 }
 
-#[test]
-fn startup_hydration_publish_cadence_publishes_eager_batches_then_throttles() {
-    let start = TokioInstant::now();
-    let mut cadence = StartupHydrationPublishCadence::new(start);
-
-    // Before any batch, non-batch turns are never throttled.
-    assert!(cadence.should_publish_now(start));
-
-    // Eager prefix batches publish immediately without waiting for the interval.
-    for batch in 1..=STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES {
-        let now = start + Duration::from_millis(batch as u64);
-        cadence.note_batch_completed(false, now);
-        assert!(
-            cadence.should_publish_now(now),
-            "eager batch {batch} must publish immediately"
-        );
-        cadence.note_published(now);
-    }
-
-    // Later batches inside the publish interval defer full rebuilds until the
-    // interval elapses.
-    let mid = start + Duration::from_millis(50);
-    cadence.note_batch_completed(false, mid);
-    assert!(
-        !cadence.should_publish_now(mid),
-        "post-eager batch within publish interval must defer"
-    );
-    let due = start
-        + Duration::from_millis(STARTUP_HYDRATION_EAGER_PUBLISH_BATCHES as u64)
-        + STARTUP_HYDRATION_PUBLISH_INTERVAL;
-    assert!(
-        cadence.should_publish_now(due),
-        "batch must publish once the interval elapses"
-    );
-    cadence.note_published(due);
-
-    // An event-triggered publish during a batch clears pending deferral and
-    // starts a fresh interval; a command forces an immediate publish.
-    let event_at = due + Duration::from_millis(10);
-    cadence.note_batch_completed(true, event_at);
-    assert!(!cadence.batch_only_dirty);
-    let after_event = event_at + Duration::from_millis(10);
-    cadence.note_batch_completed(false, after_event);
-    assert!(
-        !cadence.should_publish_now(after_event),
-        "event-triggered publish must reset the throttle interval"
-    );
-    cadence.force_immediate();
-    assert!(
-        cadence.should_publish_now(after_event),
-        "commands must force an immediate publish"
-    );
-}
-
 /// Startup hydration publishes the first batches immediately so the top chats
 /// become readable early, then throttles intermediate read-state rebuilds
 /// rather than rebuilding the full map after every four-group batch, while
@@ -1460,12 +1406,14 @@ async fn startup_hydration_throttles_background_read_state_publishes() {
     );
     runtime.shutdown().await;
 
-    // 2. First batch becomes readable immediately before later batches finish.
+    // 2. First batch becomes readable immediately (strictly within the 250 ms
+    // throttle interval) before later batches finish, proving eager prefix
+    // publication rather than ordinary interval firing.
     let paced_runtime = crate::MarmotAppRuntime::new(
         MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_dev_startup_hydration_batch_delay_ms(400),
+            crate::MarmotAppConfig::white_noise().with_dev_startup_hydration_batch_delay_ms(180),
         )
         .with_test_relay_client(relay.clone()),
     );
@@ -1474,17 +1422,18 @@ async fn startup_hydration_throttles_background_read_state_publishes() {
     let first_batch = timeout(
         Duration::from_secs(10),
         published.wait_for(|state| {
-            let remaining = state.awaiting_hydration(&groups).len();
-            remaining > 0 && remaining <= GROUP_COUNT - STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST
+            state.awaiting_hydration(&groups).len()
+                == GROUP_COUNT - STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST
         }),
     )
     .await
-    .expect("first startup hydration batch must publish immediately before later batches finish")
+    .expect("first startup hydration batch (4 groups) must publish immediately")
     .unwrap()
     .clone();
-    assert!(
-        !first_batch.awaiting_hydration(&groups).is_empty(),
-        "first batch published while later groups were still awaiting hydration"
+    assert_eq!(
+        first_batch.awaiting_hydration(&groups).len(),
+        GROUP_COUNT - STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST,
+        "first published update must reflect exactly the first batch of four groups"
     );
     paced_runtime.shutdown().await;
 
