@@ -422,15 +422,18 @@ async fn own_member_add_event_owes_a_snapshot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_invite_owes_a_snapshot_across_a_restart() {
     const QUIESCENCE_MS: u64 = 2_000;
-    let Fixture {
-        _dir,
-        relay,
-        group,
-        mut alice,
-        mut bob,
-        mut carol,
-        ..
-    } = Fixture::with_settlement_quiescence_ms(QUIESCENCE_MS).await;
+    let (
+        Fixture {
+            _dir,
+            relay,
+            group,
+            mut alice,
+            mut bob,
+            mut carol,
+            ..
+        },
+        clock,
+    ) = Fixture::with_settlement_quiescence_ms(QUIESCENCE_MS).await;
     let group_hex = hex::encode(group.as_slice());
     // Bob's Commit opens a settlement window on Alice, which holds her invite
     // back.
@@ -463,7 +466,7 @@ async fn queued_invite_owes_a_snapshot_across_a_restart() {
 
     // Convergence commits the queued invite below the app, whose projection
     // never sees the merge.
-    tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
+    clock.advance_ms(QUIESCENCE_MS + 1);
     alice
         .client
         .runtime

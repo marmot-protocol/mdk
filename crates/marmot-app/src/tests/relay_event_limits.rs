@@ -703,8 +703,10 @@ async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
     let app =
-        queueing_app_with_event_limits(&dir, relay.clone(), &[(GROUP_RELAY, 5_000)], QUIESCENCE_MS);
+        queueing_app_with_event_limits(&dir, relay.clone(), &[(GROUP_RELAY, 5_000)], QUIESCENCE_MS)
+            .with_session_clock_for_test(clock.clone());
     let bob_dir = tempfile::tempdir().unwrap();
     let bob_home = AccountHome::open(bob_dir.path());
     let bob_app = queueing_app_with_event_limits(&bob_dir, relay.clone(), &[], QUIESCENCE_MS);
@@ -748,7 +750,7 @@ async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
     );
     let sent_before = relay.attempted_events().len();
 
-    tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
+    clock.advance_ms(QUIESCENCE_MS + 1);
     let effects = alice
         .client
         .runtime
@@ -810,12 +812,14 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
     let app = queueing_app_with_event_limits(
         &dir,
         relay.clone(),
         &[("wss://small-inbox.example", 200)],
         QUIESCENCE_MS,
-    );
+    )
+    .with_session_clock_for_test(clock.clone());
     app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
         .unwrap();
     let carol = super::push_token_reshare::Device::create(&home, &app, "carol").await;
@@ -838,7 +842,7 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
     );
     let sent_before = relay.attempted_events().len();
 
-    tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
+    clock.advance_ms(QUIESCENCE_MS + 1);
     // A pass drains the queued invite once the window has closed.
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {

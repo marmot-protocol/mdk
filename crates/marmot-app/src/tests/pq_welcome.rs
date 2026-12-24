@@ -2789,6 +2789,8 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             bob_member,
             bob_app,
         } = reinit_peers(MarmotAppConfig::default());
+        let bob_clock = ManualSessionClock::from_system_now();
+        let bob_app = bob_app.with_session_clock_for_test(bob_clock.clone());
 
         // Carol (pre-0x8014 legacy peer supporting 0x0020 ReInit without 0x8014 wrap key).
         let (_carol_dir, carol_home, carol_acc) = local_account("carol");
@@ -2998,14 +3000,9 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         // Settle Phase-1 on Bob -> wakes external fetch (if any) & auto-accepts G_new.
         let p1_ev = NostrTransportEvent::from_transport_message(&p1_msg).unwrap();
         deliver_and_sync(&mut bob, &p1_ev).await;
-        // Phase 1 settles on the engine's own convergence clock (pass opened
-        // at ingest + the pinned v1 quiescence window), not on the delivery's
-        // `received_at`, and `MarmotApp` exposes no clock seam: default-feature
-        // builds cannot shorten the window, so wait it out for real.
-        tokio::time::sleep(Duration::from_millis(
-            marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 50,
-        ))
-        .await;
+        // Phase 1 settles on the engine's own convergence clock once the
+        // pinned v1 quiescence window closes.
+        bob_clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
         bob.retry_group_convergence(&old_gid).await.unwrap();
         if let (Some(sha), false) = (ext_blob_sha256, bob_accepts) {
             assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
@@ -3352,15 +3349,14 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     );
 
     // Bob settles Phase 1, then fetches the tree and joins G_new.
+    let bob_clock = ManualSessionClock::from_system_now();
+    let bob_app = bob_app.with_session_clock_for_test(bob_clock.clone());
     let mut bob = open_client(&bob_app, "bob").await;
     let phase1 = NostrTransportEvent::from_transport_message(&phase1).unwrap();
     deliver_and_sync(&mut bob, &phase1).await;
-    // Phase 1 settles on the engine's convergence clock, which `MarmotApp`
-    // has no seam for, so wait the pinned v1 quiescence window out for real.
-    tokio::time::sleep(Duration::from_millis(
-        marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 50,
-    ))
-    .await;
+    // Phase 1 settles on the engine's convergence clock once the pinned v1
+    // quiescence window closes.
+    bob_clock.advance_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS + 1);
     bob.retry_group_convergence(&old_gid).await.unwrap();
     let mut cursor = 0;
     deliver_new_events(&mut bob, &relay, &mut cursor).await;
