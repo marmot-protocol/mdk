@@ -863,7 +863,7 @@ Apply against the installed revision. May run while next waits; deduplicate comp
 
 ### `marmot_conversation_window_subscription_return_to_latest`
 
-Apply against the installed revision. May run while next waits; deduplicate completions by generation/sequence. Zero timeout uses 30 seconds. Accepted commands may complete after timeout through next; refresh before retrying. Move to the latest message and resume following arrivals, retaining the current row budget. # Safety sub and borrowed revision/strings must remain live; out writable. Never free during a call.
+Apply against the installed revision. May run while next waits; deduplicate completions by generation/sequence. Zero timeout uses 30 seconds. Accepted commands may complete after timeout through next; refresh before retrying. Move to the latest message and resume following arrivals, with as many rows as the window opened with. # Safety sub and borrowed revision/strings must remain live; out writable. Never free during a call.
 
 ### `marmot_clear_message_draft_if_revision`
 

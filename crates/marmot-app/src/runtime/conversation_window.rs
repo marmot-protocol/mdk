@@ -195,13 +195,16 @@ pub(crate) struct CapturedConversation {
 }
 
 // A worker-owned send can yield a coherent read before awaiting transport. Each
-// open window retains its current-query capture and, while browsing history,
-// one exact-query tail capture for a direct return-to-latest. Intermediate
+// open window retains its current-query capture and, while browsing history or
+// grown by paging, one exact-query tail capture for a direct return-to-latest. Intermediate
 // navigation or a normal worker read invalidates that speculative tail capture.
 // The worker holds weak references so closing a window releases its rows.
 pub(crate) struct SendCapture {
     group: Mutex<GroupId>,
     epoch: Vec<u8>,
+    /// What `return_to_latest` reads: the tail, as many rows as the window
+    /// opened with.
+    tail: ConversationWindowQuery,
     state: Mutex<SendCaptureState>,
     changed: watch::Sender<()>,
 }
@@ -215,10 +218,18 @@ struct SendCaptureState {
     awaits_authority: bool,
 }
 impl SendCapture {
+    /// For a window that opens at `query`, whose limit the tail keeps.
     fn new(group: GroupId, epoch: Vec<u8>, query: ConversationWindowQuery) -> Self {
         Self {
             group: Mutex::new(group),
             epoch,
+            tail: ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Latest,
+                    limit: query.opening.limit,
+                },
+                before_anchor: None,
+            },
             state: Mutex::new(SendCaptureState {
                 query,
                 generation: 0,
@@ -364,17 +375,11 @@ pub(crate) fn publish_conversation_captures_from_session(
         // Use the same live engine/account read boundary as a normal window
         // capture. Never combine frozen permissions with newer account rows.
         // Best effort: the normal read path still owns capture errors.
-        let latest_query = ConversationWindowQuery {
-            opening: ConversationOpenQuery {
-                target: ConversationOpenTarget::Latest,
-                limit: query.opening.limit,
-            },
-            before_anchor: None,
-        };
+        let latest_query = observer.tail.clone();
         // A history observer costs one extra coherent authority/account
         // capture per send, even if the user never returns to the tail.
-        // Bound that speculative work to one same-limit tail viewport;
-        // latest observers still require only their current-query capture.
+        // Bound that speculative work to one opening-limit tail viewport;
+        // observers already at that viewport require only one capture.
         let latest = if latest_query != query {
             capture_conversation_from_session(
                 view,
@@ -568,6 +573,7 @@ impl ConversationWindowHandle {
         self.send(revision, Action::Anchor(message_id_hex.to_owned()))
             .await
     }
+    /// Follow the tail again, with as many rows as the window opened with.
     pub async fn return_to_latest(
         &self,
         revision: &ConversationWindowRevision,
@@ -1225,6 +1231,7 @@ fn command_position(
     command: &Command,
     current: &ConversationWindowSnapshot,
     position: &ConversationWindowQuery,
+    tail: &ConversationWindowQuery,
     viewport_sequence: u64,
 ) -> Result<ConversationWindowQuery, ConversationWindowError> {
     // Background replacements keep old revisions usable unless they drop the
@@ -1237,11 +1244,13 @@ fn command_position(
         return Err(ConversationWindowError::StaleWindow);
     }
     let mut next = position.clone();
+    // A failed return to latest keeps the tail's limit as the position while
+    // `current` still shows the grown window. These commands count its rows.
+    if matches!(command.action, Action::Anchor(_) | Action::Page(..)) {
+        next.opening.limit = next.opening.limit.max(current.anchors.len());
+    }
     match &command.action {
-        Action::Latest => {
-            next.opening.target = ConversationOpenTarget::Latest;
-            next.before_anchor = None;
-        }
+        Action::Latest => next = tail.clone(),
         Action::Message(id) => {
             next.opening.target = ConversationOpenTarget::Message(id.clone());
             next.before_anchor = None;
@@ -1410,7 +1419,15 @@ async fn run(
         };
         let next = match command
             .as_ref()
-            .map(|c| command_position(c, &current, &position, viewport_sequence))
+            .map(|c| {
+                command_position(
+                    c,
+                    &current,
+                    &position,
+                    &reader.send_capture.tail,
+                    viewport_sequence,
+                )
+            })
             .transpose()
         {
             Ok(next) => next.unwrap_or_else(|| position.clone()),

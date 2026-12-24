@@ -1148,6 +1148,78 @@ async fn latest_follows_arrivals_but_history_paging_retains_the_viewport() {
     f.close().await;
 }
 
+/// Paging grows the window, but the tail opens as small as the window did
+/// (mdk#4678).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn return_to_latest_restores_the_opening_row_limit() {
+    let f = Fixture::new(60).await;
+    let sub = f.open(ConversationOpenTarget::Message(id(30)), 10).await;
+    let handle = sub.window_handle();
+    let mut window = sub.snapshot.clone();
+    for direction in [
+        ConversationPageDirection::Older,
+        ConversationPageDirection::Newer,
+    ] {
+        let paged = handle.page(&window.revision, direction, 20).await.unwrap();
+        assert!(paged.anchors.len() > 10);
+        // A mention jump keeps the grown window.
+        let jumped = handle
+            .jump_to_message(&paged.revision, &id(25))
+            .await
+            .unwrap();
+        assert!(jumped.anchors.len() > 10);
+        window = handle.return_to_latest(&jumped.revision).await.unwrap();
+        assert_eq!(ids(&window), (50..60).map(id).collect::<Vec<_>>());
+        assert!(window.page.page().has_more_before);
+    }
+    // Older history still expands on demand.
+    let older = handle
+        .page(&window.revision, ConversationPageDirection::Older, 20)
+        .await
+        .unwrap();
+    assert_eq!(ids(&older), (30..60).map(id).collect::<Vec<_>>());
+    f.close().await;
+}
+
+/// While a failed return to latest waits for its retry, the grown window stays
+/// installed. A command that names one of its rows past the opening limit moves
+/// that window and does not end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_return_to_latest_keeps_the_grown_window_usable() {
+    for scrolls in [true, false] {
+        let f = Fixture::new(60).await;
+        let mut sub = f.open(ConversationOpenTarget::Latest, 10).await;
+        let handle = sub.window_handle();
+        let grown = handle
+            .page(&sub.snapshot.revision, ConversationPageDirection::Older, 20)
+            .await
+            .unwrap();
+        assert_eq!(ids(&next(&mut sub).await), ids(&grown));
+        f.mode.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            handle.return_to_latest(&grown.revision).await,
+            Err(ConversationWindowError::App(_))
+        ));
+        let moved = if scrolls {
+            handle.set_visible_anchor(&grown.revision, &id(45)).await
+        } else {
+            handle
+                .page(&grown.revision, ConversationPageDirection::Older, 5)
+                .await
+        };
+        assert!(matches!(moved, Err(ConversationWindowError::App(_))));
+        assert!(matches!(
+            sub.recv().await,
+            Err(ConversationWindowError::App(_))
+        ));
+        f.mode.store(0, Ordering::SeqCst);
+        let kept = next(&mut sub).await;
+        let first = if scrolls { 30 } else { 25 };
+        assert_eq!(ids(&kept), (first..60).map(id).collect::<Vec<_>>());
+        f.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provenance_only_change_is_not_suppressed_as_unchanged_content() {
     let f = Fixture::new(1).await;
