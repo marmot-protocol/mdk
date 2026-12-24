@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use super::AppClient;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
+#[cfg(test)]
+use crate::unix_now_seconds;
 
 use cgka_traits::storage::{StorageError, StorageProvider, StorageResult};
 
@@ -112,7 +114,8 @@ impl AppClient {
         let changed_generation = !self.recovery_owner.native_replay_authorizes(generation);
         self.recovery_owner.replay_sync = ReplaySynchronization::Owed;
         let active = observation.active();
-        let floor = unix_now_seconds()
+        let floor = self
+            .wall_now_seconds()
             .saturating_sub(storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS);
         let routing = self.routing.snapshot();
         let mut goals = std::collections::BTreeMap::<u64, Vec<_>>::new();

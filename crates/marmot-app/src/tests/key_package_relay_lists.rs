@@ -3,12 +3,12 @@
 //! before publishing its own relays and publishes only a kind a complete read
 //! proves absent (mdk#2550).
 
-use std::time::Duration;
-
 use cgka_traits::TransportEndpoint;
 use marmot_account::{AccountHome, AccountSummary};
 
-use crate::{AccountRelayListStatus, AppError, MarmotApp, MissingRelayListKind};
+use crate::{
+    AccountRelayListStatus, AppError, ManualSessionClock, MarmotApp, MissingRelayListKind,
+};
 
 async fn mock_relay() -> (nostr_sdk::local_relay::MockRelay, String) {
     let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
@@ -21,6 +21,7 @@ async fn mock_relay() -> (nostr_sdk::local_relay::MockRelay, String) {
 struct SourceDevice {
     _directory: tempfile::TempDir,
     app: MarmotApp,
+    clock: ManualSessionClock,
     account: AccountSummary,
     secret: String,
 }
@@ -34,10 +35,13 @@ impl SourceDevice {
         let account = AccountHome::open(directory.path())
             .import_nostr_account(&secret)
             .unwrap();
-        let app = MarmotApp::with_relay(directory.path(), relay_url.to_owned());
+        let clock = ManualSessionClock::from_system_now();
+        let app = MarmotApp::with_relay(directory.path(), relay_url.to_owned())
+            .with_session_clock_for_test(clock.clone());
         Self {
             _directory: directory,
             app,
+            clock,
             account,
             secret,
         }
@@ -70,7 +74,7 @@ impl SourceDevice {
             .unwrap();
         // A replacement published later must land in a later second, or
         // same-second ordering could hide it.
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        self.clock.advance_secs(2);
         self.app
             .account_relay_list_status(&self.account.label)
             .unwrap()
@@ -93,11 +97,22 @@ impl SourceDevice {
 /// Import `secret` offline into a fresh home, so the app has no cached copy of
 /// either list.
 fn import_offline(secret: &str, relay_url: &str) -> (tempfile::TempDir, MarmotApp, String) {
+    import_offline_with_clock(secret, relay_url, None)
+}
+
+fn import_offline_with_clock(
+    secret: &str,
+    relay_url: &str,
+    clock: Option<ManualSessionClock>,
+) -> (tempfile::TempDir, MarmotApp, String) {
     let directory = tempfile::tempdir().unwrap();
     let account = AccountHome::open(directory.path())
         .import_nostr_account(secret)
         .unwrap();
-    let app = MarmotApp::with_relay(directory.path(), relay_url.to_owned());
+    let mut app = MarmotApp::with_relay(directory.path(), relay_url.to_owned());
+    if let Some(clock) = clock {
+        app = app.with_session_clock_for_test(clock);
+    }
     assert!(
         !app.account_relay_list_status(&account.label)
             .unwrap()
@@ -123,7 +138,8 @@ async fn key_package_publish_adopts_relay_lists_an_imported_identity_already_pub
             vec![relay.clone(), TransportEndpoint(inbox_url.clone())],
         )
         .await;
-    let (_directory, app, label) = import_offline(&source.secret, &relay_url);
+    let (_directory, app, label) =
+        import_offline_with_clock(&source.secret, &relay_url, Some(source.clock.clone()));
 
     app.client(&label)
         .await
@@ -169,7 +185,8 @@ async fn key_package_publish_keeps_a_read_only_nip65_list() {
         .await;
     assert_eq!(published.nip65.read_relays, vec![read_url.clone()]);
     assert!(published.nip65.write_relays.is_empty());
-    let (_directory, app, label) = import_offline(&source.secret, &relay_url);
+    let (_directory, app, label) =
+        import_offline_with_clock(&source.secret, &relay_url, Some(source.clock.clone()));
 
     let mut client = app.client(&label).await.unwrap();
     for attempt in ["first", "retry"] {
@@ -233,7 +250,8 @@ async fn key_package_publish_never_asks_app_relays_about_a_restricted_account() 
             vec![relay.clone()],
         )
         .await;
-    let (_directory, app, label) = import_offline(&source.secret, &relay_url);
+    let (_directory, app, label) =
+        import_offline_with_clock(&source.secret, &relay_url, Some(source.clock.clone()));
     app.set_account_selected_relays_only(&label, true).unwrap();
 
     let mut client = app.client(&label).await.unwrap();

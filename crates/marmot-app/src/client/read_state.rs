@@ -437,6 +437,7 @@ impl ReadState {
     pub(crate) fn group_roster(
         &self,
         group_id: &GroupId,
+        now_secs: u64,
         profiles: impl FnOnce() -> Result<HashMap<String, String>, AppError>,
     ) -> ReadAnswer<AppGroupRosterSession> {
         let group = self.group(group_id)?;
@@ -447,7 +448,7 @@ impl ReadState {
             group_record.self_membership = standing.self_membership;
         }
         let wait = group.reinit_successor_wait.as_ref().map_err(Arc::clone)?;
-        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), now_secs);
         let mls_state = group.mls_state.clone()?;
         Ok(AppGroupRosterSession {
             group_record,
@@ -3195,7 +3196,9 @@ pub(crate) mod oracle {
             same(
                 window,
                 "group roster",
-                &state.group_roster(group_id, || client.app.profiles_by_id()),
+                &state.group_roster(group_id, client.wall_now_seconds(), || {
+                    client.app.profiles_by_id()
+                }),
                 &client.group_roster_session(group_id),
             );
             same(

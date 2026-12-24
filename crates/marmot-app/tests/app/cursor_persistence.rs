@@ -30,7 +30,7 @@
 //! `subscription_rebuild` rows double-check the derived `since` floor. This
 //! is the same evidence chain a field export would show, which is the point.
 
-use crate::{invite_bob, publish_bob_key_package, test_unix_now_seconds, wait_for_event};
+use crate::{invite_bob, publish_bob_key_package, wait_for_event};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,7 @@ fn open_store(
     dir: &tempfile::TempDir,
     relay_url: &str,
     cursor_persistence: CursorPersistence,
+    clock: &marmot_app::ManualSessionClock,
 ) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir.path(),
@@ -61,17 +62,7 @@ fn open_store(
             .with_allow_loopback_relay_endpoints(true)
             .with_cursor_persistence(cursor_persistence),
     )
-}
-
-/// Wait until the local wall clock has strictly passed `reference`, so the
-/// next message alice publishes gets a `created_at` strictly greater than any
-/// cursor value persisted at or before `reference`. Keeps the frozen-cursor
-/// equality assertion discriminating: under `Advance` semantics that same
-/// delivery *would* have advanced the cursor.
-async fn wait_for_wall_clock_past(reference: u64) {
-    while test_unix_now_seconds() <= reference {
-        sleep(Duration::from_millis(50)).await;
-    }
+    .with_session_clock_for_test(clock.clone())
 }
 
 /// Poll for a cold boot's first catch-up to complete: `start` returns once the
@@ -182,11 +173,12 @@ async fn frozen_wake_collection_body() {
     let dir_alice = tempfile::tempdir().unwrap();
     let home_alice = AccountHome::open(dir_alice.path());
     home_alice.create_account("alice").unwrap();
-    let app_alice = open_store(&dir_alice, &url, CursorPersistence::Advance);
+    let clock = marmot_app::ManualSessionClock::from_system_now();
+    let app_alice = open_store(&dir_alice, &url, CursorPersistence::Advance, &clock);
 
     // --- boot 1 (Advance): join the group, receive one ordinary message so
     // the store holds a real advanced cursor for the frozen boot to load ---
-    let app_bob_boot1 = open_store(&dir_bob, &url, CursorPersistence::Advance);
+    let app_bob_boot1 = open_store(&dir_bob, &url, CursorPersistence::Advance, &clock);
     // Enable forensic audit recording before any runtime starts; the setting
     // persists in the store, so boots 2 and 3 record as well.
     app_bob_boot1
@@ -231,7 +223,7 @@ async fn frozen_wake_collection_body() {
     .unwrap_or_else(|_| panic!("runtime event did not arrive during boot 1 ordinary message"));
     // Upper bound on whatever cursor boot 1 persisted: captured after the
     // message is confirmed received, before shutdown.
-    let cursor_upper_bound = test_unix_now_seconds();
+    let cursor_upper_bound = clock.wall_secs();
     runtime_bob_boot1.shutdown().await;
 
     let mut audit_rows = AuditRowTracker::new("real v5 cursor row");
@@ -241,7 +233,7 @@ async fn frozen_wake_collection_body() {
     // The frozen boot's delivery must carry a created_at strictly above the
     // persisted cursor, otherwise the "cursor did not move" assertion would
     // hold vacuously even under Advance semantics.
-    wait_for_wall_clock_past(cursor_upper_bound).await;
+    clock.advance_secs(2);
     alice_client
         .send(&group_id, b"frozen wake ingests without moving the floor")
         .await
@@ -250,7 +242,7 @@ async fn frozen_wake_collection_body() {
     // --- boot 2 (Frozen): a brand-new runtime over the same store, the way
     // the NSE runs one per push. It must ingest and project the message, and
     // every drain must leave the cursor exactly where it loaded it. ---
-    let app_bob_boot2 = open_store(&dir_bob, &url, CursorPersistence::Frozen);
+    let app_bob_boot2 = open_store(&dir_bob, &url, CursorPersistence::Frozen, &clock);
     let runtime_bob_boot2 = MarmotAppRuntime::new(app_bob_boot2.clone());
     let mut events_boot2 = runtime_bob_boot2.subscribe();
     runtime_bob_boot2.start().await.unwrap();
@@ -332,7 +324,7 @@ async fn frozen_wake_collection_body() {
 
     // --- boot 3 (Advance, the default): the same store must surface the
     // byte-identical pre-frozen cursor, then advance it normally. ---
-    let app_bob_boot3 = open_store(&dir_bob, &url, CursorPersistence::Advance);
+    let app_bob_boot3 = open_store(&dir_bob, &url, CursorPersistence::Advance, &clock);
     let runtime_bob_boot3 = MarmotAppRuntime::new(app_bob_boot3.clone());
     let mut events_boot3 = runtime_bob_boot3.subscribe();
     runtime_bob_boot3.start().await.unwrap();
@@ -348,7 +340,7 @@ async fn frozen_wake_collection_body() {
         Some(baseline),
         "the Advance boot must load the untouched pre-frozen persisted cursor"
     );
-    wait_for_wall_clock_past(baseline).await;
+    clock.advance_secs(2);
     alice_client
         .send(&group_id, b"advance resumes the ratchet")
         .await

@@ -46,6 +46,7 @@ use marmot_session::{
 };
 
 use super::device_slot;
+use crate::AppError;
 use crate::client::AppClient;
 use crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED;
 use crate::client::link_chat_progress::KIND_LINK_CHAT_INVENTORY;
@@ -53,7 +54,6 @@ use crate::client::private_key_packages::SiblingWelcomeAdmission;
 use crate::client::sibling_chat_gaps::KIND_GAP_FILL_CLAIM;
 use crate::history_delivery::KIND_HISTORY_DELIVERY;
 use crate::small_state::{KIND_SMALL_STATE_BROADCAST_REQUEST, KIND_SMALL_STATE_UPDATE};
-use crate::{AppError, unix_now_seconds};
 
 const TRACE_TARGET: &str = "marmot_app::client::device_group::messages";
 
@@ -378,7 +378,7 @@ impl AppClient {
         let account = self.app.account_home().account(&self.state.label)?;
         Ok(MarmotAppEvent::new(
             account.account_id_hex,
-            unix_now_seconds(),
+            self.wall_now_seconds(),
             kind,
             Vec::new(),
             content,
@@ -564,7 +564,7 @@ impl AppClient {
                 app_event_id,
                 message_id_hex.as_deref(),
                 kind,
-                unix_now_seconds(),
+                self.wall_now_seconds(),
             )?;
         Ok(())
     }

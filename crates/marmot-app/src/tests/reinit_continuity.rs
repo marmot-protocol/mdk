@@ -97,19 +97,10 @@ async fn send_distinct_second_text(
     client: &mut AppClient,
     chat: &GroupId,
     content: &str,
-    last_sec: &mut u64,
+    clock: &ManualSessionClock,
 ) -> String {
-    let next_second = async {
-        while unix_now_seconds() <= *last_sec {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), next_second)
-        .await
-        .expect("the wall clock reaches the next second");
-    let id = send_text_msg(client, chat, content).await;
-    *last_sec = unix_now_seconds();
-    id
+    clock.advance_secs(1);
+    send_text_msg(client, chat, content).await
 }
 
 pub(super) fn synthetic_reinit_tombstone(
@@ -224,6 +215,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
+    let clock = ManualSessionClock::from_system_now();
     let open_app = || {
         MarmotApp::with_relay_and_config(
             dir.path(),
@@ -236,17 +228,17 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
                 .with_allow_loopback_blob_endpoints(true),
         )
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+        .with_session_clock_for_test(clock.clone())
     };
 
     // Phase 1: create G1, send messages, react, and moderate-delete using AppClient.
-    let mut last_sec = 0u64;
     let (g1, m1, m2, m3) = {
         let app = open_app();
         let mut client = app.client("alice").await.unwrap();
         let g1 = create_solo_group(&mut client, "Upgrading Chat").await;
-        let m1 = send_distinct_second_text(&mut client, &g1, "hop1-first", &mut last_sec).await;
-        let m2 = send_distinct_second_text(&mut client, &g1, "hop1-deleted", &mut last_sec).await;
-        let m3 = send_distinct_second_text(&mut client, &g1, "hop1-third", &mut last_sec).await;
+        let m1 = send_distinct_second_text(&mut client, &g1, "hop1-first", &clock).await;
+        let m2 = send_distinct_second_text(&mut client, &g1, "hop1-deleted", &clock).await;
+        let m3 = send_distinct_second_text(&mut client, &g1, "hop1-third", &clock).await;
         client
             .send_app_event(
                 &g1,
@@ -375,10 +367,8 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
             Some(m4.as_str())
         );
         let m5 = send_text_msg(&mut client, &g3, "hop3-fifth").await;
-        let mut hop3_sec = unix_now_seconds();
         let m6_via_legacy =
-            send_distinct_second_text(&mut client, &g1, "sent via legacy g1 id", &mut hop3_sec)
-                .await;
+            send_distinct_second_text(&mut client, &g1, "sent via legacy g1 id", &clock).await;
 
         let storage = app.account_storage("alice").unwrap().app_storage();
         let g1_epoch1_secret = vec![0x7a; 32];

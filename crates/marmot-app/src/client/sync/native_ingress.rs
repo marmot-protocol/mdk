@@ -327,6 +327,14 @@ impl AppClient {
         let Some(delivery) = batch.delivery() else {
             return Ok((false, None));
         };
+        #[cfg(any(test, feature = "test-support"))]
+        let normalized_delivery = self.app.inner.test_session_clock.as_ref().map(|_| {
+            let mut delivery = delivery.clone();
+            self.normalize_adapter_delivery_clock(&mut delivery);
+            delivery
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        let delivery = normalized_delivery.as_ref().unwrap_or(delivery);
         #[cfg(test)]
         crate::runtime::account_worker::isolation_tests::native_delivery(
             &self.state.label,

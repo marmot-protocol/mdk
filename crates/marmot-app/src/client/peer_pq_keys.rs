@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use storage_sqlite::{GroupPqKeyScan, PeerPqKeyLeaf, PqKeyHash};
 
 use super::AppClient;
-use crate::{AppError, MemberResolutionOutcome, MemberResolutionStatus, unix_now_seconds};
+use crate::{AppError, MemberResolutionOutcome, MemberResolutionStatus};
 
 const TRACE_TARGET: &str = "marmot_app::client::peer_pq_keys";
 
@@ -177,7 +177,7 @@ impl AppClient {
             &hex::encode(group_id.as_slice()),
             &leaves,
             scan,
-            unix_now_seconds(),
+            self.wall_now_seconds(),
         )? {
             self.peer_pq_key_alerts_changed = true;
         }
@@ -255,7 +255,8 @@ impl AppClient {
             return Ok(false);
         }
         let storage = self.app_storage()?;
-        let (accepted, changed) = storage.check_key_package_pq_keys(&peers, unix_now_seconds())?;
+        let (accepted, changed) =
+            storage.check_key_package_pq_keys(&peers, self.wall_now_seconds())?;
         self.peer_pq_key_alerts_changed |= changed;
         let mut verdicts = accepted.into_iter();
         let keep: Vec<bool> = checked
@@ -356,7 +357,7 @@ impl AppClient {
         let observed = parse_key_hash(observed_pq_key_hash_hex)?;
         let account = crate::ids::account_id_hex_from_ref(account_id_hex)?;
         let storage = self.app_storage()?;
-        if storage.confirm_peer_pq_key(&account, observed, unix_now_seconds())? {
+        if storage.confirm_peer_pq_key(&account, observed, self.wall_now_seconds())? {
             self.peer_pq_key_alerts_changed = true;
         }
         // An acceptance from another device held on this key may apply now.
@@ -374,7 +375,7 @@ impl AppClient {
         let observed = parse_key_hash(observed_pq_key_hash_hex)?;
         let account = crate::ids::account_id_hex_from_ref(account_id_hex)?;
         let storage = self.app_storage()?;
-        if storage.dismiss_peer_pq_key_alert(&account, observed, unix_now_seconds())? {
+        if storage.dismiss_peer_pq_key_alert(&account, observed, self.wall_now_seconds())? {
             self.peer_pq_key_alerts_changed = true;
         }
         Ok(())

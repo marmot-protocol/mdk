@@ -4649,7 +4649,8 @@ async fn send_heartbeat(
 /// or only just heard from, the leaf stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
     let chat = create_chat(&mut phone.client, "stale add", &[]).await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
@@ -4658,7 +4659,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
     // A KeyPackage that lives a few seconds. The laptop is away until it has
     // expired, and discards its keys then, so the Welcome for it can never
     // open.
-    let now = crate::unix_now_seconds();
+    let now = clock.wall_secs();
     let not_after = now + 4;
     let short_lived = private_package_with_lifetime(
         &laptop,
@@ -4678,9 +4679,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         laptop_leaves(&phone, &laptop, &chat, &group),
         [Some(not_after)]
     );
-    while crate::unix_now_seconds() <= not_after {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    clock.advance_secs(5);
     laptop.client.sibling_key_package_upkeep(&[]).await;
     deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
     laptop.client.run_due_maintenance().await.unwrap();

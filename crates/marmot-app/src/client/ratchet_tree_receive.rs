@@ -48,7 +48,7 @@ use crate::media::{
     BlossomHttpTransport, RatchetTreeBlobFetchResult, fetch_ratchet_tree_blob,
     usable_ratchet_tree_blossom_urls,
 };
-use crate::{AppError, GroupRecoveryStatus, unix_now_seconds};
+use crate::{AppError, GroupRecoveryStatus};
 
 const TRACE_TARGET: &str = "marmot_app::client::ratchet_tree_receive";
 const DUE_FETCH_SCAN_LIMIT: usize = 32;
@@ -907,7 +907,7 @@ impl AppClient {
         let transport_message = peeled.origin.clone();
         let delivery_id_hex = hex::encode(transport_message.id.as_slice());
         let sender_hex = external_sender_hex(&peeled);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
 
         if self.is_delivery_or_sender_blocked(&storage, &delivery_id_hex, &sender_hex)? {
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
@@ -1552,7 +1552,7 @@ impl AppClient {
     pub(crate) fn prepare_ratchet_tree_fetch(
         &mut self,
     ) -> Result<Option<RatchetTreeFetch>, AppError> {
-        self.prepare_ratchet_tree_fetch_at(unix_now_seconds())
+        self.prepare_ratchet_tree_fetch_at(self.wall_now_seconds())
     }
 
     fn prepare_ratchet_tree_fetch_at(
@@ -1757,7 +1757,7 @@ impl AppClient {
         &mut self,
         outcome: RatchetTreeFetchOutcome,
     ) -> bool {
-        self.finish_ratchet_tree_fetch_at(outcome, unix_now_seconds())
+        self.finish_ratchet_tree_fetch_at(outcome, self.wall_now_seconds())
             .await
     }
 
@@ -1787,7 +1787,7 @@ impl AppClient {
         &mut self,
         outcome: RatchetTreeFetchOutcome,
     ) -> Result<bool, AppError> {
-        self.finish_ratchet_tree_fetch_try_at(outcome, unix_now_seconds())
+        self.finish_ratchet_tree_fetch_try_at(outcome, self.wall_now_seconds())
             .await
     }
 
@@ -2176,7 +2176,7 @@ impl AppClient {
         direct_tree: Option<(&MessageId, &[u8])>,
     ) -> Result<RejoinRetrySettlement, AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let budgets = self.ratchet_tree_receive.budgets.clone();
         let app = &self.app;
         let mut expired_notices: Vec<(String, String, u64)> = Vec::new();
@@ -2430,7 +2430,7 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let delivery_id_hex = hex::encode(welcome_id.as_slice());
         let sender_hex = external_sender_hex(&peeled);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
 
         let abandon = |client: &mut Self, offers, reason| {
             let error = client.abandon_confirm_rejoin_offer(
@@ -2555,7 +2555,7 @@ impl AppClient {
         state: PreparedConfirmRejoinFinish,
         fetched: RatchetTreeBlobFetchResult,
     ) -> Result<GroupRecoveryStatus, AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let (bytes, downloaded_bytes) = self.ratchet_tree_receive.finish_reserved_download(
             &state.reservation_key,
             &state.sender_hex,
@@ -2653,7 +2653,7 @@ impl AppClient {
 
     pub(crate) fn wake_held_external_ratchet_tree_welcomes(&self) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let mut has_external = false;
         for row in storage.list_held_ratchet_tree_welcomes()? {
             if row.kind == HeldRatchetTreeWelcomeKind::External && !row.awaiting_consent {
@@ -2683,7 +2683,7 @@ impl AppClient {
         &mut self,
     ) -> Result<Vec<PendingExternalTreeInvite>, AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
@@ -2983,7 +2983,7 @@ impl AppClient {
         let policy_lock = self.app.block_update_lock(&self.state.label).await;
         let _policy_guard = policy_lock.lock().await;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
 
@@ -3162,7 +3162,7 @@ impl AppClient {
         &mut self,
         fetch: PreparedAcceptExternalTreeInviteFetch,
     ) {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.ratchet_tree_receive
             .in_flight
             .remove(&fetch.finish.delivery_id_hex);
@@ -3189,7 +3189,7 @@ impl AppClient {
         let Some(row) = self.queued_consent_invite(&storage, &fetch.finish.delivery_id_hex)? else {
             return Ok(Some(ExternalTreeInviteAcceptOutcome::AlreadyProcessed));
         };
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
         let expired = is_deadline_expired(row.available_until, now, skew);
@@ -3218,7 +3218,7 @@ impl AppClient {
         self.ratchet_tree_receive
             .in_flight
             .remove(&state.delivery_id_hex);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let (bytes, downloaded_bytes) = self.ratchet_tree_receive.finish_reserved_download(
             &state.reservation_key,
             &state.sender_hex,
@@ -3248,7 +3248,7 @@ impl AppClient {
 
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let expired = is_deadline_expired(row.available_until, now, skew);
         let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
         if expired || max_hold_exceeded {
@@ -3384,7 +3384,8 @@ impl AppClient {
 
     #[cfg(test)]
     pub(crate) async fn drive_ratchet_tree_fetches_for_test(&mut self) -> Result<usize, AppError> {
-        self.drive_ratchet_tree_fetches_at(unix_now_seconds()).await
+        self.drive_ratchet_tree_fetches_at(self.wall_now_seconds())
+            .await
     }
 
     #[cfg(test)]

@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use super::AppClient;
 use super::device_group::Exchange;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::account_pq_seed";
 
@@ -215,7 +215,7 @@ impl AppClient {
             return Ok(None);
         };
         let until = entry.linked_at.saturating_add(SEED_HOLD_SECS);
-        if unix_now_seconds() >= until {
+        if self.wall_now_seconds() >= until {
             return Ok(None);
         }
         let Some(own_key) = self.post_quantum_device_group_key(exchange)? else {
@@ -282,7 +282,7 @@ impl AppClient {
         self.account_pq_seed
             .sends
             .retain(|(sent_in, slot), _| *sent_in == group && recipients.contains(slot));
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let due: Vec<DeviceSlotId> = recipients
             .into_iter()
             .filter(|slot| {

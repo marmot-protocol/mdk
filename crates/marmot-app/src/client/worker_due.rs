@@ -429,7 +429,7 @@ impl AppClient {
         if let Some(next) = self.sign_in_schedule.next_due_unix(
             self.app.inner.sign_in_nudges.peek(&account_id_hex),
             tokio::time::Instant::now(),
-            crate::unix_now_seconds(),
+            self.wall_now_seconds(),
         ) {
             at(next);
         }

@@ -25,7 +25,6 @@ use transport_nostr_adapter::{
 use super::recovery_runner::{self, LiveCount, LiveFence};
 use crate::AppError;
 use crate::client::AppClient;
-use crate::notifications::unix_now_seconds;
 
 const TARGET: &str = "marmot_app::recovery_coverage";
 
@@ -533,7 +532,7 @@ impl AppClient {
         }
         let storage = self.coverage_storage()?;
         let current = self.current_coverage_routes();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let floor = retention_floor(now);
         let changed = storage.with_transaction(|storage| -> Result<bool, AppError> {
             let app = storage.app_storage();
@@ -876,7 +875,7 @@ impl AppClient {
     /// coverage ledger. The caller is the shared loss-import seam, never the
     /// router callback.
     pub(crate) fn synchronize_runner_loss(&self, app: &SqliteAppStorage) -> Result<bool, AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let routes = self
             .current_coverage_routes()
             .into_iter()
@@ -1002,7 +1001,7 @@ impl AppClient {
     /// per debt turn (mdk#2660 phase 4).
     #[cfg(test)]
     pub(crate) fn recovery_runner_routes(&self) -> Vec<super::recovery_runner::RunnerRoute> {
-        self.recovery_runner_routes_at(unix_now_seconds())
+        self.recovery_runner_routes_at(self.wall_now_seconds())
             .expect("test group metadata should be readable")
     }
 
@@ -1430,7 +1429,7 @@ impl AppClient {
     /// so what slides out of the window before it stays owed for the sweep
     /// rather than parked.
     pub(crate) fn record_open_coverage_goals(&mut self) {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.history_recovery.state.runner_prune_clock = now;
         let current = self.current_coverage_routes();
         let result = self
@@ -1453,7 +1452,7 @@ impl AppClient {
     /// [`LiveCoverage`]). Storage keeps released seconds
     /// out of every live boundary.
     pub(crate) async fn record_native_coverage(&self, app: &SqliteAppStorage) {
-        self.record_native_coverage_at(app, unix_now_seconds())
+        self.record_native_coverage_at(app, self.wall_now_seconds())
             .await;
     }
 

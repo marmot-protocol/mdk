@@ -14,7 +14,6 @@ use storage_sqlite::{DeliverySpillDisposition, DeliverySpillLimits, SpilledDeliv
 
 use super::AppClient;
 use crate::AppError;
-use crate::unix_now_seconds;
 use transport_nostr::AccountDeliveryReceive;
 
 /// Durable spill bounds for one account database.
@@ -88,16 +87,13 @@ impl DeliverySpillReader {
     pub(super) fn has_in_flight(&self) -> bool {
         self.in_flight.is_some()
     }
-    pub(super) fn pending(&mut self) -> bool {
+    pub(super) fn pending(&mut self, now: u64) -> bool {
         // A hand-off that was never settled, after an early error or a
         // cancelled ingest, left its row stored. Read it again.
         if self.in_flight.take().is_some() {
             self.maybe_rows = true;
         }
-        if self
-            .next_retry_at
-            .is_some_and(|at| at <= unix_now_seconds())
-        {
+        if self.next_retry_at.is_some_and(|at| at <= now) {
             self.next_retry_at = None;
             self.maybe_rows = true;
         }
@@ -131,14 +127,20 @@ impl AppClient {
     pub(super) fn take_ready_delivery(
         &mut self,
     ) -> Result<Option<AccountDeliveryReceive>, AppError> {
-        if !self.delivery_spill.pending() {
+        if !self.delivery_spill.pending(self.wall_now_seconds()) {
             return Ok(None);
         }
         self.delivery_spill.live_turn = !self.delivery_spill.live_turn;
         if self.delivery_spill.live_turn
             && let Some(received) = self.adapter.try_receive_account_delivery()
         {
-            return Ok(Some(received));
+            return Ok(Some(match received {
+                AccountDeliveryReceive::Delivery(mut delivery) => {
+                    self.normalize_adapter_delivery_clock(&mut delivery);
+                    AccountDeliveryReceive::Delivery(delivery)
+                }
+                other => other,
+            }));
         }
         Ok(self
             .next_spilled_delivery()?
@@ -159,7 +161,7 @@ impl AppClient {
                         } else {
                             ACCOUNT_DELIVERY_SPILL_LIMITS.max_rows as usize
                         },
-                        unix_now_seconds(),
+                        self.wall_now_seconds(),
                     )?)
                 });
             #[cfg(test)]
@@ -216,7 +218,10 @@ impl AppClient {
     }
 
     fn defer_spill_read(&mut self, error_kind: &'static str) {
-        self.schedule_spill_retry(unix_now_seconds().saturating_add(SPILL_SETTLE_RETRY_SECS));
+        self.schedule_spill_retry(
+            self.wall_now_seconds()
+                .saturating_add(SPILL_SETTLE_RETRY_SECS),
+        );
         tracing::warn!(
             target: "marmot_app::client::delivery_spill",
             method = "next_spilled_delivery",
@@ -250,7 +255,10 @@ impl AppClient {
             .try_settle_spill_row_with(seq, event_id, delivery)
             .is_err()
         {
-            self.schedule_spill_retry(unix_now_seconds().saturating_add(SPILL_SETTLE_RETRY_SECS));
+            self.schedule_spill_retry(
+                self.wall_now_seconds()
+                    .saturating_add(SPILL_SETTLE_RETRY_SECS),
+            );
             tracing::warn!(
                 target: "marmot_app::client::delivery_spill",
                 method = "settle_spilled_delivery",
@@ -285,7 +293,7 @@ impl AppClient {
                 Some(delivery) => receipts.skips(delivery),
                 None => Ok(receipts.contains(event_id)),
             });
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         (|| -> Result<(), AppError> {
             let admitted = admitted?;
             let storage = self.app.account_storage(&self.state.label)?.app_storage();
@@ -334,7 +342,7 @@ impl AppClient {
         limits: DeliverySpillLimits,
     ) -> Result<Option<u64>, AppError> {
         let delay_secs = LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let not_before = now.saturating_add(delay_secs);
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         match storage.spill_account_delivery_deferred(delivery, limits, now, not_before)? {
@@ -368,7 +376,7 @@ impl AppClient {
             seqs,
             &self.state.label,
             token,
-            unix_now_seconds(),
+            self.wall_now_seconds(),
         )?;
         self.delivery_overflow_recovery_pending = true;
         self.delivery_overflow_recovery_marker_token
@@ -383,7 +391,7 @@ impl AppClient {
     pub(super) fn spill_retry_wait(&self) -> Option<std::time::Duration> {
         self.delivery_spill
             .next_retry_at
-            .map(|at| std::time::Duration::from_secs(at.saturating_sub(unix_now_seconds())))
+            .map(|at| std::time::Duration::from_secs(at.saturating_sub(self.wall_now_seconds())))
     }
 }
 
@@ -637,7 +645,7 @@ mod tests {
             "a failed read is not a receive error"
         );
         assert!(
-            !client.delivery_spill.pending(),
+            !client.delivery_spill.pending(client.wall_now_seconds()),
             "the live queue is served meanwhile"
         );
         assert!(
@@ -647,7 +655,7 @@ mod tests {
 
         // Once the retry is due the row is read normally.
         client.delivery_spill.next_retry_at = Some(0);
-        assert!(client.delivery_spill.pending());
+        assert!(client.delivery_spill.pending(client.wall_now_seconds()));
         assert_eq!(client.next_spilled_delivery().unwrap(), Some(delivery(4)));
     }
 
@@ -667,7 +675,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            !client.delivery_spill.pending(),
+            !client.delivery_spill.pending(client.wall_now_seconds()),
             "a failed discard does not re-read on every turn"
         );
         assert!(

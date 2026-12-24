@@ -40,8 +40,8 @@ use marmot_session::{DeviceRosterEdit, DeviceRosterEditBlocked};
 use rand::Rng;
 
 use super::AppClient;
+use crate::AppError;
 use crate::unlinked_publish_gate::publish_as_sign_out_step;
-use crate::{AppError, unix_now_seconds};
 
 const TARGET: &str = "marmot_app::client::sign_out";
 
@@ -629,7 +629,7 @@ impl AppClient {
             .filter(|removal| removal.group_id_hex == group_id_hex)
             .map(|removal| removal.slot_hex)
             .collect::<HashSet<_>>();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         for slot in leaving {
             let slot_hex = hex::encode(slot);
             if decided.contains(&slot_hex) {

@@ -12,6 +12,7 @@ const LABELS: [&str; 3] = ["alice", "bob", "carol"];
 /// alice and bob are admins, carol is not; all three start at the same epoch.
 struct Fork {
     app: MarmotApp,
+    clock: ManualSessionClock,
     relay: Arc<ScriptedPushRelayClient>,
     clients: Vec<AppClient>,
     cursors: [usize; 3],
@@ -32,6 +33,7 @@ impl Fork {
         let home = AccountHome::open(dir.path());
         let accounts = LABELS.map(|label| home.create_account(label).unwrap());
         let relay = Arc::new(ScriptedPushRelayClient::default());
+        let clock = ManualSessionClock::from_system_now();
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
@@ -40,7 +42,8 @@ impl Fork {
                 .with_dev_scheduled_convergence_delay_ms(0)
                 .with_device_groups(device_groups),
         )
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_session_clock_for_test(clock.clone());
         assert_eq!(app.admin_leave_steps_down(), device_groups);
         for peer in &accounts {
             remember_test_member_inbox(&app, &peer.account_id_hex, "wss://relay.example");
@@ -70,6 +73,7 @@ impl Fork {
         carol.accept_group_invite(&group).unwrap();
         let mut fork = Self {
             app,
+            clock,
             relay,
             clients: vec![alice, bob, carol],
             cursors,
@@ -233,7 +237,7 @@ impl Fork {
                     .scheduled_self_remove_auto_commit_delay_ms(&self.group)
                     .unwrap()
                 {
-                    tokio::time::sleep(Duration::from_millis(delay + 1)).await;
+                    self.clock.advance_ms(delay + 1);
                 }
             }
             self.settle(members).await;

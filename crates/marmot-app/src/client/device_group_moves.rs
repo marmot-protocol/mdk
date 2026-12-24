@@ -307,7 +307,7 @@ impl AppClient {
                     MoveCarryOutcome::DestinationRejected
                 })
             } else if fact.removed
-                && crate::unix_now_seconds().saturating_sub(fact.rejected_at) >= 30 * 24 * 60 * 60
+                && self.wall_now_seconds().saturating_sub(fact.rejected_at) >= 30 * 24 * 60 * 60
             {
                 Some(MoveCarryOutcome::Expired)
             } else {

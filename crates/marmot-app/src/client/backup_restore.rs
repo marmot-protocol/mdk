@@ -920,7 +920,7 @@ impl AppClient {
                 &catalog,
             )?;
         self.backup_restore.availability_changed = true;
-        let now = crate::unix_now_seconds();
+        let now = self.wall_now_seconds();
         // The links this device holds, then the index's for groups it has not
         // linked: a group it already linked restores through its own link,
         // whatever archive the group's history is in and whatever it says.

@@ -21,10 +21,12 @@ use crate::groups::{
 use crate::media::media_imeta_tags_are_valid;
 use crate::notifications;
 use crate::performance_timer::PerformanceTimer;
+#[cfg(test)]
+use crate::unix_now_seconds;
 use crate::{
     AccountState, AppError, AppMessageProjection, ClassifiedSyncFailure, SDK_DRAIN_WAIT,
     SDK_FIRST_SYNC_WAIT, SelfMembership, SyncFailure, SyncSummary,
-    TRANSPORT_CURSOR_MAX_FUTURE_SKEW, unix_now_seconds,
+    TRANSPORT_CURSOR_MAX_FUTURE_SKEW,
 };
 use marmot_forensics::ForensicRecorder as _;
 use marmot_observability::PerformanceRecorder;
@@ -1156,9 +1158,14 @@ impl AppClient {
         let batch_pq_scan = self.pending_applied_effects_are_app_storage_only()
             && self.effects_are_app_storage_only(effects);
         if batch_pq_scan {
-            self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
+            self.retain_effect_projection_without_pq_scan(
+                effects,
+                "",
+                self.wall_now_seconds(),
+                false,
+            );
         } else {
-            self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+            self.retain_effect_projection(effects, "", self.wall_now_seconds(), false);
         }
         if self.pending_applied_effects.len() > queued {
             let batch = self.pending_applied_effects.back_mut().expect("new batch");
@@ -1606,7 +1613,7 @@ impl AppClient {
                 storage_sqlite::RecoveryLossCause::Queue,
                 overflow.marker_token,
                 overflow.dropped,
-                unix_now_seconds(),
+                self.wall_now_seconds(),
                 overflow.earliest_dropped,
                 routes.as_deref(),
             )?;
@@ -1626,7 +1633,7 @@ impl AppClient {
                 storage_sqlite::RecoveryLossCause::NotificationConsumer,
                 overflow.notification_token,
                 0,
-                unix_now_seconds(),
+                self.wall_now_seconds(),
                 overflow.notification_floor,
                 routes.as_deref(),
             )?;
@@ -2244,7 +2251,7 @@ impl AppClient {
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
     ) -> Result<SyncSummary, AppError> {
-        self.retain_effect_projection(effects, "", unix_now_seconds(), true);
+        self.retain_effect_projection(effects, "", self.wall_now_seconds(), true);
         let mut summary = self.take_pending_applied_sync_summary();
         let projected = self.retry_applied_effect_projections(&mut summary).await;
         // A failed publish is the primary error; successful native work and
@@ -2356,7 +2363,7 @@ impl AppClient {
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
     ) {
-        self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+        self.retain_effect_projection(effects, "", self.wall_now_seconds(), false);
     }
 
     /// Open the worker's read-state unit for a batch that can move more
@@ -3248,6 +3255,19 @@ impl AppClient {
         }
     }
 
+    /// Stamp adapter deliveries with the test session clock when one is injected.
+    pub(super) fn normalize_adapter_delivery_clock(
+        &self,
+        delivery: &mut cgka_traits::TransportDelivery,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.app.inner.test_session_clock {
+            delivery.received_at = cgka_traits::Timestamp(clock.wall_secs());
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = delivery;
+    }
+
     /// Wait for the next transport delivery or overflow record without running
     /// fallible receipt checks (mdk#4018).
     ///
@@ -3291,7 +3311,7 @@ impl AppClient {
             // A spilled backlog is always ready. Yield before taking a row, so
             // the worker's lower-priority arms still run between deliveries,
             // and cancellation here loses nothing.
-            if self.delivery_spill.pending() {
+            if self.delivery_spill.pending(self.wall_now_seconds()) {
                 tokio::task::yield_now().await;
             }
             let received = match self.take_ready_delivery()? {
@@ -3311,6 +3331,12 @@ impl AppClient {
                     },
                     None => self.adapter.receive_account_delivery_or_spill().await,
                 } {
+                    AccountDeliveryWait::Received(
+                        transport_nostr::AccountDeliveryReceive::Delivery(mut delivery),
+                    ) => {
+                        self.normalize_adapter_delivery_clock(&mut delivery);
+                        transport_nostr::AccountDeliveryReceive::Delivery(delivery)
+                    }
                     AccountDeliveryWait::Received(received) => received,
                     AccountDeliveryWait::SpillReady => {
                         self.note_spill_ready();
@@ -3911,8 +3937,11 @@ impl AppClient {
             self.prepend_pending_applied_summary(&mut summary);
             let delivery = match waited {
                 WaitOutcome::Received(Ok(Some(
-                    transport_nostr::AccountDeliveryReceive::Delivery(delivery),
-                ))) => delivery,
+                    transport_nostr::AccountDeliveryReceive::Delivery(mut delivery),
+                ))) => {
+                    self.normalize_adapter_delivery_clock(&mut delivery);
+                    delivery
+                }
                 WaitOutcome::Received(Ok(Some(
                     transport_nostr::AccountDeliveryReceive::Overflow(overflow),
                 ))) => {
@@ -5240,9 +5269,14 @@ impl AppClient {
             && self.pending_applied_effects_are_app_storage_only()
             && self.effects_are_app_storage_only(effects);
         if batch_pq_scan {
-            self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
+            self.retain_effect_projection_without_pq_scan(
+                effects,
+                "",
+                self.wall_now_seconds(),
+                false,
+            );
         } else {
-            self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+            self.retain_effect_projection(effects, "", self.wall_now_seconds(), false);
         }
         if let Err(error) = publish_failed {
             // The primary publish error must not skip committed route/state
@@ -5774,8 +5808,9 @@ impl AppClient {
         // write also skips the chat-list stale mark and presentation wake,
         // which would otherwise force a full chat-list rebuild and set off
         // another attachment pass (mdk#2923).
-        let max_cursor =
-            unix_now_seconds().saturating_add(crate::TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs());
+        let max_cursor = self
+            .wall_now_seconds()
+            .saturating_add(crate::TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs());
         let storage = self.app.account_storage(&self.state.label);
         let nothing_to_persist = changed_groups == 0
             && pending_acks == 0
@@ -6447,7 +6482,7 @@ impl AppClient {
             Err(error) => return Err(error.into()),
         };
         let epoch = group.local_copy_install_epoch;
-        let received_at = unix_now_seconds();
+        let received_at = self.wall_now_seconds();
         let recorded_at = group
             .exact_welcome_created_at()
             .map_or(received_at, |created_at| created_at.0);
@@ -6847,7 +6882,7 @@ impl AppClient {
             self.app.cursor_persistence(),
             self.state.last_transport_timestamp,
             timestamp,
-            unix_now_seconds(),
+            self.wall_now_seconds(),
             TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
         );
     }

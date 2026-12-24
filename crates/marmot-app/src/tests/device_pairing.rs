@@ -202,6 +202,12 @@ fn alice_devices<const N: usize>()
     boxed(|| alice_devices_settling_after::<N>(0, None))
 }
 
+fn alice_devices_with_clock<const N: usize>(
+    clock: ManualSessionClock,
+) -> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
+    boxed(move || alice_devices_with_options::<N>(0, false, false, None, Some(clock)))
+}
+
 /// [`alice_devices`], all holding the account's post-quantum key, as linking
 /// them over a post-quantum device group leaves them
 /// ([`crate::tests::share_account_pq_key`]).
@@ -231,6 +237,17 @@ async fn alice_devices_with<const N: usize>(
     classical: bool,
     external_signer: Option<&TestExternalAccountSigner>,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
+    alice_devices_with_options::<N>(settlement_ms, share_key, classical, external_signer, None)
+        .await
+}
+
+async fn alice_devices_with_options<const N: usize>(
+    settlement_ms: u64,
+    share_key: bool,
+    classical: bool,
+    external_signer: Option<&TestExternalAccountSigner>,
+    clock: Option<ManualSessionClock>,
+) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let dirs: [tempfile::TempDir; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let home = AccountHome::open(dirs[0].path());
@@ -254,7 +271,7 @@ async fn alice_devices_with<const N: usize>(
                 crate::tests::share_account_pq_key(&home, &sibling, "alice");
             }
         }
-        let app = MarmotApp::with_relay_and_config(
+        let mut app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
             if classical {
@@ -268,6 +285,9 @@ async fn alice_devices_with<const N: usize>(
             .with_device_groups(true),
         )
         .with_test_relay_client(relay.clone());
+        if let Some(clock) = clock.as_ref() {
+            app = app.with_session_clock_for_test(clock.clone());
+        }
         remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
         let account_ref = if index == 0 {
             if let Some(signer) = external_signer {

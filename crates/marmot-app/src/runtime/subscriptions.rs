@@ -2668,7 +2668,7 @@ impl MarmotAppRuntime {
         // Capture both before subscribing so lag recovery never drops rows
         // observed in this second and never suppresses a catch-up that finishes
         // after subscription creation.
-        let recovery_watermark = notifications::unix_now_seconds();
+        let recovery_watermark = self.accounts.app.wall_now_seconds();
         let catch_up_sequence = self.accounts.catch_up_sequence_tracker();
         let (mut events, initial_catch_up_id, initial_started_seq) = if include_drain_markers {
             let (events, completed, started) = self

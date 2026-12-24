@@ -17,7 +17,7 @@ use crate::tests::{
     ScriptedPushRelayClient, client_on_app_relay_plane, remember_test_member_inbox,
 };
 use crate::{
-    AppClient, CursorPersistence, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
+    AppClient, CursorPersistence, ManualSessionClock, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
     NotificationCollectionStatus, NotificationWakeSource,
 };
 
@@ -27,6 +27,7 @@ struct ThreeGroupFixture {
     alice_dir: tempfile::TempDir,
     _bob_dir: tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
+    clock: ManualSessionClock,
     _bob_app: MarmotApp,
     bob: AppClient,
     group_a: GroupId,
@@ -41,7 +42,7 @@ impl ThreeGroupFixture {
         persistence: CursorPersistence,
     ) -> impl Future<Output = (MarmotApp, MarmotAppRuntime)> {
         crate::client::boxed(move || async move {
-            let app = open_alice_app(&self.alice_dir, &self.relay, persistence);
+            let app = open_alice_app(&self.alice_dir, &self.relay, &self.clock, persistence);
             let runtime = MarmotAppRuntime::new(app.clone());
             runtime.reconcile_accounts().await.unwrap();
             runtime.catch_up_accounts().await.unwrap();
@@ -99,15 +100,18 @@ async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
     let alice_app = MarmotApp::with_relay_and_config(
         alice_dir.path(),
         RELAY_URL,
         MarmotAppConfig::white_noise(),
     )
-    .with_test_relay_client(relay.clone());
+    .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone());
     let bob_app =
         MarmotApp::with_relay_and_config(bob_dir.path(), RELAY_URL, MarmotAppConfig::white_noise())
-            .with_test_relay_client(relay.clone());
+            .with_test_relay_client(relay.clone())
+            .with_session_clock_for_test(clock.clone());
 
     remember_test_member_inbox(&alice_app, &bob_account.account_id_hex, RELAY_URL);
     remember_test_member_inbox(&bob_app, &alice_account.account_id_hex, RELAY_URL);
@@ -157,6 +161,7 @@ async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
         alice_dir,
         _bob_dir: bob_dir,
         relay,
+        clock,
         _bob_app: bob_app,
         bob,
         group_a: group_ids[0].clone(),
@@ -169,6 +174,7 @@ async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
 fn open_alice_app(
     alice_dir: &tempfile::TempDir,
     relay: &Arc<ScriptedPushRelayClient>,
+    clock: &ManualSessionClock,
     cursor_persistence: CursorPersistence,
 ) -> MarmotApp {
     MarmotApp::with_relay_and_config(
@@ -177,6 +183,7 @@ fn open_alice_app(
         MarmotAppConfig::white_noise().with_cursor_persistence(cursor_persistence),
     )
     .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone())
 }
 
 fn signed_unknown_group_event(created_at: u64) -> NostrTransportEvent {
@@ -400,15 +407,6 @@ fn send_and_await_worker_ingest(
     })
 }
 
-/// Wait until the wall clock's Unix second is past `second`. Notification
-/// watermarks and retention expiry are `SystemTime` seconds, which paused
-/// Tokio time cannot move.
-async fn wait_until_clock_passes(second: u64) {
-    while crate::notifications::unix_now_seconds() <= second {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
 /// Overrun the runtime's bounded event channel so a wake listener lags and
 /// the events it held are overwritten.
 fn overrun_runtime_events(runtime: &MarmotAppRuntime) {
@@ -478,7 +476,7 @@ async fn frozen_wake_reports_message_ingested_before_the_wake_exactly_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
     let mut fx = setup_three_groups_for_alice_and_bob().await;
-    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
+    fx.clock.advance_secs(2);
     let (frozen_app, frozen_runtime) = fx.open_and_catch_up(CursorPersistence::Frozen).await;
     let group_a_hex = hex::encode(fx.group_a.as_slice());
     let reported = (group_a_hex.clone(), Some("reported by wake 1".to_owned()));
@@ -509,7 +507,7 @@ async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
     // Recovery keeps rows observed in its watermark's own second, so let the
     // clock pass the ingest's second: a watermark taken at this wake would
     // then exclude the message.
-    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
+    fx.clock.advance_secs(2);
     overrun_runtime_events(&frozen_runtime);
 
     let wake2 = frozen_runtime
@@ -679,13 +677,9 @@ async fn frozen_wake_withholds_a_held_message_whose_retention_expired() {
         .unwrap();
     let (_, message_id_hex) =
         send_and_await_worker_ingest(&mut fx, &frozen_runtime, &frozen_app, cursor, text).await;
-    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
+    fx.clock.advance_secs(2);
     frozen_app
-        .secure_prune_expired_account_app_events(
-            "alice",
-            &group_a_hex,
-            crate::notifications::unix_now_seconds(),
-        )
+        .secure_prune_expired_account_app_events("alice", &group_a_hex, fx.clock.wall_secs())
         .unwrap();
     assert!(
         frozen_app
@@ -723,7 +717,12 @@ async fn frozen_direct_client_unknown_group_and_welcome_do_not_hydrate_unrelated
         .account_id_hex;
     let alice_member_id = MemberId::new(hex::decode(&alice_id_hex).unwrap());
 
-    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_app = open_alice_app(
+        &fx.alice_dir,
+        &fx.relay,
+        &fx.clock,
+        CursorPersistence::Frozen,
+    );
     let mut alice = client_on_app_relay_plane(&frozen_app, "alice").await;
 
     // 1) Direct client open in Frozen mode hydrates 0 of 3 groups.
@@ -866,7 +865,12 @@ async fn frozen_runtime_send_reply_hydrates_only_target_group() {
 async fn frozen_worker_reconnect_preserves_lazy_hydration() {
     let fx = setup_three_groups_for_alice_and_bob().await;
 
-    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_app = open_alice_app(
+        &fx.alice_dir,
+        &fx.relay,
+        &fx.clock,
+        CursorPersistence::Frozen,
+    );
     let alice_id = MemberId::new(
         hex::decode(
             frozen_app
@@ -937,7 +941,12 @@ async fn frozen_worker_reconnect_preserves_lazy_hydration() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_fresh_wake_activates_and_drains_once_then_reused_wake_reactivates() {
     let mut fx = setup_three_groups_for_alice_and_bob().await;
-    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_app = open_alice_app(
+        &fx.alice_dir,
+        &fx.relay,
+        &fx.clock,
+        CursorPersistence::Frozen,
+    );
     let alice_id = MemberId::new(
         hex::decode(
             frozen_app
@@ -1098,7 +1107,12 @@ async fn frozen_fresh_wake_activates_and_drains_once_then_reused_wake_reactivate
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_startup_reuse_drains_newly_joined_group_without_reactivation() {
     let mut fx = setup_three_groups_for_alice_and_bob().await;
-    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_app = open_alice_app(
+        &fx.alice_dir,
+        &fx.relay,
+        &fx.clock,
+        CursorPersistence::Frozen,
+    );
     let alice_id_hex = frozen_app
         .account_home()
         .account("alice")
@@ -1219,7 +1233,12 @@ async fn frozen_startup_reuse_invalidates_on_failure_connectivity_and_mutation()
     // 1) Failed startup transport activation must not be reused: the first
     // CatchUp retries activation and succeeds.
     {
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         fx.relay.fail_next_subscribe();
         let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
@@ -1255,7 +1274,12 @@ async fn frozen_startup_reuse_invalidates_on_failure_connectivity_and_mutation()
     // 2) ConnectivityRestored before the first CatchUp invalidates startup
     // reuse so the first wake freshly re-activates and drains.
     {
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
         frozen_runtime.start().await.unwrap();
@@ -1285,7 +1309,12 @@ async fn frozen_startup_reuse_invalidates_on_failure_connectivity_and_mutation()
     // the first CatchUp invalidates startup reuse so a later CatchUp runs
     // freshly.
     {
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
         frozen_runtime.start().await.unwrap();
@@ -1359,7 +1388,12 @@ async fn frozen_startup_reuse_reissues_dropped_subscription_on_first_wake() {
     {
         let subs_before = fx.relay.accepted_subscriptions().len();
         fx.relay.hold_replies(Some(|sub, _| sub.is_group_route()));
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
         frozen_runtime.start().await.unwrap();
 
@@ -1435,7 +1469,12 @@ async fn frozen_startup_reuse_reissues_dropped_subscription_on_first_wake() {
     {
         fx.relay.hold_replies(None);
         let subs_before = fx.relay.accepted_subscriptions().len();
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
         frozen_runtime.start().await.unwrap();
         crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
@@ -1514,7 +1553,12 @@ async fn frozen_startup_reuse_reissues_dropped_subscription_on_first_wake() {
     {
         let subs_before = fx.relay.accepted_subscriptions().len();
         fx.relay.hold_replies(Some(|sub, _| sub.is_group_route()));
-        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_app = open_alice_app(
+            &fx.alice_dir,
+            &fx.relay,
+            &fx.clock,
+            CursorPersistence::Frozen,
+        );
         let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
         frozen_runtime.start().await.unwrap();
 

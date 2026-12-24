@@ -46,7 +46,7 @@ use crate::client::device_group::{
 };
 use crate::client::device_renames::fresh_rename_id;
 use crate::client::{AppClient, WelcomeDelivery};
-use crate::{AccountRelayListStatus, AppError, unix_now_seconds};
+use crate::{AccountRelayListStatus, AppError};
 
 const TARGET: &str = "marmot_app::client::device_pairing";
 
@@ -413,7 +413,7 @@ impl AppClient {
         op: DeviceLinkOp,
         publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
     ) -> Result<DeviceLinkSnapshot, AppError> {
-        self.device_link_live_at(op, unix_now_seconds(), publish_before_outbox)
+        self.device_link_live_at(op, self.wall_now_seconds(), publish_before_outbox)
             .await
     }
 
@@ -692,7 +692,7 @@ impl AppClient {
     ) -> Vec<crate::DeviceLinkAttempt> {
         let prompts = &self.device_pairing.prompts;
         let existing = self.device_pairing.existing.as_ref();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let competing = existing.is_some_and(|existing| existing.competing_requests(now));
         view.prompts
             .iter()
@@ -2697,7 +2697,7 @@ impl AppClient {
     // The view.
 
     fn device_link_snapshot(&mut self) -> Result<DeviceLinkSnapshot, AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         // Only prompts show the roster.
         let roster = if self.device_pairing.prompts.is_empty() {
             None

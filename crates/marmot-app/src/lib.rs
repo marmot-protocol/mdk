@@ -2971,7 +2971,7 @@ impl MarmotApp {
                     settled_recovery_copies: std::collections::HashMap::new(),
                     recovery_copy_settled: false,
                     // Set with the open's goals, just below.
-                    runner_prune_clock: unix_now_seconds(),
+                    runner_prune_clock: self.wall_now_seconds(),
                     epoch_stall: crate::client::history_recovery::epoch_stall::EpochStallDetector::default()
                         .with_wedge_rearm_interval_ms(wedge_rearm_interval_ms),
                     pending_recovery_arm_writes: HashMap::new(),
@@ -3062,7 +3062,7 @@ impl MarmotApp {
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
             push_announce_timing: Default::default(),
-            push_fetch_clock: Box::new(client::PushFetchClock::new(notifications::unix_now_ms())),
+            push_fetch_clock: Box::new(client::PushFetchClock::new(self.wall_now_ms())),
             accepted_push_announces: Default::default(),
             push_repairs,
             push_join_window_jitter: std::sync::Mutex::new(HashMap::new()),
@@ -3401,7 +3401,7 @@ impl MarmotApp {
         label: &str,
     ) -> Result<Vec<storage_sqlite::ExpiredRatchetTreeInvite>, AppError> {
         let storage = self.account_storage(label)?.app_storage();
-        let cutoff = unix_now_seconds().saturating_sub(
+        let cutoff = self.wall_now_seconds().saturating_sub(
             client::ratchet_tree_receive::RatchetTreeFetchBudgets::default()
                 .max_hold_from_receipt_secs,
         );
@@ -3478,41 +3478,50 @@ impl MarmotApp {
         );
 
         let mut requests = Vec::with_capacity(4);
+        let now = self.wall_now_seconds();
         for list_kind in [
             NostrAccountRelayListKind::Nip65,
             NostrAccountRelayListKind::Inbox,
         ] {
+            let event = NostrAccountRelayListPublication {
+                account_id: account_id.clone(),
+                list_kind,
+                relays: bootstrap.declared_relays(list_kind),
+                publish_endpoints: endpoints.clone(),
+            }
+            .to_event()?;
+            let event = NostrTransportEvent::new_unsigned_at(
+                event.pubkey,
+                event.kind,
+                event.tags,
+                event.content,
+                now,
+            );
             requests.push(NostrEventPublishRequest {
                 endpoints: endpoints.clone(),
-                event: NostrAccountRelayListPublication {
-                    account_id: account_id.clone(),
-                    list_kind,
-                    relays: bootstrap.declared_relays(list_kind),
-                    publish_endpoints: endpoints.clone(),
-                }
-                .to_event()?,
+                event,
                 required_acks: 1,
             });
         }
         requests.push(NostrEventPublishRequest {
             endpoints: content_endpoints.clone(),
-            event: NostrTransportEvent::new_unsigned(
+            event: NostrTransportEvent::new_unsigned_at(
                 account.account_id_hex.clone(),
                 KIND_NOSTR_CONTACT_LIST,
                 Vec::new(),
                 String::new(),
-                &cgka_traits::SystemWallClock,
+                now,
             ),
             required_acks: 1,
         });
         requests.push(NostrEventPublishRequest {
             endpoints: content_endpoints.clone(),
-            event: NostrTransportEvent::new_unsigned(
+            event: NostrTransportEvent::new_unsigned_at(
                 account.account_id_hex.clone(),
                 KIND_NOSTR_METADATA,
                 Vec::new(),
                 serde_json::to_string(&nostr_directory::profile_content_json(profile))?,
-                &cgka_traits::SystemWallClock,
+                now,
             ),
             required_acks: 1,
         });
@@ -3670,6 +3679,7 @@ impl MarmotApp {
         // Copy the exact lists generated setup recorded (mdk#4202): lists
         // signed again from the cache could supersede a newer declaration.
         // Without a record (a setup from before it), sign them as before.
+        let now = self.wall_now_seconds();
         if let Some(recorded) = self.recorded_relay_lists(label)? {
             events.extend(recorded);
         } else {
@@ -3679,6 +3689,13 @@ impl MarmotApp {
                 publish_endpoints: operational.clone(),
             }
             .to_event()?;
+            let nip65_event = NostrTransportEvent::new_unsigned_at(
+                nip65_event.pubkey,
+                nip65_event.kind,
+                nip65_event.tags,
+                nip65_event.content,
+                now,
+            );
             events.push(
                 self.sign_replaceable_identity_event(label, nostr_signer.clone(), &nip65_event)
                     .await?,
@@ -3690,17 +3707,24 @@ impl MarmotApp {
                 publish_endpoints: operational,
             }
             .to_event()?;
+            let inbox_event = NostrTransportEvent::new_unsigned_at(
+                inbox_event.pubkey,
+                inbox_event.kind,
+                inbox_event.tags,
+                inbox_event.content,
+                now,
+            );
             events.push(
                 self.sign_replaceable_identity_event(label, nostr_signer.clone(), &inbox_event)
                     .await?,
             );
         }
-        let profile_event = NostrTransportEvent::new_unsigned(
+        let profile_event = NostrTransportEvent::new_unsigned_at(
             account.account_id_hex.clone(),
             KIND_NOSTR_METADATA,
             Vec::new(),
             serde_json::to_string(&nostr_directory::profile_content_json(profile))?,
-            &cgka_traits::SystemWallClock,
+            now,
         );
         events.push(
             self.sign_replaceable_identity_event(label, nostr_signer.clone(), &profile_event)
@@ -4134,6 +4158,7 @@ impl MarmotApp {
         let nostr_signer = signer.as_nostr_signer();
         let relay_client = self.relay_client_for_account_id(&account_id_hex, nostr_signer.clone());
         let mut requests = Vec::with_capacity(list_kinds.len());
+        let now = self.wall_now_seconds();
         for list_kind in list_kinds {
             let event = if *list_kind == NostrAccountRelayListKind::Nip65
                 && let Some(relays) = nip65_relay_set
@@ -4153,6 +4178,13 @@ impl MarmotApp {
                 }
                 .to_event()?
             };
+            let event = NostrTransportEvent::new_unsigned_at(
+                event.pubkey,
+                event.kind,
+                event.tags,
+                event.content,
+                now,
+            );
             requests.push(NostrEventPublishRequest {
                 endpoints: endpoints.clone(),
                 event,
@@ -5317,7 +5349,7 @@ impl MarmotApp {
         let token_bytes = parse_provider_token(platform, raw_token)?;
         let server_pubkey = PublicKey::parse(server_pubkey_hex)
             .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?;
-        let now = notifications::unix_now_ms();
+        let now = self.wall_now_ms();
         let registration = PushRegistration {
             account_ref: account.label.clone(),
             account_id_hex: account.account_id_hex.clone(),
@@ -5444,7 +5476,7 @@ impl MarmotApp {
             server_pubkey_hex: normalized_server,
             server_kem_pk: server_kem_pk.to_vec(),
             server_key_id_hex: hex::encode(key_id),
-            updated_at_ms: notifications::unix_now_ms(),
+            updated_at_ms: self.wall_now_ms(),
         };
         let (stored, _changed) = self
             .account_storage(&account.label)?
@@ -5529,7 +5561,7 @@ impl MarmotApp {
             .app_storage_for(account_ref)?
             .queue_push_registration_removals(
                 &account_push_registration_from_app(registration),
-                notifications::unix_now_ms(),
+                self.wall_now_ms(),
             )?)
     }
 
@@ -5543,7 +5575,7 @@ impl MarmotApp {
             .queue_push_registration_removal_for_group(
                 group_id_hex,
                 &account_push_registration_from_app(registration.clone()),
-                notifications::unix_now_ms(),
+                self.wall_now_ms(),
             )?;
         Ok(())
     }
@@ -5560,7 +5592,7 @@ impl MarmotApp {
                 group_id_hex,
                 &registration.token_fingerprint,
                 registration.updated_at_ms,
-                notifications::unix_now_ms(),
+                self.wall_now_ms(),
             )?)
     }
 
@@ -5575,7 +5607,7 @@ impl MarmotApp {
         Ok(storage.queue_current_push_registration_share_for_group(
             &account.label,
             group_id_hex,
-            notifications::unix_now_ms(),
+            self.wall_now_ms(),
         )?)
     }
 
@@ -6121,7 +6153,7 @@ impl MarmotApp {
                         &conversions::account_push_token_tombstone_from_removal(
                             &group_id_hex,
                             removal,
-                            notifications::unix_now_ms(),
+                            self.wall_now_ms(),
                         )?,
                     )?;
                 }
@@ -6166,7 +6198,7 @@ impl MarmotApp {
         let tombstone = conversions::account_push_token_tombstone_from_removal(
             group_id_hex,
             removal,
-            notifications::unix_now_ms(),
+            self.wall_now_ms(),
         )?;
         self.account_storage(&account.label)?
             .app_storage()
@@ -6204,7 +6236,7 @@ impl MarmotApp {
         token: &notifications::StoredGroupPushTokenV2,
     ) -> Result<bool, AppError> {
         let account = self.ready_account(account_ref)?;
-        let row = account_group_push_token_v2_from_app(token, notifications::unix_now_ms());
+        let row = account_group_push_token_v2_from_app(token, self.wall_now_ms());
         Ok(self
             .account_storage(&account.label)?
             .app_storage()
@@ -6218,11 +6250,8 @@ impl MarmotApp {
         tombstone: &notifications::StoredPushTokenTombstoneV2,
     ) -> Result<bool, AppError> {
         let account = self.ready_account(account_ref)?;
-        let row = account_push_token_tombstone_v2_from_app(
-            group_id_hex,
-            tombstone,
-            notifications::unix_now_ms(),
-        );
+        let row =
+            account_push_token_tombstone_v2_from_app(group_id_hex, tombstone, self.wall_now_ms());
         Ok(self
             .account_storage(&account.label)?
             .app_storage()
@@ -6519,7 +6548,7 @@ impl MarmotApp {
             .into_iter()
             .map(|(group_id, _)| hex::encode(group_id.as_slice()))
             .collect::<HashSet<_>>();
-        let now_secs = unix_now_seconds();
+        let now_secs = self.wall_now_seconds();
         for group in &mut groups {
             group.disbanding = disbanding.contains(&group.group_id_hex);
             group.disband_request = requests.get(&group.group_id_hex).cloned().map(Into::into);
@@ -6650,7 +6679,7 @@ impl MarmotApp {
         let resolved_hex = storage
             .app_storage()
             .resolve_reinit_lineage_head_hex(group_id_hex)?;
-        Self::exact_group_in_storage(&storage, &resolved_hex)
+        Self::exact_group_in_storage(&storage, &resolved_hex, self.wall_now_seconds())
     }
 
     pub(crate) fn exact_group(
@@ -6660,19 +6689,20 @@ impl MarmotApp {
     ) -> Result<Option<AppGroupRecord>, AppError> {
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
-        Self::exact_group_in_storage(&storage, group_id_hex)
+        Self::exact_group_in_storage(&storage, group_id_hex, self.wall_now_seconds())
     }
 
     fn exact_group_in_storage(
         storage: &storage_sqlite::SqliteAccountStorage,
         group_id_hex: &str,
+        now_secs: u64,
     ) -> Result<Option<AppGroupRecord>, AppError> {
         let Some(state) = storage.app_storage().account_group_state(group_id_hex)? else {
             return Ok(None);
         };
         let mut group = app_group_from_stored_group(state.group)?;
         group.stamp_leave_request(state.leave_request.as_ref());
-        group.stamp_reinit_successor_wait(state.reinit_successor_wait.as_ref(), unix_now_seconds());
+        group.stamp_reinit_successor_wait(state.reinit_successor_wait.as_ref(), now_secs);
         group.disbanding = state
             .disband_request
             .as_ref()
@@ -6744,7 +6774,7 @@ impl MarmotApp {
             return Ok(());
         }
         let storage = self.account_storage(label)?;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         // The engine accepts a link's Welcome only before its wait ends.
         let waiting = storage
             .device_group_welcome_expectations()?
@@ -6880,7 +6910,7 @@ impl MarmotApp {
         .account_identity_proof_signer(signer.as_proof_signer())
         .account_identity_proof_v3_signer(signer.as_v3_proof_signer(*pq_seed, entropy.clone()))
         .welcome_author_block_checker(Arc::new(app_storage))
-        .maintenance_sources(clock, entropy)
+        .maintenance_sources(clock.clone(), entropy)
         .feature_registry(app_feature_registry())
         .supported_app_components(self.supported_app_component_ids());
         #[cfg(any(test, feature = "test-support"))]
@@ -6937,6 +6967,7 @@ impl MarmotApp {
                 self.relay_client_for_account_id(&account.account_id_hex, nostr_signer.clone());
             let recovery_storage = self.account_storage(label)?;
             let recovery_label = label.to_owned();
+            let recovery_clock = clock.clone();
             let recovery_marker: transport_nostr::AccountDeliveryRecoveryMarker =
                 Arc::new(move |marker_token, dropped, earliest_created_at, routes| {
                     let routes = routes.map(|routes| {
@@ -6952,7 +6983,7 @@ impl MarmotApp {
                             storage_sqlite::RecoveryLossCause::Queue,
                             marker_token,
                             dropped,
-                            unix_now_seconds(),
+                            recovery_clock.now().0,
                             earliest_created_at,
                             routes.as_deref(),
                         )
@@ -6965,14 +6996,35 @@ impl MarmotApp {
                         })
                 });
             let spill_storage = self.account_storage(label)?;
+            let spill_clock = clock.clone();
+            #[cfg(any(test, feature = "test-support"))]
+            let spill_normalize_received_at = self.inner.test_session_clock.is_some();
             let spill_store: transport_nostr::AccountDeliverySpillStore =
                 Arc::new(move |deliveries| {
+                    let now = spill_clock.now();
+                    #[cfg(any(test, feature = "test-support"))]
+                    let normalized = if spill_normalize_received_at {
+                        Some(
+                            deliveries
+                                .iter()
+                                .cloned()
+                                .map(|mut delivery| {
+                                    delivery.received_at = now;
+                                    delivery
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(any(test, feature = "test-support"))]
+                    let deliveries = normalized.as_deref().unwrap_or(deliveries);
                     spill_storage
                         .app_storage()
                         .spill_account_deliveries(
                             deliveries,
                             client::delivery_spill::ACCOUNT_DELIVERY_SPILL_LIMITS,
-                            unix_now_seconds(),
+                            now.0,
                         )
                         .map(|dispositions| {
                             dispositions
@@ -7776,7 +7828,7 @@ impl MarmotApp {
             };
             requests.push(NostrEventPublishRequest {
                 endpoints,
-                event: NostrTransportEvent::new_unsigned(
+                event: NostrTransportEvent::new_unsigned_at(
                     account_id_hex.clone(),
                     5,
                     vec![
@@ -7784,7 +7836,7 @@ impl MarmotApp {
                         vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
                     ],
                     String::new(),
-                    &cgka_traits::SystemWallClock,
+                    self.wall_now_seconds(),
                 ),
                 required_acks: 1,
             });
@@ -8244,12 +8296,20 @@ impl MarmotApp {
         }
     }
 
-    fn wall_now_seconds(&self) -> u64 {
+    pub(crate) fn wall_now_seconds(&self) -> u64 {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(clock) = &self.inner.test_session_clock {
             return clock.wall_secs();
         }
         unix_now_seconds()
+    }
+
+    pub(crate) fn wall_now_ms(&self) -> i64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.inner.test_session_clock {
+            return i64::try_from(clock.wall_ms()).unwrap_or(i64::MAX);
+        }
+        notifications::unix_now_ms()
     }
 
     fn load_state(&self, label: &str) -> Result<AccountState, AppError> {
@@ -9268,7 +9328,7 @@ impl MarmotApp {
         label: &str,
         message: &AppMessageProjection,
     ) -> Result<AppProjectionUpdate, AppError> {
-        self.record_account_app_event_at(label, message, unix_now_seconds())
+        self.record_account_app_event_at(label, message, self.wall_now_seconds())
     }
 
     /// Commit source projection atomically; optional outgoing retention runs
@@ -9331,7 +9391,8 @@ impl MarmotApp {
         let storage = self.account_storage(label)?;
         let import = || {
             cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
-                let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+                let now = self.wall_now_seconds();
+                let stitched_at = i64::try_from(now).unwrap_or(i64::MAX);
                 let mut linked = false;
                 for link in links.iter().rev() {
                     linked |= storage.ensure_hidden_reinit_predecessor_for_import(
@@ -9347,7 +9408,7 @@ impl MarmotApp {
                     group_id_hex,
                     source,
                     events,
-                    unix_now_seconds(),
+                    now,
                 )?;
                 if import.update.changes.is_empty() {
                     if linked {
@@ -9443,7 +9504,7 @@ impl MarmotApp {
                 .retain_attachment_uploads_after_commit(
                     group_id_hex,
                     message_id_hex,
-                    unix_now_seconds(),
+                    self.wall_now_seconds(),
                     runtime::attachment_controls::default_policy(&self.inner.config).retained_bytes,
                 );
             retention_update
@@ -10239,7 +10300,7 @@ impl MarmotApp {
             let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
             return base_ms.saturating_add(elapsed);
         }
-        notifications::unix_now_ms()
+        self.wall_now_ms()
     }
 
     /// Chat-list time starts at `base_ms` and follows tokio's clock, which a

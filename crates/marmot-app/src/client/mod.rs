@@ -57,7 +57,7 @@ use crate::{
     AppRoutingState, AppRuntime, AppTransportRouting, CanonicalCreatedGroup,
     GroupInviteDeclineResult, MarmotApp, MarmotRelayPlane, MarmotRelayPlaneAccountAdapter,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
-    PendingWelcomeDelivery, SelfMembership, SendSummary, unix_now_seconds,
+    PendingWelcomeDelivery, SelfMembership, SendSummary,
 };
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
@@ -2080,6 +2080,14 @@ pub(crate) fn unique_key_package_recipients(
 }
 
 impl AppClient {
+    pub(crate) fn wall_now_seconds(&self) -> u64 {
+        self.app.wall_now_seconds()
+    }
+
+    pub(crate) fn wall_now_ms(&self) -> i64 {
+        self.app.wall_now_ms()
+    }
+
     /// Persist the exact first KeyPackage and signed publication artifact
     /// without activating transport or contacting a relay.
     pub(crate) async fn prepare_initial_key_package(
@@ -2562,7 +2570,7 @@ impl AppClient {
         boxed(|| self.sibling_key_package_upkeep(&held)).await;
         // One second for both, so a heartbeat sent on the pass that restarts
         // the inactivity clock counts as sent since the restart.
-        let device_pass_at = crate::unix_now_seconds();
+        let device_pass_at = self.wall_now_seconds();
         boxed(|| self.device_heartbeat_upkeep(&held, device_pass_at)).await;
         boxed(|| self.device_inactivity_upkeep(&held, device_pass_at)).await;
         finish_maintenance_step(app_passes, marmot_observability::Outcome::Success);
@@ -2837,7 +2845,7 @@ impl AppClient {
         let mut id_bytes = [0_u8; 16];
         OsRng.fill_bytes(&mut id_bytes);
         let upload_id = hex::encode(id_bytes);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let record = PreparedGroupImageUploadRecord {
             upload_id: upload_id.clone(),
             state: PreparedGroupImageUploadState::Staged,
@@ -2953,7 +2961,7 @@ impl AppClient {
                     &component_data,
                     &prepared.encrypted_blob,
                     &prepared.upload_secret,
-                    unix_now_seconds(),
+                    self.wall_now_seconds(),
                 )?;
                 if !replaced {
                     let current =
@@ -3004,7 +3012,7 @@ impl AppClient {
         result: &Result<(), AppError>,
     ) -> Result<AppPreparedGroupImageUpload, AppError> {
         let storage = self.app_storage()?;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         match result {
             Ok(()) => storage.mark_prepared_group_image_upload_uploaded(upload_id, now)?,
             Err(error) => storage.mark_prepared_group_image_upload_failed(
@@ -3311,7 +3319,7 @@ impl AppClient {
             storage.consume_prepared_group_image_upload(
                 upload_id,
                 &group_id_hex,
-                unix_now_seconds(),
+                self.wall_now_seconds(),
             )?;
             let member_outcomes = Self::prepared_member_outcomes(&record, &group_id)?;
             return Ok(crate::GroupMemberResult {
@@ -3711,7 +3719,7 @@ impl AppClient {
                     .consume_prepared_group_image_upload(
                         upload_id,
                         &hex::encode(group_id.as_slice()),
-                        unix_now_seconds(),
+                        self.wall_now_seconds(),
                     )
                     .map_err(AppError::from)
             })
@@ -4336,7 +4344,7 @@ impl AppClient {
             group_record.self_membership = membership;
         }
         let wait = self.reinit_successor_wait(group_id, &self.runtime.group_record(group_id)?)?;
-        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), self.wall_now_seconds());
         let mls_state = self.group_mls_state_unchecked(group_id)?;
         Ok(crate::groups::AppGroupRosterSession {
             group_record,
@@ -9747,7 +9755,7 @@ impl AppClient {
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
     ) {
-        let recorded_at = unix_now_seconds();
+        let recorded_at = self.wall_now_seconds();
         for failure in &effects.welcome_failures {
             let Some(group_id) = &failure.group_id else {
                 continue;
@@ -9904,7 +9912,7 @@ impl AppClient {
             .into_iter()
             .map(|record| record.message_id_hex)
             .collect::<HashSet<_>>();
-        let recorded_at = unix_now_seconds();
+        let recorded_at = self.wall_now_seconds();
         for (group_id, welcome) in outstanding {
             let TransportEnvelope::Welcome { recipient } = welcome.envelope else {
                 continue;

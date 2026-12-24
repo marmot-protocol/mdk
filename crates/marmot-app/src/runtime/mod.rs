@@ -2186,8 +2186,13 @@ pub enum MarmotAppEvent {
 impl MarmotAppRuntime {
     pub fn new(app: MarmotApp) -> Self {
         let (events, _) = RuntimeEventSender::channel(RUNTIME_EVENT_CAPACITY);
-        let wake_listener = (app.cursor_persistence() == crate::CursorPersistence::Frozen)
-            .then(|| Arc::new(Mutex::new(WakeNotificationListener::new(&events))));
+        let wake_listener =
+            (app.cursor_persistence() == crate::CursorPersistence::Frozen).then(|| {
+                Arc::new(Mutex::new(WakeNotificationListener::new(
+                    &events,
+                    app.wall_now_seconds(),
+                )))
+            });
         let shared = RuntimeSharedServices::for_app(&app);
         let setup = onboarding::SetupState::new();
         let accounts = AccountManager::new(app, events.clone(), shared.clone(), setup.clone());
@@ -2522,7 +2527,10 @@ impl MarmotAppRuntime {
                     }
                 },
                 None => {
-                    wake_listener = WakeNotificationListener::new(&self.events);
+                    wake_listener = WakeNotificationListener::new(
+                        &self.events,
+                        self.accounts.app.wall_now_seconds(),
+                    );
                     &mut wake_listener
                 }
             };
@@ -6489,7 +6497,7 @@ impl MarmotAppRuntime {
         // and rapid saves author timestamps that run ahead of the clock. Either
         // way, a stale or intermediate relay copy could otherwise revert the
         // local edit on the next directory refresh.
-        stamp_published_profile_created_at(&mut profile, unix_now_seconds());
+        stamp_published_profile_created_at(&mut profile, self.accounts.app.wall_now_seconds());
         profile.created_at = self
             .accounts
             .app
@@ -10665,7 +10673,7 @@ impl AccountManager {
             UserProfileMetadata {
                 name: Some(pseudonym.clone()),
                 display_name: Some(pseudonym),
-                created_at: unix_now_seconds(),
+                created_at: self.app.wall_now_seconds(),
                 ..UserProfileMetadata::default()
             }
         };
@@ -11464,9 +11472,7 @@ struct WakeNotificationListener {
 }
 
 impl WakeNotificationListener {
-    fn new(events: &RuntimeEventSender) -> Self {
-        // Read before subscribing, so the receiver misses nothing newer.
-        let recovery_watermark = notifications::unix_now_seconds();
+    fn new(events: &RuntimeEventSender, recovery_watermark: u64) -> Self {
         Self {
             events: events.subscribe(),
             pending: WakeNotificationDrain::default(),

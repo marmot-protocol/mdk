@@ -92,7 +92,7 @@ use storage_sqlite::{ReceivedPrivateKeyPackage, StashedSiblingWelcome};
 
 use super::AppClient;
 use super::device_group::Exchange;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::private_key_packages";
 
@@ -268,7 +268,7 @@ impl AppClient {
             &request.from,
             request.want as usize,
             Some(message_id),
-            unix_now_seconds(),
+            self.wall_now_seconds(),
             request.ciphersuite,
         )?;
         tracing::debug!(
@@ -306,7 +306,7 @@ impl AppClient {
         let account = MemberId::new(hex::decode(&account.account_id_hex)?);
         let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
         let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let issuer_slot_hex = hex::encode(hand_off.from);
         let received = hand_off
             .key_packages
@@ -408,7 +408,7 @@ impl AppClient {
             message_id_hex: hex::encode(message_id.as_slice()),
             content: bytes,
             created_at,
-            received_at: unix_now_seconds(),
+            received_at: self.wall_now_seconds(),
             held_group_id_hex: None,
         }))
     }
@@ -483,7 +483,7 @@ impl AppClient {
         let account = self.account_storage()?;
         let storage = account.app_storage();
         let issued = self.runtime.issued_private_key_packages()?;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let (mut joined, mut held, mut refused, mut withdrawn, mut expired, mut failed) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         for record in stashed {
@@ -617,7 +617,7 @@ impl AppClient {
     /// this runs even while network maintenance is paused or cursors are
     /// frozen. A failure waits for the next pass.
     pub(crate) fn discard_expired_sibling_key_packages(&mut self) {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let result = self
             .runtime
             .discard_private_key_packages(now, None)
@@ -681,7 +681,7 @@ impl AppClient {
     }
 
     async fn try_sibling_key_package_upkeep(&mut self, held: &[GroupId]) -> Result<(), AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
         };
@@ -1067,7 +1067,7 @@ impl AppClient {
             .runtime
             .invite_key_package_requirements(chat)
             .map_err(marmot_session::SessionError::from)?;
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let stock = self.prepared_private_key_packages(issuer, &exchange, now, selection)?;
         for record in stock.compatible_records(&requirements, &BTreeSet::new(), now) {
             let sibling = SiblingKeyPackage {
@@ -1098,7 +1098,7 @@ impl AppClient {
         }
         Ok(self
             .app_storage()?
-            .take_received_private_key_package_exact(candidate, unix_now_seconds())?)
+            .take_received_private_key_package_exact(candidate, self.wall_now_seconds())?)
     }
 
     /// What this device's copy of `chat` says about the invitation it came
@@ -1225,7 +1225,7 @@ impl AppClient {
             ) || matches!(error, AppError::RatchetTreeBlobUploadFailed))
                 && self
                     .app_storage()?
-                    .return_received_private_key_package(&candidate, unix_now_seconds())?
+                    .return_received_private_key_package(&candidate, self.wall_now_seconds())?
             {
                 // Back in stock as a hand-off would put it: this pass's selection
                 // sees it again, and a chat waiting for this sibling's stock wakes.
@@ -1290,7 +1290,7 @@ impl AppClient {
             self.sibling_welcome_retirement_cursor = Some(id.clone());
             if self.runtime.sibling_welcome_resend_has_ended(
                 &MessageId::new(id.clone()),
-                Timestamp(unix_now_seconds()),
+                Timestamp(self.wall_now_seconds()),
             )? {
                 storage.delete_sibling_welcome_resend(&id)?;
             } else {
@@ -1394,7 +1394,7 @@ impl AppClient {
         let mut sent = 0usize;
         for owed in self
             .runtime
-            .owed_sibling_welcomes(Timestamp(unix_now_seconds()))?
+            .owed_sibling_welcomes(Timestamp(self.wall_now_seconds()))?
         {
             if let Some(carrier) = &owed.carrier
                 && (self.sibling_welcome_carriers.contains(carrier)
@@ -1605,7 +1605,7 @@ impl AppClient {
         sibling: &DeviceSlotId,
     ) -> Result<(), AppError> {
         self.runtime
-            .discard_private_key_packages(unix_now_seconds(), Some(sibling))?;
+            .discard_private_key_packages(self.wall_now_seconds(), Some(sibling))?;
         self.app_storage()?
             .delete_received_private_key_packages_from(&hex::encode(sibling))?;
         Ok(())

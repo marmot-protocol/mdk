@@ -1780,13 +1780,14 @@ impl NotificationResolver {
     /// The chat's effective mute and whether its mode is `DirectMentionsOnly`.
     fn chat_filter(
         &mut self,
+        app: &MarmotApp,
         storage: &SqliteAppStorage,
         account_label: &str,
         group_id_hex: &str,
     ) -> Result<(bool, bool), AppError> {
         let key = (account_label.to_owned(), group_id_hex.to_owned());
         if let Some((until, mentions_only)) = self.chat_filters.get(&key) {
-            let muted = until.is_none_or(|until| until > unix_now_ms());
+            let muted = until.is_none_or(|until| until > app.wall_now_ms());
             return Ok((muted, *mentions_only));
         }
         // The caller already resolved the group. Avoid a second group lookup.
@@ -2177,7 +2178,7 @@ fn notification_update_from_classified_group_state(
     // A group-state notice is never a direct mention, so a muted chat or a
     // `DirectMentionsOnly` one drops it.
     let (muted, mentions_only) =
-        match resolver.chat_filter(&storage, account_label, notice.group_id_hex) {
+        match resolver.chat_filter(app, &storage, account_label, notice.group_id_hex) {
             Ok(filter) => filter,
             Err(AppError::UnknownGroup(_)) => (false, false),
             Err(err) => return Err(err),
@@ -2220,7 +2221,7 @@ fn notification_update_from_classified_group_state(
         sticker: None,
         reaction_emoji: None,
         reacted_to_preview: None,
-        timestamp_ms: unix_now_ms(),
+        timestamp_ms: app.wall_now_ms(),
         is_from_self,
     }))
 }
@@ -2306,7 +2307,7 @@ fn notification_update_from_message(
         .message
         .retention
         .and_then(|retention| retention.expires_at)
-        .is_some_and(|expires_at| expires_at <= unix_now_seconds())
+        .is_some_and(|expires_at| expires_at <= app.wall_now_seconds())
         || storage
             .timeline_message_target(&group_id_hex, &event.message.message_id_hex)?
             .is_some_and(|row| row.deleted || row.invalidated)
@@ -2322,7 +2323,7 @@ fn notification_update_from_message(
         Err(err) => return Err(err),
     };
     let (muted, mentions_only) =
-        match resolver.chat_filter(&storage, &event.account_label, &group_id_hex) {
+        match resolver.chat_filter(app, &storage, &event.account_label, &group_id_hex) {
             Ok(filter) => filter,
             Err(AppError::UnknownGroup(_)) => return Ok(None),
             Err(err) => return Err(err),
@@ -2424,7 +2425,7 @@ fn notification_update_from_message(
         sticker: crate::sticker_ref_from_message(&event.message),
         reaction_emoji,
         reacted_to_preview,
-        timestamp_ms: unix_now_ms(),
+        timestamp_ms: app.wall_now_ms(),
         is_from_self: from_receiver || is_signed_in_here(app, &event.message.sender),
     }))
 }
@@ -2537,7 +2538,7 @@ fn notification_update_from_group_join(
         sticker: None,
         reaction_emoji: None,
         reacted_to_preview: None,
-        timestamp_ms: unix_now_ms(),
+        timestamp_ms: app.wall_now_ms(),
         is_from_self: sender_id == account_id_hex,
     }))
 }

@@ -35,7 +35,7 @@ use storage_sqlite::{DeviceActivityRecord, DeviceHeartbeatSent};
 
 use super::AppClient;
 use super::device_group::KIND_DEVICE_HEARTBEAT;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::device_heartbeats";
 
@@ -242,7 +242,7 @@ impl AppClient {
                 return Err(AppError::DeviceGroupRefused("sender_not_tagged"));
             }
         };
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.app
             .account_storage(&self.state.label)?
             .app_storage()

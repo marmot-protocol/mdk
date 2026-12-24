@@ -75,7 +75,7 @@ use super::device_heartbeats::sibling_inactive;
 use super::device_pairing::DeviceLinkChoices;
 use super::device_renames::fresh_rename_id;
 use super::{AppClient, UnpublishedWelcomeDelivery, UnpublishedWelcomeKind, group_is_terminal};
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 /// A link both devices confirmed, as device pairing produces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,7 +357,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("key_package_not_confirmed"));
         }
 
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let mut roster = DeviceRosterV1::default();
         OsRng.fill_bytes(roster.leaf_tag_key.as_mut());
         // The founding roster lists only this device, its rejections and its
@@ -538,7 +538,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("roster_unsupported"));
         }
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.reconcile_pending_device_link_cancel()?;
         self.end_welcome_waits(now)?;
         if self.stored_group(&link.device_group_id)?.is_some() {
@@ -681,7 +681,7 @@ impl AppClient {
             }
             return Ok(storage.device_group(&group_id_hex)?.is_some());
         }
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         if storage
             .device_group(&group_id_hex)?
             .is_some_and(|record| record.trust == DeviceGroupTrust::AwaitingWelcome)
@@ -737,7 +737,7 @@ impl AppClient {
     /// Otherwise the row goes, and a device group the engine holds settles
     /// like any other held one.
     pub(crate) fn reconcile_device_groups(&mut self) -> Result<(), AppError> {
-        self.end_welcome_waits(unix_now_seconds())?;
+        self.end_welcome_waits(self.wall_now_seconds())?;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         for record in storage.device_groups()? {
             if record.trust != DeviceGroupTrust::Creating {
@@ -861,7 +861,7 @@ impl AppClient {
             add_to_all_chats: false,
             bring_history: false,
         };
-        let wait_ends = unix_now_seconds().saturating_add(WELCOME_WAIT_SECS);
+        let wait_ends = self.wall_now_seconds().saturating_add(WELCOME_WAIT_SECS);
         let group_id = self.create_device_group(&link, &choices, wait_ends).await?;
         // The device group stands either way: an undelivered Welcome stays owed.
         let _ = self.drive_unpublished_welcome_delivery(None).await;
@@ -1229,7 +1229,7 @@ impl AppClient {
             .into_iter()
             .map(|activity| (activity.slot_id_hex.clone(), activity))
             .collect();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let group_id_hex = hex::encode(group_id.as_slice());
         let removing: std::collections::BTreeSet<String> = storage
             .app_storage()

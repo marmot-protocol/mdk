@@ -1069,7 +1069,7 @@ impl AppClient {
         {
             return now_ms;
         }
-        notifications::unix_now_ms()
+        self.wall_now_ms()
     }
 
     /// When this device's join to `group_id` completed, or `None` while it
@@ -1088,7 +1088,7 @@ impl AppClient {
             Ok(Some(fetch)) => fetch
                 .completion
                 .map(|completion| i64::try_from(completion.completed_at_ms).unwrap_or(i64::MAX)),
-            Ok(None) => Some(notifications::unix_now_ms()),
+            Ok(None) => Some(self.wall_now_ms()),
             Err(error) => {
                 tracing::warn!(
                     target: "marmot_app::notifications",

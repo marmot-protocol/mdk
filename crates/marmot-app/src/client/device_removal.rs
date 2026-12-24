@@ -74,7 +74,7 @@ use storage_sqlite::{DeviceRemovalRecord, SqliteAppStorage};
 
 use super::AppClient;
 use super::device_group::device_slot;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 const TARGET: &str = "marmot_app::client::device_removal";
 
@@ -154,7 +154,7 @@ impl AppClient {
             .record_device_removal(
                 &hex::encode(group_id.as_slice()),
                 &hex::encode(slot),
-                unix_now_seconds(),
+                self.wall_now_seconds(),
             )?;
         self.linked_devices_changed = true;
         self.drive_device_removals().await;
@@ -334,7 +334,7 @@ impl AppClient {
                 storage.set_device_removal_slot_withdrawn(
                     &removal.group_id_hex,
                     &removal.slot_hex,
-                    Some(unix_now_seconds()),
+                    Some(self.wall_now_seconds()),
                 )?;
             }
             Ok::<_, AppError>(())
@@ -425,7 +425,7 @@ impl AppClient {
         slot: &DeviceSlotId,
         removal: &DeviceRemovalRecord,
     ) -> Result<(), AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         if removal
             .requested_at
             .saturating_add(REMOVED_RECORD_LIFETIME_SECS)
@@ -625,7 +625,7 @@ impl AppClient {
         // One clock reading for the whole pass: the keys that found a held
         // leaf are the ones renewed, even when the removals awaited between
         // the lookup and the renewal cross the 30-day cutoff.
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Ok(());
         };
@@ -723,7 +723,7 @@ impl AppClient {
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Ok(0);
         };
-        let gone = self.gone_devices(&group_id, &roster, unix_now_seconds())?;
+        let gone = self.gone_devices(&group_id, &roster, self.wall_now_seconds())?;
         if gone.slots.is_empty() {
             return Ok(0);
         }
@@ -807,7 +807,7 @@ impl AppClient {
         roster: &DeviceRosterV1,
     ) -> Result<BTreeSet<DeviceSlotId>, AppError> {
         Ok(self
-            .gone_devices(group_id, roster, unix_now_seconds())?
+            .gone_devices(group_id, roster, self.wall_now_seconds())?
             .slots)
     }
 
@@ -818,7 +818,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<RosterTagKey>, AppError> {
-        self.remembered_tag_keys_at(group_id, unix_now_seconds())
+        self.remembered_tag_keys_at(group_id, self.wall_now_seconds())
     }
 
     /// [`Self::remembered_tag_keys`] as of `now`, for a pass that reads them

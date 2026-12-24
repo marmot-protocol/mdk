@@ -163,9 +163,6 @@
     "crates/marmot-app/src/runtime/account_worker/tests/automatic_group_recovery_tests.rs": {
       "sleep": 7
     },
-    "crates/marmot-app/src/runtime/account_worker/tests/frozen_lazy_hydration_tests.rs": {
-      "sleep": 1
-    },
     "crates/marmot-app/src/runtime/account_worker/tests/local_submission_queue_tests.rs": {
       "sleep": 3,
       "short_timeout": 1
@@ -220,13 +217,10 @@
       "short_timeout": 3
     },
     "crates/marmot-app/src/tests/canonical_membership.rs": {
-      "sleep": 3
+      "sleep": 2
     },
     "crates/marmot-app/src/tests/canonical_membership/admin_sign_out.rs": {
       "sleep": 5
-    },
-    "crates/marmot-app/src/tests/canonical_membership/rival_branch_leave.rs": {
-      "sleep": 1
     },
     "crates/marmot-app/src/tests/conversation_cold_open.rs": {
       "sleep": 1
@@ -243,12 +237,6 @@
     "crates/marmot-app/src/tests/device_group/history_delivery.rs": {
       "sleep": 1
     },
-    "crates/marmot-app/src/tests/device_group/inactivity.rs": {
-      "sleep": 1
-    },
-    "crates/marmot-app/src/tests/device_group/private_key_packages.rs": {
-      "sleep": 2
-    },
     "crates/marmot-app/src/tests/device_group/removal.rs": {
       "sleep": 1
     },
@@ -259,9 +247,6 @@
       "sleep": 3,
       "short_timeout": 1
     },
-    "crates/marmot-app/src/tests/device_pairing/linked_device_chats.rs": {
-      "sleep": 1
-    },
     "crates/marmot-app/src/tests/draft_lifecycle.rs": {
       "sleep": 1
     },
@@ -269,9 +254,6 @@
       "sleep": 3
     },
     "crates/marmot-app/src/tests/invite_recovery.rs": {
-      "sleep": 1
-    },
-    "crates/marmot-app/src/tests/key_package_relay_lists.rs": {
       "sleep": 1
     },
     "crates/marmot-app/src/tests/message_journeys.rs": {
@@ -286,9 +268,6 @@
     },
     "crates/marmot-app/src/tests/push_announce.rs": {
       "sleep": 2
-    },
-    "crates/marmot-app/src/tests/reinit_continuity.rs": {
-      "sleep": 1
     },
     "crates/marmot-app/src/tests/relay_plane_runtime.rs": {
       "sleep": 4
@@ -306,7 +285,7 @@
       "sleep": 1
     },
     "crates/marmot-app/tests/app/cursor_persistence.rs": {
-      "sleep": 2
+      "sleep": 1
     },
     "crates/marmot-app/tests/app/epoch_stall_backfill_audit.rs": {
       "sleep": 6
