@@ -1033,3 +1033,148 @@ async fn unanswered_indexers_leave_the_answered_relays_verdict() {
     );
     assert!(asked_indexer_for_relay_lists(&fetcher));
 }
+
+/// A member whose write-relay list names `outboxes` relays. The runtime relay
+/// serves only that list; the last relay in read order is the only one that
+/// serves the member's inbox list and KeyPackage.
+async fn member_with_useful_relay_last_of(
+    outboxes: usize,
+) -> (
+    tempfile::TempDir,
+    crate::MarmotApp,
+    String,
+    std::sync::Arc<crate::tests::MemberResolutionDirectoryFetcher>,
+) {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (directory, app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    let relays = (0..outboxes)
+        .map(|index| format!("wss://outbox-{index:02}.example"))
+        .collect::<Vec<_>>();
+    let (mut relay_list, served) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_NIP65_RELAY_LIST);
+    relay_list[0].tags = relays
+        .iter()
+        .map(|relay| vec!["r".into(), relay.clone(), "write".into()])
+        .collect();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), relay_list),
+        (relays.last().unwrap().clone(), served),
+    ]);
+    (directory, app, accounts[0].account_id_hex.clone(), fetcher)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A write-relay list longer than one route is read in several, so a member
+/// whose only useful relay is past the first route can be invited (mdk#3907).
+async fn member_outboxes_past_one_route_are_read() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(24).await;
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("the last listed relay serves the member's records");
+    assert_eq!(resolved.len(), 1);
+    for request in fetcher.requests.lock().unwrap().iter() {
+        assert!(request.endpoints.len() <= 16, "{request:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// One lookup reads a bounded number of listed relays, and the ones it leaves
+/// unread keep the member's verdict open.
+async fn member_outboxes_past_the_read_limit_leave_the_lookup_incomplete() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(40).await;
+
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("the only useful relay is past the read limit");
+    assert!(
+        matches!(
+            &error,
+            DirectoryError::DirectoryLookupIncomplete(recipient) if recipient == &account_id
+        ),
+        "{error:?}"
+    );
+    let asked = fetcher
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|request| request.endpoints.clone())
+        .filter(|endpoint| endpoint.0.starts_with("wss://outbox-"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(asked.len(), 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Past the read limit the relays a member lists first are the ones read, for
+/// its relay lists as for its KeyPackage, whatever their names sort to.
+async fn member_outboxes_past_the_read_limit_are_read_in_listed_order() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(40).await;
+    fetcher
+        .events_by_endpoint
+        .lock()
+        .unwrap()
+        .get_mut("wss://directory.example")
+        .unwrap()[0]
+        .tags
+        .reverse();
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("the first listed relay serves the member's records");
+    assert_eq!(resolved.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member whose runtime relays serve its inbox list but no write-relay list
+/// has that list read from the discovery indexers, and its KeyPackage from the
+/// relays the list names.
+async fn member_write_relays_are_resolved_on_discovery_indexers() {
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let of_kind = |kind: Option<u64>| {
+        events
+            .iter()
+            .filter(|event| match kind {
+                Some(kind) => event.kind == kind,
+                None => {
+                    ![KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST].contains(&event.kind)
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        (
+            "wss://directory.example".to_owned(),
+            of_kind(Some(KIND_MARMOT_INBOX_RELAY_LIST)),
+        ),
+        (
+            "wss://indexer.example".to_owned(),
+            of_kind(Some(KIND_NIP65_RELAY_LIST)),
+        ),
+        ("wss://shared.example".to_owned(), of_kind(None)),
+    ]);
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("the indexer names the relay that serves the KeyPackage");
+    assert_eq!(resolved.len(), 1);
+}

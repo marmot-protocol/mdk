@@ -39,9 +39,13 @@ accounts with ordered per-account `member_outcomes`, including typed failures fo
 set is a report, not permission to create a group without its requested members. `Atomic` returns the first recipient
 failure instead. Invalid references, storage failures and fetch-resource errors remain global errors under both
 policies. Incomplete relay reads can fall back per account; an error from the completion fetch aborts the lookup.
-Over-budget published member routes remain account-local and do not renew prewarm readiness.
+A member can list more relays than one request may carry. Each read asks up to 32 of them, in parallel requests of at
+most 16. Relays past 32 stay unread, so that member's lookup is incomplete and never reports a missing KeyPackage.
+Incomplete member routes remain account-local and do not renew prewarm readiness.
 Composition prewarm retains its atomic readiness contract.
 The outbox hop skips every relay discovery already asked, whether it answered or stalled.
+Members still missing a safe inbox list or a safe NIP-65 write relay are then looked up on the discovery indexers, which
+only add routes.
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 Within one member lookup, later reads can reuse a relay connection that completed an earlier read.
 Each read still sends fresh queries and checks its own coverage.
