@@ -297,6 +297,111 @@ impl Marmot {
             self.assertEqual(overridden["target_base_version"], "0.19.1")
 
 
+class CAbiDiffTests(unittest.TestCase):
+    """CI reports a PR's C declaration changes from the inventories at its base and merge commits."""
+
+    HEADER = """\
+/** Publish an inbox list. */
+#define MARMOT_FLAG_CREATE_INBOX 1
+
+typedef struct MarmotAccount {
+  const char *account_id;
+  uint32_t unread;
+} MarmotAccount;
+
+void marmot_account_free(struct MarmotAccount *ptr);
+
+MarmotStatus marmot_accounts(const struct MarmotClient *client, struct MarmotAccount **out);
+"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        _git(self.repo, "init")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+            _git(self.repo, "config", key, value)
+        (self.repo / classifier.C_HEADER_PATH).parent.mkdir(parents=True)
+
+    def commit(self, header: str) -> str:
+        """Commit the inventory of a generated header, which stays untracked."""
+        (self.repo / classifier.C_HEADER_PATH).write_text(header, encoding="utf-8")
+        self.assertEqual(classifier.main(["--root", str(self.repo), "--c-abi", "write"]), 0)
+        return self.commit_inventory()
+
+    def commit_inventory(self) -> str:
+        _git(self.repo, "add", classifier.C_ABI_PATH)
+        _git(self.repo, "commit", "--allow-empty", "-m", "Record declarations")
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def diff(self, base: str, target: str) -> tuple[int, str, str]:
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            status = classifier.main([
+                "--root", str(self.repo), "--c-abi", "diff", "--baseline-ref", base, "--target-ref", target,
+            ])
+        return status, out.getvalue(), err.getvalue()
+
+    def test_moved_and_documented_declarations_are_not_a_change(self):
+        base = self.commit(self.HEADER)
+        constant, struct, free, accounts = self.HEADER.removesuffix("\n").split("\n\n")
+        documented = struct.replace("  uint32_t unread;", "  /** Unread messages. */\n  uint32_t unread; // since 1.0")
+        target = self.commit("\n\n".join([accounts, documented, "/** Free it once. */\n" + free, constant]) + "\n")
+        self.assertEqual(self.diff(base, target), (0, "", ""))
+
+    def test_changed_declarations_are_diffed_by_member(self):
+        base = self.commit(self.HEADER)
+        free = "void marmot_account_free(struct MarmotAccount *ptr);"
+        for name, old, new, expected in (
+            ("constant value", "CREATE_INBOX 1", "CREATE_INBOX 2",
+             ["-#define MARMOT_FLAG_CREATE_INBOX 1", "+#define MARMOT_FLAG_CREATE_INBOX 2"]),
+            ("retyped field", "uint32_t unread", "uint64_t unread", ["-  uint32_t unread;", "+  uint64_t unread;"]),
+            ("retyped parameter", "MarmotAccount **out", "MarmotAccount *out",
+             ["-  struct MarmotAccount **out);", "+  struct MarmotAccount *out);"]),
+            ("renamed function", "marmot_account_free", "marmot_account_release",
+             ["-" + free, "+" + free.replace("_free", "_release")]),
+            ("removed function", free, "", ["-" + free]),
+            ("added function", free, free + "\nvoid marmot_ping(void);", ["+void marmot_ping(void);"]),
+        ):
+            with self.subTest(name):
+                target = self.commit(self.HEADER.replace(old, new))
+                status, out, err = self.diff(base, target)
+                self.assertEqual((status, err), (0, ""))
+                changes = [line for line in out.splitlines()
+                           if line.startswith(("-", "+")) and not line.startswith(("---", "+++"))]
+                self.assertEqual(changes, expected)
+
+    def test_a_base_that_predates_recorded_constants_skips_only_constants(self):
+        self.commit(self.HEADER)
+        inventory = self.repo / classifier.C_ABI_PATH
+        abi = json.loads(inventory.read_text(encoding="utf-8"))
+        del abi["constants"]
+        inventory.write_text(json.dumps(abi), encoding="utf-8")
+        base = self.commit_inventory()
+
+        status, out, err = self.diff(base, self.commit(self.HEADER))
+        self.assertEqual((status, out), (0, ""))
+        self.assertIn("constants are not compared", err)
+
+        target = self.commit(self.HEADER.replace("uint32_t unread", "uint64_t unread"))
+        self.assertIn("+  uint64_t unread;", self.diff(base, target)[1])
+
+    def test_an_unreadable_base_inventory_is_an_error(self):
+        _git(self.repo, "commit", "--allow-empty", "-m", "Record nothing")
+        absent = _git(self.repo, "rev-parse", "HEAD")
+        (self.repo / classifier.C_ABI_PATH).write_text("{", encoding="utf-8")
+        malformed = self.commit_inventory()
+        target = self.commit(self.HEADER)
+        for base, message in (
+            ("0" * 40, f"failed to inspect {classifier.C_ABI_PATH}"),
+            (absent, f"no {classifier.C_ABI_PATH} at {absent}"),
+            (malformed, "Expecting property name"),
+        ):
+            with self.subTest(message):
+                status, out, err = self.diff(base, target)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn(message, err)
+
+
 class RcReleaseRulesTests(unittest.TestCase):
     def test_rc_workspace_dev_compatibility_allows_minor_and_preceding_patch(self):
         self.assertTrue(rc_release.rc_matches_workspace_dev("0.20.0-rc.1", "0.20.0-dev"))

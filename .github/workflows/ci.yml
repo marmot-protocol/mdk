@@ -786,6 +786,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
+          # Include the PR base, whose abi.json the C declarations are compared with.
+          fetch-depth: 2
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
@@ -838,33 +840,8 @@ jobs:
             crates/marmot-uniffi/API-REFERENCE.md
           if-no-files-found: error
 
-      - name: Check out exact PR base for C ABI comparison
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.changes.outputs.pr_base }}
-          path: abi-base
-          persist-credentials: false
-
-      - name: Select cbindgen for the PR base
-        if: github.event_name == 'pull_request'
-        id: base-cbindgen
-        run: |
-          set -euo pipefail
-          if [[ ! -s abi-base/crates/marmot-c/include/marmot.h ]]; then
-            version="$(bash abi-base/crates/marmot-c/c-header.sh --print-version)"
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            if [[ "$(cbindgen --version)" != "cbindgen $version" ]]; then
-              echo "tool=cbindgen@$version" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-
-      - name: Install cbindgen for the PR base
-        if: steps.base-cbindgen.outputs.tool != ''
-        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
-        with:
-          tool: ${{ steps.base-cbindgen.outputs.tool }}
-
+      # The header step proved that this commit's abi.json matches its header.
+      # The base passed the same check, so read its copy instead of building it.
       - name: Compare C declarations
         if: github.event_name == 'pull_request'
         id: c-abi
@@ -872,37 +849,15 @@ jobs:
           BASE_SHA: ${{ needs.changes.outputs.pr_base }}
         run: |
           set -euo pipefail
-          header=crates/marmot-c/include/marmot.h
-          # Older bases ship a CI-checked header; later bases generate it on demand.
-          if [[ ! -s "abi-base/$header" ]]; then
-            # Transition bases predating pure-Rust marmot-markdown still run an
-            # Odin build script when generating their C header.
-            if [[ -f "abi-base/scripts/install-odin.sh" ]]; then
-              bash abi-base/scripts/install-odin.sh "$RUNNER_TEMP/abi-base-odin"
-              ODIN="$RUNNER_TEMP/abi-base-odin/odin" bash abi-base/crates/marmot-c/c-header.sh
-            else
-              bash abi-base/crates/marmot-c/c-header.sh
-            fi
-          fi
-          [[ -s "abi-base/$header" && -s "$header" ]]
-
-          # Strip comments without expanding macros or choosing a C/C++ branch.
-          declarations() {
-            gcc -E -P -dD -fpreprocessed -Wno-pragma-once-outside-header -x c "$1" |
-              clang-format --assume-filename=marmot.h \
-                --style='{BasedOnStyle: LLVM, SortIncludes: Never, ColumnLimit: 100}'
-          }
-          declarations "abi-base/$header" > "$RUNNER_TEMP/base-declarations.h"
-          declarations "$header" > "$RUNNER_TEMP/merge-declarations.h"
           patch="$RUNNER_TEMP/c-abi.diff"
+          python3 scripts/classify_release_impact.py --c-abi diff \
+            --baseline-ref "$BASE_SHA" --target-ref "$GITHUB_SHA" > "$patch"
           state=unchanged
-          if diff -u --label "base/$BASE_SHA/marmot.h" "$RUNNER_TEMP/base-declarations.h" \
-            --label "merge/$GITHUB_SHA/marmot.h" "$RUNNER_TEMP/merge-declarations.h" > "$patch"; then
-            echo 'No C declaration changes.' > "$patch"
-          else
-            [[ $? -eq 1 ]]
+          if [[ -s "$patch" ]]; then
             state=changed
             echo 'C ABI declarations changed. See the C ABI diff artifact.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No C declaration changes.' > "$patch"
           fi
           echo "state=$state" >> "$GITHUB_OUTPUT"
 

@@ -1,4 +1,9 @@
 {
+  "constants": {
+    "MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST": "#define MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST 1",
+    "MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND": "#define MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND 2",
+    "MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY": "#define MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY 4"
+  },
   "functions": {
     "marmot_abandon_uploaded_media": "MarmotStatus marmot_abandon_uploaded_media(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const struct MarmotMediaAttachmentReference *attachments, uintptr_t attachments_len);",
     "marmot_accept_external_tree_invite": "MarmotStatus marmot_accept_external_tree_invite(const struct MarmotClient *client, const char *account_ref, const char *delivery_id_hex, struct MarmotExternalTreeInviteAcceptOutcome **out);",
