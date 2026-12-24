@@ -2106,4 +2106,55 @@ mod tests {
             "restored draining live frames must preserve arrival order ahead of newer live input"
         );
     }
+
+    /// Backpressured untracked group frames queued in the non-ingress outbox
+    /// must keep their arrival order when a tracked live frame forces the
+    /// draining batch to rejoin the group buffer.
+    #[tokio::test]
+    async fn outbox_rejoin_preserves_same_second_untracked_order() {
+        let (mut coverage, id, _) = fenced_coverage(false);
+        let (tx, _rx) = mpsc::channel(1);
+        replay(&mut coverage, &id, &[], &tx);
+        // Fill the channel so untracked group deliveries queue in `outbox`.
+        tx.try_send(delivery(0, 100, 0x01, &id, 1)).unwrap();
+
+        coverage
+            .stage_delivery(
+                delivery(0, 300, 0xF0, "local-publish", 1),
+                None,
+                ReplayInput::Untracked,
+                &tx,
+            )
+            .unwrap();
+        coverage
+            .stage_delivery(
+                delivery(0, 300, 0x80, "local-publish", 1),
+                None,
+                ReplayInput::Untracked,
+                &tx,
+            )
+            .unwrap();
+
+        let drained = coverage.take_ready_deliveries();
+        assert_eq!(drained.len(), 2);
+
+        // A tracked live frame arrives while the drain waits for capacity,
+        // forcing the two outbox frames to rejoin `group.events`.
+        coverage.flushing = true;
+        stage_live(&mut coverage, delivery(0, 300, 0x10, &id, 1), &tx);
+        assert!(coverage.draining_rejoins(&drained[0].delivery));
+        coverage.restore_draining(VecDeque::from(drained));
+        coverage.flushing = false;
+
+        let redrained = coverage.take_ready_deliveries();
+        let seeds: Vec<u8> = redrained
+            .iter()
+            .map(|item| item.delivery.message.id.as_slice()[1])
+            .collect();
+        assert_eq!(
+            seeds,
+            vec![0xF0, 0x80, 0x10],
+            "outbox group frames must keep arrival order after rejoin ahead of later live input"
+        );
+    }
 }

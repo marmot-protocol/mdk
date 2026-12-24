@@ -155,21 +155,12 @@ impl ReplayBatchData {
         let mut merged = VecDeque::with_capacity(self.deliveries.len() + frames.len());
         let mut old = std::mem::take(&mut self.deliveries).into_iter().peekable();
         let mut new = frames.into_iter().peekable();
+        // Overlap dedup above removed any duplicate ids, so remaining keys are distinct.
         while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
-            match a.key().cmp(&b.key()) {
-                std::cmp::Ordering::Less => merged.push_back(old.next().expect("old native frame")),
-                std::cmp::Ordering::Greater => {
-                    merged.push_back(new.next().expect("new native frame"))
-                }
-                std::cmp::Ordering::Equal => {
-                    let mut kept = old.next().expect("old native frame");
-                    let duplicate = new.next().expect("duplicate native frame");
-                    if duplicate.origin == ReplayFrameOrigin::Retained {
-                        kept.origin = ReplayFrameOrigin::Retained;
-                    }
-                    self.bytes -= duplicate.delivery.message.payload.len();
-                    merged.push_back(kept);
-                }
+            if a.key() <= b.key() {
+                merged.push_back(old.next().expect("old native frame"));
+            } else {
+                merged.push_back(new.next().expect("new native frame"));
             }
         }
         merged.extend(old);

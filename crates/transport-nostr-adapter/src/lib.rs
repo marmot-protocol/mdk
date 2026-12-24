@@ -3417,7 +3417,7 @@ struct AccountReplayCoverage {
     buffered_items: usize,
     releasing_bytes: usize,
     releasing_items: usize,
-    outbox: VecDeque<TransportDelivery>,
+    outbox: VecDeque<DrainingDelivery>,
     inbox_placements: usize,
     /// Covers retired windows and wider reconciliation bodies until scope exit.
     retained_since: Option<u64>,
@@ -4453,7 +4453,12 @@ impl AccountReplayCoverage {
         }
         self.buffered_items += 1;
         self.buffered_bytes += bytes;
-        self.outbox.push_back(delivery);
+        let live_seq = delivery
+            .group_id_hint
+            .is_some()
+            .then(|| self.next_live_seq());
+        self.outbox
+            .push_back(DrainingDelivery { delivery, live_seq });
         self.wake_replay();
         Ok(())
     }
@@ -4746,14 +4751,7 @@ impl AccountReplayCoverage {
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let mut deliveries = self
-            .outbox
-            .drain(..)
-            .map(|delivery| DrainingDelivery {
-                delivery,
-                live_seq: None,
-            })
-            .collect::<Vec<_>>();
+        let mut deliveries = self.outbox.drain(..).collect::<Vec<_>>();
         let ready_count = deliveries.len();
         self.buffered_items -= ready_count;
         self.buffered_bytes -= deliveries
@@ -4833,7 +4831,10 @@ impl AccountReplayCoverage {
             let Some(group_id) = delivery.group_id_hint.as_ref() else {
                 self.buffered_items += 1;
                 self.buffered_bytes += bytes;
-                self.outbox.push_back(delivery);
+                self.outbox.push_back(DrainingDelivery {
+                    delivery,
+                    live_seq: item.live_seq,
+                });
                 continue;
             };
             let id = delivery
