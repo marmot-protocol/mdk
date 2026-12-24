@@ -114,9 +114,8 @@ impl MarmotApp {
     }
 
     /// Inject a test-only manual wall and convergence clock into every
-    /// `AccountDeviceRuntime` and engine opened by this `MarmotApp` (and its
-    /// `load_state` legacy-route stamping). Call before cloning the app or
-    /// opening accounts.
+    /// `AccountDeviceRuntime`, engine, and `MarmotApp` internal wall-clock read
+    /// under this `MarmotApp`. Call before cloning the app or opening accounts.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn with_session_clock_for_test(mut self, clock: ManualSessionClock) -> Self {

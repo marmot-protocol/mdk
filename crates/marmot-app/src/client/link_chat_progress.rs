@@ -13,7 +13,7 @@ use storage_sqlite::{LinkChatPage, LinkChatReport};
 use super::AppClient;
 use super::device_group::{Exchange, device_slot};
 use super::linked_device_chats::{LINK_CHAT_ADD_SECS, NewDevice};
-use crate::{AppError, LinkChatProgress, SelfMembership, unix_now_seconds};
+use crate::{AppError, LinkChatProgress, SelfMembership};
 
 pub(super) const KIND_LINK_CHAT_INVENTORY: u64 = 477;
 const PAGE_SIZE: usize = 128;
@@ -108,7 +108,7 @@ impl AppClient {
             .map(|g| chat_token(&link, g.as_slice()))
             .collect();
         tokens.sort_unstable();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let storage = self.app_storage()?;
         let slot_hex = hex::encode(slot);
         let report = LinkChatReport {
@@ -216,7 +216,7 @@ impl AppClient {
         let Ok(page) = serde_json::from_str::<InventoryPage>(content) else {
             return Ok(());
         };
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         if page.v != 1
             || page.revision == 0
             || page.expires_at <= now

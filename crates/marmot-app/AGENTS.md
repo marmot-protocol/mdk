@@ -1635,7 +1635,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   product collector only through `marmot_observability::wiring`, consent lock before state lock), `projection.rs` (legacy account
   projection import), `messages/` (`AppMessageIntent` and custom-event intents), `local_open_test_gate.rs` and
   `test_support.rs` (test-only gates/helpers, including `ManualSessionClock` / `MarmotApp::with_session_clock_for_test`
-  which thread a manual wall and convergence clock into opened `AccountDeviceRuntime`s under `test`/`test-support`), `worker_fences.rs` (named account-worker fences for tests, under
+  which thread a manual wall and convergence clock into opened `AccountDeviceRuntime`s and `MarmotApp` internal wall-clock reads under `test`/`test-support`), `worker_fences.rs` (named account-worker fences for tests, under
   `test-support`).
 - `src/runtime/`: `worker_startup.rs` (per-account startup admission and retry backoff),
   `account_worker/recovery_credits.rs` (process-wide recovery credit pool), `account_worker/read_queue.rs` (host-read

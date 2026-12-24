@@ -523,7 +523,7 @@ impl AppClient {
             platform,
             server_pubkey_hex,
         )?;
-        let now_ms = u64::try_from(notifications::unix_now_ms().max(0)).unwrap_or(0);
+        let now_ms = u64::try_from(self.wall_now_ms().max(0)).unwrap_or(0);
         let owner_ts = prev.map_or(now_ms, |p| now_ms.max(p.saturating_add(1)));
         if owner_ts > PUSH_RECORD_V2_MAX_OWNER_TS {
             return Err(AppError::InvalidPushToken(
@@ -677,7 +677,7 @@ impl AppClient {
                     && t.server_pubkey_hex == server_pubkey_hex
             })
             .map(|t| t.owner_ts);
-        let now_ms = notifications::unix_now_ms().max(0);
+        let now_ms = self.wall_now_ms().max(0);
         Ok(prev_live
             .chain(prev_tomb)
             .max()
@@ -784,7 +784,7 @@ impl AppClient {
                 &account.label,
                 &group_id_hex,
                 &retired_registration,
-                notifications::unix_now_ms(),
+                self.wall_now_ms(),
             )?;
             let Ok(group_id_bytes) = hex::decode(&group_id_hex) else {
                 tracing::warn!(
@@ -1064,7 +1064,7 @@ impl AppClient {
                     group_id_hex,
                     &registration.registration.token_fingerprint,
                     registration.registration.updated_at_ms,
-                    notifications::unix_now_ms(),
+                    self.wall_now_ms(),
                 )?;
                 let Ok(group_id_bytes) = hex::decode(group_id_hex) else {
                     tracing::warn!(
@@ -1278,7 +1278,7 @@ impl AppClient {
                 &account.label,
                 &registration.registration.token_fingerprint,
                 registration.registration.updated_at_ms,
-                notifications::unix_now_ms(),
+                self.wall_now_ms(),
             )?;
         }
         let remaining_removal_groups = self
@@ -1999,7 +1999,7 @@ impl AppClient {
                         return;
                     }
                 };
-                let now_ms = u64::try_from(notifications::unix_now_ms().max(0)).unwrap_or(0);
+                let now_ms = u64::try_from(self.wall_now_ms().max(0)).unwrap_or(0);
                 let decode = |member: &str,
                               instance: &str,
                               server: &str,

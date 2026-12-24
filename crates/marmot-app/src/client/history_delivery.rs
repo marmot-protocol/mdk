@@ -332,7 +332,9 @@ impl AppClient {
     fn owe_added_siblings_history(&self) -> Result<(), AppError> {
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
-        let expired_before = unix_now_seconds().saturating_sub(HISTORY_DELIVERY_RETENTION_SECS);
+        let expired_before = self
+            .wall_now_seconds()
+            .saturating_sub(HISTORY_DELIVERY_RETENTION_SECS);
         for add in account.sibling_adds()? {
             if add.added_at >= expired_before {
                 storage.owe_history_delivery(
@@ -377,7 +379,7 @@ impl AppClient {
             let events = match self.inline_history_deliveries(&exchange, &owed) {
                 Ok(Some(events)) => events,
                 Ok(None) => {
-                    storage.send_history_delivery_by_blossom(&owed, unix_now_seconds())?;
+                    storage.send_history_delivery_by_blossom(&owed, self.wall_now_seconds())?;
                     continue;
                 }
                 Err(AppError::DeviceGroupRefused(reason)) => {
@@ -401,7 +403,7 @@ impl AppClient {
                 }
                 sent += 1;
             }
-            storage.mark_history_delivery_sent(&owed, unix_now_seconds())?;
+            storage.mark_history_delivery_sent(&owed, self.wall_now_seconds())?;
         }
         if sent > 0 {
             tracing::debug!(
@@ -425,7 +427,7 @@ impl AppClient {
             &event.id,
             &owed.group_id_hex,
             &owed.receiver_slot_hex,
-            unix_now_seconds(),
+            self.wall_now_seconds(),
         )?;
         self.send_device_group_event(&exchange.group_id, event)
             .await
@@ -679,6 +681,7 @@ impl AppClient {
         };
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
+        let now = self.wall_now_seconds();
         // One history that fails to prepare backs off and never holds up the
         // ones behind it.
         let defer_unprepared = |owed: &OwedHistoryDelivery, error: AppError| {
@@ -688,10 +691,10 @@ impl AppClient {
                 error_kind = error.privacy_safe_kind(),
                 "an owed history was not prepared; retrying later"
             );
-            let retry_at = blossom_retry_at(unix_now_seconds(), owed.blossom_attempts);
+            let retry_at = blossom_retry_at(now, owed.blossom_attempts);
             storage.defer_blossom_history_delivery(owed, retry_at)
         };
-        for owed in storage.due_blossom_history_deliveries(unix_now_seconds())? {
+        for owed in storage.due_blossom_history_deliveries(now)? {
             match self.history_settings_ready(&exchange, &owed) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -766,7 +769,7 @@ impl AppClient {
             "an uploaded history was not sent; retrying later"
         );
         if let Ok(storage) = self.history_storage() {
-            let retry_at = blossom_retry_at(unix_now_seconds(), owed.blossom_attempts);
+            let retry_at = blossom_retry_at(self.wall_now_seconds(), owed.blossom_attempts);
             let _ = storage.defer_blossom_history_delivery(&owed, retry_at);
         }
         false
@@ -827,7 +830,7 @@ impl AppClient {
                 ));
             }
         }
-        storage.mark_history_delivery_sent(owed, unix_now_seconds())?;
+        storage.mark_history_delivery_sent(owed, self.wall_now_seconds())?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "finish_history_upload",
@@ -851,7 +854,7 @@ impl AppClient {
             return Ok(None);
         };
         let storage = self.history_storage()?;
-        for parked in storage.due_parked_history_fetches(unix_now_seconds(), usize::MAX)? {
+        for parked in storage.due_parked_history_fetches(self.wall_now_seconds(), usize::MAX)? {
             let ParkedBundle::Blossom { servers, .. } = &parked.bundle else {
                 continue;
             };
@@ -886,7 +889,7 @@ impl AppClient {
                     );
                     storage.defer_parked_history_fetch(
                         &parked.app_event_id,
-                        blossom_retry_at(unix_now_seconds(), parked_fetch_attempts(&parked)),
+                        blossom_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
                     )?;
                 }
             }
@@ -932,7 +935,7 @@ impl AppClient {
         let defer = || {
             storage.defer_parked_history_fetch(
                 &parked.app_event_id,
-                blossom_retry_at(unix_now_seconds(), parked_fetch_attempts(&parked)),
+                blossom_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
             )
         };
         let mut progressed = true;
@@ -1024,7 +1027,7 @@ impl AppClient {
             &delivery.sealed,
         )?;
         let chat = GroupId::new(delivery.chat);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let available = match self.history_chat(&chat) {
             Ok(_) => true,
             Err(AppError::UnknownGroup(_)) => false,
@@ -1063,7 +1066,7 @@ impl AppClient {
     /// the next.
     fn import_parked_history_deliveries(&mut self) -> Result<(), AppError> {
         let storage = self.history_storage()?;
-        storage.expire_history_deliveries(unix_now_seconds())?;
+        storage.expire_history_deliveries(self.wall_now_seconds())?;
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
         };
@@ -1215,6 +1218,6 @@ impl AppClient {
         Ok(self
             .app
             .account_storage(&self.state.label)?
-            .record_sibling_adds(chat, &[*receiver], unix_now_seconds())?)
+            .record_sibling_adds(chat, &[*receiver], self.wall_now_seconds())?)
     }
 }

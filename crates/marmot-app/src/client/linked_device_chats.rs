@@ -69,9 +69,7 @@ use storage_sqlite::{ChatListQuery, DeviceLinkOutcome, ReceivedPrivateKeyPackage
 use super::AppClient;
 use super::device_group::{Exchange, device_slot};
 use super::private_key_packages::{ChatStockSupport, PrivateKeyPackageSelection};
-use crate::{
-    AppError, ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, unix_now_seconds,
-};
+use crate::{AppError, ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason};
 
 const TRACE_TARGET: &str = "marmot_app::client::linked_device_chats";
 
@@ -142,7 +140,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.runtime.maintenance_is_paused() {
             return 0;
         }
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.link_chat_add_failed_until
             .retain(|_, until| *until > now);
         if let Err(error) = self.prune_link_chat_progress(now) {
@@ -188,7 +186,7 @@ impl AppClient {
                 LINK_CHAT_ADD_PACE_MIN_SECS,
                 LINK_CHAT_ADD_PACE_MAX_SECS,
             );
-            self.link_chat_add_due_at = Some(unix_now_seconds().saturating_add(delay));
+            self.link_chat_add_due_at = Some(self.wall_now_seconds().saturating_add(delay));
         }
         self.send_recorded_acceptances().await;
         used
@@ -209,7 +207,7 @@ impl AppClient {
         if held.contains(&exchange.group_id) || !exchange.tagged {
             return Ok(());
         }
-        let new_devices = self.devices_to_add_to_chats(&exchange, unix_now_seconds())?;
+        let new_devices = self.devices_to_add_to_chats(&exchange, self.wall_now_seconds())?;
         if new_devices.is_empty() {
             return Ok(());
         }
@@ -243,7 +241,7 @@ impl AppClient {
                 .prepared_private_key_packages(
                     &device.slot,
                     &exchange,
-                    unix_now_seconds(),
+                    self.wall_now_seconds(),
                     selection,
                 )
                 .map(|stock| stock.leaf_signature_keys())
@@ -259,7 +257,7 @@ impl AppClient {
                             chat,
                             &exchange,
                             &device.slot,
-                            unix_now_seconds(),
+                            self.wall_now_seconds(),
                             selection,
                         ) {
                             Ok(ChatStockSupport::Unsupported) => {}
@@ -295,7 +293,7 @@ impl AppClient {
                 }
             }
             let mut remaining = owed.len();
-            let now = unix_now_seconds();
+            let now = self.wall_now_seconds();
             let mut actionable_remaining = owed
                 .iter()
                 .filter(|chat| {
@@ -326,7 +324,7 @@ impl AppClient {
                 // A sibling took this chat over by gap filling while this
                 // device was away: leave it the Add (mdk#3537).
                 if self
-                    .approver_claim_wait(&exchange, &chat, &device.slot, unix_now_seconds())
+                    .approver_claim_wait(&exchange, &chat, &device.slot, self.wall_now_seconds())
                     .is_some()
                 {
                     continue;
@@ -348,7 +346,8 @@ impl AppClient {
                     match self.next_private_key_package_for_chat(&chat, &device.slot, selection) {
                         Ok(Some(candidate)) => candidate,
                         Ok(None) => {
-                            if !selection.has_unexpired_stock(&device.slot, unix_now_seconds()) {
+                            if !selection.has_unexpired_stock(&device.slot, self.wall_now_seconds())
+                            {
                                 break;
                             }
                             continue;
@@ -364,8 +363,9 @@ impl AppClient {
                     .add_sibling_to_chat(&chat, &device.slot, candidate)
                     .await;
                 if let Err(error) = result {
-                    let retry_at =
-                        unix_now_seconds().saturating_add(LINK_CHAT_ADD_FAILURE_BACKOFF_SECS);
+                    let retry_at = self
+                        .wall_now_seconds()
+                        .saturating_add(LINK_CHAT_ADD_FAILURE_BACKOFF_SECS);
                     self.link_chat_add_failed_until
                         .insert((chat.clone(), device.slot), retry_at);
                     actionable_remaining = actionable_remaining.saturating_sub(1);
@@ -613,7 +613,10 @@ impl AppClient {
             Some(idx) => Some(idx),
             None => self
                 .app_storage()?
-                .take_received_private_key_packages_exact_all(&candidates, unix_now_seconds())?,
+                .take_received_private_key_packages_exact_all(
+                    &candidates,
+                    self.wall_now_seconds(),
+                )?,
         };
         if let Some(idx) = failed_idx {
             let (sibling, candidate) = &selected[idx];
@@ -699,7 +702,7 @@ impl AppClient {
         let mut selection = PrivateKeyPackageSelection::default();
         let mut selected = Vec::new();
         for slot in founding_siblings(&exchange, &excluded) {
-            let now = unix_now_seconds();
+            let now = self.wall_now_seconds();
             let stock =
                 self.prepared_private_key_packages(&slot, &exchange, now, &mut selection)?;
             let mut compatible = None;

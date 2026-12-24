@@ -42,7 +42,7 @@ use super::device_heartbeats::APPROVER_ACTIVE_SECS;
 use super::device_removal::OwnLeafRemoval;
 use super::linked_device_chats::LINK_CHAT_ADD_SECS;
 use super::private_key_packages::PrivateKeyPackageSelection;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 const TARGET: &str = "marmot_app::client::sibling_chat_gaps";
 pub(crate) const KIND_GAP_FILL_CLAIM: u64 = 458;
@@ -626,7 +626,12 @@ impl AppClient {
                 // Unreadable stock names no key here: the Add takes that
                 // stock too, and fails for this gap alone, not the pass.
                 let keys = self
-                    .prepared_private_key_packages(slot, exchange, unix_now_seconds(), selection)
+                    .prepared_private_key_packages(
+                        slot,
+                        exchange,
+                        self.wall_now_seconds(),
+                        selection,
+                    )
                     .map(|stock| stock.leaf_signature_keys())
                     .unwrap_or_default();
                 for key in keys
@@ -650,9 +655,13 @@ impl AppClient {
             Some(entry) if unused => self.sibling_last_active(slot, entry.linked_at)?,
             _ => None,
         };
-        Ok(self
-            .sibling_chat_gaps
-            .repair(gap, refusal, leaves, last_active, unix_now_seconds()))
+        Ok(self.sibling_chat_gaps.repair(
+            gap,
+            refusal,
+            leaves,
+            last_active,
+            self.wall_now_seconds(),
+        ))
     }
 
     /// When this device, as `target`'s approver, may add it to `chat`
@@ -756,7 +765,7 @@ impl AppClient {
         if *group != exchange.group_id {
             return Ok(());
         }
-        let Some(claim) = Claim::decode(content, created_at, unix_now_seconds())? else {
+        let Some(claim) = Claim::decode(content, created_at, self.wall_now_seconds())? else {
             return Ok(());
         };
         if claim.from == exchange.own_slot
@@ -857,7 +866,7 @@ impl AppClient {
         if !sender_ready {
             return first_error.map_or(Ok(()), Err);
         }
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         self.sibling_chat_gaps.expire(now);
         if changed {
             for chat in self.sibling_commit_chats() {
@@ -1031,7 +1040,7 @@ impl AppClient {
                 self.schedule_gap_when_quiet(chat)?;
                 break;
             }
-            let now = unix_now_seconds();
+            let now = self.wall_now_seconds();
             if let Some(expiry) = self
                 .sibling_chat_gaps
                 .claim_wait_until(&gap, &exchange.own_slot, now)
@@ -1086,15 +1095,15 @@ impl AppClient {
                 chat: chat.clone(),
                 expires_at: expiry,
             });
-            if expiry <= unix_now_seconds() {
+            let now = self.wall_now_seconds();
+            if expiry <= now {
                 self.sibling_chat_gaps.schedule(chat.clone(), 0);
                 continue;
             }
-            if let Some(until) = self.sibling_chat_gaps.lower_claim_until(
-                &gap,
-                &exchange.own_slot,
-                unix_now_seconds(),
-            ) {
+            if let Some(until) =
+                self.sibling_chat_gaps
+                    .lower_claim_until(&gap, &exchange.own_slot, now)
+            {
                 self.sibling_chat_gaps.schedule(chat.clone(), until);
                 continue;
             }

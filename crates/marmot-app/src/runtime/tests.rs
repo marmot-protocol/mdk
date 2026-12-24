@@ -283,7 +283,7 @@ mod live_notifications {
         assert_eq!(update.preview_text.as_deref(), Some("Message 4"));
 
         app.set_chat_muted("alice", &group_hex, None).unwrap();
-        let mut wake = WakeNotificationListener::new(&runtime.events);
+        let mut wake = WakeNotificationListener::new(&runtime.events, app.wall_now_seconds());
         runtime.events.send(message(&account, &group, 5)).unwrap();
         let mut mention = message(&account, &group, 6);
         if let MarmotAppEvent::MessageReceived(event) = &mut mention {

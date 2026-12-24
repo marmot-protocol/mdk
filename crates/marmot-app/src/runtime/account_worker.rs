@@ -2406,7 +2406,7 @@ async fn run_app_runtime_account_worker(
                     let plan = maintenance_plan(
                         due,
                         maintenance_last_run,
-                        crate::unix_now_seconds(),
+                        client.wall_now_seconds(),
                         TokioInstant::now(),
                     );
                     maintenance_planned_wall = plan.planned_wall;
@@ -2419,7 +2419,7 @@ async fn run_app_runtime_account_worker(
                 }
                 Err(_) => {
                     step.finish(TelemetryOutcome::Failure);
-                    let now_wall = crate::unix_now_seconds();
+                    let now_wall = client.wall_now_seconds();
                     let now = TokioInstant::now();
                     let fallback = maintenance_plan(
                         marmot_session::MaintenanceDue {
@@ -2452,7 +2452,7 @@ async fn run_app_runtime_account_worker(
             schedule.wake(schedule::Job::SessionMaintenance);
         }
         let now = TokioInstant::now();
-        let now_wall = crate::unix_now_seconds();
+        let now_wall = client.wall_now_seconds();
         // Use the initial relay inventory before running background work.
         // Explicit attachment requests still get a turn during the drain.
         let (mut scheduled_at, job_due) = if startup_draining {
@@ -4043,7 +4043,7 @@ async fn run_app_runtime_account_worker(
                         schedule::Job::AvatarPass,
                         retry,
                         wall,
-                        crate::unix_now_seconds(),
+                        client.wall_now_seconds(),
                         TokioInstant::now(),
                     );
                 }
@@ -4147,7 +4147,7 @@ async fn run_app_runtime_account_worker(
                         // second boundary crossed during the scan cannot make
                         // a `now`-clamped due time look strictly earlier than
                         // `now_wall` (mdk#3265).
-                        let watchdog_wall = crate::unix_now_seconds();
+                        let watchdog_wall = client.wall_now_seconds();
                         let due = match client.try_maintenance_due() {
                             Ok(due) => {
                                 step.finish(TelemetryOutcome::Success);
@@ -4169,7 +4169,7 @@ async fn run_app_runtime_account_worker(
                             ),
                         )
                     } else {
-                        schedule.missed(job, owed, TokioInstant::now(), crate::unix_now_seconds())
+                        schedule.missed(job, owed, TokioInstant::now(), client.wall_now_seconds())
                     };
                     let Some(first) = missed else {
                         continue;
@@ -4234,7 +4234,7 @@ async fn run_app_runtime_account_worker(
             // them still count as waiting behind maintenance.
             let _unit = unit.enter(WorkerUnit::Maintenance);
             let now = TokioInstant::now();
-            let now_wall = crate::unix_now_seconds();
+            let now_wall = client.wall_now_seconds();
             let context = EpochBackfillReportContext {
                 publish,
                 shared: &shared,
@@ -4272,7 +4272,7 @@ async fn run_app_runtime_account_worker(
                         job,
                         Some(next),
                         wall,
-                        crate::unix_now_seconds(),
+                        client.wall_now_seconds(),
                         TokioInstant::now(),
                     );
                 }
@@ -4468,7 +4468,7 @@ async fn run_app_runtime_account_worker(
                 // bypass the 15 s retry pacing (mdk#3265).
                 client.key_package_lifecycle_changed = false;
                 client.device_roster_changed_for_key_package = false;
-                let arm_wall = crate::unix_now_seconds();
+                let arm_wall = client.wall_now_seconds();
                 let arm_now = TokioInstant::now();
                 let preserved_mono = (!ran_catch_up).then_some(prev_deadline).flatten();
                 // Keep the earlier of the paced retry and any strictly future
@@ -4531,7 +4531,7 @@ async fn run_app_runtime_account_worker(
                 }
                 step.finish(TelemetryOutcome::Success);
                 let arm_now = TokioInstant::now();
-                let arm_wall = crate::unix_now_seconds();
+                let arm_wall = client.wall_now_seconds();
                 schedule.arm_timed(
                     schedule::Job::Push,
                     client.next_push_job_deadline(arm_now, retry()),
@@ -4547,7 +4547,7 @@ async fn run_app_runtime_account_worker(
                 schedule.arm_wall(
                     schedule::Job::HistoryDispatch,
                     client.history_dispatch_next_at(),
-                    crate::unix_now_seconds(),
+                    client.wall_now_seconds(),
                     TokioInstant::now(),
                 );
             }
@@ -4558,7 +4558,7 @@ async fn run_app_runtime_account_worker(
                 schedule.arm_wall(
                     schedule::Job::RatchetTreeFetch,
                     client.ratchet_tree_fetch_next_at(),
-                    crate::unix_now_seconds(),
+                    client.wall_now_seconds(),
                     TokioInstant::now(),
                 );
             }
@@ -4569,7 +4569,7 @@ async fn run_app_runtime_account_worker(
                 schedule.arm_wall(
                     schedule::Job::RatchetTreeCustody,
                     client.ratchet_tree_custody_next_at(),
-                    crate::unix_now_seconds(),
+                    client.wall_now_seconds(),
                     TokioInstant::now(),
                 );
             }
@@ -4581,7 +4581,7 @@ async fn run_app_runtime_account_worker(
             }
             if schedule.due(schedule::Job::SessionMaintenance, now, now_wall) {
                 maintenance_last_run = Some(MaintenanceRun {
-                    wall: crate::unix_now_seconds(),
+                    wall: client.wall_now_seconds(),
                     at: TokioInstant::now(),
                 });
                 maintenance_planned_wall = None;
@@ -4775,7 +4775,7 @@ fn avatar_pass_owed_now(
             Ok(app_storage.avatar_work_schedule_filtered(&filter)?)
         })
         .map_or(true, |(due, bootstrap)| {
-            bootstrap || due.is_some_and(|at| at <= crate::unix_now_seconds())
+            bootstrap || due.is_some_and(|at| at <= client.wall_now_seconds())
         })
 }
 
@@ -4920,13 +4920,13 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::Push => client.push_timing_owed(),
         schedule::Job::HistoryDispatch => client
             .history_dispatch_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
+            .is_some_and(|at| at <= client.wall_now_seconds()),
         schedule::Job::RatchetTreeFetch => client
             .ratchet_tree_fetch_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
+            .is_some_and(|at| at <= client.wall_now_seconds()),
         schedule::Job::RatchetTreeCustody => client
             .ratchet_tree_custody_next_at()
-            .is_some_and(|at| at <= crate::unix_now_seconds()),
+            .is_some_and(|at| at <= client.wall_now_seconds()),
         schedule::Job::RelayConfig => flags.relay_config_retry,
         // Its own check compares its plan with its due time (mdk#3265).
         schedule::Job::SessionMaintenance => false,
@@ -7581,7 +7581,7 @@ fn schedule_avatar_acquisition(
         &client.app.inner.config,
         fetch_policy,
     );
-    app_storage.sync_avatar_policy_holds(crate::unix_now_seconds(), &filter)?;
+    app_storage.sync_avatar_policy_holds(client.wall_now_seconds(), &filter)?;
     let transport = client.blossom_http_transport.clone();
     // Unset, encrypted group images can't load; profile pictures still do.
     let group_image_server = client.app.deployment().group_image_endpoint.clone();
@@ -8082,7 +8082,7 @@ async fn complete_media_http(
                 }
                 Err(error) => {
                     if let Ok(storage) = client.app.account_storage(&client.state.label) {
-                        let now = crate::unix_now_seconds();
+                        let now = client.wall_now_seconds();
                         let retryable = crate::media::avatar::retryable(&error);
                         if storage
                             .app_storage()
@@ -11396,7 +11396,7 @@ fn refresh_push_job_schedule(
         schedule.arm_earlier(schedule::Job::Push, deadline);
     }
     if let Some(wall) = client.next_push_wall_deadline_secs() {
-        schedule.arm_wall_earlier(schedule::Job::Push, wall, crate::unix_now_seconds(), now);
+        schedule.arm_wall_earlier(schedule::Job::Push, wall, client.wall_now_seconds(), now);
     }
 }
 
@@ -12809,7 +12809,7 @@ fn publish_relay_health_change(
             publish_relay_check_state(relay_check_state, client, relay_checks);
         }
     }
-    let next_local_wakeup_unix = raw_health.next_local_wakeup_unix(crate::unix_now_seconds());
+    let next_local_wakeup_unix = raw_health.next_local_wakeup_unix(client.wall_now_seconds());
     relay_checks.sync_local_wakeup(next_local_wakeup_unix);
     let health = raw_health.announced();
     if announced.as_ref() == Some(&health) {

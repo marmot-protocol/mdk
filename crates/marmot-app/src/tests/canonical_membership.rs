@@ -331,7 +331,8 @@ async fn late_competing_commit_cannot_restore_terminal_app_copy() {
     let bob_account = home.create_account("bob").unwrap();
     let carol_account = home.create_account("carol").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
+    let clock = ManualSessionClock::from_system_now();
+    let app = app_at(&dir, relay.clone()).with_session_clock_for_test(clock.clone());
     for peer in [&bob_account, &carol_account] {
         remember_test_member_inbox(&app, &peer.account_id_hex, "wss://relay.example");
     }
@@ -387,7 +388,7 @@ async fn late_competing_commit_cannot_restore_terminal_app_copy() {
     carol.sync().await.unwrap();
     app.initialize_chat_read_state("carol", &group_hex).unwrap();
     // Read watermarks use whole seconds; advance past the baseline timestamp.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    clock.advance_secs(2);
     renamer
         .send(&group, b"unread before removal")
         .await
@@ -536,7 +537,8 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let clock = ManualSessionClock::from_system_now();
     let app = app_at(&dir, relay.clone()).with_session_clock_for_test(clock.clone());
-    let sibling_app = app_at(&sibling_dir, relay.clone());
+    let sibling_app =
+        app_at(&sibling_dir, relay.clone()).with_session_clock_for_test(clock.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let mut bob_client = app.client("bob").await.unwrap();
     bob_client.publish_key_package().await.unwrap();
@@ -600,7 +602,7 @@ async fn sibling_selfremove_through_author_command(profile_command: bool) {
     // Hold the retained send for the whole test. An unavailable target retries
     // a fixed 5 s after its last attempt, which a loaded run can outlast, so
     // date the attempts an hour ahead.
-    let held_attempt_ms = u64::try_from(notifications::unix_now_ms()).unwrap() + 60 * 60 * 1_000;
+    let held_attempt_ms = clock.wall_ms() + 60 * 60 * 1_000;
     for index in fanout.outstanding_target_indexes() {
         let failure = fanout.target_failure(index).unwrap().clone();
         for _ in 0..6 {

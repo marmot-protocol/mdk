@@ -88,7 +88,7 @@ fn private_candidate(client: &AppClient, issuer: &DeviceSlotId) -> ReceivedPriva
     let suite =
         marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0];
     devices_storage(client)
-        .received_private_key_packages_from(&hex::encode(issuer), crate::unix_now_seconds())
+        .received_private_key_packages_from(&hex::encode(issuer), client.wall_now_seconds())
         .unwrap()
         .into_iter()
         .find(|record| {
@@ -1122,7 +1122,9 @@ async fn a_chat_forgotten_before_any_pass_joins_from_a_sibling_welcome_sent_agai
 /// from the same Welcome sent again after the forget.
 async fn forget_then_send_again(held_first: bool) {
     use cgka_traits::storage::GroupStorage as _;
-    let (mut devices, group, [chat_0]) = tagging_devices_with_chats::<1>().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group, [chat_0]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
     let (chat, again, _) = chat_re_adding_the_phone(&mut devices, &group, chat_0).await;
     send_sibling_welcome(&mut devices.laptop, &group, &again).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
@@ -1142,9 +1144,7 @@ async fn forget_then_send_again(held_first: bool) {
         .group_local_reset_cutoff(&chat)
         .unwrap()
         .unwrap();
-    while unix_now_seconds() <= cutoff.0 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    clock.advance_secs(cutoff.0.saturating_sub(clock.wall_secs()) + 1);
 
     send_sibling_welcome(&mut devices.laptop, &group, &again).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
@@ -2266,16 +2266,9 @@ async fn founding_and_initial_welcome_wait_for_the_senders_own_tag() {
 async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() {
     use cgka_traits::message::{MessageState, StoredMessagePayload};
     use cgka_traits::storage::MessageStorage as _;
-    struct EarlierClock(u64);
-    impl marmot_session::WallClock for EarlierClock {
-        fn now(&self) -> Timestamp {
-            Timestamp(self.0)
-        }
-        fn now_ms(&self) -> u64 {
-            self.0 * 1_000
-        }
-    }
-    let (mut devices, device_group, [chat]) = tagging_devices_with_chats::<1>().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, device_group, [chat]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
     let phone_slot = slot_of(&devices.phone);
     devices
         .phone
@@ -2299,13 +2292,10 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .into_iter()
         .find(|activity| activity.slot_id_hex == hex::encode(phone_slot))
         .and_then(|activity| activity.last_active_at)
-        .unwrap_or_else(crate::unix_now_seconds);
+        .unwrap_or_else(|| clock.wall_secs());
     let earlier = last_heartbeat - 599;
-    *devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
-        Arc::new(EarlierClock(earlier)),
-        Arc::new(marmot_session::SystemMonotonicClock::default()),
-        Arc::new(marmot_session::OsEntropy),
-    );
+    let saved_wall_ms = clock.wall_ms();
+    clock.set_wall_ms(earlier * 1_000);
     let event = devices
         .laptop
         .device_group_event(
@@ -2337,11 +2327,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .send_device_group_event(&device_group, event)
         .await
         .unwrap();
-    *devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
-        Arc::new(marmot_session::SystemWallClock),
-        Arc::new(marmot_session::SystemMonotonicClock::default()),
-        Arc::new(marmot_session::OsEntropy),
-    );
+    clock.set_wall_ms(saved_wall_ms);
     assert!(
         devices.phone.state_group_record(&chat).is_none(),
         "the accepted Welcome was lost to its target"
@@ -2373,9 +2359,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         "ordinary DG activity cannot qualify"
     );
     // The heartbeat goes out in a later second than the phone's last one.
-    while crate::unix_now_seconds() <= last_heartbeat {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    clock.advance_secs(last_heartbeat.saturating_sub(clock.wall_secs()) + 1);
     devices
         .phone
         .send_device_group_message(

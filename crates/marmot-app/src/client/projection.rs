@@ -21,7 +21,7 @@ use crate::{
     AppGroupEncryptedMediaComponent, AppGroupImageInput, AppGroupMessageRetentionComponent,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
     AppGroupRecord, AppMessageProjection, AppPriorNostrRoute, AppProjectionUpdate,
-    AppTransportRouting, ChatListUpdateTrigger, SecureDeleteExpiredResult, unix_now_seconds,
+    AppTransportRouting, ChatListUpdateTrigger, SecureDeleteExpiredResult,
 };
 
 use super::AppClient;
@@ -1224,9 +1224,9 @@ impl AppClient {
         let recorded_at = if tombstone.settled_at > 0 {
             tombstone.settled_at
         } else if let Some(stitched_at) = edge.stitched_at.filter(|&ts| ts > 0) {
-            u64::try_from(stitched_at).unwrap_or_else(|_| unix_now_seconds())
+            u64::try_from(stitched_at).unwrap_or_else(|_| self.wall_now_seconds())
         } else {
-            unix_now_seconds()
+            self.wall_now_seconds()
         };
         let change = cgka_traits::engine::GroupStateChange::GroupReinitialized {
             new_group_id: succ_id,
@@ -1323,7 +1323,7 @@ impl AppClient {
         &mut self,
     ) -> Result<Vec<AppProjectionUpdate>, AppError> {
         let storage = self.account_storage()?;
-        let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+        let stitched_at = i64::try_from(self.wall_now_seconds()).unwrap_or(i64::MAX);
         let policy = self.app.timeline_read_policy(&self.state.label);
         let local_account_id_hex = hex::encode(self.adapter.account_id().as_slice());
         let mention_classifier =
@@ -1504,7 +1504,7 @@ impl AppClient {
                     image_upload_key_hex: std::mem::take(&mut previous.image.image_upload_key_hex),
                     media_type: previous.image.media_type.take(),
                 },
-                observed_at_secs: unix_now_seconds(),
+                observed_at_secs: self.wall_now_seconds(),
             });
         }
         let protocol_profile = protocol_profile_of(group_metadata);
@@ -1562,7 +1562,7 @@ impl AppClient {
                 take(media_component_id),
             ),
             image: parse_image_component(take(GROUP_BLOSSOM_IMAGE_COMPONENT_ID)),
-            observed_at_secs: unix_now_seconds(),
+            observed_at_secs: self.wall_now_seconds(),
         })
     }
 
@@ -1750,7 +1750,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<SecureDeleteExpiredResult, AppError> {
-        self.secure_delete_expired_plaintext_for_group_at(group_id, unix_now_seconds())
+        self.secure_delete_expired_plaintext_for_group_at(group_id, self.wall_now_seconds())
     }
 
     pub(crate) fn secure_delete_expired_plaintext_for_group_at(
@@ -1945,7 +1945,7 @@ impl AppClient {
         if events.is_empty() {
             return;
         }
-        let recorded_at = unix_now_seconds();
+        let recorded_at = self.wall_now_seconds();
         let mut updates = Vec::new();
         let mut cursor = 0;
         if self.has_pending_effect_projections()

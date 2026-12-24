@@ -105,7 +105,7 @@ use storage_sqlite::{
 
 use super::device_group::device_slot;
 use super::{AppClient, LaneStep};
-use crate::{AppError, MarmotApp, unix_now_seconds};
+use crate::{AppError, MarmotApp};
 use transport_nostr::MarmotRelayPlane;
 
 /// How often a running device reads its account's slots.
@@ -840,7 +840,7 @@ impl AppClient {
             present_slots: &effective_present_slots,
             returned_slots: &effective_returned_slots,
             complete: read.complete,
-            now: unix_now_seconds(),
+            now: self.wall_now_seconds(),
         })? {
             self.unrecognized_sign_ins_changed = true;
         }
@@ -852,7 +852,7 @@ impl AppClient {
             "checked the account's key packages for new sign-ins"
         );
 
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let primary_own_slots =
             own.slot
                 .as_deref()
@@ -1372,7 +1372,7 @@ impl AppClient {
             ),
         };
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        if !storage.answer_sign_in(&listed.slot_id_hex, from, to, unix_now_seconds())? {
+        if !storage.answer_sign_in(&listed.slot_id_hex, from, to, self.wall_now_seconds())? {
             return Err(AppError::DeviceGroupRefused("sign_in_answered"));
         }
         self.unrecognized_sign_ins_changed = true;
@@ -1408,7 +1408,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_exists"));
         }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        match storage.start_fresh(unix_now_seconds())? {
+        match storage.start_fresh(self.wall_now_seconds())? {
             None => Err(AppError::DeviceGroupRefused("sign_ins_unchecked")),
             Some(changed) => {
                 self.unrecognized_sign_ins_changed |= changed;
@@ -1453,7 +1453,7 @@ impl AppClient {
         let mut rejections = Vec::new();
         for record in pending {
             if linked(record, &roster) {
-                end_rejection(&storage, record)?;
+                end_rejection(&storage, record, self.wall_now_seconds())?;
                 continue;
             }
             if self.moving_rejection_is_carried(record)? {
@@ -1510,7 +1510,7 @@ impl AppClient {
             self.record_sign_in_removals(&storage, &roster)?;
             for record in storage.sign_ins()? {
                 if record.answer == SignInAnswer::Rejected && linked(&record, &roster) {
-                    end_rejection(&storage, &record)?;
+                    end_rejection(&storage, &record, self.wall_now_seconds())?;
                 }
             }
             Ok(())
@@ -1892,12 +1892,16 @@ fn linked(record: &SignInRecord, roster: &DeviceRosterV1) -> bool {
 
 /// End `record`'s rejection: a link of its slot overrode it. The sign-in is
 /// listed again if the roster later has no entry for the slot.
-fn end_rejection(storage: &SqliteAppStorage, record: &SignInRecord) -> Result<(), AppError> {
+fn end_rejection(
+    storage: &SqliteAppStorage,
+    record: &SignInRecord,
+    now: u64,
+) -> Result<(), AppError> {
     storage.answer_sign_in(
         &record.slot_id_hex,
         &[SignInAnswer::Rejected],
         SignInAnswer::Dismissed,
-        unix_now_seconds(),
+        now,
     )?;
     Ok(())
 }

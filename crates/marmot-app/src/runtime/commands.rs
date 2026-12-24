@@ -1139,7 +1139,9 @@ impl AccountManager {
                     } else {
                         Default::default()
                     };
-                    match state.group_roster(group_id, move || Ok(profiles)) {
+                    match state
+                        .group_roster(group_id, self.app.wall_now_seconds(), move || Ok(profiles))
+                    {
                         Ok(session) => Some(Ok(session)),
                         Err(error) => reissue(Err(error)),
                     }

@@ -32,7 +32,7 @@ use crate::small_state::{
     decode_invitation_decisions, decode_small_state_update, encode_invitation_decision_updates,
     encode_small_state_update,
 };
-use crate::{AppError, AppProjectionUpdate, ChatListUpdateTrigger, MarmotApp, unix_now_seconds};
+use crate::{AppError, AppProjectionUpdate, ChatListUpdateTrigger, MarmotApp};
 
 const TRACE_TARGET: &str = "marmot_app::client::small_state";
 
@@ -46,7 +46,7 @@ impl AppClient {
         }
         let passed = self
             .sync_small_state(&[])
-            .and_then(|()| self.begin_small_state_broadcast_when_due(unix_now_seconds()));
+            .and_then(|()| self.begin_small_state_broadcast_when_due(self.wall_now_seconds()));
         let result = match passed {
             Ok(()) => self.send_owed_small_state().await,
             Err(error) => Err(error),

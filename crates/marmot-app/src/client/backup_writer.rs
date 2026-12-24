@@ -918,7 +918,7 @@ impl AppClient {
         let schedule = storage.backup_schedule()?;
         let prepared = self.prepare_due_backup_pass(account.clone(), schedule);
         if prepared.is_err() {
-            let now = unix_now_seconds();
+            let now = self.wall_now_seconds();
             storage.schedule_backup_pass(BackupSchedule {
                 next_pass_at: pass_retry_at(now, schedule.failed_passes),
                 failed_passes: schedule.failed_passes.saturating_add(1),
@@ -936,7 +936,7 @@ impl AppClient {
         let Some(role) = self.backup_role()? else {
             return Ok(None);
         };
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         // A due condemned delete wakes a healthy daily schedule early, but
         // must not bypass retry backoff after a failed pass (for example when
         // pointer discovery failed before deletes could run or defer).
@@ -1034,7 +1034,7 @@ impl AppClient {
                     .map(|schedule| schedule.failed_passes)
                     .unwrap_or_default();
                 BackupSchedule {
-                    next_pass_at: pass_retry_at(unix_now_seconds(), failed_passes),
+                    next_pass_at: pass_retry_at(self.wall_now_seconds(), failed_passes),
                     failed_passes: failed_passes.saturating_add(1),
                 }
             }
@@ -1050,7 +1050,7 @@ impl AppClient {
         key: &[u8],
         report: PassReport,
     ) -> Result<u64, AppError> {
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let role = self.backup_role()?.filter(|role| role.key == key);
         if let Some(pointer) = report.pointer {
@@ -1106,7 +1106,7 @@ impl AppClient {
             .account_signer_for_summary(&summary)?
             .as_nostr_signer();
         let endpoints = self.app.backup_pointer_endpoints(&summary.account_id_hex);
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let created_at = now.max(replaces.saturating_add(1));
         let max_created_at = now.saturating_add(MAX_POINTER_FUTURE_SKEW_SECS);
         let event = self
@@ -1219,7 +1219,7 @@ impl AppClient {
             self.app
                 .account_storage(&self.state.label)?
                 .app_storage()
-                .note_backup_writer(key, &writer, unix_now_seconds())?;
+                .note_backup_writer(key, &writer, self.wall_now_seconds())?;
         }
         if writer == Some(self.own_slot()?) {
             return Ok(());

@@ -20,7 +20,7 @@ const DAY: u64 = 24 * 60 * 60;
 /// Make `client`'s coverage ledger prove `group`'s history through a day
 /// from now on every relay, as a completed catch-up leaves it.
 fn prove_history(client: &AppClient, group: &GroupId) {
-    prove_history_from(client, group, crate::unix_now_seconds() - DAY, 0);
+    prove_history_from(client, group, client.wall_now_seconds() - DAY, 0);
 }
 
 /// Widen the goal of each of `group`'s routes in `client`'s ledger to
@@ -37,7 +37,7 @@ fn prove_history_from(
     covered_from: u64,
 ) -> Vec<(TransportReconciliationRoute, Vec<String>)> {
     let storage = devices_storage(client);
-    let now = crate::unix_now_seconds();
+    let now = client.wall_now_seconds();
     let routes = client
         .recovery_runner_routes()
         .into_iter()
@@ -82,7 +82,7 @@ fn prove_history_from(
 /// caught-up pass `last_caught_up` ago.
 fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught_up: u64) -> u64 {
     let entry = entry_of(reader, device);
-    let now = crate::unix_now_seconds();
+    let now = reader.wall_now_seconds();
     let storage = devices_storage(reader);
     storage.track_device_activity(&[], now).unwrap();
     storage.track_device_activity(&[entry], now - age).unwrap();
@@ -166,7 +166,8 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
 /// second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_back_after_a_day_clears_its_mark_on_its_first_heartbeat_pass() {
-    let (mut devices, group) = settled_linked_devices().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group) = settled_linked_devices_with_clock(Some(clock.clone())).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     age_sibling(
         &mut devices.phone,
@@ -182,7 +183,7 @@ async fn a_device_back_after_a_day_clears_its_mark_on_its_first_heartbeat_pass()
         DeviceStatusV1::Inactive
     );
 
-    let now = crate::unix_now_seconds();
+    let now = clock.wall_secs();
     devices_storage(&devices.laptop)
         .put_device_inactivity_clock(&DeviceInactivityClock {
             caught_up_at: now - 2 * DAY,
@@ -195,21 +196,21 @@ async fn a_device_back_after_a_day_clears_its_mark_on_its_first_heartbeat_pass()
     let relay = &devices.relay;
     let (pass, ()) = tokio::join!(devices.laptop.run_due_maintenance(), async {
         relay.wait_for_blocked_publish().await;
-        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        clock.advance_secs(2);
         relay.release_publish();
     });
     pass.unwrap();
-    let clock = devices_storage(&devices.laptop)
+    let inactivity_clock = devices_storage(&devices.laptop)
         .device_inactivity_clock()
         .unwrap()
         .unwrap();
     assert_eq!(
-        clock.restarted_at, clock.caught_up_at,
+        inactivity_clock.restarted_at, inactivity_clock.caught_up_at,
         "the clock restarted"
     );
     assert_eq!(
         heartbeat_sent(&devices.laptop).map(|sent| sent.sent_at),
-        Some(clock.restarted_at)
+        Some(inactivity_clock.restarted_at)
     );
     assert_eq!(
         status_of(&devices.laptop, &group, &devices.laptop),

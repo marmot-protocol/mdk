@@ -349,6 +349,14 @@ fn phone_and_laptop_with(
     config: MarmotAppConfig,
     link_suite: u16,
 ) -> impl std::future::Future<Output = Devices> {
+    phone_and_laptop_with_clock(config, link_suite, None)
+}
+
+fn phone_and_laptop_with_clock(
+    config: MarmotAppConfig,
+    link_suite: u16,
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<Output = Devices> {
     boxed(move || async move {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let home = AccountHome::open(dirs[0].path());
@@ -362,8 +370,12 @@ fn phone_and_laptop_with(
         laptop_home.import_account("alice", &secret).unwrap();
         crate::tests::share_account_pq_key(&home, &laptop_home, "alice");
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let phone_app = device_group_app_with(&dirs[0], relay.clone(), config.clone());
-        let laptop_app = device_group_app_with(&dirs[1], relay.clone(), config);
+        let mut phone_app = device_group_app_with(&dirs[0], relay.clone(), config.clone());
+        let mut laptop_app = device_group_app_with(&dirs[1], relay.clone(), config);
+        if let Some(clock) = clock {
+            phone_app = phone_app.with_session_clock_for_test(clock.clone());
+            laptop_app = laptop_app.with_session_clock_for_test(clock);
+        }
         for app in [&phone_app, &laptop_app] {
             remember_test_member_inbox(app, &alice_id, "wss://relay.example");
         }
@@ -1985,8 +1997,14 @@ async fn next_device_group_change(
 /// test makes it owe something. In [`tagging_devices`] the phone served the
 /// laptop and asked for its own; the laptop's pass here hands those over.
 pub(super) fn settled_linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
-    boxed(|| async {
-        let (mut devices, group) = tagging_devices().await;
+    settled_linked_devices_with_clock(None)
+}
+
+pub(super) fn settled_linked_devices_with_clock(
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(move || async move {
+        let (mut devices, group) = tagging_devices_with_clock(clock).await;
         devices.laptop.run_due_maintenance().await.unwrap();
         deliver_all(&mut devices.phone, &devices.relay).await;
         (devices, group)
@@ -2068,8 +2086,23 @@ fn deliver_and_sync(
 
 /// A phone and laptop in one device group, the laptop joined.
 fn linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
-    boxed(|| async {
-        let mut devices = phone_and_laptop().await;
+    linked_devices_with_clock(None)
+}
+
+fn linked_devices_with_clock(
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(move || async move {
+        let mut devices = match clock {
+            Some(clock) => {
+                let config = device_group_config(loopback_media_deployment());
+                let link_suite = crate::client::device_group::device_group_founding_ciphersuite(
+                    &config.supported_ciphersuites,
+                );
+                phone_and_laptop_with_clock(config, link_suite, Some(clock)).await
+            }
+            None => phone_and_laptop().await,
+        };
         let group = found_device_group(
             &mut devices.phone,
             &mut devices.laptop,
@@ -2102,8 +2135,14 @@ fn linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
 /// Each new KeyPackage is announced before it is published, and both devices
 /// see every roster commit.
 pub(super) fn tagging_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
-    boxed(|| async {
-        let (devices, group) = linked_devices().await;
+    tagging_devices_with_clock(None)
+}
+
+fn tagging_devices_with_clock(
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(move || async move {
+        let (devices, group) = linked_devices_with_clock(clock).await;
         boxed(|| tag_linked_devices(devices, group)).await
     })
 }
@@ -2129,8 +2168,14 @@ async fn tag_linked_devices(mut devices: Devices, group: GroupId) -> (Devices, G
 /// while these tests own the later-Add and sibling-Welcome contracts.
 pub(super) fn tagging_devices_with_chats<const N: usize>()
 -> impl std::future::Future<Output = (Devices, GroupId, [GroupId; N])> {
-    boxed(|| async {
-        let (mut devices, group) = linked_devices().await;
+    tagging_devices_with_chats_and_clock::<N>(None)
+}
+
+pub(super) fn tagging_devices_with_chats_and_clock<const N: usize>(
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<Output = (Devices, GroupId, [GroupId; N])> {
+    boxed(move || async move {
+        let (mut devices, group) = linked_devices_with_clock(clock).await;
         let mut chats = Vec::with_capacity(N);
         for _ in 0..N {
             chats.push(create_chat(&mut devices.laptop, "existing chat", &[]).await);

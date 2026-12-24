@@ -556,7 +556,7 @@ impl AppClient {
     pub(crate) fn prepare_ratchet_tree_custody_work(
         &mut self,
     ) -> Result<Option<RatchetTreeCustodyWork>, AppError> {
-        self.prepare_ratchet_tree_custody_work_at(unix_now_seconds())
+        self.prepare_ratchet_tree_custody_work_at(self.wall_now_seconds())
     }
 
     fn prepare_ratchet_tree_custody_work_at(
@@ -682,7 +682,7 @@ impl AppClient {
         &mut self,
         outcome: RatchetTreeCustodyOutcome,
     ) -> Result<(), AppError> {
-        self.finish_ratchet_tree_custody_work_at(outcome, unix_now_seconds())
+        self.finish_ratchet_tree_custody_work_at(outcome, self.wall_now_seconds())
     }
 
     fn finish_ratchet_tree_custody_work_at(
@@ -808,7 +808,7 @@ impl AppClient {
     /// `HEAD` repair checks sequentially on this client (primarily for tests).
     #[cfg(test)]
     pub(crate) async fn run_ratchet_tree_custody_pass_now(&mut self) -> Result<usize, AppError> {
-        self.run_ratchet_tree_custody_pass_at(unix_now_seconds())
+        self.run_ratchet_tree_custody_pass_at(self.wall_now_seconds())
             .await
     }
 

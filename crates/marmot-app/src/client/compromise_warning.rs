@@ -44,7 +44,7 @@ use storage_sqlite::{
 };
 
 use super::AppClient;
-use crate::{AppError, unix_now_seconds};
+use crate::AppError;
 
 /// Why something is in the compromise warning. More reasons follow: a removed
 /// device trying to come back (3.6b), and leaves removed from chats, or chats
@@ -116,7 +116,7 @@ impl AppClient {
         }
         self.gather_compromise_warning_if_due()?;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        if storage.dismiss_compromise_warning(unix_now_seconds())? {
+        if storage.dismiss_compromise_warning(self.wall_now_seconds())? {
             self.compromise_warning_changed = true;
         }
         Ok(())
@@ -158,7 +158,7 @@ impl AppClient {
     /// Record every rejection this device and its trusted roster hold.
     fn gather_compromise_warning(&mut self) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let trusted = self.trusted_device_roster()?;
         let (own, roster) =
             self.observed_rejections(trusted.as_ref().map(|(_, roster)| roster), now)?;
@@ -200,7 +200,7 @@ impl AppClient {
         } else {
             None
         };
-        let now = unix_now_seconds();
+        let now = self.wall_now_seconds();
         let (own, roster) = self.observed_rejections(roster.as_ref(), now)?;
         let Some(changed) = storage.trust_device_group(
             &hex::encode(group_id.as_slice()),

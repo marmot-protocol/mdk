@@ -383,7 +383,7 @@ impl AppClient {
         // A device signing out sends only what its sign-out has left
         // (mdk#2628 D67).
         if !self.signing_out() {
-            self.drive_device_pairing_live(crate::unix_now_seconds(), publish_before_outbox)
+            self.drive_device_pairing_live(self.wall_now_seconds(), publish_before_outbox)
                 .await;
         }
     }
