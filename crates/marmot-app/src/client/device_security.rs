@@ -21,7 +21,7 @@ use crate::AppError;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceSecurityStatus {
     /// The device group this device trusts; `None` until it trusts one, and
-    /// unless the host turns device groups on.
+    /// while device groups are off.
     pub device_group: Option<DeviceGroupSecurity>,
     /// SHA-256 of the account `ML-DSA-44` key this device's `0x8011` proofs
     /// carry, 64 lowercase hex characters: for the device group's

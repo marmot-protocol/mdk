@@ -932,7 +932,7 @@ On the new device, request cancellation of the link. This does not guarantee not
 
 ### `marmot_compromise_warning`
 
-List the account's open compromise warning on this device, each item the user has not seen here, the earliest gathered first; blocks on the account worker without network I/O. An empty list means no warning is open. Each `MarmotCompromiseWarningItem` carries its `reason`, the `slot_id_hex` the item names, `key_package_ref_hex` (set only for `MARMOT_COMPROMISE_WARNING_REASON_FOREIGN_OWN_SLOT_KEY_PACKAGE`) and `occurred_at`. `reason` is a `MarmotCompromiseWarningReason` discriminant carried as `uint32_t`: later releases add values, so show one the host does not know as a generic reason. Always empty unless the host turns device groups on. Re-read on `MARMOT_EVENT_COMPROMISE_WARNING_CHANGED`. Free the list with `marmot_compromise_warning_item_list_free`.
+List the account's open compromise warning on this device, each item the user has not seen here, the earliest gathered first; blocks on the account worker without network I/O. An empty list means no warning is open. Each `MarmotCompromiseWarningItem` carries its `reason`, the `slot_id_hex` the item names, `key_package_ref_hex` (set only for `MARMOT_COMPROMISE_WARNING_REASON_FOREIGN_OWN_SLOT_KEY_PACKAGE`) and `occurred_at`. `reason` is a `MarmotCompromiseWarningReason` discriminant carried as `uint32_t`: later releases add values, so show one the host does not know as a generic reason. Always empty while device groups are off. Re-read on `MARMOT_EVENT_COMPROMISE_WARNING_CHANGED`. Free the list with `marmot_compromise_warning_item_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcompromise_warning)
 
@@ -1580,7 +1580,7 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 ### `marmot_key_package_refresh_overdue`
 
-Write whether this device's device group has held its KeyPackage refresh back for a week, so the app warns the user before inviters stop treating the device as fresh at 30 days; blocks on the account worker without network I/O. Always false until this device trusts a device group, and unless the host turns device groups on. Re-read on `MARMOT_EVENT_KEY_PACKAGE_REFRESH_OVERDUE_CHANGED`.
+Write whether this device's device group has held its KeyPackage refresh back for a week, so the app warns the user before inviters stop treating the device as fresh at 30 days; blocks on the account worker without network I/O. Always false until this device trusts a device group, and while device groups are off. Re-read on `MARMOT_EVENT_KEY_PACKAGE_REFRESH_OVERDUE_CHANGED`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotkey_package_refresh_overdue)
 
@@ -1647,7 +1647,7 @@ Sign in and finish a setup that was interrupted partway. Free with `marmot_accou
 
 ### `marmot_linked_devices`
 
-List this account's own devices from the roster of the device group this device trusts, this device first, then by `linked_at`; blocks on the account worker without network I/O. Empty until this device trusts a device group, and always empty unless the host turns device groups on. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Each `MarmotLinkedDevice` carries its `slot_id_hex` handle, `is_this_device`, `label`, `client` and `platform` (empty until set), `linked_at`, a nullable `linked_by_slot_id_hex` (NULL for the founder), its `status`, its three settings, `last_active_at` (Unix seconds, valid when `has_last_active_at`: when a heartbeat last showed it running, never for this device) and `inactive` (this device's own judgement, 30 days after the later of that and when it first found the device in the roster). Free the list with `marmot_linked_device_list_free`.
+List this account's own devices from the roster of the device group this device trusts, this device first, then by `linked_at`; blocks on the account worker without network I/O. Empty until this device trusts a device group, and while device groups are off. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Each `MarmotLinkedDevice` carries its `slot_id_hex` handle, `is_this_device`, `label`, `client` and `platform` (empty until set), `linked_at`, a nullable `linked_by_slot_id_hex` (NULL for the founder), its `status`, its three settings, `last_active_at` (Unix seconds, valid when `has_last_active_at`: when a heartbeat last showed it running, never for this device) and `inactive` (this device's own judgement, 30 days after the later of that and when it first found the device in the roster). Free the list with `marmot_linked_device_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlinked_devices)
 
@@ -2678,7 +2678,7 @@ Start this device without the devices its first sign-in check found ("No, start 
 
 ### `marmot_started_fresh`
 
-Write whether this device started fresh and still trusts no device group, so the app can say that only chats it is invited to from now on are here; blocks on the account worker without network I/O. Re-read after `marmot_start_fresh` and on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Always false unless the host turns device groups on.
+Write whether this device started fresh and still trusts no device group, so the app can say that only chats it is invited to from now on are here; blocks on the account worker without network I/O. Re-read after `marmot_start_fresh` and on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Always false while device groups are off.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotstarted_fresh)
 
@@ -3195,7 +3195,7 @@ Free a list returned by this library. NULL is a no-op.
 
 ### `marmot_unrecognized_sign_ins`
 
-List the sign-ins of this account that this device does not recognize, the earliest to appear first; blocks on the account worker without network I/O. Each `MarmotUnrecognizedSignIn` carries its `slot_id_hex` handle, the `client` it reports (empty when none), `appeared_at`, `last_seen_at`, `before_this_device` (ask whether the user still has it rather than whether it was them), `signed_in`, its `state`, `linked_by_slot_id_hex`, set only for `LinkedElsewhere`, `previously_linked_here`, and `other_pq_key` (its KeyPackage holds another post-quantum key than the account's, or none: lead "that was me" into linking it from this device). Always empty unless the host turns device groups on. Re-read on `MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED`. Free the list with `marmot_unrecognized_sign_in_list_free`.
+List the sign-ins of this account that this device does not recognize, the earliest to appear first; blocks on the account worker without network I/O. Each `MarmotUnrecognizedSignIn` carries its `slot_id_hex` handle, the `client` it reports (empty when none), `appeared_at`, `last_seen_at`, `before_this_device` (ask whether the user still has it rather than whether it was them), `signed_in`, its `state`, `linked_by_slot_id_hex`, set only for `LinkedElsewhere`, `previously_linked_here`, and `other_pq_key` (its KeyPackage holds another post-quantum key than the account's, or none: lead "that was me" into linking it from this device). Always empty while device groups are off. Re-read on `MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED`. Free the list with `marmot_unrecognized_sign_in_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotunrecognized_sign_ins)
 
@@ -3889,7 +3889,7 @@ Deep-free an owned settings record; NULL is allowed. This changes no backup sett
 
 ### `marmot_begin_backup_restore`
 
-Start one manual current-membership history restore with borrowed recovery words; accepts both 24-word Recovery Key v2 and legacy 12-word v1 phrases and rejects other word counts. Keep input valid until this blocking call returns, then clear host copies; MDK never retains its pointer. Free the returned status and retain its opaque account-scoped token if cancellation is needed. This never joins chats or changes the current recovery key.
+Start one manual current-membership history restore with borrowed recovery words; accepts both 24-word Recovery Key v2 and legacy 12-word v1 phrases and rejects other word counts. It fails with `MARMOT_STATUS_REFUSED` and the code `backup_recovery_words` when the words are not a valid phrase, or `backup_restore_busy` while another restore runs. Keep input valid until this blocking call returns, then clear host copies; MDK never retains its pointer. Free the returned status and retain its opaque account-scoped token if cancellation is needed. This never joins chats or changes the current recovery key.
 
 ### `marmot_begin_recovery_words`
 
@@ -3905,7 +3905,7 @@ Forget pending setup words without changing current backups. Clear caller-owned 
 
 ### `marmot_confirm_recovery_words`
 
-Pass the two answers in requested position order as borrowed strings. Keep the array/strings live for the call and clear host buffers afterward. A wrong answer is `MARMOT_STATUS_REFUSED` (`recovery_words_mismatch`). Any failure keeps the core setup available; read selected settings again after success.
+Pass the two answers in requested position order as borrowed strings. Keep the array/strings live for the call and clear host buffers afterward. A wrong answer is `MARMOT_STATUS_REFUSED` (`recovery_words_mismatch`). A refusal keeps the words for another try, except `recovery_words_not_started`: there are none to confirm, so begin again. After any other error the words may have been accepted all the same, and nothing shows for certain which words are current. Have the user keep these words and any earlier ones. Read the selected settings again after success.
 
 ### `marmot_recovery_words_free`
 

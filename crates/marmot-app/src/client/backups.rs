@@ -168,10 +168,10 @@ impl AppClient {
     /// their key the account's recovery key. The words are forgotten once
     /// their commit went out, or the roster already holds their key.
     ///
-    /// Refused with the words kept for another try: `roster_unsupported`
-    /// while device groups are off, `recovery_words_not_started` without
-    /// words to confirm, `recovery_words_mismatch` when the typed words
-    /// differ, `device_group_busy` while the device group cannot take a
+    /// Refused with `roster_unsupported` while device groups are off and
+    /// `recovery_words_not_started` without words to confirm. Refused with the
+    /// words kept for another try: `recovery_words_mismatch` when the typed
+    /// words differ, `device_group_busy` while the device group cannot take a
     /// commit from this device or its roster changed meanwhile (retry later),
     /// and `roster_unavailable`. Any other error keeps them too: the commit
     /// may have gone out, and trying again finds its key in the roster.

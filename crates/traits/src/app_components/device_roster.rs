@@ -12,7 +12,7 @@
 //! sorted list of operations, each setting or removing one entry. The
 //! resulting state is the prior state with the operations applied
 //! ([`apply_device_roster_update_v1`]). The roster format is adopted, and
-//! every build may advertise it once a host turns device groups on.
+//! every build may advertise it.
 
 use std::collections::BTreeMap;
 use std::fmt;

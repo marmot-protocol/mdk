@@ -17,7 +17,7 @@
 //! - Holding the account key never authenticates a device: only the code
 //!   compared on both screens does.
 //!
-//! Nothing runs unless the host turns device groups on
+//! Nothing runs while device groups are off
 //! ([`crate::MarmotAppConfig::device_groups`]).
 
 use super::AppClient;

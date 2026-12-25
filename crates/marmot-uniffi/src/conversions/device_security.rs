@@ -9,8 +9,8 @@ use marmot_app::{
 /// 64 lowercase hex characters, as peer key alerts show them.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceSecurityStatusFfi {
-    /// `None` until this device trusts a device group, and unless the host
-    /// turns device groups on.
+    /// `None` until this device trusts a device group, and while device groups
+    /// are off.
     pub device_group: Option<DeviceGroupSecurityFfi>,
     /// The account post-quantum key this device's proofs carry: for the
     /// device group's ciphersuite when it has one. `None` when it holds none.

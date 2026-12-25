@@ -28,8 +28,8 @@
 //! to the account itself. It holds no state beyond the session: nothing here
 //! persists or logs a key, a code or an id.
 //!
-//! The wire format is unreleased until its spec lands. Nothing sends it in a
-//! release build.
+//! The wire format follows the merged device-pairing draft spec.
+//! `marmot-app` sends it only while device groups are on.
 
 mod code;
 mod emoji;

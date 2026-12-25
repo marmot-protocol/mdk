@@ -10425,8 +10425,8 @@ impl MarmotApp {
     }
 
     /// Whether this device advertises the device roster and so can create and
-    /// join its account's device group: only when the host turned it on
-    /// (mdk#2628 D98).
+    /// join its account's device group: unless the host turned device groups
+    /// off (mdk#2628 D98).
     pub(crate) fn device_groups_enabled(&self) -> bool {
         self.inner.config.device_groups
     }

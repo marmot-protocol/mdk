@@ -423,8 +423,8 @@ already admitted or signed traffic follows its ordinary settlement rules.
 
 This uses kind475 plus versioned sibling Welcomes, with no new host command or capability negotiation. Custom
 experimental senders and receivers must update together before using invitation sync; V1 Welcomes and their retries
-are not retrofitted. Released builds still cannot enable device groups. Hosts continue to render MDK's invitation
-and membership projections and must not infer broader account-wide departure across unrelated generations.
+are not retrofitted. Hosts continue to render MDK's invitation and membership projections and must not infer broader
+account-wide departure across unrelated generations.
 
 `AppCreateGroupOptions::initial_admins` names invited account references to grant admin in the founding group state.
 The creator remains an admin. Omitting this option preserves creator-only admin authority.
@@ -969,8 +969,10 @@ starts over with new words. Confirming keeps only the key's public half: in the 
 device while it has no device group, until the device group it founds carries it. A device that joins a device group
 instead leaves the group's backups as they are and forgets the key it kept. The first device to turn backups on writes
 them, and new words from any device keep that writer. A mismatch (`recovery_words_mismatch`), a busy device group
-(`device_group_busy`) or any other error keeps the words for another try; trying again commits nothing if the roster
-already holds their key. `turn_off_backups` turns backups off for every device of the account by clearing the writer
+(`device_group_busy`) or an unreadable roster (`roster_unavailable`) keeps the words for another try;
+`recovery_words_not_started` means there are none to confirm. After any other error the words may have been accepted all
+the same, and nothing shows for certain which words are current. Have the user keep these words and any earlier ones.
+`turn_off_backups` turns backups off for every device of the account by clearing the writer
 and the key; backups already written stay until deleted, and turning backups on again takes new words. Both are
 refused as `device_group_busy` while the device group can't take the change, including while a change of this
 device's is still in flight. `backup_settings` says whether backups are on and whether this device writes them, as the
@@ -1044,8 +1046,8 @@ publish is still unannounced, and the slot's newest publication by this device i
 days, so tell the user. A routine refresh announces and publishes in one maintenance pass and never shows; one that is
 announced but failing at the relays doesn't count. The client recomputes the answer after each maintenance pass, and
 `MarmotAppEvent::KeyPackageRefreshOverdueChanged` says to re-read. Like `LinkedDevicesChanged`, it also fires once each
-time the account's worker opens or reconnects. It is false, and the event silent, unless the host
-turns device groups on.
+time the account's worker opens or reconnects. It is false, and the event silent, while device
+groups are off.
 
 ## Unrecognized sign-ins
 
@@ -1057,8 +1059,8 @@ whether it was them. The account checks its slots at open, every six hours, and 
 arrives live; `check_sign_ins` checks now. `answer_sign_in` takes a `SignInResponse`: `NotNow` keeps one listed
 without a prompt, `Reject` records it as rejected in the device group's roster, and `Dismiss` ends a prompt another
 device answered first. Linking one is device pairing's. `MarmotAppEvent::UnrecognizedSignInsChanged` says to re-read,
-and also fires once each time the account's worker opens or reconnects. All of it is empty and silent without explicit
-device-group capability and runtime intent.
+and also fires once each time the account's worker opens or reconnects. All of it is empty and silent while device
+groups are off.
 
 `start_fresh` is the answer when the user no longer has the devices the first check found: every sign-in from before
 this device is answered Not now, now and when one is listed later, and nothing is rejected, so one of them can still
@@ -1089,8 +1091,8 @@ already in the first roster this device trusts count as seen, and a rejected sig
 a device. `dismiss_compromise_warning` marks everything it gathers as seen, on this device only; a rejection that
 branch selection drops and restores stays seen. `CompromiseWarningReason` gains reasons in later releases; show one the
 host does not know as a generic one. `MarmotAppEvent::CompromiseWarningChanged` says to re-read, and also fires once
-each time the account's worker opens. All of it is empty and silent unless the host turns device
-groups on.
+each time the account's worker opens. All of it is empty and silent while device groups
+are off.
 
 ## Peer key alerts
 

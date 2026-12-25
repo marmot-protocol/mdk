@@ -792,8 +792,8 @@ impl AppError {
         }
     }
 
-    /// A stable name for this error, without ids or text: for logs, audit
-    /// records and the `code` in `wn`'s JSON.
+    /// A stable name for this error, without ids or text, for logs and audit
+    /// records. `wn` reports it for an error it has no code of its own for.
     pub fn privacy_safe_kind(&self) -> &'static str {
         if self.as_oversized_event().is_some() {
             return "event_too_large";

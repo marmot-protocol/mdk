@@ -1,7 +1,7 @@
 ---
 title: "Long-lived runtime state — bounds and reclamation"
 created: 2026-07-02
-updated: 2026-11-25
+updated: 2026-12-25
 tags: [marmot, architecture, runtime, daemon, memory]
 ---
 
@@ -187,8 +187,8 @@ re-delivery and expiry continue through the existing ingress deduplication and r
 
 ### `marmot-app` device pairing (`src/client/device_pairing/live.rs`)
 
-Empty unless the host turns `device_groups` on. Pairing keeps its secrets
-only in memory, so every structure here is dropped with the client, ending any link in progress.
+Empty while device groups are off. Pairing keeps its secrets only in memory, so every structure here is dropped with
+the client, ending any link in progress.
 
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
