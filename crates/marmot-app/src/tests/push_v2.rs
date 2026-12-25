@@ -2739,8 +2739,6 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
     );
 
     // Restart Bob between clear and re-enable.
-    let bob_account_id = bob.account_id_hex.clone();
-    let bob_cursor = bob.cursor;
     drop(bob);
     let reopened_bob_app = app_at_with_config(&dir, relay.clone(), cfg.clone());
     let mut bob_client = reopened_bob_app.client("bob").await.unwrap();
@@ -2791,7 +2789,6 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
     assert_eq!(retry.pending_groups, 0);
     assert_eq!(relay.attempted_event_ids().len(), published_before_retry);
 
-    let _ = (bob_account_id, bob_cursor);
     alice.deliver(&relay).await;
     assert_eq!(
         reopened_bob_app

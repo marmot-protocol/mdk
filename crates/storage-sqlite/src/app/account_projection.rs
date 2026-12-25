@@ -3413,6 +3413,12 @@ impl SqliteAppStorage {
     ) -> StorageResult<usize> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
+            conn.execute_cached(
+                "DELETE FROM pending_push_registration_shares
+                 WHERE token_fingerprint = ?1 AND registration_updated_at_ms = ?2",
+                params![&registration.token_fingerprint, registration.updated_at_ms],
+            )
+            .storage()?;
             queue_push_registration_removals_with_conn(&conn, registration, queued_at_ms)
         })
     }

@@ -6433,6 +6433,112 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
     let active_after_cleanup = app.group_push_tokens("alice", &group_id_hex).unwrap();
     assert_eq!(active_after_cleanup.len(), 1);
     assert_eq!(active_after_cleanup[0].server_pubkey_hex, server_b);
+
+    // 5. The Loop 1 superseded guard only applies to active non-departing
+    //    members: an older removal on a departing group must still attempt to
+    //    publish rather than silently completing.
+    client
+        .state
+        .groups
+        .get_hex_mut(&group_id_hex)
+        .unwrap()
+        .leave_requested_at_ms = Some(1);
+    let mut older_departing = switched.registration.clone();
+    older_departing.updated_at_ms -= 1;
+    app.queue_push_registration_removals("alice", older_departing)
+        .unwrap();
+    let published_before_departing = relay.attempted_event_ids().len();
+    relay.script([false]);
+    let departing_attempt = client.share_push_registration().await.unwrap();
+    assert_eq!(
+        departing_attempt.status,
+        PushRegistrationShareStatus::Pending
+    );
+    assert_eq!(
+        relay.attempted_event_ids().len(),
+        published_before_departing + 1,
+        "a departing group's older removal must attempt publication"
+    );
+    assert_eq!(
+        app.pending_push_registration_removals("alice")
+            .unwrap()
+            .len(),
+        1
+    );
+    relay.script([true]);
+    let departing_done = client.share_push_registration().await.unwrap();
+    assert_eq!(departing_done.status, PushRegistrationShareStatus::Complete);
+    assert!(
+        app.pending_push_registration_removals("alice")
+            .unwrap()
+            .is_empty()
+    );
+    client
+        .state
+        .groups
+        .get_hex_mut(&group_id_hex)
+        .unwrap()
+        .leave_requested_at_ms = None;
+
+    // 6. Explicit removal of the current registration while its share is still
+    //    pending cancels the pending share atomically so a failed removal is
+    //    not dropped by the share loop and retires the token on retry.
+    let active_reg = client
+        .upsert_and_share_push_registration(PushPlatform::Fcm, "token-2", &server_b, None)
+        .await
+        .unwrap()
+        .registration;
+    assert_eq!(
+        app.group_push_tokens("alice", &group_id_hex).unwrap().len(),
+        1
+    );
+    app.queue_push_registration_share_for_group("alice", &group_id_hex, &active_reg)
+        .unwrap();
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "alice",
+            &active_reg.token_fingerprint,
+            active_reg.updated_at_ms,
+        )
+        .unwrap(),
+        vec![group_id_hex.clone()]
+    );
+    relay.script([false, true]);
+    let succeeded_on_failed_remove = client
+        .remove_push_registration(active_reg.clone())
+        .await
+        .unwrap();
+    assert_eq!(succeeded_on_failed_remove, 0);
+    assert!(
+        app.pending_push_registration_shares(
+            "alice",
+            &active_reg.token_fingerprint,
+            active_reg.updated_at_ms,
+        )
+        .unwrap()
+        .is_empty(),
+        "explicit removal of the current registration must cancel its pending share"
+    );
+    assert_eq!(
+        app.pending_push_registration_removals("alice")
+            .unwrap()
+            .len(),
+        1,
+        "failed explicit removal must remain queued for retry"
+    );
+    let retried_remove = client.share_push_registration().await.unwrap();
+    assert_eq!(retried_remove.status, PushRegistrationShareStatus::Complete);
+    assert!(
+        app.pending_push_registration_removals("alice")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.group_push_tokens("alice", &group_id_hex)
+            .unwrap()
+            .is_empty(),
+        "retried explicit removal must retire the active token"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

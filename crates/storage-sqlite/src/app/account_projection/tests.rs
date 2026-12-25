@@ -3507,8 +3507,9 @@ fn delete_local_group_data_removes_app_local_rows_without_touching_protocol_stat
     let registration = alice_registration("push");
     app.upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
-    app.queue_push_registration_removals(&registration, 11)
-        .unwrap();
+    let mut retired = registration.clone();
+    retired.updated_at_ms -= 1;
+    app.queue_push_registration_removals(&retired, 11).unwrap();
 
     let revision = app.notification_revision();
     assert!(store.delete_local_group_data("aa").unwrap().did_delete());
@@ -6603,4 +6604,49 @@ fn chat_mute_named_by_a_head_resolved_before_a_stitch_lands_on_the_successor() {
         (new.as_str(), false)
     );
     assert!(!app.chat_notification_settings(&new).unwrap().muted);
+}
+
+#[test]
+fn queue_push_registration_removals_cancels_matching_pending_shares_only() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let state = StoredAccountState {
+        label: "alice".to_owned(),
+        seen_events: Vec::new(),
+        last_transport_timestamp: None,
+        groups: vec![group("aa", "alpha")],
+    };
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .unwrap();
+
+    let current = alice_registration("current");
+    app.upsert_push_registration(current.clone(), vec![1])
+        .unwrap();
+    assert_eq!(
+        app.pending_push_registration_shares(&current.token_fingerprint, current.updated_at_ms)
+            .unwrap(),
+        vec!["aa".to_owned()]
+    );
+
+    let mut older = current.clone();
+    older.updated_at_ms -= 1;
+    assert_eq!(app.queue_push_registration_removals(&older, 10).unwrap(), 1);
+    assert_eq!(
+        app.pending_push_registration_shares(&current.token_fingerprint, current.updated_at_ms)
+            .unwrap(),
+        vec!["aa".to_owned()],
+        "removing an older revision must keep the current revision's pending share"
+    );
+
+    assert_eq!(
+        app.queue_push_registration_removals(&current, 11).unwrap(),
+        1
+    );
+    assert!(
+        app.pending_push_registration_shares(&current.token_fingerprint, current.updated_at_ms)
+            .unwrap()
+            .is_empty(),
+        "removing the current revision must cancel its matching pending share"
+    );
+    assert_eq!(app.pending_push_registration_removals().unwrap().len(), 2);
 }
