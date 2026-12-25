@@ -22,7 +22,6 @@ use zeroize::Zeroizing;
 use crate::image_inspect::{self, InspectedImage};
 use crate::media::fetch_blossom_blob_limited;
 use crate::{AppError, MarmotApp, ReceivedMessage, unix_now_seconds};
-use cgka_traits::MemberId;
 use transport_nostr_peeler::NostrTransportEvent;
 
 const STICKER_PACK_KIND: u16 = 30031;
@@ -1164,15 +1163,15 @@ async fn publish_account_event(
     require_account_author(event, &context.account_id_hex)?;
     let transport_event = NostrTransportEvent::from_nostr_event(event)
         .map_err(|_| invalid_sticker("sticker publication is invalid"))?;
-    let account_id = MemberId::new(
-        hex::decode(&context.account_id_hex)
-            .map_err(|_| invalid_sticker("invalid account identity"))?,
-    );
     let account = app.account_home().account(&context.label)?;
     let signer = app.account_signer_for_summary(&account)?;
     let outcome = app
-        .relay_client_for_account_id(&context.account_id_hex, signer.as_nostr_signer())
-        .publish_event_for_account(&account_id, &context.endpoints, &transport_event, 1)
+        .publish_replaceable_event(
+            &context.account_id_hex,
+            signer.as_nostr_signer(),
+            &context.endpoints,
+            &transport_event,
+        )
         .await
         .map_err(|error| {
             AppError::account_publish_failure(&error, || {

@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cgka_traits::app_components::{AccountEntryV1, DeviceSlotId, DeviceStatusV1};
-use cgka_traits::{GroupId, MemberId, TransportEndpoint};
+use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_session::DeviceRosterEdit;
 use sha2::{Digest, Sha256};
 use storage_sqlite::{BackupRunHead, BackupSchedule, SqliteAccountStorage};
@@ -78,7 +78,7 @@ use crate::history_delivery::{MAX_BLOSSOM_BUNDLES, blossom_server_for_endpoint};
 use crate::media::{
     BlossomHttpTransport, delete_blossom_blob, fetch_history_blob, upload_blossom_blob,
 };
-use crate::{AppError, MarmotApp, QuorumCancelledDelivery, unix_now_seconds};
+use crate::{AppError, MarmotApp, unix_now_seconds};
 
 const TRACE_TARGET: &str = "marmot_app::client::backup_writer";
 /// The kind of the backup pointer: NIP-78 application data.
@@ -1127,27 +1127,16 @@ impl AppClient {
                 },
             )
             .await?;
-        let relay_client = self
+        let outcome = self
             .app
-            .relay_client_for_account_id(&summary.account_id_hex, signer);
-        let outcome = match relay_client.publish_event(&endpoints, &event, 1).await {
-            Ok(outcome) => outcome,
+            .publish_replaceable_event(&summary.account_id_hex, signer, &endpoints, &event)
+            .await
             // No host sees a pass: a size refusal by every relay is logged as
             // one and retried like any refused pointer (mdk#2334).
-            Err(error) => {
-                return Err(AppError::account_publish_failure(&error, || {
-                    backup_error("backup_pointer_refused")
-                }));
-            }
-        };
-        let accepted = !outcome.accepted.is_empty();
-        let mut completion = QuorumCancelledDelivery::new(
-            relay_client,
-            MemberId::new(hex::decode(&summary.account_id_hex)?),
-        );
-        completion.add(&event, &endpoints, &outcome);
-        self.app.spawn_quorum_cancelled_delivery(completion);
-        Ok(accepted)
+            .map_err(|error| {
+                AppError::account_publish_failure(&error, || backup_error("backup_pointer_refused"))
+            })?;
+        Ok(!outcome.accepted.is_empty())
     }
 
     /// Take over writing when the roster's writer under `key` listed

@@ -83,26 +83,27 @@ impl MarmotApp {
             );
             let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
             let nostr_signer = signer.as_nostr_signer();
-            // Sign before sending so indexer copies and quorum completion carry
-            // the exact event the account relays acknowledged.
+            // Sign before sending so indexer copies carry the exact event the
+            // account relays acknowledged.
             event = self
                 .sign_replaceable_identity_event(label, nostr_signer.clone(), &event)
                 .await?;
-            let relay_client =
-                self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
-            let outcome = relay_client
-                .publish_event_for_account(&account_id, &endpoints, &event, 1)
+            let outcome = self
+                .publish_replaceable_event(
+                    &account.account_id_hex,
+                    nostr_signer.clone(),
+                    &endpoints,
+                    &event,
+                )
                 .await?;
             if outcome.accepted.is_empty() {
                 return Err(AppError::Publish(
                     "no account relay acknowledged profile metadata".into(),
                 ));
             }
-            let mut completion =
-                crate::QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
-            completion.add(&event, &endpoints, &outcome);
-            self.spawn_quorum_cancelled_delivery(completion);
             let created_at = event.created_at;
+            let relay_client =
+                self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
             if let Some(copy) =
                 crate::PublicIndexerCopy::new(relay_client, account_id, vec![event], indexers)
             {
@@ -240,7 +241,6 @@ impl MarmotApp {
             publish_endpoints_from_bootstrap(&bootstrap),
         );
         let nostr_signer = signer.as_nostr_signer();
-        // Sign before sending so quorum completion resends the exact event.
         let event = self
             .sign_replaceable_identity_event(
                 label,
@@ -254,14 +254,8 @@ impl MarmotApp {
                 ),
             )
             .await?;
-        let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
-        let outcome = relay_client.publish_event(&endpoints, &event, 1).await?;
-        let mut completion = crate::QuorumCancelledDelivery::new(
-            relay_client,
-            MemberId::new(hex::decode(&account.account_id_hex)?),
-        );
-        completion.add(&event, &endpoints, &outcome);
-        self.spawn_quorum_cancelled_delivery(completion);
+        self.publish_replaceable_event(&account.account_id_hex, nostr_signer, &endpoints, &event)
+            .await?;
         // Publishing a local kind-3 list must make its own cached edge set
         // immediately available to the bindings, without admitting every
         // followed account as a watched directory entry.

@@ -8,10 +8,10 @@ use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
 use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
 
-use super::ScriptedPushRelayClient;
+use super::{MemberResolutionDirectoryFetcher, ScriptedPushRelayClient};
 use crate::{
     AccountRelayListBootstrap, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, MarmotApp,
-    UserProfileMetadata,
+    MarmotAppConfig, MarmotRelayPlane, UserProfileMetadata,
 };
 
 const FAST: &str = "wss://fast.example";
@@ -60,7 +60,11 @@ fn quorum_app() -> (
 /// Wait until `SLOW` accepted every `kind` record on its own, then require
 /// that the retry carried the identical signed event.
 async fn assert_completed_to_slow_relay(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
-    wait_for_slow_acceptance(relay, kinds).await;
+    assert_completed_to(relay, SLOW, kinds).await;
+}
+
+async fn assert_completed_to(relay: &ScriptedPushRelayClient, cut_off: &str, kinds: &[u64]) {
+    wait_for_acceptance(relay, cut_off, kinds).await;
     let events = relay.attempted_events();
     for kind in kinds {
         let ids = events
@@ -115,6 +119,68 @@ async fn relay_list_save_completes_quorum_cancelled_relays() {
         &[KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST],
     )
     .await;
+}
+
+/// Someone blocked on one relay only is still reachable for every client that
+/// reads another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_list_save_completes_quorum_cancelled_relays() {
+    let (_directory, mut app, relay, label) = quorum_app();
+    // An edit first reads the current list from the relays: none is there.
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        Arc::new(MemberResolutionDirectoryFetcher::default()),
+        false,
+    );
+    app.publish_account_relay_lists(&label, two_relay_bootstrap())
+        .await
+        .unwrap();
+    let blocked = nostr::prelude::Keys::generate().public_key().to_hex();
+
+    app.set_user_blocked(&label, &blocked, true)
+        .await
+        .expect("the first acknowledgement confirms the block");
+
+    assert_completed_to_slow_relay(&relay, &[nostr_directory::MUTE_LIST_KIND]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sticker_list_save_completes_quorum_cancelled_relays() {
+    // Sticker reads go to real relays; publishes go to the scripted one.
+    let reads = [
+        nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
+        nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
+    ];
+    let urls = vec![
+        reads[0].url().await.to_string(),
+        reads[1].url().await.to_string(),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let label = AccountHome::open(directory.path())
+        .create_nostr_account()
+        .unwrap()
+        .label;
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    relay.accept_first_endpoint_only();
+    let app = MarmotApp::with_relays_and_config(
+        directory.path(),
+        urls,
+        MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let author = nostr::prelude::Keys::generate().public_key().to_hex();
+
+    app.uninstall_sticker_pack(&label, &format!("30031:{author}:pack"))
+        .await
+        .expect("the first acknowledgement confirms the change");
+
+    let (_, sent_to) = relay
+        .attempted_routes()
+        .into_iter()
+        .find(|(kind, _)| *kind == 10031)
+        .expect("the installed list is published");
+    assert_completed_to(&relay, sent_to[1].as_str(), &[10031]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -295,12 +361,16 @@ async fn reopened_app_authors_after_previously_published_versions() {
 
 /// Wait until `SLOW` accepted every `kind` record on its own.
 async fn wait_for_slow_acceptance(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
+    wait_for_acceptance(relay, SLOW, kinds).await;
+}
+
+async fn wait_for_acceptance(relay: &ScriptedPushRelayClient, cut_off: &str, kinds: &[u64]) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let routes = relay.accepted_routes();
             if kinds
                 .iter()
-                .all(|kind| routes.contains(&(*kind, vec![endpoint(SLOW)])))
+                .all(|kind| routes.contains(&(*kind, vec![endpoint(cut_off)])))
             {
                 break;
             }

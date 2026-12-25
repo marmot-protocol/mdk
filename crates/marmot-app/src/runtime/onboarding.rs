@@ -5057,9 +5057,12 @@ impl AccountSetup<'_> {
             .await_while_onboarding_live(
                 &c.snapshot.account_id_hex,
                 c.attempt(),
-                self.app()
-                    .relay_client_for_account_id(&account.account_id_hex, signer)
-                    .publish_event(endpoints, event, 1),
+                self.app().publish_replaceable_event(
+                    &account.account_id_hex,
+                    signer,
+                    endpoints,
+                    event,
+                ),
             )
             .await;
         let Ok(outcome) = outcome else {
