@@ -760,6 +760,20 @@ impl AppClient {
             .is_some_and(|group| group.pending_confirmation)
     }
 
+    fn active_push_member(&self, group_id_hex: &str) -> bool {
+        self.state
+            .groups
+            .get_hex(group_id_hex)
+            .is_some_and(|group| {
+                group.self_membership == crate::SelfMembership::Member
+                    && !group.pending_confirmation
+                    && group.leave_requested_at_ms.is_none()
+                    && !group.disbanding
+                    && !group.disbanded
+                    && !group.reinitialized
+            })
+    }
+
     pub(crate) async fn share_push_registration(
         &mut self,
     ) -> Result<notifications::PushRegistrationShareOutcome, AppError> {
@@ -774,19 +788,60 @@ impl AppClient {
                 0, 0, 0, 0,
             ));
         }
+        let pending_share_groups_before_removals: HashSet<String> = if !pending_removals.is_empty()
+            && settings.native_push_enabled
+            && let Some(registration) = &registration
+        {
+            self.app
+                .pending_push_registration_shares(
+                    &account.label,
+                    &registration.registration.token_fingerprint,
+                    registration.registration.updated_at_ms,
+                )?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut cached_nostr_signer: Option<Arc<dyn transport_nostr_peeler::MarmotNostrSigner>> =
             None;
         let mut attempted_groups = HashSet::new();
+        let mut completed_removals = vec![false; pending_removals.len()];
 
-        for (group_id_hex, retired_registration) in pending_removals {
+        for (removal_idx, (group_id_hex, retired_registration)) in
+            pending_removals.iter().enumerate()
+        {
             attempted_groups.insert(group_id_hex.clone());
             self.app.mark_push_registration_removal_attempted(
                 &account.label,
-                &group_id_hex,
-                &retired_registration,
+                group_id_hex,
+                retired_registration,
                 self.wall_now_ms(),
             )?;
-            let Ok(group_id_bytes) = hex::decode(&group_id_hex) else {
+            // An older removal for the same platform and server whose newer
+            // replacement share already completed is superseded; publishing it
+            // would look up and retire the active token instead (mdk#4985).
+            // Require strictly older `updated_at_ms` so departure and explicit
+            // current-registration removals still publish.
+            if settings.native_push_enabled
+                && registration.as_ref().is_some_and(|current| {
+                    current.registration.platform == retired_registration.platform
+                        && current.registration.server_pubkey_hex
+                            == retired_registration.server_pubkey_hex
+                        && retired_registration.updated_at_ms < current.registration.updated_at_ms
+                })
+                && self.active_push_member(group_id_hex)
+                && !pending_share_groups_before_removals.contains(group_id_hex)
+            {
+                let _ = self.app.complete_push_registration_removal(
+                    &account.label,
+                    group_id_hex,
+                    retired_registration,
+                )?;
+                completed_removals[removal_idx] = true;
+                continue;
+            }
+            let Ok(group_id_bytes) = hex::decode(group_id_hex) else {
                 tracing::warn!(
                     target: "marmot_app::notifications",
                     method = "share_push_registration",
@@ -810,7 +865,7 @@ impl AppClient {
 
             let own_v2_token = own_binding.as_ref().map_or(Ok(None), |own| {
                 self.app
-                    .active_group_push_tokens_v2(&account.label, &group_id_hex)
+                    .active_group_push_tokens_v2(&account.label, group_id_hex)
                     .map(|tokens| {
                         tokens.into_iter().find_map(|stored| {
                             (own.holds_token(&stored)
@@ -823,7 +878,7 @@ impl AppClient {
             });
             let own_v1_token = if policy == PushGroupPolicy::Coexistence {
                 self.app
-                    .group_push_tokens(&account.label, &group_id_hex)
+                    .group_push_tokens(&account.label, group_id_hex)
                     .map(|tokens| {
                         tokens.into_iter().find_map(|t| {
                             (t.member_id_hex == account.account_id_hex
@@ -836,16 +891,17 @@ impl AppClient {
             } else {
                 Ok(None)
             };
-            if self.invitation_unanswered(&group_id_hex) {
+            if self.invitation_unanswered(group_id_hex) {
                 match (&own_v2_token, &own_v1_token) {
                     // This registration never went to the group, so its
                     // removal would be the first the group hears of it.
                     (Ok(None), Ok(None)) => {
                         let _ = self.app.complete_push_registration_removal(
                             &account.label,
-                            &group_id_hex,
-                            &retired_registration,
+                            group_id_hex,
+                            retired_registration,
                         )?;
+                        completed_removals[removal_idx] = true;
                         continue;
                     }
                     // Unknown: publish nothing, and look again on the retry.
@@ -900,7 +956,7 @@ impl AppClient {
             let already_v2_tombstoned = own_binding.as_ref().is_some_and(|own| {
                 let target_fp = v2_removal_fingerprint.as_deref().ok();
                 self.app
-                    .active_group_push_token_tombstones_v2(&account.label, &group_id_hex)
+                    .active_group_push_token_tombstones_v2(&account.label, group_id_hex)
                     .map(|tombs| {
                         tombs.iter().any(|tomb| {
                             own.holds_tombstone(tomb)
@@ -930,7 +986,7 @@ impl AppClient {
                 let tombstone = self.sign_own_push_removal_v2(
                     &account.account_id_hex,
                     &group_id,
-                    &group_id_hex,
+                    group_id_hex,
                     &ctx,
                     PushRemovalTarget {
                         platform: retired_registration.platform,
@@ -969,7 +1025,7 @@ impl AppClient {
                     {
                         if let Err(err) = self.app.apply_group_push_token_v2_tombstone(
                             &account.label,
-                            &group_id_hex,
+                            group_id_hex,
                             &tombstone,
                         ) {
                             push_warning(
@@ -1016,7 +1072,7 @@ impl AppClient {
                 let published = self
                     .publish_v1_push_removal(
                         &group_id,
-                        &group_id_hex,
+                        group_id_hex,
                         &account.account_id_hex,
                         ctx.own_leaf_index,
                         PushRemovalTarget {
@@ -1034,9 +1090,10 @@ impl AppClient {
             if v2_done && v1_done {
                 let _ = self.app.complete_push_registration_removal(
                     &account.label,
-                    &group_id_hex,
-                    &retired_registration,
+                    group_id_hex,
+                    retired_registration,
                 )?;
+                completed_removals[removal_idx] = true;
             }
         }
 
@@ -1244,6 +1301,29 @@ impl AppClient {
                         {
                             continue;
                         }
+                    }
+                }
+
+                // Clear any still-pending removals for this group on the same
+                // platform and server before marking the share complete: a
+                // crash between the two deletes leaves the share pending to
+                // re-publish idempotently instead of leaving a stale removal
+                // behind to retire the newly shared token (mdk#4985).
+                for (removal_idx, (removal_group_id_hex, retired_registration)) in
+                    pending_removals.iter().enumerate()
+                {
+                    if !completed_removals[removal_idx]
+                        && removal_group_id_hex == group_id_hex
+                        && retired_registration.platform == registration.registration.platform
+                        && retired_registration.server_pubkey_hex
+                            == registration.registration.server_pubkey_hex
+                    {
+                        let _ = self.app.complete_push_registration_removal(
+                            &account.label,
+                            removal_group_id_hex,
+                            retired_registration,
+                        )?;
+                        completed_removals[removal_idx] = true;
                     }
                 }
 
