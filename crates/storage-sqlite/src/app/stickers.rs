@@ -158,7 +158,6 @@ impl SqliteAppStorage {
     ) -> StorageResult<usize> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let protected = protected_sticker_coordinates_tx(&conn)?;
             let mut candidates = conn
                 .prepare(
                     "SELECT coordinate FROM app_sticker_packs
@@ -172,6 +171,11 @@ impl SqliteAppStorage {
                 .storage()?;
             drop(candidates);
             let excess = coordinates.len().saturating_sub(limit);
+            if excess == 0 {
+                return Ok(0);
+            }
+            // Reads the whole message history, so only once a pack must go.
+            let protected = protected_sticker_coordinates_tx(&conn)?;
             let mut removed = 0;
             for coordinate in coordinates {
                 if removed == excess {
@@ -553,17 +557,9 @@ fn insert_sticker_assets_tx(
     // bounded by the retained messages themselves, and the trim path already
     // keeps them past the cap. Make room by evicting unreferenced history that
     // is neither current nor the current cover, never by refusing the row.
-    let retained = if pack_wins_replacement {
-        HashSet::new()
-    } else {
-        retained_sticker_asset_refs_tx(conn, &pack.coordinate)?
-    };
-    let mut protected = retained.clone();
-    if !pack_wins_replacement
-        && let Some(cover) = current_sticker_cover_ref_tx(conn, &pack.coordinate)?
-    {
-        protected.insert(cover);
-    }
+    // Finding those references reads the whole message history, so do it only
+    // once an asset is missing at the cap; an unchanged pack never gets there.
+    let mut retained_and_protected = None;
     for sticker in pack.stickers.iter().chain(cover) {
         // History is exact-hash lookup, not an unbounded archive. Always record
         // the incoming pack's own assets. Refuse only an older hash once this
@@ -575,10 +571,19 @@ fn insert_sticker_assets_tx(
             }
             let historical = sticker_asset_history_count_tx(conn, &pack.coordinate)?;
             if historical >= MAX_STICKER_ASSET_HISTORY_ROWS {
+                let (retained, protected) = match &mut retained_and_protected {
+                    Some(sets) => sets,
+                    unread => {
+                        let retained = retained_sticker_asset_refs_tx(conn, &pack.coordinate)?;
+                        let mut protected = retained.clone();
+                        protected.extend(current_sticker_cover_ref_tx(conn, &pack.coordinate)?);
+                        unread.insert((retained, protected))
+                    }
+                };
                 if !retained.contains(&key) {
                     continue;
                 }
-                evict_sticker_asset_history_tx(conn, &pack.coordinate, 1, &protected)?;
+                evict_sticker_asset_history_tx(conn, &pack.coordinate, 1, protected)?;
             }
         }
         conn.execute(
@@ -1716,6 +1721,79 @@ mod tests {
                 "current assets are never evicted for a losing event"
             );
         }
+    }
+
+    /// Runs `action` and counts the queries it made over the message history.
+    fn history_queries<T>(store: &SqliteAccountStorage, action: impl FnOnce() -> T) -> (T, usize) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        thread_local! {
+            static QUERIES: Cell<usize> = const { Cell::new(0) };
+        }
+        QUERIES.set(0);
+        store
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(statement, _) = event
+                        && statement.sql().contains("FROM message_timeline")
+                    {
+                        QUERIES.set(QUERIES.get() + 1);
+                    }
+                }),
+            )
+            .unwrap();
+        let result = action();
+        store
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        (result, QUERIES.get())
+    }
+
+    /// Both history reads run inside a write transaction, so each one holds up
+    /// every other write (mdk#4834).
+    #[test]
+    fn message_history_is_read_only_when_an_asset_or_pack_must_go() {
+        let account = SqliteAccountStorage::in_memory().unwrap();
+        let store = account.app_storage();
+        let replace = |pack: &StoredStickerPack| {
+            history_queries(&account, || {
+                store.replace_sticker_pack_if_newer(pack).unwrap()
+            })
+        };
+        let current = pack(&"ff".repeat(32), 1_000, &"aa".repeat(32));
+        assert_eq!(replace(&current), (true, 0));
+        assert_eq!(replace(&current), (false, 0), "an unchanged pack");
+        let older = pack(&"ee".repeat(32), 10, &"aa".repeat(32));
+        assert_eq!(replace(&older), (false, 0), "older, nothing missing");
+        let missing = pack(&"dd".repeat(32), 10, &"bb".repeat(32));
+        assert_eq!(replace(&missing), (false, 0), "missing, below the cap");
+
+        for index in 0..MAX_STICKER_ASSET_HISTORY_ROWS {
+            let older = pack(&format!("{index:064x}"), 10, &format!("{:064x}", index + 1));
+            assert!(!store.replace_sticker_pack_if_newer(&older).unwrap());
+        }
+        assert_eq!(
+            history_rows(&store, &current.coordinate),
+            MAX_STICKER_ASSET_HISTORY_ROWS
+        );
+        assert_eq!(replace(&current), (false, 0), "unchanged, at the cap");
+        let missing = pack(&"cc".repeat(32), 10, &format!("{:064x}", 9_000));
+        assert_eq!(
+            replace(&missing),
+            (false, 1),
+            "a sticker and a cover missing at the cap share one read"
+        );
+
+        let prune = |limit| {
+            history_queries(&account, || {
+                store
+                    .prune_uninstalled_sticker_discovery(limit, "")
+                    .unwrap()
+            })
+        };
+        assert_eq!(prune(1), (0, 0), "within the pack limit");
+        assert_eq!(prune(0), (1, 1), "over the pack limit");
     }
 
     #[test]
