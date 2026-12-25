@@ -356,7 +356,7 @@ impl SqliteAppStorage {
         now: u64,
         max_bytes: u64,
     ) -> StorageResult<AvatarAssetRead> {
-        let run = |tx: &rusqlite::Connection| -> StorageResult<AvatarAssetRead> {
+        self.with_write_tx(|tx| {
             let mut state = status(tx, reference, now)?;
             if state.byte_count > max_bytes && state.byte_count <= MAX_AVATAR_BYTES as u64 {
                 return Ok(AvatarAssetRead {
@@ -437,19 +437,7 @@ impl SqliteAppStorage {
                 image,
                 file,
             })
-        };
-        let mut conn = self.lock()?;
-        if self.connection.is_current_thread_transaction_owner() {
-            let sp = conn.savepoint().storage()?;
-            let out = run(&sp)?;
-            sp.commit().storage()?;
-            Ok(out)
-        } else {
-            let tx = conn.transaction().storage()?;
-            let out = run(&tx)?;
-            tx.commit().storage()?;
-            Ok(out)
-        }
+        })
     }
 
     /// Reports that file `id`, returned by a read of `reference`, is missing

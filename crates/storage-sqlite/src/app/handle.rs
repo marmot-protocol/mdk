@@ -1,7 +1,7 @@
 //! `SqliteAppStorage`: the app side's handle on the account database.
 
 use crate::base::connection::{ConnectionGuard, SharedConnection};
-use cgka_traits::storage::StorageResult;
+use cgka_traits::storage::{StorageError, StorageResult};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -210,28 +210,31 @@ impl SqliteAppStorage {
     /// Run `f` inside a SQLite transaction that nests cleanly inside an
     /// enclosing [`Self::with_transaction`].
     ///
-    /// At top level, opens a deferred transaction (`BEGIN DEFERRED`) so
-    /// read-only / no-op paths never acquire a SQLite write lock or emit
-    /// `WriteBegin`; when nested on the same thread, wraps `f` in a SQLite
-    /// savepoint so an inner error rolls back only the nested step even if
-    /// the outer caller catches the error and continues.
+    /// At top level, the transaction starts without the write lock
+    /// (`BEGIN DEFERRED`), so read-only / no-op paths never take it or emit
+    /// `WriteBegin`. Once such a transaction has read, SQLite does not let its
+    /// first write wait for another connection that is writing or has written
+    /// since: it fails at once. `f` then runs again in
+    /// [`Self::with_immediate_tx`], which waits, so `f` must change nothing
+    /// outside its transaction.
+    ///
+    /// When nested on the same thread, wraps `f` in a SQLite savepoint so an
+    /// inner error rolls back only the nested step even if the outer caller
+    /// catches the error and continues.
     pub(crate) fn with_write_tx<T>(
         &self,
-        f: impl FnOnce(&rusqlite::Connection) -> StorageResult<T>,
+        f: impl Fn(&rusqlite::Connection) -> StorageResult<T>,
     ) -> StorageResult<T> {
         use crate::SqliteResultExt as _;
-        let mut conn = self.connection.lock()?;
-        if self.connection.is_current_thread_transaction_owner() {
-            let sp = conn.savepoint().storage()?;
-            let out = f(&sp)?;
-            sp.commit().storage()?;
-            Ok(out)
-        } else {
+        if !self.connection.is_current_thread_transaction_owner() {
+            let mut conn = self.connection.lock()?;
             let tx = conn.transaction().storage()?;
-            let out = f(&tx)?;
-            tx.commit().storage()?;
-            Ok(out)
+            match f(&tx).and_then(|out| tx.commit().storage().map(|()| out)) {
+                Err(StorageError::Busy(_)) => {}
+                result => return result,
+            }
         }
+        self.with_immediate_tx(f)
     }
 
     /// Like [`Self::with_write_tx`], but uses `BEGIN IMMEDIATE` (via
