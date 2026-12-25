@@ -24,53 +24,95 @@ thread_local! {
     static PROFILE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn merge_profile(
+    profiles: &mut BTreeMap<String, (usize, SearchProfile)>,
+    store_index: usize,
+    row: SearchProfile,
+) {
+    match profiles.entry(row.0.account_id_hex.clone()) {
+        Entry::Vacant(entry) => {
+            entry.insert((store_index, row));
+        }
+        Entry::Occupied(mut entry) => {
+            let (existing_store, existing) = entry.get();
+            if row.1 > existing.1 || (row.1 == existing.1 && store_index < *existing_store) {
+                entry.insert((store_index, row));
+            }
+        }
+    }
+}
+
 fn cached_profiles(
     caches: &[DirectoryCache],
     shared: &SqliteSharedStorage,
     query: &str,
     now: i64,
 ) -> Result<Vec<SearchProfile>, DirectoryError> {
-    let mut ids = HashSet::new();
-    for cache in caches {
-        ids.extend(
-            cache
-                .public_search_records(now, query, &[])?
-                .into_iter()
-                .map(|row| row.0.account_id_hex),
-        );
+    let mut profiles = BTreeMap::<String, (usize, SearchProfile)>::new();
+
+    // Pass 1: collect each store's matches once and record which IDs it
+    // returned so pass 2 never re-queries a store for rows it already supplied.
+    let mut cache_seen = Vec::with_capacity(caches.len());
+    for (store_index, cache) in caches.iter().enumerate() {
+        let rows = cache.public_search_records(now, query, &[])?;
+        let mut seen = HashSet::with_capacity(rows.len());
+        for row in rows {
+            seen.insert(row.0.account_id_hex.clone());
+            merge_profile(&mut profiles, store_index, row);
+        }
+        cache_seen.push(seen);
     }
-    ids.extend(
-        shared
-            .public_directory_profiles(query, &[])?
-            .into_iter()
-            .map(|row| row.0.account_id_hex),
-    );
-    if ids.is_empty() {
+    let shared_store = caches.len();
+    let shared_rows = shared.public_directory_profiles(query, &[])?;
+    let mut shared_seen = HashSet::with_capacity(shared_rows.len());
+    for row in shared_rows {
+        shared_seen.insert(row.0.account_id_hex.clone());
+        merge_profile(&mut profiles, shared_store, row);
+    }
+    if profiles.is_empty() {
         return Ok(Vec::new());
     }
-    let ids = ids.into_iter().collect::<Vec<_>>();
-    let mut profiles = BTreeMap::<String, SearchProfile>::new();
-    let mut insert = |row: SearchProfile| match profiles.entry(row.0.account_id_hex.clone()) {
-        Entry::Vacant(entry) => {
-            entry.insert(row);
+
+    // A newer profile in another store can remove a match. Resolve each
+    // candidate only against stores that did not already return it in pass 1,
+    // without decoding JSON.
+    let mut missing = Vec::new();
+    for (store_index, (cache, seen)) in caches.iter().zip(&cache_seen).enumerate() {
+        if seen.len() == profiles.len() {
+            continue;
         }
-        Entry::Occupied(mut entry) => {
-            if row.1 > entry.get().1 {
-                entry.insert(row);
+        missing.clear();
+        missing.extend(
+            profiles
+                .keys()
+                .filter(|id| !seen.contains(id.as_str()))
+                .cloned(),
+        );
+        if !missing.is_empty() {
+            for row in cache.public_search_records(now, query, &missing)? {
+                merge_profile(&mut profiles, store_index, row);
             }
         }
-    };
-    // A newer profile in another cache can remove a match. Resolve every
-    // candidate against all stores before ranking, without decoding JSON.
-    for cache in caches {
-        for row in cache.public_search_records(now, query, &ids)? {
-            insert(row);
+    }
+    if shared_seen.len() != profiles.len() {
+        missing.clear();
+        missing.extend(
+            profiles
+                .keys()
+                .filter(|id| !shared_seen.contains(id.as_str()))
+                .cloned(),
+        );
+        if !missing.is_empty() {
+            for row in shared.public_directory_profiles(query, &missing)? {
+                merge_profile(&mut profiles, shared_store, row);
+            }
         }
     }
-    for row in shared.public_directory_profiles(query, &ids)? {
-        insert(row);
-    }
-    Ok(profiles.into_values().filter(|row| row.2 < 18).collect())
+
+    Ok(profiles
+        .into_values()
+        .filter_map(|(_, row)| (row.2 < 18).then_some(row))
+        .collect())
 }
 
 fn cached_results(
@@ -295,5 +337,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["c"]
         );
+    }
+
+    #[test]
+    fn cached_search_skips_second_pass_for_stores_with_no_missing_candidates() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let first = cache(root.path(), "first.sqlite3");
+        let second = cache(root.path(), "second.sqlite3");
+        first
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO directory_users(account_id_hex,npub,profile_json,relay_lists_json,updated_at)
+                 VALUES ('a','npub','{\"name\":\"xyz\",\"created_at\":1}','{}',0),
+                        ('b','npub','{\"name\":\"xyz\",\"created_at\":1}','{}',0);",
+            )
+            .unwrap();
+        second
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO directory_users(account_id_hex,npub,profile_json,relay_lists_json,updated_at)
+                 VALUES ('a','npub','{\"name\":\"xyz\",\"created_at\":2}','{}',0);",
+            )
+            .unwrap();
+        let shared = SqliteSharedStorage::in_memory().unwrap();
+
+        let first_queries = Arc::new(AtomicUsize::new(0));
+        let first_counter = Arc::clone(&first_queries);
+        first
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                    first_counter.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .unwrap();
+
+        let second_queries = Arc::new(AtomicUsize::new(0));
+        let second_counter = Arc::clone(&second_queries);
+        second
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                    second_counter.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .unwrap();
+
+        let profiles = cached_profiles(&[first, second], &shared, "xyz", 0).unwrap();
+        assert_eq!(profiles.len(), 2);
+        // `first` already returned every candidate (`a` and `b`) in pass 1,
+        // so pass 2 must not re-query it. `second` only returned `a`, so pass 2
+        // still checks `second` for `b`.
+        assert_eq!(first_queries.load(Ordering::Relaxed), 1);
+        assert_eq!(second_queries.load(Ordering::Relaxed), 2);
+        let a = profiles
+            .iter()
+            .find(|row| row.0.account_id_hex == "a")
+            .unwrap();
+        assert_eq!(a.1, Some(2));
+    }
+
+    #[test]
+    fn cached_search_preserves_equal_timestamp_store_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let first = cache(root.path(), "first.sqlite3");
+        let second = cache(root.path(), "second.sqlite3");
+        first
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO directory_users(account_id_hex,npub,profile_json,relay_lists_json,updated_at)
+                 VALUES ('a','npub','{\"name\":\"renamed\",\"created_at\":5}','{}',0),
+                        ('b','npub','{\"name\":\"xyz\",\"created_at\":5}','{}',0);",
+            )
+            .unwrap();
+        second
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO directory_users(account_id_hex,npub,profile_json,relay_lists_json,updated_at)
+                 VALUES ('a','npub','{\"name\":\"xyz\",\"created_at\":5}','{}',0);",
+            )
+            .unwrap();
+        let shared = SqliteSharedStorage::in_memory().unwrap();
+        shared
+            .put_public_directory_user(&storage_sqlite::PublicDirectoryUserRecord {
+                account_id_hex: "b".into(),
+                npub: "npub".into(),
+                profile_json: Some(r#"{"name":"renamed","created_at":5}"#.into()),
+                relay_lists_json: "{}".into(),
+                key_package_json: None,
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+
+        let profiles = cached_profiles(&[first, second], &shared, "xyz", 0).unwrap();
+        let ids: Vec<&str> = profiles
+            .iter()
+            .map(|row| row.0.account_id_hex.as_str())
+            .collect();
+        // Earlier store wins ties on equal `created_at`:
+        // - `first` (non-match) beats `second` (match) for `a`
+        // - `first` (match) beats `shared` (non-match) for `b`
+        assert_eq!(ids, vec!["b"]);
     }
 }
