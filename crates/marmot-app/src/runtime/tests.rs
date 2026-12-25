@@ -2430,6 +2430,7 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
         home,
         crate::MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
     )
+    .unwrap()
     .with_test_relay_client(relay.clone());
     let runtime = app.runtime();
     let mut events = runtime.subscribe();
@@ -10299,7 +10300,8 @@ async fn a_read_during_account_deletion_never_reopens_the_deleted_database() {
                 hook: hook.clone(),
             }),
         );
-        let app = MarmotApp::with_relays_and_account_home(root.path(), vec![], home.clone());
+        let app =
+            MarmotApp::with_relays_and_account_home(root.path(), vec![], home.clone()).unwrap();
         let runtime = app.runtime();
         let accounts = runtime.accounts();
         let secret = nostr::prelude::Keys::generate()

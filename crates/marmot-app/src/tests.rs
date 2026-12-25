@@ -8571,6 +8571,7 @@ async fn key_package_deletion_routes_endpoints_through_relay_safety_policy() {
         vec!["wss://relay.example".into()],
         AccountHome::open(directory.path()),
     )
+    .unwrap()
     .with_test_relay_client(relay.clone());
 
     let result = app
@@ -13074,7 +13075,8 @@ async fn register_external_signer_requires_matching_external_account() {
         dir.path(),
         vec!["wss://relay.example".into()],
         home,
-    );
+    )
+    .unwrap();
 
     let wrong_signer = TestExternalAccountSigner::new(wrong_keys);
     assert!(matches!(
@@ -23516,7 +23518,8 @@ fn close_storage_is_idempotent() {
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     app.account_storage(&account.label).unwrap();
 
     app.close_storage().expect("first close should succeed");
@@ -23526,7 +23529,8 @@ fn close_storage_is_idempotent() {
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     untouched
         .close_storage()
         .expect("closing an app that opened nothing should succeed");
@@ -23541,7 +23545,8 @@ async fn runtime_shutdown_and_close_is_idempotent_with_or_without_prior_shutdown
         directory.path(),
         Vec::new(),
         AccountHome::open(directory.path()),
-    );
+    )
+    .unwrap();
     let runtime = app.runtime();
     assert!(!runtime.storage_is_closed());
 

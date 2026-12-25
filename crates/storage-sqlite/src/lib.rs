@@ -242,12 +242,14 @@ pub use protocol::storage::messages::StorageFormatBenchSizes;
 pub use shared::{
     CachedRelayNip11, CachedRelayNip11Document, DirectoryPresentation,
     DirectoryPresentationChanges, LearnedRelayLimits, LearnedRelayMaxEventBytes,
-    LearnedRelayMinPowDifficulty, PublicDirectoryProfileRecord, PublicDirectoryUserRecord,
-    PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
+    LearnedRelayMinPowDifficulty, NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
+    PublicDirectoryProfileRecord, PublicDirectoryUserRecord, PublicKeyPackageBarrierKind,
+    PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
     PublicKeyPackageReplacementRecord, RELAY_NIP11_CACHE_MAX_ENTRIES, RELAY_NIP11_MAX_NAME_BYTES,
     RELAY_NIP11_MAX_SOFTWARE_BYTES, RELAY_NIP11_MAX_SUPPORTED_NIPS, RELAY_NIP11_MAX_URL_BYTES,
-    RELAY_NIP11_MAX_VERSION_BYTES, RelayNip11Status, SqliteSharedStorage, StoredAuditLogRetention,
-    StoredAuditLogSettings, StoredRelayTelemetrySettings, StoredUsageDiagnosticsSettings,
+    RELAY_NIP11_MAX_VERSION_BYTES, RelayNip11Status, SealedNetworkPolicyCredential,
+    SqliteSharedStorage, StoredAuditLogRetention, StoredAuditLogSettings, StoredNetworkPolicy,
+    StoredRelayTelemetrySettings, StoredUsageDiagnosticsSettings,
     public_key_package_evidence_retained,
 };
 

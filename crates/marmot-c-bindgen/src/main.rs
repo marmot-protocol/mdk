@@ -62,6 +62,7 @@ pub unsafe extern "C" fn marmot_string_list_free(list:*mut crate::types::common:
     inputs::generate(&ci, &owners, &mut commands)?;
     commands::event_verifier(&ci, &mut commands)?;
     commands::reference_decoder(&ci, &mut commands)?;
+    commands::network_policy(&ci, &mut commands)?;
     let status = status::generate(&ci)?;
     let callbacks = callbacks::generate(&ci)?;
     let handles = handles::generate(&ci, &owners)?;

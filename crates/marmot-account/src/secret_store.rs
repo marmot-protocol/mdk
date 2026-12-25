@@ -372,6 +372,180 @@ impl AccountSecretStore for KeychainSecretStore {
     }
 }
 
+/// The platform-keyring entry holding one root's network policy key. Proxy
+/// credentials are sealed under this key and stored in the root's own
+/// database, so the keyring holds a single long-lived secret per root rather
+/// than one entry per save.
+///
+/// Every write and delete returns the backend's error, including Android's
+/// failed `SharedPreferences` disk commits. A read back after either checks
+/// only what this process sees.
+///
+/// On Android each key lives in its own named keyring store, so in its own
+/// `SharedPreferences` file. The backend writes a process's whole cached copy
+/// of a file back on every commit; one file per key keeps a stale copy from
+/// overwriting any other root's key.
+#[derive(Clone, Debug)]
+pub struct NetworkPolicyKeyStore {
+    service_name: String,
+    #[cfg(test)]
+    process: Option<std::sync::Arc<crate::android_keyring_model::AndroidKeyringProcess>>,
+}
+
+/// The 32-byte key, zeroed on drop.
+pub type NetworkPolicyKey = Zeroizing<[u8; 32]>;
+
+const NETWORK_POLICY_KEY_PREFIX: &str = "network-policy-key-v1:";
+
+/// What [`NetworkPolicyKeyStore::delete`] writes over a key before deleting
+/// it. Reads treat it as no key.
+const NETWORK_POLICY_KEY_TOMBSTONE: &str = "network-policy-key-deleted-v1";
+
+impl NetworkPolicyKeyStore {
+    pub fn new(service_name: impl Into<String>) -> AccountHomeResult<Self> {
+        let service_name = service_name.into().trim().to_owned();
+        if service_name.is_empty() {
+            return Err(AccountHomeError::EmptySecretStoreService);
+        }
+        initialize_keyring_store()?;
+        Ok(Self {
+            service_name,
+            #[cfg(test)]
+            process: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_process(
+        service_name: &str,
+        process: std::sync::Arc<crate::android_keyring_model::AndroidKeyringProcess>,
+    ) -> Self {
+        Self {
+            service_name: service_name.to_owned(),
+            process: Some(process),
+        }
+    }
+
+    /// Write `key` under `key_id`, then read it back. A backend error fails
+    /// the write even when this process already reads the new value.
+    pub fn write(&self, key_id: &str, key: &NetworkPolicyKey) -> AccountHomeResult<()> {
+        Self::validate_key_id(key_id)?;
+        let encoded = Zeroizing::new(format!(
+            "{NETWORK_POLICY_KEY_PREFIX}{}",
+            hex::encode(key.as_slice())
+        ));
+        self.set(key_id, encoded.as_str())?;
+        match self.read(key_id)? {
+            Some(read) if read.as_slice() == key.as_slice() => Ok(()),
+            _ => Err(AccountHomeError::SecretStore(
+                "network policy key did not read back after writing".into(),
+            )),
+        }
+    }
+
+    /// `None` when the keyring has no entry for `key_id`.
+    pub fn read(&self, key_id: &str) -> AccountHomeResult<Option<NetworkPolicyKey>> {
+        Self::validate_key_id(key_id)?;
+        let encoded = Zeroizing::new(match self.entry(key_id)?.get_password() {
+            Ok(encoded) => encoded,
+            Err(keyring_core::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(map_keyring_error(error)),
+        });
+        if encoded.as_str() == NETWORK_POLICY_KEY_TOMBSTONE {
+            return Ok(None);
+        }
+        let hex = encoded
+            .strip_prefix(NETWORK_POLICY_KEY_PREFIX)
+            .ok_or_else(Self::invalid_encoding)?;
+        let mut key = Zeroizing::new([0_u8; 32]);
+        hex::decode_to_slice(hex, key.as_mut_slice()).map_err(|_| Self::invalid_encoding())?;
+        Ok(Some(key))
+    }
+
+    /// Overwrite the entry with a tombstone, delete it, then confirm this
+    /// process no longer reads a key. The overwrite always reaches the
+    /// backend: a retry after a failed delete would otherwise find the entry
+    /// already gone from a cache that never reached disk, and report success
+    /// without writing anything. Any backend error fails the delete.
+    pub fn delete(&self, key_id: &str) -> AccountHomeResult<()> {
+        Self::validate_key_id(key_id)?;
+        self.set(key_id, NETWORK_POLICY_KEY_TOMBSTONE)?;
+        KeychainSecretStore::remove_entry(self.entry(key_id)?)?;
+        match self.read(key_id)? {
+            None => Ok(()),
+            Some(_) => Err(AccountHomeError::SecretStore(
+                "network policy key is still present after deleting it".into(),
+            )),
+        }
+    }
+
+    fn entry(&self, key_id: &str) -> AccountHomeResult<keyring_core::Entry> {
+        match self.key_store(key_id)? {
+            Some(store) => store
+                .build(&self.service_name, key_id, None)
+                .map_err(map_keyring_error),
+            None => build_keyring_entry(&self.service_name, key_id),
+        }
+    }
+
+    fn set(&self, key_id: &str, value: &str) -> AccountHomeResult<()> {
+        if self.key_store(key_id)?.is_some() {
+            return self
+                .entry(key_id)?
+                .set_password(value)
+                .map_err(map_keyring_error);
+        }
+        write_keyring_secret(&self.service_name, key_id, value)
+    }
+
+    /// The named store holding `key_id` on Android, or `None` where keys
+    /// share the platform's default store.
+    fn key_store(
+        &self,
+        key_id: &str,
+    ) -> AccountHomeResult<Option<std::sync::Arc<keyring_core::CredentialStore>>> {
+        #[cfg(test)]
+        if let Some(process) = &self.process {
+            return Ok(Some(process.vault(key_id)));
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(process) = crate::android_keyring_model::current() {
+            return Ok(Some(process.vault(key_id)));
+        }
+        #[cfg(target_os = "android")]
+        {
+            let config = std::collections::HashMap::from([("name", key_id)]);
+            android_native_keyring_store::Store::new_with_configuration(&config)
+                .map(|store| Some(store as std::sync::Arc<keyring_core::CredentialStore>))
+                .map_err(map_keyring_error)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            // Only Android keeps each key in its own named store.
+            let _ = key_id;
+            Ok(None)
+        }
+    }
+
+    fn validate_key_id(key_id: &str) -> AccountHomeResult<()> {
+        if key_id.is_empty()
+            || key_id.len() > 128
+            || !key_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(AccountHomeError::SecretStore(
+                "invalid network policy key id".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn invalid_encoding() -> AccountHomeError {
+        AccountHomeError::SecretStore("invalid network policy key encoding".into())
+    }
+}
+
 pub(crate) fn stored_secret_version() -> u32 {
     1
 }
@@ -390,6 +564,114 @@ mod tests {
     use crate::io::overwrite_file_with_zeros;
     use std::fs;
     use std::io::Read;
+
+    fn network_policy_key_store() -> NetworkPolicyKeyStore {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        NetworkPolicyKeyStore::new(format!(
+            "mdk-test-network-policy-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn network_policy_keys_round_trip_and_delete_with_confirmation() {
+        let store = network_policy_key_store();
+        assert!(store.read("key-1").unwrap().is_none());
+        let key = Zeroizing::new([7_u8; 32]);
+        store.write("key-1", &key).unwrap();
+        assert_eq!(
+            store.read("key-1").unwrap().unwrap().as_slice(),
+            key.as_slice()
+        );
+        store.delete("key-1").unwrap();
+        store.delete("key-1").unwrap();
+        assert!(store.read("key-1").unwrap().is_none());
+    }
+
+    fn on(
+        disk: &std::sync::Arc<crate::android_keyring_model::AndroidKeyringDisk>,
+    ) -> NetworkPolicyKeyStore {
+        NetworkPolicyKeyStore::with_process(
+            "service",
+            crate::android_keyring_model::AndroidKeyringProcess::start(disk),
+        )
+    }
+
+    /// A failed disk commit fails the write, even though this process already
+    /// reads the new key from memory.
+    #[test]
+    fn a_failed_commit_fails_the_write_despite_an_in_memory_readback() {
+        use crate::android_keyring_model::AndroidKeyringDisk;
+        let disk = AndroidKeyringDisk::new();
+        let keys = on(&disk);
+        let key = Zeroizing::new([3_u8; 32]);
+
+        disk.fail_commits_after(0);
+        assert!(keys.write("key-1", &key).is_err());
+        assert_eq!(
+            keys.read("key-1").unwrap().unwrap().as_slice(),
+            key.as_slice(),
+            "the in-memory copy took the write"
+        );
+        assert!(on(&disk).read("key-1").unwrap().is_none());
+    }
+
+    /// A delete whose removal commit failed leaves this process seeing no key
+    /// while the disk keeps it. A retry must still reach the disk instead of
+    /// accepting the cached absence, which the tombstone write ensures.
+    #[test]
+    fn a_delete_retry_after_a_failed_commit_still_reaches_the_disk() {
+        use crate::android_keyring_model::AndroidKeyringDisk;
+        let disk = AndroidKeyringDisk::new();
+        let keys = on(&disk);
+        let key = Zeroizing::new([4_u8; 32]);
+        keys.write("key-1", &key).unwrap();
+
+        // The tombstone commits; the removal after it fails.
+        disk.fail_commits_after(1);
+        assert!(keys.delete("key-1").is_err());
+        assert!(keys.read("key-1").unwrap().is_none());
+        disk.fail_commits_after(0);
+        assert!(
+            keys.delete("key-1").is_err(),
+            "a cached absence is not a delete"
+        );
+
+        disk.heal();
+        keys.delete("key-1").unwrap();
+        assert!(on(&disk).read("key-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn network_policy_keys_reject_a_malformed_entry() {
+        let store = network_policy_key_store();
+        let entry = build_keyring_entry(&store.service_name, "key").unwrap();
+        for encoded in [
+            "not-a-key",
+            "network-policy-key-v1:zz",
+            "network-policy-key-v1:00",
+        ] {
+            entry.set_password(encoded).unwrap();
+            assert!(store.read("key").is_err(), "{encoded}");
+        }
+    }
+
+    #[test]
+    fn network_policy_keys_validate_service_and_ids() {
+        assert!(NetworkPolicyKeyStore::new("  ").is_err());
+        let store = network_policy_key_store();
+        let key = Zeroizing::new([1_u8; 32]);
+        for id in ["", "has space", "slash/id", "unicodé", &"a".repeat(129)] {
+            assert!(store.write(id, &key).is_err());
+            assert!(store.read(id).is_err());
+            assert!(store.delete(id).is_err());
+        }
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("0101"));
+    }
 
     #[test]
     fn overwrite_file_with_zeros_replaces_all_bytes_in_place() {

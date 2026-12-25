@@ -62,6 +62,8 @@ openssl.workspace = true
 psl.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+# Enforce the >=0.1.22 floor for reqwest's SOCKS5 IPv6 bracket-stripping fix.
+hyper-util.workspace = true
 rusqlite.workspace = true
 secp256k1 = "0.30"
 serde.workspace = true
@@ -88,12 +90,16 @@ cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }
 transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
+# The Android keyring model for network policy key tests.
+marmot-account = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 media-store = { workspace = true, features = ["test-support"] }
 nostr-directory = { workspace = true, features = ["test-support"] }
 nostr-sdk = { workspace = true, features = ["local-relay"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
+# The network policy tests seed raw keyring entries in the mock store.
+keyring-core.workspace = true
 marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.

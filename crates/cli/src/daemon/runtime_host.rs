@@ -86,7 +86,7 @@ impl DaemonDefaults {
     pub(super) fn account_home(&self) -> Result<marmot_account::AccountHome, crate::WnError> {
         let secret_store = crate::resolve_secret_store(self.secret_store)?;
         let keychain_service = crate::resolve_keychain_service(self.keychain_service.clone());
-        crate::open_account_home(&self.home, secret_store, &keychain_service)
+        crate::open_account_home(self.root.as_path(), secret_store, &keychain_service)
     }
 
     fn command_app(
@@ -94,7 +94,7 @@ impl DaemonDefaults {
     ) -> Result<(marmot_account::AccountHome, marmot_app::MarmotApp), crate::WnError> {
         let account_home = self.account_home()?;
         let app = crate::app_for(
-            self.home.clone(),
+            &self.root,
             self.relay.clone(),
             self.discovery_relays.clone(),
             account_home.clone(),
@@ -872,7 +872,7 @@ pub(crate) fn open_app_runtime(
 ) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
     let account_home = defaults.account_home()?;
     let app = crate::app_for_role(
-        defaults.home.clone(),
+        &defaults.root,
         defaults.relay.clone(),
         defaults.discovery_relays.clone(),
         account_home,
@@ -1078,7 +1078,7 @@ pub(crate) fn record_runtime_activity_report(
 }
 
 pub(crate) fn apply_defaults(cli: &mut Cli, defaults: &DaemonDefaults) {
-    cli.home = Some(defaults.home.clone());
+    cli.home = Some(defaults.root.as_path().to_path_buf());
     cli.relay = defaults.relay.clone();
     cli.daemon_discovery_relays = defaults.discovery_relays.clone();
     cli.daemon_default_account_relays = defaults.default_account_relays.clone();

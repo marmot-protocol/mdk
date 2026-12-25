@@ -309,6 +309,15 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
         },
         MarmotKitError::AccountWorkerBusy,
         MarmotKitError::AccountWorkerResponseTimedOut,
+        MarmotKitError::Refused {
+            code: "device_group_busy".into(),
+        },
+        MarmotKitError::NetworkPolicyUnavailable {
+            details: "d".into(),
+        },
+        MarmotKitError::InvalidNetworkPolicy {
+            details: "d".into(),
+        },
     ];
     assert_eq!(MarmotStatus::GroupInviteNotPending as i32, 61);
     assert_eq!(MarmotStatus::MissingMemberInboxRoute as i32, 62);
@@ -469,6 +478,26 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
         145
     );
     assert_eq!(take_last_error().as_deref(), Some("device_group_busy"));
+    assert_eq!(
+        status_from_error(&MarmotKitError::NetworkPolicyUnavailable {
+            details: "keyring unavailable".into(),
+        }) as i32,
+        146
+    );
+    assert_eq!(
+        take_last_error().as_deref(),
+        Some("network policy is unavailable: keyring unavailable")
+    );
+    assert_eq!(
+        status_from_error(&MarmotKitError::InvalidNetworkPolicy {
+            details: "invalid endpoint".into(),
+        }) as i32,
+        147
+    );
+    assert_eq!(
+        take_last_error().as_deref(),
+        Some("invalid network policy: invalid endpoint")
+    );
     assert_eq!(
         status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {
             group_id_hex: "aa".into(),

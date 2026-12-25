@@ -23,7 +23,7 @@ fn fresh_file_preserves_pragmas_permissions_and_close() {
     let storage = SqliteSharedStorage::open(&path).unwrap();
     {
         let conn = storage.lock().unwrap();
-        assert_eq!(count(&conn), 8);
+        assert_eq!(count(&conn), MIGRATIONS.len() as i64);
         for (pragma, expected) in [
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -86,7 +86,7 @@ fn current_open_is_read_only_and_idempotent_while_writer_holds_lock() {
         .unwrap();
     let second = SqliteSharedStorage::open(&path).unwrap();
     let conn = second.lock().unwrap();
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
     assert_eq!(
         conn.query_row(
             "SELECT applied_at_unix_seconds FROM shared_schema_migrations",
@@ -117,7 +117,7 @@ fn concurrent_openers_record_once() {
                 scope.spawn(|| {
                     barrier.wait();
                     let storage = SqliteSharedStorage::open(&path).unwrap();
-                    assert_eq!(count(&storage.lock().unwrap()), 8);
+                    assert_eq!(count(&storage.lock().unwrap()), MIGRATIONS.len() as i64);
                 })
             })
             .collect();
@@ -125,7 +125,7 @@ fn concurrent_openers_record_once() {
             handle.join().unwrap();
         }
     });
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn invalid_history_and_future_versions_fail_before_body() {
         "(1, 'private name', 0)",
         "(0, '0001_shared_store', 0)",
         "(-1, '0001_shared_store', 0), (1, '0001_shared_store', 0)",
-        "(9, 'future private name', 0)",
+        "(99, 'future private name', 0)",
     ] {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(LEDGER_SQL).unwrap();
@@ -198,13 +198,13 @@ fn invalid_history_and_future_versions_fail_before_body() {
         ))
         .unwrap();
         let error = run_all(&mut conn).unwrap_err();
-        if rows.starts_with("(9") {
+        if rows.starts_with("(99") {
             assert!(matches!(
                 error,
                 StorageError::UnsupportedSchemaVersion {
-                    found: 9,
-                    latest_supported: 8
-                }
+                    found: 99,
+                    latest_supported
+                } if latest_supported == MIGRATIONS.len() as i64
             ));
         } else {
             assert_eq!(
@@ -277,7 +277,7 @@ fn body_and_ledger_failures_roll_back_and_redact_sqlite_messages() {
     assert!(!table_exists(&conn, "directory_users").unwrap());
     conn.execute_batch("DROP TRIGGER reject").unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
 }
 
 #[test]
@@ -379,6 +379,36 @@ fn fresh_schema_matches_frozen_contract_and_has_independent_ledger() {
             relay_url);
     ";
     reference.execute_batch(FROZEN_SHARED_V8).unwrap();
+    // Frozen copy of v9.sql: SQLite keeps the comments inside each CREATE.
+    const FROZEN_SHARED_V9: &str = r#"
+-- No row means no override; a NULL endpoint in the singleton means explicit Off.
+-- Proxy credentials are stored sealed: ChaCha20-Poly1305 under this root's
+-- network policy key, which lives in the platform keyring. Nothing secret is
+-- stored in plaintext here.
+CREATE TABLE network_policy_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    proxy_endpoint TEXT CHECK (proxy_endpoint IS NULL OR (typeof(proxy_endpoint) = 'text' AND length(proxy_endpoint) > 0)),
+    tor_egress INTEGER NOT NULL CHECK (tor_egress IN (0, 1)),
+    credential_nonce BLOB CHECK (credential_nonce IS NULL OR (typeof(credential_nonce) = 'blob' AND length(credential_nonce) = 12)),
+    credential_ciphertext BLOB CHECK (credential_ciphertext IS NULL OR (typeof(credential_ciphertext) = 'blob' AND length(credential_ciphertext) >= 16)),
+    -- A random token unique to each save, so a process can tell its own save
+    -- from a later identical one, even in a replaced or restored database.
+    save_token TEXT NOT NULL CHECK (typeof(save_token) = 'text' AND length(save_token) > 0),
+    CHECK ((credential_nonce IS NULL) = (credential_ciphertext IS NULL)),
+    CHECK (proxy_endpoint IS NOT NULL OR (tor_egress = 0 AND credential_ciphertext IS NULL))
+);
+
+-- The keyring entry holding this root's network policy key, and the keyring
+-- service it was written under. Created once, before the first sealed
+-- credential, and kept for the life of the root: saves never write or delete
+-- keyring entries, so no per-save secret can be orphaned or go stale.
+CREATE TABLE network_policy_key (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    key_id TEXT NOT NULL CHECK (typeof(key_id) = 'text' AND length(key_id) > 0),
+    service TEXT NOT NULL CHECK (typeof(service) = 'text' AND length(service) > 0)
+);
+"#;
+    reference.execute_batch(FROZEN_SHARED_V9).unwrap();
     let schema = |db: &Connection, table: &str| {
         let mut stmt = db
             .prepare(
@@ -461,6 +491,14 @@ fn fresh_schema_matches_frozen_contract_and_has_independent_ledger() {
                 "max_event_tags:INTEGER created_at_lower_limit:INTEGER supported_nips_json:TEXT NOT NULL DEFAULT '[]' name:TEXT software:TEXT version:TEXT ",
                 "learned_max_event_bytes:INTEGER learned_max_event_fresh_until_unix:INTEGER learned_min_pow_difficulty:INTEGER learned_min_pow_fresh_until_unix:INTEGER",
             ),
+        ),
+        (
+            "network_policy_settings",
+            "id:INTEGER PK1 proxy_endpoint:TEXT tor_egress:INTEGER NOT NULL credential_nonce:BLOB credential_ciphertext:BLOB save_token:TEXT NOT NULL",
+        ),
+        (
+            "network_policy_key",
+            "id:INTEGER PK1 key_id:TEXT NOT NULL service:TEXT NOT NULL",
         ),
     ] {
         let actual: String = columns.query_row([table], |row| row.get(0)).unwrap();
@@ -667,7 +705,7 @@ fn presentation_migration_preserves_existing_usage_settings_and_cached_profiles(
         VALUES ('peer', 'fixture', '{\"name\":\"Cached before P2\"}', '{}');").unwrap();
     run_all(&mut conn).unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
     let settings: (i64, String, i64) = conn
         .query_row(
             "SELECT decision, policy_revision, updated_at_ms FROM usage_diagnostics_settings",
@@ -714,7 +752,7 @@ fn key_package_replacement_migration_upgrades_v4_once() {
 
     run_all(&mut conn).unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
     let name: String = conn
         .query_row(
             "SELECT name FROM shared_schema_migrations WHERE version = 5",
@@ -775,7 +813,7 @@ fn relay_nip11_cache_migration_upgrades_v7_once() {
 
     run_all(&mut conn).unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 8);
+    assert_eq!(count(&conn), MIGRATIONS.len() as i64);
     let v8_name: String = conn
         .query_row(
             "SELECT name FROM shared_schema_migrations WHERE version = 8",
@@ -797,4 +835,81 @@ fn relay_nip11_cache_migration_upgrades_v7_once() {
         )
         .unwrap();
     assert_eq!(preserved, "{\"name\":\"Before v8\"}");
+}
+
+#[test]
+fn network_policy_migration_leaves_v8_installation_without_an_override() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run(&mut conn, &MIGRATIONS[..8]).unwrap();
+    conn.execute(
+        "INSERT INTO telemetry_install VALUES (1, 'existing-install', 0)",
+        [],
+    )
+    .unwrap();
+    let storage = SqliteSharedStorage::from_connection(conn).unwrap();
+
+    assert_eq!(storage.network_policy().unwrap(), None);
+    assert_eq!(
+        storage.telemetry_install_id().unwrap().as_deref(),
+        Some("existing-install")
+    );
+}
+
+#[test]
+fn cache_build_root_keeps_its_relay_cache_and_then_a_saved_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.sqlite3");
+    // The root a v8 cache build wrote: migration 8 applied, one cached relay.
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        run(&mut conn, &MIGRATIONS[..8]).unwrap();
+        conn.execute(
+            "INSERT INTO relay_nip11_cache
+                (relay_url, status, fetched_at_unix, fresh_until_unix, max_limit, name)
+             VALUES ('wss://relay.example', 'available', 100, 200, 500, 'Example')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let cached_row = |storage: &SqliteSharedStorage| -> (String, i64, i64, Option<i64>, String) {
+        storage
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, fetched_at_unix, fresh_until_unix, max_limit, name
+                 FROM relay_nip11_cache WHERE relay_url = 'wss://relay.example'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+    };
+    let expected_row = (
+        "available".to_owned(),
+        100,
+        200,
+        Some(500),
+        "Example".to_owned(),
+    );
+
+    let storage = SqliteSharedStorage::open(&path).unwrap();
+    assert_eq!(count(&storage.lock().unwrap()), MIGRATIONS.len() as i64);
+    assert_eq!(cached_row(&storage), expected_row);
+    assert_eq!(storage.network_policy().unwrap(), None);
+    let policy = StoredNetworkPolicy {
+        proxy_endpoint: Some("192.168.1.20:9050".into()),
+        tor_egress: true,
+        sealed_credential: None,
+    };
+    storage
+        .set_network_policy(&policy, None, "save-after-upgrade")
+        .unwrap();
+    storage.close().unwrap();
+
+    let reopened = SqliteSharedStorage::open(&path).unwrap();
+    assert_eq!(
+        reopened.network_policy_save().unwrap(),
+        Some((policy, "save-after-upgrade".to_owned()))
+    );
+    assert_eq!(cached_row(&reopened), expected_row);
 }

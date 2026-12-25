@@ -38,6 +38,7 @@ mod markdown;
 pub(crate) mod memory;
 #[cfg(feature = "alloc-audit")]
 mod moderation;
+mod network;
 #[cfg(feature = "alloc-audit")]
 mod onboarding;
 #[cfg(feature = "alloc-audit")]

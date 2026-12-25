@@ -183,7 +183,8 @@ wn reset --confirm
   private keys.
 - `accounts create` is kept as a compatibility/repair surface (pass `--publish-missing-relay-lists` to publish missing
   relay-list records during account creation); new setup flows should use `create-identity` or `login`.
-- `reset --confirm` deletes all local White Noise CLI data.
+- `reset --confirm` deletes local White Noise CLI data but keeps the home directory and its runtime lock file.
+  Stop the daemon and any other command using that home before resetting it.
 
 ### KeyPackages
 

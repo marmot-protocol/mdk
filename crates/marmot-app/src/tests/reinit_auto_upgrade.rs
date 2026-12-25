@@ -16,6 +16,7 @@ fn app(dir: &tempfile::TempDir, config: MarmotAppConfig) -> MarmotApp {
         home,
         config,
     )
+    .unwrap()
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
 }
 

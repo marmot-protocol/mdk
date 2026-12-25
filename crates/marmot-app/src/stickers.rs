@@ -1822,7 +1822,8 @@ mod tests {
             vec![relay.url().await.to_string()],
             home,
             crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-        );
+        )
+        .unwrap();
         let coordinate = format!("30031:{}:cats", keys.public_key().to_hex());
         (
             directory,
@@ -1859,7 +1860,8 @@ mod tests {
             vec!["wss://different.example".to_owned()],
             crate::AccountHome::open(directory.path()),
             crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
-        );
+        )
+        .unwrap();
         let link = app
             .sticker_pack_share_link(&account_id, &coordinate)
             .unwrap();
@@ -1885,7 +1887,8 @@ mod tests {
             ],
             crate::AccountHome::open(directory.path()),
             crate::MarmotAppConfig::default(),
-        );
+        )
+        .unwrap();
         let account = [
             "wss://account.example",
             "wss://shared.example",
@@ -1922,7 +1925,8 @@ mod tests {
             ],
             crate::AccountHome::open(directory.path()),
             crate::MarmotAppConfig::default(),
-        );
+        )
+        .unwrap();
         let account = app.account_home().account(&account_id).unwrap();
         let storage = app.account_storage(&account.label).unwrap().app_storage();
         let rejected = vec![
