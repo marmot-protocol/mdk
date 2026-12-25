@@ -846,7 +846,7 @@ fn http_error_response(status: u16, reason: &str, headers: &[(&str, &str)], body
     .into_bytes()
 }
 
-fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
+pub(super) fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
     crate::AppBlobEndpoint {
         locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
         base_url,
@@ -875,7 +875,7 @@ async fn upload_v1(
     .await
 }
 
-async fn upload_v2(
+pub(super) async fn upload_v2(
     request: MediaUploadRequest,
     epoch: u64,
     endpoints: &[crate::AppBlobEndpoint],
@@ -897,7 +897,7 @@ async fn upload_v2(
     .await
 }
 
-fn media_upload_request(blossom_server: Option<String>) -> MediaUploadRequest {
+pub(super) fn media_upload_request(blossom_server: Option<String>) -> MediaUploadRequest {
     MediaUploadRequest {
         message_tags: Vec::new(),
         attachments: vec![MediaUploadAttachmentRequest {

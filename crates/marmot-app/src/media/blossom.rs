@@ -22,6 +22,7 @@ use super::host_safety::{
     reject_non_public_ip, validate_blossom_fetch_url, validate_blossom_fetch_url_with_max_len,
     validate_ratchet_tree_fetch_url,
 };
+use super::upload_retry::UploadFailure;
 use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
 use marmot_observability::AppPerformanceOperation;
@@ -879,7 +880,7 @@ pub(super) async fn upload_blossom_attachment(
     digest: [u8; 32],
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
-) -> Result<String, AppError> {
+) -> Result<String, UploadFailure> {
     use futures::StreamExt;
     let body = FileUploadBody {
         len: blob.len() as u64,
@@ -955,7 +956,7 @@ pub(crate) async fn upload_blossom_blob_mirror(
     )
     .await
     {
-        Ok(result) => result,
+        Ok(result) => result.map_err(AppError::from),
         Err(_) => Err(AppError::MediaUploadTimedOut),
     }
 }
@@ -984,6 +985,7 @@ pub(crate) async fn upload_blossom_blob_with_content_type(
         ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
     )
     .await
+    .map_err(AppError::from)
 }
 
 /// One stream of a file-backed upload body.
@@ -1028,7 +1030,7 @@ pub(crate) async fn upload_blossom_file(
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
     rules: UploadRules,
-) -> Result<String, AppError> {
+) -> Result<String, UploadFailure> {
     let deadline = if rules == UploadRules::File {
         file_upload_timeout(file.len)
     } else {
@@ -1079,7 +1081,7 @@ pub(crate) async fn upload_blossom_file_mirror(
     )
     .await
     {
-        Ok(result) => result,
+        Ok(result) => result.map_err(AppError::from),
         Err(_) => {
             control.check()?;
             Err(AppError::MediaUploadTimedOut)
@@ -1094,7 +1096,7 @@ async fn upload_blossom_file_inner(
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
     options: FileUploadOptions,
-) -> Result<String, AppError> {
+) -> Result<String, UploadFailure> {
     use futures::TryStreamExt;
     control.check()?;
     let mut sent = 0u64;
@@ -1125,12 +1127,12 @@ async fn upload_blossom_file_inner(
     let hash = hex::encode(file.digest);
     let file_rules = options.rules == UploadRules::File;
     let result = tokio::select! {
-        error = upload_stalled(upload_observer) => Err(error),
+        error = upload_stalled(upload_observer) => Err(error.into()),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
             BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, options.deadline,
             ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN) => result,
         () = control.cancelled() => {
-            return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
+            return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()).into());
         }
     };
     drop(upload_progress);
@@ -1158,18 +1160,30 @@ async fn upload_blossom_body(
     deadline: Duration,
     // Maximum allowed descriptor URL length (2,048 for media; 2,176 for ratchet trees).
     max_descriptor_url_len: usize,
-) -> Result<String, AppError> {
+) -> Result<String, UploadFailure> {
     let (upload_url, server_host) = blossom_endpoint(server, "upload")?;
     let upload_transport = BlossomHttpTransport {
         kind: MediaHttpKind::Upload,
         ..transport.clone()
     };
+    let lookup_started = tokio::time::Instant::now();
     let client = upload_transport
         .client_for_url_with_max_len(&upload_url, max_descriptor_url_len)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // No answer for the host name yet, as right after a signal loss.
+            // An unsafe host is final, and so is a lookup that used all its time.
+            AppError::BlobStore(_)
+                if lookup_started.elapsed() < upload_transport.candidate_startup_timeout =>
+            {
+                UploadFailure::connection(error)
+            }
+            error => error.into(),
+        })?;
     let authorization =
         blossom_authorization_header(signer, &server_host, blob_hash_hex, "upload", "Upload Blob")
             .await?;
+    let started = tokio::time::Instant::now();
     let response = client
         .put(upload_url.clone())
         .timeout(deadline)
@@ -1180,40 +1194,41 @@ async fn upload_blossom_body(
         .body(body)
         .send()
         .await
-        .map_err(reqwest_upload_error)?;
-    if !response.status().is_success() {
-        return Err(blossom_upload_status_error(response).await);
+        .map_err(|error| UploadFailure::connection(reqwest_upload_error(error)))?;
+    let status = response.status();
+    if !status.is_success() {
+        let error = blossom_upload_status_error(response).await;
+        return Err(UploadFailure::from_status(status, error));
     }
-    let descriptor_body =
-        match read_limited_blossom_upload_body(response, MAX_BLOSSOM_DESCRIPTOR_BYTES).await {
-            Ok(body) => body,
-            Err(AppError::MediaUploadTimedOut) => return Err(AppError::MediaUploadTimedOut),
-            Err(_) => {
-                return Err(AppError::BlobStore(
-                    "upload descriptor exceeds size limit".into(),
-                ));
-            }
-        };
+    let descriptor_body = tokio::time::timeout(
+        MEDIA_HTTP_READ_TIMEOUT,
+        read_limited_blossom_body_until(response, MAX_BLOSSOM_DESCRIPTOR_BYTES, None, None),
+    )
+    .await
+    .map_err(|_| AppError::MediaUploadTimedOut)?
+    .map_err(|failure| match failure {
+        // The request's own deadline ran out during the answer.
+        AttachmentDownloadFailure::Retry(_) if started.elapsed() >= deadline => {
+            AppError::MediaUploadTimedOut.into()
+        }
+        // The server took the body and the connection broke during the answer.
+        AttachmentDownloadFailure::Retry(error) => UploadFailure::connection(error),
+        _ => AppError::BlobStore("upload descriptor exceeds size limit".into()).into(),
+    })?;
     let descriptor = serde_json::from_slice::<BlossomBlobDescriptor>(&descriptor_body)
         .map_err(|_| AppError::BlobStore("upload returned an invalid descriptor".into()))?;
     if require_descriptor_digest_and_size
         && (descriptor.size.is_none() || descriptor.sha256.is_none())
     {
-        return Err(AppError::BlobStore(
-            "upload descriptor omitted size or hash".into(),
-        ));
+        return Err(AppError::BlobStore("upload descriptor omitted size or hash".into()).into());
     }
     if descriptor.size.is_some_and(|size| size != body_len) {
-        return Err(AppError::BlobStore(
-            "upload descriptor size did not match blob".into(),
-        ));
+        return Err(AppError::BlobStore("upload descriptor size did not match blob".into()).into());
     }
     if let Some(sha256) = descriptor.sha256.as_deref()
         && sha256.to_ascii_lowercase() != blob_hash_hex
     {
-        return Err(AppError::BlobStore(
-            "upload descriptor hash did not match blob".into(),
-        ));
+        return Err(AppError::BlobStore("upload descriptor hash did not match blob".into()).into());
     }
     let url = descriptor
         .url
@@ -1224,7 +1239,8 @@ async fn upload_blossom_body(
     if url.len() > max_descriptor_url_len {
         return Err(AppError::BlobStore(format!(
             "unsafe upload descriptor URL: URL exceeds {max_descriptor_url_len} bytes"
-        )));
+        ))
+        .into());
     }
     let parsed_url = Url::parse(&url)
         .map_err(|_| AppError::BlobStore("upload descriptor URL is invalid".into()))?;
@@ -1240,9 +1256,9 @@ async fn upload_blossom_body(
         AppError::BlobStore("upload descriptor URL did not include blob hash".into())
     })?;
     if content_hash != blob_hash_hex {
-        return Err(AppError::BlobStore(
-            "upload descriptor URL hash did not match blob".into(),
-        ));
+        return Err(
+            AppError::BlobStore("upload descriptor URL hash did not match blob".into()).into(),
+        );
     }
     Ok(url)
 }
@@ -3872,5 +3888,48 @@ mod tests {
             assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
             assert_eq!(supported_groups.first().copied(), Some(0x11EC));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deadline_that_ends_during_the_answer_is_a_time_limit() {
+        use crate::media::tests::{read_headers, read_upload_body};
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let half_an_answer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let headers = read_headers(&mut reader).await;
+            read_upload_body(&mut reader, &headers).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{")
+                .await
+                .unwrap();
+            socket
+        });
+        let body = Bytes::from_static(b"ciphertext");
+        let failure = upload_blossom_body(
+            &server,
+            reqwest::Body::from(body.clone()),
+            body.len() as u64,
+            &hex::encode(Sha256::digest(&body)),
+            &nostr::prelude::Keys::generate(),
+            &BlossomHttpTransport::new(true),
+            BLOSSOM_UPLOAD_CONTENT_TYPE,
+            None,
+            false,
+            Duration::from_secs(2),
+            ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            half_an_answer.is_finished(),
+            "the deadline must end while the answer is read"
+        );
+        let error = AppError::from(failure);
+        assert!(matches!(error, AppError::MediaUploadTimedOut), "{error}");
     }
 }
