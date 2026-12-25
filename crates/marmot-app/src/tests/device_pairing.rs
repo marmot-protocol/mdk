@@ -2980,7 +2980,7 @@ async fn a_link_commits_undelivered_welcome_is_published_again_until_it_lands() 
 /// Date the failed attempts of the publishes `client` retains in `group` ten
 /// seconds back, so the next drive retries them rather than waiting out the
 /// five-second backoff of an unavailable relay.
-fn make_retained_publish_due(client: &AppClient, group: &GroupId) {
+pub(super) fn make_retained_publish_due(client: &AppClient, group: &GroupId) {
     let attempted_ms = u64::try_from(crate::notifications::unix_now_ms()).unwrap() - 10_000;
     for mut fanout in client
         .runtime

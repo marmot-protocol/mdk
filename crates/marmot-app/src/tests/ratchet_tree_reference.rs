@@ -1860,6 +1860,147 @@ async fn inline_join(
     (group_id, nostr_group_id)
 }
 
+/// Bob in a chat whose copy at Alice removed and added him again, and in no
+/// second chat she invites him to. Both Welcomes name an uploaded tree; none
+/// is delivered.
+struct RejoinAndInvite {
+    _dir: tempfile::TempDir,
+    _blossom: TestBlossomServer,
+    relay: Arc<ScriptedPushRelayClient>,
+    app: MarmotApp,
+    bob: AppClient,
+    rejoined: GroupId,
+    rejoin: NostrTransportEvent,
+    invited: GroupId,
+    invite: NostrTransportEvent,
+}
+
+async fn rejoin_and_invite() -> RejoinAndInvite {
+    let blossom = TestBlossomServer::start();
+    let (dir, relay, app, [_, bob_acc]) = loopback_accounts(&[&blossom], ["alice", "bob"]);
+    let app = app.with_ratchet_tree_inline_threshold_for_test(usize::MAX);
+    let mut bob = boxed(|| app.client("bob")).await.unwrap();
+    published_key_package(&mut bob, &relay).await;
+    let mut alice = boxed(|| app.client("alice")).await.unwrap();
+    let bob_id = &bob_acc.account_id_hex;
+    let (rejoined, route) =
+        inline_join(&app, &relay, &mut alice, &mut bob, bob_id, "rejoined").await;
+    let kp = published_key_package(&mut bob, &relay).await;
+    let storage = app.account_storage("alice").unwrap();
+    let (_, rejoin) = remove_and_readd(&storage, &rejoined, &route, &bob_acc, &kp, &blossom);
+    let now = unix_now_seconds();
+    let invited = create_solo_group(&mut alice, "invited").await;
+    let invite = commit_treeless_add(&storage, &invited, &kp, &blossom, now + 86_400);
+    for tree in [&rejoin, &invite] {
+        blossom.set_bytes(&tree.blob_sha256, tree.blob.clone());
+    }
+    let rejoin = rejoin.seal(&app, "alice", &bob_acc, &kp, now).await;
+    let invite = invite.seal(&app, "alice", &bob_acc, &kp, now).await;
+    RejoinAndInvite {
+        _dir: dir,
+        _blossom: blossom,
+        relay,
+        app,
+        bob,
+        rejoined,
+        rejoin,
+        invited,
+        invite,
+    }
+}
+
+/// A rejoin refused while Bob's own commit is unpublished waits before it is
+/// tried again, so the invite held after it is joined. Once the commit is
+/// out, the rejoin is offered.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_welcome_whose_join_is_refused_waits_behind_the_others() {
+    let RejoinAndInvite {
+        _dir,
+        _blossom,
+        relay,
+        app: _app,
+        mut bob,
+        rejoined,
+        rejoin,
+        invited,
+        invite,
+    } = rejoin_and_invite().await;
+    relay.fail_publishes_as_unavailable();
+    boxed(|| {
+        bob.runtime.send(cgka_traits::SendIntent::SelfUpdate {
+            group_id: rejoined.clone(),
+        })
+    })
+    .await
+    .unwrap();
+    deliver_event(&mut bob, &rejoin).await;
+    deliver_event(&mut bob, &invite).await;
+
+    let now = bob.wall_now_seconds();
+    for _ in 0..2 {
+        let fetch = bob.prepare_ratchet_tree_fetch().unwrap().expect("a fetch");
+        let outcome = fetch.run().await;
+        boxed(|| bob.finish_ratchet_tree_fetch(outcome)).await;
+    }
+    assert!(bob.state_group_record(&invited).is_some());
+    assert!(
+        bob.ratchet_tree_fetch_next_at().is_some_and(|at| at > now),
+        "the refused rejoin is still held, and not due yet"
+    );
+
+    relay.allow_publishes();
+    crate::tests::device_pairing::make_retained_publish_due(&bob, &rejoined);
+    boxed(|| bob.runtime.advance_convergence(&rejoined))
+        .await
+        .unwrap();
+    boxed(|| bob.drive_ratchet_tree_fetches_at(now + 600))
+        .await
+        .unwrap();
+    let status = bob.group_recovery_status(&rejoined).unwrap();
+    assert_eq!(status.rejoin_invitations.len(), 1);
+}
+
+/// A held rejoin of a chat quarantined until the next open cannot be read
+/// before then. It waits, and the invite held after it is joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_welcome_that_cannot_be_inspected_waits_behind_the_others() {
+    let RejoinAndInvite {
+        _dir,
+        _blossom,
+        relay: _relay,
+        app,
+        mut bob,
+        rejoined,
+        rejoin,
+        invited,
+        invite,
+    } = rejoin_and_invite().await;
+    deliver_event(&mut bob, &rejoin).await;
+    deliver_event(&mut bob, &invite).await;
+    drop(bob);
+    let storage = app.account_storage("bob").unwrap();
+    // An ambiguous pair of legacy guard snapshots quarantines the chat for
+    // `RewindRestoreFailed` at open.
+    for name in ["legacy-a", "legacy-b"] {
+        storage
+            .create_group_state_snapshot(&rejoined, &format!("openmls-retained-probe-{name}"))
+            .unwrap();
+    }
+    let mut bob = boxed(|| app.client("bob")).await.unwrap();
+    assert_eq!(bob.quarantined_groups().len(), 1);
+
+    let now = bob.wall_now_seconds();
+    boxed(|| bob.drive_ratchet_tree_fetches_at(now))
+        .await
+        .unwrap();
+    assert!(bob.state_group_record(&invited).is_some());
+    assert!(
+        bob.ratchet_tree_fetch_next_at().is_some_and(|at| at > now),
+        "the unreadable rejoin is still held, and not due yet"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn external_tree_rejoin_confirm_and_trusted_removal_retry() {
     let blossom = TestBlossomServer::start();

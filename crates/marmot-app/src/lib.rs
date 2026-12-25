@@ -3193,6 +3193,7 @@ impl MarmotApp {
             last_key_package_catch_up_state: None,
             maintenance_due_dirty_from_client: false,
             history_dispatch_changed: Default::default(),
+            inline_history_retries: HashMap::new(),
             ratchet_tree_fetch_changed: Default::default(),
             ratchet_tree_receive: Box::default(),
             ratchet_tree_custody_changed: open.ratchet_tree_custody_changed,
