@@ -3888,6 +3888,8 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::RelayCheckRunning => "relay_check_running",
         AppError::RelayWarningNotDismissible => "relay_warning_not_dismissible",
         AppError::StaleRelayRepairProposal => "stale_relay_repair_proposal",
+        AppError::InvalidNetworkPolicy { .. } => "invalid_network_policy",
+        AppError::NetworkPolicyUnavailable { .. } => "network_policy_unavailable",
         AppError::TransportClosed => "transport_closed",
         AppError::Publish(_) => "publish",
         AppError::Storage(error) => storage_error_kind(error),
@@ -4019,6 +4021,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::DirectConversationIndexNotReady
         | AppError::RuntimeStopping
         | AppError::RelayCheckRunning
+        | AppError::NetworkPolicyUnavailable { .. }
         | AppError::TransportClosed
         | AppError::AccountCatchUp(_)
         | AppError::GroupCatchingUp(_)
@@ -4046,6 +4049,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::InvalidCachedIdentityPage(_)
         | AppError::InvalidPublicEventReferences(_)
         | AppError::InvalidMessageDraft(_)
+        | AppError::InvalidNetworkPolicy { .. }
         | AppError::InvalidPublicKey
         | AppError::UnexpectedPrivateKey
         | AppError::IdentityKeyMismatch

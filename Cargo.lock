@@ -96,8 +96,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "android-native-keyring-store"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c6349ddff23194f8fdce2ea8849380f5a4868c1648965b70e801e104cba9b3"
+source = "git+https://github.com/bioluks/android-native-keyring-store.git?rev=9fa7e8a1d166a672163668e8835649e7d290175d#9fa7e8a1d166a672163668e8835649e7d290175d"
 dependencies = [
  "base64",
  "jni",
@@ -3051,6 +3050,7 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
  "jsonschema",
+ "keyring-core",
  "marmot-account",
  "marmot-forensics",
  "marmot-markdown",
@@ -3327,6 +3327,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "transport-nostr-adapter",
  "transport-nostr-peeler",
  "uniffi",
  "workspace-hack",

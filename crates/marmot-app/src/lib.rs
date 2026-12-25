@@ -78,7 +78,17 @@ mod user_blocks;
 pub use runtime::RuntimeBlockListSubscription;
 pub use user_blocks::{BlockListSnapshot, BlockedUser};
 mod app_outcome;
+mod network_check;
+mod network_policy;
+#[cfg(test)]
+mod network_policy_tests;
 mod network_proxy;
+pub use network_check::{NetworkCheckOutcome, check_network_policy};
+pub use network_policy::{
+    NetworkPolicyKeyForget, NetworkPolicySave, install_network_policy, load_network_policy,
+    reset_local_root, set_network_policy,
+};
+pub use transport_nostr_adapter::network_proxy::NetworkPolicy;
 mod performance_timer;
 mod usage_diagnostics;
 pub use usage_diagnostics::configure_product_analytics_from_environment;
@@ -204,7 +214,9 @@ pub use marmot_session::{
     AccountIdentityProofV3Signer, MaintenanceTiming, MlDsa44ProofKeyPair, OversizedArtifact,
     OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
-pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
+pub use root_runtime_lease::{
+    MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease, PreparedMarmotRoot,
+};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
 pub(crate) use runtime::blocking_app_task;
 pub use runtime::{
@@ -818,6 +830,12 @@ impl TimelineReadPolicy {
 type AcknowledgedRelayListHeads = Arc<Mutex<HashMap<(String, u64), (u64, String)>>>;
 
 #[derive(Clone)]
+struct OpenSharedStorage {
+    root: Arc<Path>,
+    storage: SqliteSharedStorage,
+}
+
+#[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Per-account serialization lane shared by native relay-list setters,
@@ -952,7 +970,7 @@ pub(crate) struct MarmotAppInner {
     /// an external ratchet tree with a small group.
     #[cfg(test)]
     pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
-    pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
+    shared_storage: Arc<Mutex<Option<OpenSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
@@ -2376,8 +2394,8 @@ impl MarmotApp {
                     .iter()
                     .all(|endpoint| endpoint.trim_end_matches('/') == "http://127.0.0.1:9"));
         let root = root.as_ref();
-        let mut app = Self::with_relays_and_account_home_and_config(
-            root,
+        let mut app = Self::with_resolved_root(
+            root.to_path_buf(),
             relay_urls,
             AccountHome::open(root),
             config,
@@ -2391,6 +2409,13 @@ impl MarmotApp {
     /// Constructor for tests and embeddings that coordinate root ownership
     /// externally.
     ///
+    /// Like [`Self::with_relays`] and [`Self::with_relays_and_config`], this
+    /// does not load the root's saved network policy: without an installed
+    /// policy, clients follow the `WN_SOCKS5_*` environment, and with none set
+    /// they connect directly. Production hosts open through
+    /// [`Self::try_with_relays_and_account_home_and_config`] or
+    /// [`Self::with_prepared_root`], which install the saved policy first.
+    ///
     /// Independently scheduled processes must use
     /// [`Self::try_with_relays_and_account_home_and_config`].
     #[doc(hidden)]
@@ -2398,7 +2423,7 @@ impl MarmotApp {
         root: impl AsRef<Path>,
         relay_urls: Vec<String>,
         account_home: AccountHome,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         Self::with_relays_and_account_home_and_config(
             root,
             relay_urls,
@@ -2408,7 +2433,10 @@ impl MarmotApp {
     }
 
     /// Constructor for tests and embeddings that coordinate ownership
-    /// externally.
+    /// externally. Resolves the shared-storage root before constructing the app.
+    /// A relative `AccountHome` root is fixed to an absolute path here; if the
+    /// host can change its working directory, it must still construct the
+    /// secret store with an absolute path.
     ///
     /// Independently scheduled processes sharing a root must use
     /// [`Self::try_with_relays_and_account_home_and_config`] so independently
@@ -2416,6 +2444,41 @@ impl MarmotApp {
     #[doc(hidden)]
     pub fn with_relays_and_account_home_and_config(
         root: impl AsRef<Path>,
+        relay_urls: Vec<String>,
+        account_home: AccountHome,
+        config: MarmotAppConfig,
+    ) -> Result<Self, AppError> {
+        let root = network_policy::resolve_root(root.as_ref())?;
+        Ok(Self::with_resolved_root(
+            root,
+            relay_urls,
+            account_home.with_absolute_root()?,
+            config,
+        ))
+    }
+
+    /// Open an app on the root the caller already prepared and leased. Load
+    /// the policy from that same path before constructing the relay plane.
+    /// The caller's lease covers the read, so this takes none of its own and
+    /// works under an exclusive lease.
+    #[doc(hidden)]
+    pub fn with_prepared_root(
+        root: &PreparedMarmotRoot,
+        relay_urls: Vec<String>,
+        account_home: AccountHome,
+        config: MarmotAppConfig,
+    ) -> Result<Self, AppError> {
+        network_policy::install_network_policy_at(root.as_path())?;
+        Ok(Self::with_resolved_root(
+            root.as_path().to_path_buf(),
+            relay_urls,
+            account_home.with_absolute_root()?,
+            config,
+        ))
+    }
+
+    fn with_resolved_root(
+        root: PathBuf,
         relay_urls: Vec<String>,
         account_home: AccountHome,
         mut config: MarmotAppConfig,
@@ -2439,25 +2502,25 @@ impl MarmotApp {
             config.usage_diagnostics_silent
                 || config.cursor_persistence == CursorPersistence::Frozen,
         );
-        let root_path = root.as_ref().to_path_buf();
+        let root_path = root;
         let storage_closed = Arc::new(AtomicBool::new(false));
         let storage_lifecycle = Arc::new(RwLock::new(()));
         let root_closers = root_closers::RootClosers::default();
         let shared_storage = Arc::new(Mutex::new(None));
         let relay_caps = relay_caps::RelayCapsCache::with_storage_opener({
-            let shared_path = root_path.join(SHARED_DB_FILE);
+            let root_path = root_path.clone();
             let storage_closed = Arc::clone(&storage_closed);
             let storage_lifecycle = Arc::clone(&storage_lifecycle);
             let root_closers = root_closers.clone();
             let shared_storage = Arc::clone(&shared_storage);
             move || match open_shared_storage_from_handles(
-                &shared_path,
+                &root_path,
                 &storage_closed,
                 &storage_lifecycle,
                 &root_closers,
                 &shared_storage,
             ) {
-                Ok(storage) => Some(storage),
+                Ok(open) => Some(open.storage),
                 Err(_) => {
                     tracing::debug!(
                         target: "marmot_app::relay_caps",
@@ -2581,11 +2644,18 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        network_proxy::socks5_proxy().map_err(network_proxy::config_error)?;
-        let root = root.as_ref().to_path_buf();
+        let root = std::path::absolute(root.as_ref())?;
+        fs_private::create_missing_dirs_private(&root)?;
+        let root = root.canonicalize()?;
+        let account_home = account_home.with_absolute_root()?;
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
+        // Every process (including notification extensions and workers) loads
+        // the installation policy before a relay plane or HTTP client exists.
+        // An unreadable saved policy fails closed here. Saved credentials are
+        // read from the keyring service recorded with them.
+        network_policy::install_network_policy_at(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
-        if account_home.root() == root
+        if std::fs::canonicalize(account_home.root()).is_ok_and(|path| path == root)
             && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
         {
             tracing::warn!(
@@ -2594,8 +2664,7 @@ impl MarmotApp {
                 "failed to reconcile pending credential cleanups on startup"
             );
         }
-        let app =
-            Self::with_relays_and_account_home_and_config(&root, relay_urls, account_home, config);
+        let app = Self::with_resolved_root(root, relay_urls, account_home, config);
         *app.inner
             .root_runtime_lease
             .lock()
@@ -8991,6 +9060,45 @@ impl MarmotApp {
         }
     }
 
+    /// Save a network policy on this app's root while the app is open.
+    ///
+    /// The save holds this app's storage admission for its whole duration,
+    /// including any keyring I/O, so [`Self::close_storage`] waits for it and
+    /// a host told that storage is closed knows no save still holds the root.
+    /// After the close starts, this refuses. The policy applies as
+    /// [`set_network_policy`] describes: an app already routes by one policy,
+    /// so a different one is saved for the next launch.
+    pub fn set_network_policy(
+        &self,
+        policy: &NetworkPolicy,
+    ) -> Result<NetworkPolicySave, AppError> {
+        // Open the shared store before taking admission: opening it takes
+        // admission itself, and a close queued between two read acquisitions
+        // would deadlock with this save.
+        let OpenSharedStorage { root, storage } = self.shared_storage_with_root()?;
+        let _admission = self.begin_storage_open("network policy")?;
+        network_policy::set_network_policy_on_open_root(
+            &root,
+            &storage,
+            &self.inner.config.deployment.keychain_service,
+            policy,
+        )
+    }
+
+    /// Read this app's saved network policy while the app is open, as
+    /// [`load_network_policy`] does for a root with no client. The SQLite read
+    /// holds this app's storage admission, so [`Self::close_storage`] waits
+    /// for it; the keyring read that opens a sealed credential happens after,
+    /// holding nothing of the root.
+    pub fn load_network_policy(&self) -> Result<Option<NetworkPolicy>, AppError> {
+        let storage = self.shared_storage()?;
+        let snapshot = {
+            let _admission = self.begin_storage_open("network policy")?;
+            network_policy::snapshot_on_open_root(&storage)?
+        };
+        Ok(network_policy::open_snapshot(snapshot)?.map(|(policy, _)| policy))
+    }
+
     /// Whether [`Self::close_storage`] has finished closing every database and
     /// releasing the root lease. Databases are unreachable from this handle
     /// once it returns true.
@@ -10149,8 +10257,12 @@ impl MarmotApp {
     }
 
     pub(crate) fn shared_storage(&self) -> Result<SqliteSharedStorage, AppError> {
+        self.shared_storage_with_root().map(|open| open.storage)
+    }
+
+    fn shared_storage_with_root(&self) -> Result<OpenSharedStorage, AppError> {
         open_shared_storage_from_handles(
-            &self.shared_storage_path(),
+            &self.inner.root,
             &self.inner.storage_closed,
             &self.inner.storage_lifecycle,
             &self.inner.root_closers,
@@ -10593,12 +10705,12 @@ pub(crate) fn external_signer_error(
 }
 
 fn open_shared_storage_from_handles(
-    shared_path: &Path,
+    root: &Path,
     storage_closed: &AtomicBool,
     storage_lifecycle: &RwLock<()>,
     root_closers: &root_closers::RootClosers,
-    shared_storage: &Mutex<Option<SqliteSharedStorage>>,
-) -> Result<SqliteSharedStorage, AppError> {
+    shared_storage: &Mutex<Option<OpenSharedStorage>>,
+) -> Result<OpenSharedStorage, AppError> {
     let check_open = || {
         if storage_closed.load(Ordering::Acquire) {
             return Err(AppError::from(cgka_traits::StorageError::Closed(
@@ -10626,12 +10738,22 @@ fn open_shared_storage_from_handles(
         method = "shared_storage"
     )
     .entered();
-    let storage = SqliteSharedStorage::open(shared_path)?;
+    // Open at the path captured by the host constructor. The private
+    // store opener refuses an untrusted alias at that path.
+    let storage = SqliteSharedStorage::open(root.join(SHARED_DB_FILE))?;
+    // Relay-only development constructors can still supply relative paths.
+    let root = if root.is_absolute() {
+        Arc::from(root)
+    } else {
+        Arc::from(root.canonicalize()?)
+    };
     root_closers.register(&lifecycle, storage.closer());
     let mut shared = shared_storage
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(shared.get_or_insert_with(|| storage.clone()).clone())
+    Ok(shared
+        .get_or_insert_with(|| OpenSharedStorage { root, storage })
+        .clone())
 }
 
 /// The maintenance scheduling override a runtime should apply, if any.

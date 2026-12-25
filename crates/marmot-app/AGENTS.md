@@ -1437,11 +1437,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   client through the `http_builder` that both `MarmotApp` constructors hand in (`hand_in_http_builder`); before that
   it builds none, so nothing dials, tests included: a test that dials hands in a builder itself. Endpoint parsers and the exporters' resolved config live in `marmot-observability`'s `export_config.rs`;
   `config.rs` keeps the settings that resolve against `MarmotServiceEndpoints`. Explicit SOCKS5 routing
-  must send the validated IP rather than delegate HTTP DNS to the proxy. Build every relay client with
+  must send the validated IP rather than delegate HTTP DNS to a generic proxy. Only explicit Tor egress may use Tor
+  RESOLVE; validate and pin its answer too. Build every relay client with
   `network_proxy::nostr_builder()` (in `transport-nostr`, its own `nostr_builder()`, which calls the same adapter
   builder; that crate's `clippy.toml` holds the same ban) and every HTTP client through `network_proxy::http_builder()`; `clippy.toml` rejects
-  direct `nostr_sdk`/`reqwest` constructors. Only `network_proxy::http_builder()` (the sole production `reqwest::Client::builder()`
-  chokepoint) and local test fixtures may expect that lint. Only exact `localhost` or a
+  direct `nostr_sdk`/`reqwest` constructors. Only `network_proxy::routed_client_builder()` (the sole production `reqwest::Client::builder()`
+  chokepoint, which `network_proxy::http_builder()` delegates to) and local test fixtures may expect that lint. Only exact `localhost` or a
   loopback IP literal is a local-test endpoint, and all its addresses must be loopback. The default build includes this
   helper so the audit OTLP sender shares it; do not feature-gate the module or introduce a second uploader. Relay
   NIP-11 fetches (`relay_caps.rs`) pin through its `pin_with` too, after the relay gate (`RelaySafetyPolicy`). See

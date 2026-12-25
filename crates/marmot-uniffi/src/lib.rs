@@ -45,6 +45,7 @@ pub use conversions::PendingWelcomeDeliveryFfi;
 mod errors;
 mod external_signer;
 mod markdown;
+pub mod network;
 mod nip46;
 mod secret_store;
 pub mod subscriptions;
@@ -64,6 +65,11 @@ pub use markdown::{
     MarkdownLinkDestinationKindFfi, MarkdownLinkDisplayHostFfi, MarkdownLinkVerdictFfi,
     MarkdownListItemFfi, MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi,
     MarkdownTableCellFfi, MarkdownTimestampStyleFfi,
+};
+pub use network::{
+    NetworkCheckOutcomeFfi, NetworkModeFfi, NetworkPolicyFfi, NetworkPolicySaveFfi,
+    NetworkStatusFfi, check_network_policy, load_network_policy, network_status,
+    set_network_policy,
 };
 pub use nip46::{
     Nip46ErrorFfi, Nip46PermissionsFfi, Nip46SessionFfi, Nip46StateFfi, Nip46StatusFfi,
@@ -559,6 +565,28 @@ impl Marmot {
         Ok(())
     }
 
+    /// Save a network policy on this client's root while it is open. Use this
+    /// rather than the free `set_network_policy` once a client exists:
+    /// `shutdown_and_close` waits for a save in progress, so no save still
+    /// holds the root after it returns, and a save after it starts is
+    /// refused. Returns `SavedForRestart` when this process already routes by
+    /// a different policy.
+    pub fn set_network_policy(
+        &self,
+        policy: crate::NetworkPolicyFfi,
+    ) -> Result<crate::NetworkPolicySaveFfi, MarmotKitError> {
+        let policy = marmot_app::NetworkPolicy::try_from(&policy)?;
+        Ok(self.runtime.set_network_policy(&policy)?.into())
+    }
+
+    /// Load this client's saved network policy while it is open, as the free
+    /// `load_network_policy` does before a client exists. `None` means no
+    /// saved override. Credentials are never returned. `shutdown_and_close`
+    /// waits for the storage read, and a load after it starts is refused.
+    pub fn load_network_policy(&self) -> Result<Option<crate::NetworkStatusFfi>, MarmotKitError> {
+        Ok(self.runtime.load_network_policy()?.map(Into::into))
+    }
+
     /// True once [`Marmot::shutdown_and_close`] has closed the store. A host
     /// can check this to confirm it is safe to be suspended, or to notice it is
     /// holding a spent handle and needs a fresh one.
@@ -600,16 +628,21 @@ impl Marmot {
         // they belong on the runtime the exports will run on.
         let tokio_handle = tokio_runtime::handle()?;
         let _entered = tokio_handle.enter();
+        // Resolve the installation once: the account home and the app must
+        // name the same directory even if the working directory later moves.
+        let root = marmot_app::PreparedMarmotRoot::prepare(std::path::Path::new(&root_path))?;
         let account_home = match secret_store {
-            Some(store) => marmot_account::AccountHome::open_with_secret_store(&root_path, store),
+            Some(store) => {
+                marmot_account::AccountHome::open_with_secret_store(root.as_path(), store)
+            }
             None => marmot_account::AccountHome::open_with_keychain(
-                &root_path,
+                root.as_path(),
                 config.deployment.keychain_service.clone(),
             )
             .map_err(marmot_app::AppError::from)?,
         };
         let app = MarmotApp::try_with_relays_and_account_home_and_config(
-            &root_path,
+            root.as_path(),
             relay_urls,
             account_home,
             config,
@@ -686,6 +719,62 @@ fn timeline_record() -> marmot_app::TimelineMessageRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative root names the directory it resolved to when the client
+    /// opened. Each directory holds a different account, so reading accounts
+    /// from the later working directory would list the wrong one. The test
+    /// moves the process working directory, so it runs in a child process.
+    #[test]
+    fn a_relative_root_keeps_its_accounts_after_a_working_directory_change() {
+        const STEP: &str = "MARMOT_UNIFFI_RELATIVE_ROOT_TEST_DIR";
+        let Some(dir) = std::env::var_os(STEP).map(std::path::PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::a_relative_root_keeps_its_accounts_after_a_working_directory_change",
+                    "--nocapture",
+                ])
+                .env(STEP, dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (parent, label) in [(&a, "alice"), (&b, "bob")] {
+            let profile = marmot_app::PreparedMarmotRoot::prepare(&parent.join("profile")).unwrap();
+            marmot_account::AccountHome::open(profile.as_path())
+                .create_account(label)
+                .unwrap();
+        }
+        std::env::set_current_dir(&a).unwrap();
+        let marmot = Marmot::open(
+            "profile".to_owned(),
+            Vec::new(),
+            marmot_app::MarmotAppConfig::white_noise(),
+            Some(std::sync::Arc::new(
+                marmot_account::LocalFileSecretStore::new(a.join("profile")),
+            )),
+        )
+        .unwrap();
+        let labels = || {
+            marmot
+                .list_accounts()
+                .unwrap()
+                .into_iter()
+                .map(|account| account.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(), ["alice"]);
+        std::env::set_current_dir(&b).unwrap();
+        assert_eq!(labels(), ["alice"]);
+    }
 
     #[test]
     fn runtime_options_defaults_and_combined_policies() {

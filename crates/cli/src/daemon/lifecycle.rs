@@ -59,7 +59,7 @@ pub(crate) struct DaemonArgs {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonDefaults {
-    pub(crate) home: PathBuf,
+    pub(crate) root: PreparedMarmotRoot,
     pub(crate) socket: PathBuf,
     pub(crate) pid_path: PathBuf,
     pub(crate) log_path: PathBuf,
@@ -91,14 +91,20 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
             logs_dir,
         } => {
             let home = resolve_home(cli.home.clone().or(data_dir));
+            // Resolve the installation once, so the default socket, the
+            // child's `--home` and its socket-directory check agree.
+            let root = match PreparedMarmotRoot::prepare(&home) {
+                Ok(root) => root,
+                Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
+            };
             let socket = cli
                 .socket
                 .clone()
                 .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&home));
+                .unwrap_or_else(|| default_socket_path(root.as_path()));
             start_daemon(
                 &cli,
-                &home,
+                &root,
                 &socket,
                 discovery_relays,
                 default_account_relays,
@@ -153,9 +159,16 @@ pub(crate) fn prepare_socket_dir(
     Ok(prepared)
 }
 
+/// Whether `parent` is under the home's `dev` directory, which the daemon
+/// owns and tightens. Both sides are compared in absolute form, so a relative
+/// `--socket` or `WN_SOCKET` naming that directory under an absolute resolved
+/// home is still recognized. The comparison is lexical: an unresolvable path
+/// is treated as external, which only preserves its permissions.
 pub(crate) fn is_daemon_owned_socket_dir(parent: &Path, home: &Path) -> bool {
-    let dev_dir = home.join("dev");
-    parent == dev_dir || parent.starts_with(dev_dir)
+    let (Ok(parent), Ok(home)) = (std::path::absolute(parent), std::path::absolute(home)) else {
+        return false;
+    };
+    parent.starts_with(home.join("dev"))
 }
 
 pub(crate) fn authorize_daemon_peer(stream: &UnixStream) -> std::io::Result<()> {
@@ -258,7 +271,7 @@ pub(crate) fn resolve_daemon_start_timeout(
 
 pub(crate) async fn start_daemon(
     cli: &Cli,
-    home: &Path,
+    root: &PreparedMarmotRoot,
     socket: &Path,
     mut discovery_relays: Vec<String>,
     mut default_account_relays: Vec<String>,
@@ -335,6 +348,12 @@ pub(crate) async fn start_daemon(
         );
     }
 
+    // Keep reset out while preparing the log and handing ownership to wnd.
+    let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire_shared(root.as_path()) {
+        Ok(lease) => lease,
+        Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
+    };
+
     let executable = match daemon_executable() {
         Ok(path) => path,
         Err(err) => {
@@ -343,7 +362,7 @@ pub(crate) async fn start_daemon(
     };
 
     let mut command = Command::new(executable);
-    command.arg("--home").arg(home);
+    command.arg("--home").arg(root.as_path());
     command.arg("--socket").arg(socket);
     if !discovery_relays.is_empty() {
         command
@@ -374,7 +393,7 @@ pub(crate) async fn start_daemon(
             }
             dir.join("wnd.log")
         }
-        None => default_log_path(home),
+        None => default_log_path(root.as_path()),
     };
     let log = match open_daemon_log(&log_path) {
         Ok(log) => log,
@@ -761,7 +780,7 @@ pub(crate) async fn server_status(
         pid_file: Some(defaults.pid_path.clone()),
         stale_pid: None,
         started_at,
-        home: Some(defaults.home.clone()),
+        home: Some(defaults.root.as_path().to_path_buf()),
         log: Some(defaults.log_path.clone()),
         last_runtime_activity,
         relay_health,

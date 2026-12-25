@@ -3191,7 +3191,8 @@ fn relay_health_local_read_reports_healthy_and_warning_setups_without_dialing() 
             Vec::new(),
             account_home,
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        );
+        )
+        .expect("open app");
         let next_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
@@ -3306,7 +3307,8 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
             relay_urls.clone(),
             account_home,
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        );
+        )
+        .expect("open app");
         let next_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
@@ -3592,7 +3594,8 @@ fn daemon_relay_health_check_reports_relay_check_running_while_probe_in_flight()
             vec![relay.url().to_owned()],
             account_home,
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        );
+        )
+        .expect("open app");
         let next_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
@@ -6267,18 +6270,133 @@ fn daemon_execute_failures_preserve_admission_state_and_output_channels() {
     }
 }
 
+/// A relative `--socket` or `WN_SOCKET` naming the home's `dev` directory
+/// under a relative `--home` must still be recognized as daemon-owned: the
+/// old code tightened that directory to 0700, and an existing 0755 `dev`
+/// must not now be rejected as an external directory with unsafe modes.
+#[test]
+fn a_relative_socket_under_a_relative_home_owns_its_dev_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for via_env in [false, true] {
+        let caller = tempfile::tempdir().expect("tempdir");
+        let caller_dir = caller.path().canonicalize().unwrap();
+        let dev = caller_dir.join("profile").join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::set_permissions(&dev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let logs = if via_env { "env-logs" } else { "flag-logs" };
+        let relative_socket = std::path::Path::new("profile/dev/wnd.sock");
+
+        let _daemon = DaemonGuard::detached(relative_socket);
+        let mut start = cli_binary(env!("CARGO_BIN_EXE_wn"));
+        start
+            .current_dir(&caller_dir)
+            .env_remove("WN_SOCKET")
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .args(["--home", "profile", "--secret-store", "file"]);
+        if via_env {
+            start.env("WN_SOCKET", relative_socket);
+        } else {
+            start.arg("--socket").arg(relative_socket);
+        }
+        let start = start
+            .arg("--json")
+            .args([
+                "daemon",
+                "start",
+                "--discovery-relays",
+                test_relay_url(),
+                "--default-account-relays",
+                test_relay_url(),
+                "--logs-dir",
+                logs,
+            ])
+            .output()
+            .expect("wn daemon start should run");
+        assert!(
+            start.status.success(),
+            "daemon start via {} failed\n{}",
+            if via_env { "WN_SOCKET" } else { "--socket" },
+            command_output_summary(&start)
+        );
+        assert!(dev.join("wnd.sock").exists());
+        assert_eq!(
+            std::fs::metadata(&dev).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "the daemon owns its home's dev directory"
+        );
+        assert!(caller_dir.join(logs).join("wnd.log").exists());
+    }
+}
+
 #[test]
 fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
-    let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("dev").join("wnd.sock");
+    use std::os::unix::fs::PermissionsExt;
+
+    // A relative `--home` whose `dev` directory already exists with
+    // group/other access, and logs kept elsewhere: the default socket must
+    // come from the resolved installation, which owns (and tightens) `dev`.
+    let caller = tempfile::tempdir().expect("tempdir");
+    let caller_dir = caller.path().canonicalize().unwrap();
+    let home_dir = caller_dir.join("profile");
+    let dev = home_dir.join("dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::set_permissions(&dev, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let logs = caller_dir.join("logs");
+    let socket = dev.join("wnd.sock");
 
     let _daemon = DaemonGuard::detached(&socket);
-    successful_output(&mut daemon_start_command(home.path(), &socket));
+    // No `--socket`: the default must come from the resolved installation.
+    let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
+        .current_dir(&caller_dir)
+        .env_remove("WN_SOCKET")
+        .arg("--home")
+        .arg("profile")
+        .arg("--secret-store")
+        .arg("file")
+        // Daemon tests drive an in-process test relay at loopback; production
+        // rejects non-public relay hosts unless this dev gate is set.
+        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+        .arg("--json")
+        .args([
+            "daemon",
+            "start",
+            "--discovery-relays",
+            test_relay_url(),
+            "--default-account-relays",
+            test_relay_url(),
+            "--logs-dir",
+            "logs",
+        ])
+        .output()
+        .expect("wn daemon start should run");
+    assert!(
+        start.status.success(),
+        "daemon start failed\n{}",
+        command_output_summary(&start)
+    );
+    assert!(
+        socket.exists(),
+        "the default socket is under the resolved home"
+    );
+    assert_eq!(
+        std::fs::metadata(&dev).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "the daemon owns its home's dev directory"
+    );
+    assert!(logs.join("wnd.log").exists());
 
     let status = successful_output(wn_socket(&socket).args(["daemon", "status"]));
     let status_json: Value =
         serde_json::from_slice(&status.stdout).expect("status stdout should be JSON");
     assert_eq!(status_json["result"]["running"], true);
+    assert_eq!(
+        status_json["result"]["home"]
+            .as_str()
+            .map(std::path::Path::new),
+        Some(home_dir.as_path()),
+        "the daemon should report its resolved installation directory"
+    );
     assert!(status_json["result"]["pid"].as_u64().is_some());
     assert!(status_json["result"]["pid_file"].as_str().is_some());
     assert!(status_json["result"].get("sync_interval_ms").is_none());

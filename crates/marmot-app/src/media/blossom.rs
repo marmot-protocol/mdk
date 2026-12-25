@@ -803,13 +803,53 @@ impl BoundedDnsLookupPool {
 /// hold an upload, media permit, or Tokio blocking thread indefinitely
 /// (`mdk#4148`).
 fn system_dns_resolver() -> DnsResolver {
-    BoundedDnsLookupPool::blossom().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+    policy_dns_resolver(BoundedDnsLookupPool::blossom())
 }
 
 /// Separate bounded OS-thread DNS pool for profile-image fetches so slow or
 /// hostile avatar hosts cannot exhaust Blossom transfer DNS capacity (`mdk#4148`).
 fn profile_dns_resolver() -> DnsResolver {
-    BoundedDnsLookupPool::profile().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+    policy_dns_resolver(BoundedDnsLookupPool::profile())
+}
+
+/// Follow the installed network policy. Explicit Tor egress resolves through
+/// Tor RESOLVE, so the media host never reaches a local resolver; otherwise
+/// the bounded system pool answers. An unreadable policy resolves nothing.
+fn policy_dns_resolver(pool: &'static BoundedDnsLookupPool) -> DnsResolver {
+    let local = pool.resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT);
+    Arc::new(move |domain, port| {
+        let local = Arc::clone(&local);
+        Box::pin(async move {
+            let dns_err = || AppError::BlobStore("media host DNS lookup failed".into());
+            match transport_nostr_adapter::network_proxy::socks5_proxy() {
+                Ok(Some(proxy)) if proxy.tor_egress => tokio::time::timeout(
+                    BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
+                    transport_nostr_adapter::network_proxy::resolve_policy_host(&domain, port),
+                )
+                .await
+                .map_err(|_| dns_err())?
+                .map_err(tor_resolve_error)
+                .map(|ips| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }),
+                Ok(_) => local(domain, port).await,
+                Err(_) => Err(dns_err()),
+            }
+        })
+    })
+}
+
+/// Tor RESOLVE answering a non-public address refuses the destination, as a
+/// local lookup answering one does: it is not a transient DNS failure to
+/// retry. Every other failure stays one.
+fn tor_resolve_error(error: std::io::Error) -> AppError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        AppError::UnsafeMediaFetch("media host resolved to a non-public address".into())
+    } else {
+        AppError::BlobStore("media host DNS lookup failed".into())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3360,6 +3400,33 @@ mod endpoint_tests {
                 ),
                 "upload, synthesized fetch and deletion must stay under the configured server base",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tor_resolve_error_tests {
+    use super::*;
+
+    /// A Tor RESOLVE answer outside the public range is the adapter's
+    /// destination refusal. It must stay `UnsafeMediaFetch`, which callers
+    /// treat as final, rather than a transient DNS failure they retry.
+    #[test]
+    fn a_rejected_address_refuses_while_a_timeout_stays_transient() {
+        let refused = tor_resolve_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-public address",
+        ));
+        assert!(matches!(refused, AppError::UnsafeMediaFetch(_)));
+        assert!(!crate::media::avatar::retryable(&refused));
+
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::Other,
+        ] {
+            let transient = tor_resolve_error(std::io::Error::new(kind, "resolve failed"));
+            assert!(matches!(transient, AppError::BlobStore(_)), "{kind:?}");
         }
     }
 }

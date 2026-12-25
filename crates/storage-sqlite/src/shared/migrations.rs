@@ -69,6 +69,14 @@ const MIGRATIONS: &[Migration] = &[
                 .map_err(sqlite_error)
         },
     },
+    Migration {
+        version: 9,
+        name: "0009_network_policy",
+        apply: |tx| {
+            tx.execute_batch(include_str!("v9.sql"))
+                .map_err(sqlite_error)
+        },
+    },
 ];
 
 fn version_2(tx: &Transaction<'_>) -> StorageResult<()> {

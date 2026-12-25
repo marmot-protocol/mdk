@@ -151,29 +151,99 @@ for pairing, permission versions, recovery, cancellation, and credential storage
 
 ## SOCKS5 routing
 
-Set the process environment before the first network-policy use (including runtime or NIP-46 client construction):
+Hosts install an installation-wide policy before constructing any runtime:
+
+- **Off** connects directly, with the existing DNS validation and pinning.
+- **Required** connects only through the configured numeric SOCKS5 endpoint. It never falls back to direct.
+
+`set_network_policy(root, keychain_service, policy)` stores the policy in the root's `shared.sqlite3` with one durable
+(`synchronous = FULL`) commit, so a save that returned survives a system crash. Once that commit succeeds the save
+returns success, even if restoring the connection's `synchronous` setting or closing the connection fails afterwards.
+Proxy credentials are sealed there with ChaCha20-Poly1305 under the root's network policy key, bound to the endpoint and
+Tor flag. That key is the only secret in the platform keyring. Only a root that records no key creates one: its first
+authenticated save writes a new key under `keychain_service` and records which entry holds it in the same commit as the
+credential sealed under it. If that commit fails, nothing is recorded and the new keyring entry is left unreferenced.
+Every later save reuses the recorded key and writes or deletes no keyring entry. A recorded key this process cannot
+read fails the save closed with `NetworkPolicyUnavailable`, exactly as it fails a load; a save never replaces it, so
+`reset_local_root` is the way forward. Loading reads the key from the service that created it, so loading and
+installing take only the root. The IPv6 endpoint's scope id and flow label must be zero, since the saved endpoint keeps
+neither.
+
+A keyring write or delete that the backend reports failed fails the save or reset. On Android, `marmot-account` depends
+directly on a pinned Git backport of `android-native-keyring-store` (open-source-cooperative/android-native-keyring-store#80)
+that reports a `SharedPreferences` commit that fails to reach disk, rather than the crates.io `1.0.0` release, which
+discards that result. Because it is a direct dependency and not a workspace `[patch]`, an app pulling MDK through Git
+resolves the same source. A failed first key write therefore returns `NetworkPolicyUnavailable` before the policy commit:
+the previous policy stays in place, in this process and after a restart, and the save can be retried without a reset.
+A failed key deletion during reset returns `NetworkPolicyKeyForget::RemovalFailed` after the wipe finishes. The backend
+keeps each named store in its own `SharedPreferences` file that each process loads into memory once, so MDK keeps each
+root's key in its own named store: a process holding a stale copy of one file can only write over that root's key, whose
+saves and resets the root's lease already serializes. Opening a key's store creates it if it is missing, and each such
+store's file and Android Keystore key stay behind, empty, after a reset.
+
+Every process opening that root, including notification extensions and background workers, loads and installs the
+policy before constructing a relay plane or HTTP client. An unreadable saved policy, a missing key or a credential that
+fails to open fails closed with `NetworkPolicyUnavailable`. No stored override preserves the legacy `WN_SOCKS5_*`
+fallback. With no saved policy, an invalid value fails client construction with `InvalidInput` and installs nothing, so
+the host can save a valid policy and open the client again in the same process. Only a routing call made before any
+policy is installed, outside client construction, latches the invalid value; recovery then needs a restart. A process
+routes by one policy for its lifetime: a change made after any client exists is saved and returns
+`NetworkPolicySave::SavedForRestart`, `network_status` keeps reporting the live policy, and the next launch starts
+from the saved one. Until then, clients that process opens on that root keep the live policy; a root whose saved
+policy differs for any other reason, or that has no saved policy and whose `WN_SOCKS5_*` fallback differs, fails to
+open with `NetworkPolicyUnavailable` rather than route by a policy it did not choose.
+
+Before opening a client, use the free `set_network_policy`, `load_network_policy` and `install_network_policy`. Each
+takes the root's runtime lease and refuses while a client or a reset holds it. With a client open, use
+`MarmotApp::set_network_policy` and `MarmotApp::load_network_policy`: they hold the client's storage admission, so
+`close_storage` waits for them and refuses later calls, and a closed client holds no lock in the root. Loads finish their
+SQLite read before any keyring I/O.
+
+`reset_local_root(root)` removes the policy key and wipes the root's data while holding its exclusive runtime lease. It
+leaves the directory and lock file in place and refuses while the root is in use. Before deleting the key or any file it
+creates a reset marker in the root and syncs the directory; once every file is gone it syncs the directory again, then
+removes the marker and syncs once more. While the marker exists, opening the root and installing, loading or saving its
+policy fail with `NetworkPolicyUnavailable`, and running the reset again finishes it. Outside Unix, where directories
+cannot be synced, the marker covers an interrupted process but not a system crash. The reset reports an unreadable store
+as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data, and a key the keyring refused to delete as
+`NetworkPolicyKeyForget::RemovalFailed`, also after wiping it: the key protects only credentials the wipe removed, and a
+reset stopped by a failing keyring would refuse the root on every retry. A stored key reference that MDK did not generate
+(`network-policy-key-` plus 32 lowercase hex digits) is never passed to the keyring, since it could name an unrelated
+entry such as an account signing key: loads and saves fail closed, and reset wipes the files and reports
+`NetworkPolicyKeyForget::InvalidKeyReference`. The reset marker is only ever created new, never opened for writing, so a
+pre-existing marker hard-linked to another file cannot truncate it. A reset resumed after an earlier attempt already
+removed the shared store reports `NetworkPolicyKeyForget::RemovalUncertain` unless that attempt recorded the key's
+deletion. On Windows, reset refuses a root that is a symlink or junction rather than wiping its target.
+
+Opening the shared store creates a missing root owner-only and leaves an existing root's mode as the host set it; the
+database and its sidecars are always owner-only.
+
+`tor_egress: true` is an explicit declaration that the endpoint provides Tor egress. Only then may HTTP use Tor's
+`RESOLVE` extension instead of local DNS. The returned address is still validated and pinned, and the HTTP connection
+uses `socks5://` with that IP. Generic SOCKS5 always keeps local resolve/validate/pin behavior. A successful Tor check
+reports whether the connection arrived through Tor; it does not attest the proxy's destination policy.
+
+`check_network_policy(policy)` tests a candidate without installing it. Off does no I/O. Required performs one bounded
+HTTPS request to `check.torproject.org` through the candidate only, with no redirects and a 16 KiB response limit.
+
+SOCKS5 has no encryption of its own. RFC 1929 sends the username and password in cleartext on the TCP connection to
+the proxy, before any TLS to the destination starts; this is unchanged from the environment variables. On a loopback
+endpoint that connection never leaves the device. On a LAN endpoint, such as a Tor daemon on another machine, anyone
+on that network path can read the credentials, so treat them as a way to separate circuits (Tor's
+`IsolateSOCKSAuth`), not as a secret, or protect the link itself (a VPN or an SSH tunnel to the daemon).
+
+The policy covers relays, directory clients, NIP-46 sessions, media, Open Ranking, collectors and audit uploads.
+`ALL_PROXY` cannot replace it and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure and
+authentication rejection never fall back to direct. `.onion` endpoints and Preferred mode are not part of this API.
+
+Legacy environment variables remain supported until a host installs a policy:
 
 | Variable | Value |
 | --- | --- |
-| `WN_SOCKS5_PROXY` | Numeric IP address and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
-| `WN_SOCKS5_USERNAME` | Optional SOCKS5 username. |
-| `WN_SOCKS5_PASSWORD` | Optional SOCKS5 password. |
-
-Unset or empty values select direct routing when all three variables are empty. With a proxy endpoint, leave both
-credential variables empty for anonymous SOCKS5, or supply both for RFC 1929 username/password authentication. Each
-credential must contain 1 to 255 UTF-8 bytes without NUL. Partial credentials, credentials without an endpoint,
-hostnames, URL-form endpoints, and zero ports are rejected. The first use snapshots the policy for the entire process,
-including invalid configuration. Later environment changes, including clearing these variables, do not change routing
-or unblock an invalid policy. Restart the process to apply a different configuration.
-
-The policy covers relay publishing, account receive/history pools, directory relay clients (including completion-aware
-reads), shared NIP-46 signer sessions, and the shared HTTP clients for media, Open Ranking, and collectors (including audit
-uploads). Completion-aware reads retain pre-admission wire-event counts under the proxy transport. Relay hostnames are
-resolved by the proxy. HTTP clients still resolve and validate destinations locally, then send the pinned IP through
-SOCKS5 while retaining the original HTTP Host header and TLS identity. The proxy is an explicitly trusted egress.
-
-`ALL_PROXY` cannot replace this policy and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure,
-and authentication rejection do not fall back to direct connections.
+| `WN_SOCKS5_PROXY` | Numeric IP and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
+| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Both empty, or both 1–255 UTF-8 bytes without NUL. |
+| `WN_SOCKS5_TOR` | `1` explicitly enables Tor remote resolution; empty or `0` disables it. Any other value is a configuration error. |
+| `WN_NETWORK_MODE` | `off` selects direct routing before stale proxy settings are read; `required` requires an endpoint. |
 
 ## Local storage
 

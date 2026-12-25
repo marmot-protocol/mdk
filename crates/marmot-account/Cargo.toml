@@ -5,6 +5,11 @@ version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A model of the Android keyring backend, for tests of network policy keys
+# under its persistence rules.
+test-support = []
+
 [dependencies]
 fs-private.workspace = true
 getrandom.workspace = true
@@ -36,7 +41,13 @@ windows-native-keyring-store = "1"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android-native-keyring-store = "1"
+# android-native-keyring-store 1.0.0 discards SharedPreferences commit()
+# results. This is a direct Git dependency, not a workspace [patch], so a
+# consumer pulling MDK through Git resolves the same source: Cargo applies
+# [patch] only from the consumer's own root manifest. The signed v1 backport
+# of open-source-cooperative/android-native-keyring-store#80 stays pinned
+# until the upstream fix is released for the 1.x API MDK uses.
+android-native-keyring-store = { git = "https://github.com/bioluks/android-native-keyring-store.git", rev = "9fa7e8a1d166a672163668e8835649e7d290175d" }
 
 [lints]
 workspace = true

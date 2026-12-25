@@ -1,8 +1,13 @@
 mod directory_search;
 mod error;
 mod migrations;
+mod network_policy;
 mod presentation;
 mod relay_nip11;
+pub use network_policy::{
+    NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
+    SealedNetworkPolicyCredential, StoredNetworkPolicy,
+};
 pub use presentation::{DirectoryPresentation, DirectoryPresentationChanges};
 pub use relay_nip11::{
     CachedRelayNip11, CachedRelayNip11Document, LearnedRelayLimits, LearnedRelayMaxEventBytes,
@@ -305,13 +310,13 @@ impl SqliteSharedStorage {
         })
     }
 
+    /// Open or create the shared store at `path`. Missing parent directories
+    /// are created owner-only; an existing one, such as an installation root
+    /// whose permissions the host manages, keeps its mode.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs_private::create_dir_all_private(parent)
+        if let Some(parent) = path.parent() {
+            fs_private::create_missing_dirs_private(parent)
                 .map_err(|err| StorageError::Backend(err.to_string()))?;
         }
         // The shared cache is unencrypted, so file-level 0600 (including
@@ -1692,10 +1697,17 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
 
         // A pre-existing permissive cache (from builds that created it at the
-        // umask) is tightened on reopen.
+        // umask) is tightened on reopen, while the existing directory holding
+        // it keeps the mode its owner chose.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
         drop(SqliteSharedStorage::open(&path).unwrap());
         assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o750);
     }
 
     #[test]
@@ -3839,7 +3851,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (8, "0008_relay_nip11_cache".into()));
+        assert_eq!(row, (9, "0009_network_policy".into()));
     }
 
     #[test]
