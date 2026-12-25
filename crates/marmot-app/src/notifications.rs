@@ -1746,8 +1746,7 @@ impl NotificationResolver {
             self.chat_filters
                 .retain(|(label, _), _| label != account_label);
         }
-        let account = app.account_home().account(account_label)?;
-        app.ensure_account_state(&account.label)?;
+        let account = app.ready_account(account_label)?;
         let (settings, revision) =
             storage.notification_policy_snapshot(&account.label, &account.account_id_hex)?;
         let enabled = settings.local_notifications_enabled;

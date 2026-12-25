@@ -14,6 +14,31 @@ use cgka_traits::transport::TransportEnvelope;
 use cgka_traits::types::{GroupId, MessageId};
 use rusqlite::{OptionalExtension, params};
 
+impl SqliteAccountStorage {
+    /// The worker reads these records on almost every turn and they rarely
+    /// change, while decoding the KeyPackages in one costs far more than
+    /// comparing it. The comparison is with the row itself, so a rollback or
+    /// another connection's write is never missed.
+    fn decode_key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+        record: &[u8],
+    ) -> StorageResult<KeyPackageLifecycleState> {
+        let mut last = self
+            .last_key_package_lifecycles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((bytes, state)) = last.get(&ciphersuite)
+            && bytes == record
+        {
+            return Ok(state.clone());
+        }
+        let state: KeyPackageLifecycleState = deserialize(record)?;
+        last.insert(ciphersuite, (record.to_vec(), state.clone()));
+        Ok(state)
+    }
+}
+
 impl MaintenanceStorage for SqliteAccountStorage {
     fn key_package_lifecycle(
         &self,
@@ -23,7 +48,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
             &*self.lock()?,
             "SELECT record FROM cgka_key_package_lifecycle WHERE ciphersuite = ?1",
             params![ciphersuite],
-            deserialize,
+            |record| self.decode_key_package_lifecycle(ciphersuite, record),
         )
     }
 
@@ -47,7 +72,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
                     "invalid ciphersuite id {raw_suite} in cgka_key_package_lifecycle"
                 ))
             })?;
-            out.push((suite, deserialize(&bytes)?));
+            out.push((suite, self.decode_key_package_lifecycle(suite, &bytes)?));
         }
         Ok(out)
     }
@@ -640,9 +665,10 @@ fn delete_by_id(
 mod tests {
     use super::*;
     use crate::base::test_support::{gid, mid, sample_group};
+    use crate::protocol::storage::write_contention::SharedDatabase;
     use cgka_traits::Timestamp;
     use cgka_traits::maintenance::{GroupMaintenanceState, MaintenancePhase, MaintenanceTrigger};
-    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::storage::{GroupStorage, StorageProvider};
 
     use cgka_traits::maintenance::TransportFanoutAttemptState::{
         Accepted, AttemptedFailed, PolicyProhibited, Unattempted,
@@ -743,6 +769,46 @@ mod tests {
         job.phase = MaintenancePhase::CatchUp;
         store.put_maintenance_obligation(&job).unwrap();
         assert!(!store.post_join_work_owed().unwrap(), "not post-join");
+    }
+
+    /// A KeyPackage lifecycle read returns what the row holds, also after a
+    /// rollback or another connection's write, and decodes it again only when
+    /// it changed.
+    #[test]
+    fn a_key_package_lifecycle_is_decoded_again_only_when_its_row_changed() {
+        let database = SharedDatabase::new();
+        let (store, other) = (database.open(), database.open());
+        let suite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let slot = |id: &str| KeyPackageLifecycleState::slot_only(id.into());
+        let read = || {
+            let state = store.key_package_lifecycle(suite).unwrap().unwrap();
+            let listed = store.list_key_package_lifecycles().unwrap();
+            assert_eq!(listed, [(suite, state.clone())]);
+            state.stable_slot_id
+        };
+
+        store
+            .put_key_package_lifecycle(suite, &slot("first"))
+            .unwrap();
+        assert_eq!(read(), "first");
+        store
+            .with_transaction(|store| {
+                store.put_key_package_lifecycle(suite, &slot("rolled back"))?;
+                assert_eq!(read(), "rolled back");
+                Err::<(), _>(StorageError::Backend("roll back".into()))
+            })
+            .unwrap_err();
+        assert_eq!(read(), "first");
+        other
+            .put_key_package_lifecycle(suite, &slot("other"))
+            .unwrap();
+        assert_eq!(read(), "other");
+
+        // The row stays as it is, so the reads return the kept value.
+        let mut last = store.last_key_package_lifecycles.lock().unwrap();
+        last.get_mut(&suite).unwrap().1 = slot("kept");
+        drop(last);
+        assert_eq!(read(), "kept");
     }
 
     /// The KeyPackage lifecycle is one row that a write replaces; a record

@@ -7,9 +7,11 @@ use crate::base::connection::{
 #[cfg(test)]
 use crate::base::connection::{finish_account_open, open_account_unkeyed};
 use crate::protocol::openmls_storage::SqliteOpenMlsStorage;
+use cgka_traits::maintenance::KeyPackageLifecycleState;
 use cgka_traits::storage::StorageResult;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use std::time::Duration;
 
 /// The engine's handle on an account database: the protocol traits, open and
@@ -28,7 +30,14 @@ pub struct SqliteAccountStorage {
     /// See [`cgka_traits::storage::StorageProvider::group_write_generation`].
     pub(crate) group_writes: crate::cross::group_writes::GroupWriteCounter,
     pub(crate) openmls: SqliteOpenMlsStorage,
+    /// A KeyPackage lifecycle read reuses the value here while its record is
+    /// the same.
+    pub(crate) last_key_package_lifecycles: Arc<Mutex<LastKeyPackageLifecycles>>,
 }
+
+/// Each ciphersuite's KeyPackage lifecycle record as last read, and its
+/// decoded value.
+type LastKeyPackageLifecycles = HashMap<u16, (Vec<u8>, KeyPackageLifecycleState)>;
 
 #[deprecated(
     note = "renamed to SqliteAccountStorage; SqliteStorage will be removed once downstream crates have migrated"
@@ -62,6 +71,7 @@ impl SqliteAccountStorage {
             app_recovery_caches: Arc::default(),
             group_writes,
             openmls,
+            last_key_package_lifecycles: Default::default(),
             draft_commit_observer: Default::default(),
             migrations_applied: opened.migrations_applied,
             migration_duration: opened.migration_duration,

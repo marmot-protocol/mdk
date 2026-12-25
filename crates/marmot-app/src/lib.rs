@@ -3416,8 +3416,7 @@ impl MarmotApp {
     }
 
     pub fn status(&self, label: &str) -> Result<AppStatus, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(label)?;
+        let account = self.ready_account(label)?;
         let state = self.load_state(label)?;
         let message_count = self
             .account_storage(label)?
@@ -8517,12 +8516,6 @@ impl MarmotApp {
         Ok(deleted)
     }
 
-    fn ready_account(&self, account_ref: &str) -> Result<AccountSummary, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        Ok(account)
-    }
-
     fn account_and_storage(
         &self,
         account_ref: &str,
@@ -8558,20 +8551,28 @@ impl MarmotApp {
     }
 
     fn ensure_account_state(&self, label: &str) -> Result<(), AppError> {
+        self.ready_account(label).map(drop)
+    }
+
+    /// The account's record, once its state is prepared in this process.
+    /// Almost every storage access comes through here, so it reads the record
+    /// file only once.
+    fn ready_account(&self, account_ref: &str) -> Result<AccountSummary, AppError> {
         let _span = tracing::debug_span!(
             target: "marmot_app::storage",
-            "ensure_account_state",
-            method = "ensure_account_state"
+            "ready_account",
+            method = "ready_account"
         )
         .entered();
-        let account = self.account_home().account(label)?;
+        let account = self.account_home().account(account_ref)?;
+        let label = account.label.as_str();
         let mut ready = self
             .inner
             .account_state_ready
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if ready.contains(label) {
-            return Ok(());
+            return Ok(account);
         }
         #[cfg(test)]
         self.inner
@@ -8586,7 +8587,7 @@ impl MarmotApp {
             .app_storage()
             .ensure_account_projection_with_identity(label, &account.account_id_hex)?;
         ready.insert(label.to_owned());
-        Ok(())
+        Ok(account)
     }
 
     /// Build the unread-mention classifier injected into the chat-list
