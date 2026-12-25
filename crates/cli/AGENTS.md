@@ -86,6 +86,8 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - Normal commands may forward to `wnd` when a socket exists for the selected home. Daemon control commands handle daemon
   access directly. Resolve caller-relative file inputs and output destinations in the client
   (`resolve_relative_paths`) before forwarding: the daemon's working directory is unrelated to the caller's.
+- `logout` removes the account through the runtime that hosts it, never with `AccountHome::remove_account`: that leaves
+  KeyPackage files behind and a running daemon's databases open, and the account cannot log in again.
 - Runtime subscriptions should keep local signing accounts current; explicit catch-up remains a diagnostic/repair path.
 - Keep daemon status JSON useful for scripts: running state, pid, socket, log path, last runtime activity summary,
   and relay health.

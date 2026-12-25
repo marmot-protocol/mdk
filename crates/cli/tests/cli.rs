@@ -494,11 +494,12 @@ fn relay_pair_json(first: &TestRelay, second: &TestRelay) -> Value {
     serde_json::json!([first.url(), second.url()])
 }
 
-/// A `wn` or `wnd` process with device groups at their default (on) unless the
-/// test turns them off: it never inherits `WN_DEVICE_GROUPS` from the
-/// developer's shell.
+/// A `wn` or `wnd` process that inherits neither `WN_SOCKET` nor
+/// `WN_DEVICE_GROUPS` from the developer's shell: it only reaches the daemon of
+/// its own home, and has device groups on unless the test turns them off.
 fn cli_binary(program: &str) -> Command {
     let mut command = Command::new(program);
+    command.env_remove("WN_SOCKET");
     command.env_remove("WN_DEVICE_GROUPS");
     if cfg!(feature = "test-policy-overrides") {
         command.env("WN_DEV_MEDIA_ENDPOINTS", "");
@@ -2606,7 +2607,6 @@ fn account_create_requires_relay_setup() {
         // rejects non-public relay hosts unless this dev gate is set.
         .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
         .env_remove("WN_RELAY")
-        .env_remove("WN_SOCKET")
         .env_remove("WN_DEV_SETTLEMENT_QUIESCENCE_MS")
         .args(["account", "create"])
         .output()
@@ -6104,32 +6104,61 @@ fn daemon_refuses_reset_over_socket() {
 }
 
 #[test]
-fn daemon_running_does_not_auto_forward_logout() {
+fn an_account_can_log_in_again_after_logout() {
+    log_in_again_after_logout(false);
+}
+
+#[test]
+fn an_account_can_log_in_again_after_logout_while_the_daemon_runs() {
+    log_in_again_after_logout(true);
+}
+
+/// Deleting an account's folder does not log it out. The KeyPackage files left
+/// beside it, or a daemon that still has the deleted databases open, make every
+/// later login of that account fail.
+fn log_in_again_after_logout(with_daemon: bool) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let daemon =
+        with_daemon.then(|| DaemonGuard::start_instant(home.path(), &socket, test_relay_url()));
+    let nsec = generated_nsec();
+    let log_in = || {
+        let login = &["login", "--nsec-stdin"];
+        run_json_with_stdin_command(wn(home.path()), login, &nsec)
+    };
+    let account = log_in()["account_id"].as_str().expect("account").to_owned();
+
+    let logout = cli(home.path()).run(&["logout", &account]);
+
+    assert_eq!(logout["logged_out"], true);
+    assert_eq!(logout["account_id"], account);
+    let left = AccountHome::open(home.path()).accounts().expect("accounts");
+    assert_eq!(left.len(), 0);
+
+    log_in();
+    let group = cli(home.path())
+        .account(&account)
+        .run(&["groups", "create", "kept"]);
+    drop(daemon);
+    let chats = cli(home.path()).account(&account).run(&["chats", "list"]);
+    assert_eq!(chats["chats"][0]["group_id"], group["group_id"], "{chats}");
+}
+
+/// The daemon cannot start its runtime while an account's database is damaged,
+/// and logging that account out is the way to recover.
+#[test]
+fn a_damaged_account_can_be_logged_out_while_the_daemon_runs() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let account = create_local_account_id(home.path());
-    let daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
+    let folder = home.path().join("accounts").join(&account);
+    std::fs::write(folder.join("session.sqlite"), [7; 8192]).expect("damage the database");
+    let _daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
-    let mut logout_command = wn_without_relay(home.path());
-    logout_command.env_remove("WN_SOCKET");
-    let logout = logout_command
-        .args(["logout", &account])
-        .output()
-        .expect("wn logout should start");
+    let logout = cli(home.path()).run(&["logout", &account]);
 
-    daemon.stop();
-
-    assert!(
-        logout.status.success(),
-        "implicit logout should run locally while daemon is running\n{}",
-        command_output_summary(&logout)
-    );
-    let logout_json: Value = serde_json::from_slice(&logout.stdout).expect("logout stdout JSON");
-    assert_eq!(logout_json["result"]["logged_out"], true);
-    assert_eq!(logout_json["result"]["account_id"], account);
-
-    let accounts = AccountHome::open(home.path()).accounts().expect("accounts");
-    assert_eq!(accounts.len(), 0);
+    assert_eq!(logout["logged_out"], true);
+    assert!(!folder.exists());
 }
 
 #[cfg(unix)]

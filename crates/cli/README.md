@@ -177,7 +177,8 @@ wn reset --confirm
 - `wn login <npub-or-hex>` adds a public-only identity. It only checks relay-list availability, and is useful for
   relay-list and KeyPackage lookup, but cannot sign, publish KeyPackages, sync groups, or send messages.
 - `wn logout` is destructive: it removes that account's local data (messages, group membership, and MLS state) from this
-  device, and for a local-signing account deletes the signing key too.
+  device, and for a local-signing account deletes the signing key too. While `wnd` runs, the daemon does the removal, so
+  it lets go of the account first. If it uses a custom socket, pass `--socket`: `wn` does not find that daemon by itself.
 - `export-nsec` exists for command-shape compatibility but returns `private_key_export_disabled`; this CLI never prints
   private keys.
 - `accounts create` is kept as a compatibility/repair surface (pass `--publish-missing-relay-lists` to publish missing
