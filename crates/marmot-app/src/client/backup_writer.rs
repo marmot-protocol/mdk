@@ -61,7 +61,7 @@ use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_session::DeviceRosterEdit;
 use sha2::{Digest, Sha256};
 use storage_sqlite::{BackupRunHead, BackupSchedule, SqliteAccountStorage};
-use transport_nostr::DirectoryEventQuery;
+use transport_nostr::{DirectoryEventQuery, canonical_relay};
 use transport_nostr_peeler::{MarmotNostrSigner, NostrTransportEvent};
 
 use super::AppClient;
@@ -123,13 +123,6 @@ fn pointer_skew_error(now: u64, created_at: u64, method: &'static str) -> AppErr
         "refusing backup pointer whose timestamp exceeds future skew bound"
     );
     backup_error("backup_pointer_clock_skew")
-}
-
-fn canonical_endpoint_key(endpoint: &TransportEndpoint) -> String {
-    let trimmed = endpoint.as_str().trim();
-    nostr::prelude::RelayUrl::parse(trimmed)
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| trimmed.to_owned())
 }
 
 /// `chats` and every group a `ReInit` chain leads from to one of them: a
@@ -239,11 +232,14 @@ pub(super) async fn read_backup_pointer_discovery(
         .fetch_directory_events_with_completion(endpoints.to_vec(), vec![query])
         .await
         .map_err(|_| backup_error("backup_pointer_unavailable"))?;
-    let requested: BTreeSet<String> = endpoints.iter().map(canonical_endpoint_key).collect();
+    let requested: BTreeSet<String> = endpoints
+        .iter()
+        .map(|endpoint| canonical_relay(endpoint.as_str()))
+        .collect();
     let completed: BTreeSet<String> = outcome
         .complete_endpoints
         .iter()
-        .map(canonical_endpoint_key)
+        .map(|endpoint| canonical_relay(endpoint.as_str()))
         .collect();
     let requested_endpoints = requested.len();
     let complete_endpoints = requested.intersection(&completed).count();

@@ -48,13 +48,13 @@ use std::time::Duration;
 
 use cgka_traits::{MemberId, TransportEndpoint};
 use serde::{Deserialize, Serialize};
-use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord};
+use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord, canonical_relay};
 use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST, NostrEventPublishRequest,
 };
 use transport_nostr_peeler::NostrTransportEvent;
 
-use crate::{AppError, MarmotApp, relay_endpoint_key};
+use crate::{AppError, MarmotApp};
 
 /// How long one read of the relays may take before what it has not heard is
 /// unknown.
@@ -131,11 +131,11 @@ impl Replication {
 
     /// The target for `endpoint`, added owing every recorded kind.
     fn target(&mut self, endpoint: &TransportEndpoint) -> &mut Target {
-        let key = relay_endpoint_key(endpoint);
+        let key = canonical_relay(endpoint.as_str());
         let index = match self
             .targets
             .iter()
-            .position(|target| relay_endpoint_key(&target.endpoint) == key)
+            .position(|target| canonical_relay(target.endpoint.as_str()) == key)
         {
             Some(index) => index,
             None => {
@@ -226,10 +226,10 @@ impl Replication {
             let served = record
                 .endpoints
                 .iter()
-                .map(relay_endpoint_key)
+                .map(|endpoint| canonical_relay(endpoint.as_str()))
                 .collect::<BTreeSet<_>>();
             for target in &mut self.targets {
-                if served.contains(&relay_endpoint_key(&target.endpoint)) {
+                if served.contains(&canonical_relay(target.endpoint.as_str())) {
                     target.owed.remove(&record.event.kind);
                 }
             }
@@ -241,11 +241,11 @@ impl Replication {
     fn resends(&self, finished: &[TransportEndpoint]) -> Vec<NostrEventPublishRequest> {
         let finished = finished
             .iter()
-            .map(relay_endpoint_key)
+            .map(|endpoint| canonical_relay(endpoint.as_str()))
             .collect::<BTreeSet<_>>();
         let mut requests = Vec::new();
         for target in &self.targets {
-            if !finished.contains(&relay_endpoint_key(&target.endpoint)) {
+            if !finished.contains(&canonical_relay(target.endpoint.as_str())) {
                 continue;
             }
             for kind in &target.owed {
@@ -632,6 +632,17 @@ mod tests {
             content: String::new(),
             sig: None,
         }
+    }
+
+    /// The configured relays and the published list can spell one relay with
+    /// and without a root slash. As two targets it would owe the lists twice.
+    #[test]
+    fn a_relay_spelled_with_and_without_a_slash_is_one_target() {
+        let configured = TransportEndpoint("wss://relay.example".into());
+        let published = TransportEndpoint("wss://relay.example/".into());
+        let replication = Replication::new(&[configured], &[published]);
+        assert_eq!(replication.targets.len(), 1);
+        assert!(replication.targets[0].advertised);
     }
 
     /// Relays keep the lower id of two lists signed in the same second, so

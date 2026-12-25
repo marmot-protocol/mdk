@@ -20,19 +20,25 @@ pub(super) fn manual_relay_edit(
                 .collect()
         })
         .unwrap_or_default();
-    let read_keys: HashSet<_> = reads.iter().map(|endpoint| relay_key(endpoint)).collect();
-    let write_keys: HashSet<_> = writes.iter().map(|endpoint| relay_key(endpoint)).collect();
+    let read_keys: HashSet<_> = reads
+        .iter()
+        .map(|endpoint| canonical_relay(endpoint))
+        .collect();
+    let write_keys: HashSet<_> = writes
+        .iter()
+        .map(|endpoint| canonical_relay(endpoint))
+        .collect();
     let mut after = Vec::new();
     let mut changes = Vec::new();
     for (index, tag) in before.iter().enumerate() {
         let read = tag
             .endpoint
             .as_ref()
-            .is_some_and(|value| read_keys.contains(&relay_key(value)));
+            .is_some_and(|value| read_keys.contains(&canonical_relay(value)));
         let write = tag
             .endpoint
             .as_ref()
-            .is_some_and(|value| write_keys.contains(&relay_key(value)));
+            .is_some_and(|value| write_keys.contains(&canonical_relay(value)));
         let retained = match tag.role {
             OnboardingRelayTagRole::Other => true,
             OnboardingRelayTagRole::Read | OnboardingRelayTagRole::Inbox => read,
@@ -66,14 +72,14 @@ pub(super) fn manual_relay_edit(
     }
     let mut selected = HashSet::new();
     for endpoint in reads.iter().chain(writes) {
-        let key = relay_key(endpoint);
+        let key = canonical_relay(endpoint);
         if !selected.insert(key.clone()) {
             continue;
         }
         let has_read = after.iter().any(|tag| {
             tag.endpoint
                 .as_ref()
-                .is_some_and(|value| relay_key(value) == key)
+                .is_some_and(|value| canonical_relay(value) == key)
                 && matches!(
                     tag.role,
                     OnboardingRelayTagRole::Read
@@ -84,7 +90,7 @@ pub(super) fn manual_relay_edit(
         let has_write = after.iter().any(|tag| {
             tag.endpoint
                 .as_ref()
-                .is_some_and(|value| relay_key(value) == key)
+                .is_some_and(|value| canonical_relay(value) == key)
                 && matches!(
                     tag.role,
                     OnboardingRelayTagRole::Write | OnboardingRelayTagRole::Unmarked
