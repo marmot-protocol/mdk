@@ -52,6 +52,7 @@ use nostr::prelude::PublicKey;
 use nostr::prelude::{EventId, Filter, Kind, RelayUrl};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use transport_nostr::{PublicEventFetch, RelayEndpointPolicy, RelaySafetyPolicy, canonical_relay};
+use transport_nostr_peeler::EventVersion;
 #[cfg(test)]
 use transport_nostr_peeler::NostrTransportEvent;
 use url::Url;
@@ -161,12 +162,6 @@ fn has_tag(event: &Event, name: &str, value: &str) -> bool {
         let tag = tag.as_slice();
         tag.first().is_some_and(|n| n == name) && tag.get(1).is_some_and(|v| v == value)
     })
-}
-
-/// NIP-01 replaceable ordering: newer `created_at`, then the lower ID.
-fn supersedes(candidate: &Event, current: &Event) -> bool {
-    (candidate.created_at, std::cmp::Reverse(candidate.id))
-        > (current.created_at, std::cmp::Reverse(current.id))
 }
 
 fn parse_reference(raw: &str) -> Option<Reference> {
@@ -512,10 +507,7 @@ fn admit(target: &Target, stored: Option<&Row>, fetched: &[Event]) -> Admitted {
                     deleted_by_id |= deleted;
                     !deleted
                 })
-                .fold(None::<&Event>, |best, event| match best {
-                    Some(current) if !supersedes(event, current) => Some(current),
-                    _ => Some(event),
-                });
+                .max_by_key(|event| EventVersion::from(*event));
             match (shown, deleted_through) {
                 (None, None) if deleted_by_id => Admitted::Cleared,
                 (None, None) => Admitted::Nothing,
@@ -1167,7 +1159,7 @@ impl<R: DirectoryResources> Directory<R> {
             .iter()
             .filter(|event| event.kind == Kind::RelayList && event.pubkey == author)
             .filter(|event| event.created_at.as_secs() <= max_created_at)
-            .max_by_key(|event| (event.created_at, std::cmp::Reverse(event.id)));
+            .max_by_key(|event| EventVersion::from(*event));
         let write_relays = newest
             .and_then(|event| NostrTransportEvent::from_nostr_event(event).ok())
             .and_then(|event| relay_list_state_from_event(&event))

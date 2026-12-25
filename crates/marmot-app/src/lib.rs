@@ -70,7 +70,7 @@ use transport_nostr_adapter::{
     NostrKeyPackagePublication, NostrKeyPackagePublisher, NostrNip65RelayListPublication,
     NostrNip65RelaySet, NostrRelayClient,
 };
-use transport_nostr_peeler::{NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent};
+use transport_nostr_peeler::{EventVersion, NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent};
 
 mod close_registry;
 mod unlinked_publish_gate;
@@ -3964,14 +3964,10 @@ impl MarmotApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (event.pubkey.to_ascii_lowercase(), event.kind);
-        let replace = match heads.get(&key) {
-            None => true,
-            Some((existing_ts, existing_id)) => {
-                event.created_at > *existing_ts
-                    || (event.created_at == *existing_ts && event.id < *existing_id)
-            }
-        };
-        if replace {
+        if heads
+            .get(&key)
+            .is_none_or(|(created_at, id)| event.version() > EventVersion::new(*created_at, id))
+        {
             heads.insert(key, (event.created_at, event.id.clone()));
         }
     }

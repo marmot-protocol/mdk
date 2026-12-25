@@ -27,7 +27,7 @@ use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST,
     RELAY_REPLAY_PAGE_LIMIT,
 };
-use transport_nostr_peeler::NostrTransportEvent;
+use transport_nostr_peeler::{EventVersion, NostrTransportEvent};
 
 use super::unix_now_seconds;
 use crate::error::{DirectoryError, MissingKeyPackageReason};
@@ -285,15 +285,10 @@ pub(crate) struct DirectorySelection<T> {
     pub(crate) rejected_future: bool,
 }
 
-/// Oldest first, and on a tie the higher event id first, so the last version of
-/// a replaceable event is the one NIP-01 keeps.
+/// Oldest first, so the last version of a replaceable event is the one relays
+/// keep.
 pub fn sort_directory_records(records: &mut [RelayEventRecord]) {
-    records.sort_by(|a, b| {
-        a.event
-            .created_at
-            .cmp(&b.event.created_at)
-            .then_with(|| b.event.id.cmp(&a.event.id))
-    });
+    records.sort_by(|a, b| a.event.version().cmp(&b.event.version()));
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -414,21 +409,9 @@ impl KeyPackageRecoveryEvidence {
             &self.deletions,
         ) && !self.winners.iter().any(|winner| {
             winner.tag_value("d") == Some(target.slot.as_str())
-                && newest_publication_first(winner, target.created_at, &target.event_id).is_lt()
+                && winner.version() > EventVersion::new(target.created_at, &target.event_id)
         })
     }
-}
-
-/// Slot order: the later `created_at` first and, on a tie, the lower event id,
-/// which NIP-01 keeps as the slot's current publication.
-pub(crate) fn newest_publication_first(
-    event: &NostrTransportEvent,
-    created_at: u64,
-    event_id: &str,
-) -> std::cmp::Ordering {
-    created_at
-        .cmp(&event.created_at)
-        .then_with(|| event.id.as_str().cmp(event_id))
 }
 
 /// Collapse fresh slot winners before applying deletions, retaining invalid,
@@ -439,7 +422,7 @@ pub(crate) fn without_revoked_slot_winners(
     deletions: &[RelayEventRecord],
     freshness: DirectoryFreshness,
 ) -> (Vec<RelayEventRecord>, KeyPackageRecoveryEvidence) {
-    records.sort_by(|a, b| newest_publication_first(&a.event, b.event.created_at, &b.event.id));
+    records.sort_by(|a, b| b.event.version().cmp(&a.event.version()));
     let deletions = verified_deletions(account, deletions);
     let mut slots = BTreeSet::new();
     let mut winners = Vec::new();
@@ -1154,9 +1137,7 @@ impl FencedLookup<'_> {
                         && read.pubkey == account
                         && freshness.accepts(record)
                         && read.tag_value("d").unwrap_or_default() == slot
-                        && (read.id == event_id
-                            || read.created_at > at
-                            || (read.created_at == at && read.id.as_str() < event_id))
+                        && (read.id == event_id || read.version() > EventVersion::new(at, event_id))
                 })
         })
     }
@@ -1745,7 +1726,7 @@ fn slot_candidates<'a>(
             record.event.kind == KIND_MARMOT_KEY_PACKAGE && record.event.pubkey == account_id_hex
         })
         .collect::<Vec<_>>();
-    records.sort_by(|a, b| newest_publication_first(&a.event, b.event.created_at, &b.event.id));
+    records.sort_by(|a, b| b.event.version().cmp(&a.event.version()));
     let mut rejected_future = false;
     let mut newest_rejection = None;
     let mut slots = BTreeSet::new();
@@ -2093,9 +2074,7 @@ fn current_slot_publications(
     }) {
         for endpoint in &record.endpoints {
             let newest = newest_by_relay.entry(endpoint).or_insert(record);
-            if newest_publication_first(&record.event, newest.event.created_at, &newest.event.id)
-                .is_lt()
-            {
+            if record.event.version() > newest.event.version() {
                 *newest = record;
             }
         }
@@ -2480,9 +2459,8 @@ pub(crate) fn replacement_allows(
     replacement: &PublicKeyPackageReplacementRecord,
 ) -> bool {
     event_id == replacement.event_id_hex
-        || created_at > replacement.event_created_at
-        || (created_at == replacement.event_created_at
-            && event_id < replacement.event_id_hex.as_str())
+        || EventVersion::new(created_at, event_id)
+            > EventVersion::new(replacement.event_created_at, &replacement.event_id_hex)
 }
 
 pub(crate) fn barrier_allows(
@@ -2493,9 +2471,8 @@ pub(crate) fn barrier_allows(
     match barrier.kind {
         PublicKeyPackageBarrierKind::Replacement => {
             event_id == barrier.event_id_hex
-                || created_at > barrier.event_created_at
-                || (created_at == barrier.event_created_at
-                    && event_id < barrier.event_id_hex.as_str())
+                || EventVersion::new(created_at, event_id)
+                    > EventVersion::new(barrier.event_created_at, &barrier.event_id_hex)
         }
         PublicKeyPackageBarrierKind::Deletion => match &barrier.deleted_event_id {
             Some(deleted) => !deleted.eq_ignore_ascii_case(event_id),

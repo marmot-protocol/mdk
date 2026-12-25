@@ -22,6 +22,7 @@
 //! Nothing here builds a group message: hosts re-upload installed bytes as
 //! encrypted attachments, so no set URL or address reaches a chat.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -37,6 +38,7 @@ use storage_sqlite::{
     StoredEmojiSetEntry, StoredEmojiSetVersion, StoredEmojiSkip, StoredInstalledEmoji,
     StoredInstalledEmojiRow, StoredInstalledEmojiSet,
 };
+use transport_nostr_peeler::EventVersion;
 use url::Url;
 
 use crate::image_inspect::{self, ImageRejection};
@@ -843,7 +845,7 @@ impl MarmotApp {
             )
             .await
             .map_err(|_| AppError::EmojiSetNetwork("emoji list read failed".into()))?;
-        let mut lists = fetched
+        let newest = fetched
             .events
             .into_iter()
             .filter(|event| {
@@ -853,14 +855,8 @@ impl MarmotApp {
                     && event.created_at.as_secs()
                         <= unix_now_seconds().saturating_add(MAX_FUTURE_EVENT_SKEW_SECONDS)
             })
-            .collect::<Vec<_>>();
-        lists.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let Some(list) = lists.into_iter().next() else {
+            .max_by_key(|event| EventVersion::from(event));
+        let Some(list) = newest else {
             return Ok(AppUserEmojiList {
                 event_id_hex: None,
                 created_at: None,
@@ -1534,12 +1530,7 @@ fn ingest_discovered_sets(
     mut events: Vec<Event>,
     allow_loopback: bool,
 ) -> Result<(usize, usize), AppError> {
-    events.sort_by(|left, right| {
-        right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    events.sort_by_key(|event| Reverse(EventVersion::from(event)));
     let mut seen = HashSet::new();
     let mut discovered = 0;
     let mut updated = 0;

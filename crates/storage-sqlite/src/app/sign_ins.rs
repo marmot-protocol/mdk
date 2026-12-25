@@ -472,11 +472,11 @@ impl SqliteAppStorage {
     }
 }
 
-/// Add a slot, or refresh it when anything shown changes. A later
-/// publication, or an equally recent one with the lower event id (the one
-/// NIP-01 keeps), replaces the slot's client and KeyPackage. `appeared_at`
-/// is never later than the check that first found the slot. A baseline slot
-/// first listed after this device started fresh is answered Not now.
+/// Add a slot, or refresh it when anything shown changes. A publication that
+/// supersedes the recorded one replaces the slot's client and KeyPackage.
+/// `appeared_at` is never later than the check that first found the slot. A
+/// baseline slot first listed after this device started fresh is answered Not
+/// now.
 const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          slot_id_hex, before_this_device, client, appeared_at, last_published_at,
          key_package_event_id_hex, key_package_ref_hex, signed_in, answer, answered_at,
@@ -496,31 +496,31 @@ const UPSERT_SIGN_IN: &str = "INSERT INTO account_sign_ins (
          0, ?8, ?9)
      ON CONFLICT(slot_id_hex) DO UPDATE SET
          appeared_at = MIN(appeared_at, excluded.appeared_at),
-         client = CASE WHEN (excluded.last_published_at > last_published_at
-                 OR (excluded.last_published_at = last_published_at
-                     AND excluded.key_package_event_id_hex < key_package_event_id_hex))
+         client = CASE WHEN marmot_event_supersedes(
+                 excluded.last_published_at, excluded.key_package_event_id_hex,
+                 last_published_at, key_package_event_id_hex)
              THEN excluded.client ELSE client END,
-         key_package_event_id_hex = CASE WHEN (excluded.last_published_at > last_published_at
-                 OR (excluded.last_published_at = last_published_at
-                     AND excluded.key_package_event_id_hex < key_package_event_id_hex))
+         key_package_event_id_hex = CASE WHEN marmot_event_supersedes(
+                 excluded.last_published_at, excluded.key_package_event_id_hex,
+                 last_published_at, key_package_event_id_hex)
              THEN excluded.key_package_event_id_hex ELSE key_package_event_id_hex END,
-         key_package_ref_hex = CASE WHEN (excluded.last_published_at > last_published_at
-                 OR (excluded.last_published_at = last_published_at
-                     AND excluded.key_package_event_id_hex < key_package_event_id_hex))
+         key_package_ref_hex = CASE WHEN marmot_event_supersedes(
+                 excluded.last_published_at, excluded.key_package_event_id_hex,
+                 last_published_at, key_package_event_id_hex)
              THEN excluded.key_package_ref_hex ELSE key_package_ref_hex END,
-         ciphersuite = CASE WHEN (excluded.last_published_at > last_published_at
-                 OR (excluded.last_published_at = last_published_at
-                     AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
+         ciphersuite = CASE WHEN NOT marmot_event_supersedes(
+                 last_published_at, key_package_event_id_hex,
+                 excluded.last_published_at, excluded.key_package_event_id_hex)
              THEN excluded.ciphersuite ELSE ciphersuite END,
-         pq_key_hash = CASE WHEN (excluded.last_published_at > last_published_at
-                 OR (excluded.last_published_at = last_published_at
-                     AND excluded.key_package_event_id_hex <= key_package_event_id_hex))
+         pq_key_hash = CASE WHEN NOT marmot_event_supersedes(
+                 last_published_at, key_package_event_id_hex,
+                 excluded.last_published_at, excluded.key_package_event_id_hex)
              THEN excluded.pq_key_hash ELSE pq_key_hash END,
          last_published_at = MAX(last_published_at, excluded.last_published_at)
      WHERE excluded.appeared_at < appeared_at
-         OR excluded.last_published_at > last_published_at
-         OR (excluded.last_published_at = last_published_at
-             AND excluded.key_package_event_id_hex < key_package_event_id_hex)
+         OR marmot_event_supersedes(
+             excluded.last_published_at, excluded.key_package_event_id_hex,
+             last_published_at, key_package_event_id_hex)
          OR (excluded.last_published_at = last_published_at
              AND excluded.key_package_event_id_hex = key_package_event_id_hex
              AND (ciphersuite != excluded.ciphersuite

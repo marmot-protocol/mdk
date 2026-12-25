@@ -247,7 +247,6 @@ pub(super) async fn read_backup_pointer_discovery(
     // An empty request is never evidence that no pointer exists. Require
     // completion from at least one endpoint that was actually requested.
     let complete = outcome.complete && complete_endpoints > 0;
-    // Of two versions, the newer stands; on a tie, the lower id (NIP-01).
     let newest = outcome
         .records
         .into_iter()
@@ -257,7 +256,7 @@ pub(super) async fn read_backup_pointer_discovery(
                 && event.pubkey == account_id_hex
                 && event.tag_values("d").contains(&address.as_str())
         })
-        .max_by(|a, b| a.created_at.cmp(&b.created_at).then(b.id.cmp(&a.id)));
+        .max_by(|a, b| a.version().cmp(&b.version()));
     let (entries, created_at) = match newest {
         Some(event) => (
             BackupPointer::open(&event.content, key)?.backups,

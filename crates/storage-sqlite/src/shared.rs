@@ -389,6 +389,7 @@ impl SqliteSharedStorage {
         migrations::run_all(&mut conn)?;
         rusqlite::vtab::array::load_module(&conn).storage()?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
+        crate::base::event_version::register_event_version_function(&conn).storage()?;
         directory_search::register(&conn).storage()?;
         Ok(Self {
             conn: Arc::new(CloseableConnection::new(conn, CLOSED_DETAIL)),
@@ -1225,9 +1226,8 @@ fn write_key_package_replacement(
                 THEN directory_key_package_replacements.observed_at
                 ELSE excluded.observed_at
             END
-         WHERE excluded.event_created_at > directory_key_package_replacements.event_created_at
-            OR (excluded.event_created_at = directory_key_package_replacements.event_created_at
-                AND excluded.event_id_hex < directory_key_package_replacements.event_id_hex)",
+         WHERE marmot_event_supersedes(excluded.event_created_at, excluded.event_id_hex,
+                                       event_created_at, event_id_hex)",
             params![
                 &record.account_id_hex,
                 &record.key_package_id,
@@ -1257,10 +1257,9 @@ fn write_key_package_barrier(
             event_id_hex = excluded.event_id_hex,
             event_created_at = excluded.event_created_at,
             observed_at = excluded.observed_at
-         WHERE (excluded.event_created_at > public_key_package_barriers.event_created_at
-            OR (excluded.event_created_at = public_key_package_barriers.event_created_at
-                AND excluded.event_id_hex <= public_key_package_barriers.event_id_hex))
-            AND excluded.event_id_hex <> public_key_package_barriers.event_id_hex",
+         WHERE excluded.event_id_hex <> event_id_hex
+           AND marmot_event_supersedes(excluded.event_created_at, excluded.event_id_hex,
+                                       event_created_at, event_id_hex)",
             params![
                 &record.account_id_hex,
                 &record.key_package_id,

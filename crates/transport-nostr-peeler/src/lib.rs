@@ -21,7 +21,7 @@ mod pq_welcome;
 mod signer;
 
 pub use error::NostrPeelerError;
-pub use event::NostrTransportEvent;
+pub use event::{EventVersion, NostrTransportEvent};
 pub use inbox_sealer::{
     AccountGiftWrap, NostrInboxSealer, WelcomePeelProvenance, pq_welcome_event_len,
     sealed_welcome_event_len,

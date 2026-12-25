@@ -155,13 +155,13 @@ impl Replication {
     }
 
     /// Record `event` when relays would keep it over the recorded list of
-    /// its kind (a later `created_at`, or the lower id at the same one):
-    /// every relay owes it now, and a NIP-65 list names the advertised relays.
+    /// its kind: every relay owes it now, and a NIP-65 list names the
+    /// advertised relays.
     fn adopt(&mut self, event: NostrTransportEvent) {
-        if self.event(event.kind).is_some_and(|current| {
-            (current.created_at, std::cmp::Reverse(&current.id))
-                >= (event.created_at, std::cmp::Reverse(&event.id))
-        }) {
+        if self
+            .event(event.kind)
+            .is_some_and(|current| current.version() >= event.version())
+        {
             return;
         }
         let kind = event.kind;

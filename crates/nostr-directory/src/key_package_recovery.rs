@@ -2,7 +2,6 @@
 
 use crate::error::DirectoryError;
 use crate::member_key_packages::key_package_requirements_are_incompatible;
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use cgka_engine::key_package::KeyPackageRequirements;
@@ -15,15 +14,15 @@ use crate::published_records::{
     FoundingCandidate, FoundingCandidateSelection, KeyPackageChecks, KeyPackageJournalFence,
     KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget, KeyPackageSelection,
     KeyPackageValidation, event_is_deleted_as_derived_secondary, has_founding_recovery_package,
-    has_recovery_package, key_package_queries, key_package_read_page_full,
-    newest_publication_first, package_is_deleted, recover_founding_package_targets,
-    recover_package_targets, select_availability_or_reject,
+    has_recovery_package, key_package_queries, key_package_read_page_full, package_is_deleted,
+    recover_founding_package_targets, recover_package_targets, select_availability_or_reject,
     select_fenced_founding_candidates_or_reject, select_fenced_or_reject, verified_deletions,
     without_revoked_slot_winners,
 };
 use crate::{DirectoryFreshness, FetchedKeyPackage};
 use transport_nostr::{DirectoryEventQuery, DirectoryFetchOutcome, DirectoryRelayEventRecord};
 use transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE;
+use transport_nostr_peeler::EventVersion;
 
 const RECOVERY_ENDPOINT_LIMIT: usize = 8;
 /// How many revoked candidates recovery replaces before it reports the lookup
@@ -587,7 +586,7 @@ fn unserved_hint(
                 return record.event.id == id;
             }
             record.event.tag_value("d") == Some(slot)
-                && newest_publication_first(&record.event, created_at, id) != Ordering::Greater
+                && record.event.version() >= EventVersion::new(created_at, id)
         })
     })
 }

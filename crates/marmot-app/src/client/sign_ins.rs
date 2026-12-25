@@ -107,6 +107,7 @@ use super::device_group::device_slot;
 use super::{AppClient, LaneStep};
 use crate::{AppError, MarmotApp};
 use transport_nostr::MarmotRelayPlane;
+use transport_nostr_peeler::EventVersion;
 
 /// How often a running device reads its account's slots.
 const SIGN_IN_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -950,9 +951,11 @@ impl AppClient {
                         .iter()
                         .filter(|publication| {
                             events.contains(&publication.event_id)
-                                && (*current_at > publication.created_at
-                                    || (*current_at == publication.created_at
-                                        && current_id < &publication.event_id))
+                                && EventVersion::new(*current_at, current_id)
+                                    > EventVersion::new(
+                                        publication.created_at,
+                                        &publication.event_id,
+                                    )
                         })
                         .flat_map(|publication| &publication.complete_endpoints);
                     let targets = matching_publication_targets(accepted, stale);

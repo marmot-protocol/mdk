@@ -8,6 +8,7 @@
 use cgka_traits::TransportEndpoint;
 #[cfg(test)]
 use std::collections::BTreeSet;
+use transport_nostr_peeler::EventVersion;
 
 use crate::error::AppError;
 use crate::{
@@ -70,10 +71,8 @@ fn relay_slot_key(record: &AccountKeyPackageRecord) -> Option<(&str, &str)> {
     }
 }
 
-fn relay_event_id_cmp(left: &AccountKeyPackageRecord, right: &AccountKeyPackageRecord) -> bool {
-    right.published_at > left.published_at
-        || (right.published_at == left.published_at
-            && right.key_package_event_id < left.key_package_event_id)
+fn relay_version(record: &AccountKeyPackageRecord) -> EventVersion<&str> {
+    EventVersion::new(record.published_at, &record.key_package_event_id)
 }
 
 fn sort_by_identity(records: &mut [AccountKeyPackageRecord]) {
@@ -112,7 +111,7 @@ fn current_relay_event_ids(
             continue;
         };
         match winners.get(&slot) {
-            Some(winner) if !relay_event_id_cmp(winner, record) => {}
+            Some(winner) if relay_version(winner) >= relay_version(record) => {}
             _ => {
                 winners.insert(slot, record);
             }

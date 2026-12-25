@@ -3344,11 +3344,6 @@ fn set_key_package_operation_error(
     set_operation_error(c, OnboardingStep::KeyPackage, error);
 }
 
-fn is_newer_event(candidate: &NostrTransportEvent, current: &NostrTransportEvent) -> bool {
-    candidate.created_at > current.created_at
-        || (candidate.created_at == current.created_at && candidate.id < current.id)
-}
-
 fn retryable_inspection_error(error: &transport_nostr::DirectoryInspectionError) -> bool {
     use transport_nostr::DirectoryInspectionError::*;
     match error {
@@ -3777,7 +3772,7 @@ impl AccountSetup<'_> {
                 Err(_) => failures.push(finding(OnboardingIssue::Interrupted)),
             }
         }
-        records.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        records.sort_by(|a, b| b.version().cmp(&a.version()));
         records.dedup_by(|a, b| a.id == b.id);
         let failures = failures
             .into_iter()
@@ -4010,7 +4005,7 @@ impl AccountSetup<'_> {
                 ));
             }
             (None, Some(prior)) => Some(prior.clone()),
-            (Some(found), Some(prior)) if is_newer_event(prior, &found) => Some(prior.clone()),
+            (Some(found), Some(prior)) if prior.version() > found.version() => Some(prior.clone()),
             (found, _) => found,
         };
         let Some(event) = event else {
@@ -4849,7 +4844,7 @@ impl AccountSetup<'_> {
             .filter(|event| Some(&event.id) == proposal.previous_event_id.as_ref());
         let newer_seen = records
             .first()
-            .is_some_and(|event| basis.is_none_or(|basis| is_newer_event(event, basis)));
+            .is_some_and(|event| basis.is_none_or(|basis| event.version() > basis.version()));
         // When a complete check's relay proposal hits a partial source failure
         // during Save while a completed authoritative source still corroborates
         // that the basis is newest, renew the proposal in place as `inconclusive`

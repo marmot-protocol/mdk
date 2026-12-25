@@ -120,7 +120,7 @@ fn discovered_set_replacement_follows_nip01_order() {
     for id in [String::new(), "AB".repeat(32)] {
         assert!(
             matches!(store.replace_emoji_set_if_newer(&discovered("cats", &id, 12)),
-            Err(StorageError::Backend(message)) if message == "emoji set event id must be 64 lowercase hex characters")
+            Err(StorageError::Backend(message)) if message == "event id must be 64 lowercase hex characters")
         );
     }
 }
