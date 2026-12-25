@@ -193,7 +193,7 @@ fn public_cache_spans_accounts_but_follow_labels_do_not() {
     assert!(search(&alice.account_id_hex, "needle", 0).is_empty());
     assert!(search(&alice.account_id_hex, "   ", 100).is_empty());
     assert!(
-        bob_cache.entry(&search_peer).unwrap().is_none(),
+        bob_cache.entry_for_test(&search_peer).unwrap().is_none(),
         "cache search must never promote strangers"
     );
     assert!(

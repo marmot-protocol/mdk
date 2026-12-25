@@ -1,4 +1,4 @@
-//! Independent schema history for app-cache.sqlite3, including plaintext legacy imports.
+//! Independent schema history for app-cache.sqlite3.
 use cgka_traits::storage::StorageError;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 

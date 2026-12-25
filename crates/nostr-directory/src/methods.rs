@@ -34,11 +34,11 @@ use crate::records::{
     latest_follow_list_from_records, latest_fresh_profiles_from_records,
     upsert_newer_directory_entry, user_directory_record_from_public,
 };
+use crate::store::hydrate_directory_record;
 use crate::{
     AccountRelayListStatus, FetchedKeyPackage, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
-    MissingRelayListKind, push_unique_strings,
+    MissingRelayListKind, plan_directory_sync, push_unique_strings,
 };
-use crate::{hydrate_directory_record, plan_directory_sync};
 use transport_nostr::DirectorySyncPlan;
 use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord as RelayEventRecord};
 

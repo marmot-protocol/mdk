@@ -78,19 +78,6 @@ impl DirectoryCache {
         Self::from_connection(conn)
     }
 
-    pub fn open_legacy_plaintext(path: PathBuf) -> Result<Option<Self>, DirectoryError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        record_directory_cache_open();
-        // Legacy plaintext caches (and their sidecars) predate the owner-only
-        // creation policy; tighten them before reading.
-        fs_private::ensure_private_db_files(&path)?;
-        let conn = Connection::open(path)?;
-        let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
-        Self::from_connection(conn).map(Some)
-    }
-
     fn from_connection(mut conn: Connection) -> Result<Self, DirectoryError> {
         configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
@@ -150,7 +137,7 @@ impl DirectoryCache {
         Ok(self.conn.lock()?)
     }
 
-    pub fn entry(
+    pub(crate) fn entry(
         &self,
         account_id_hex: &str,
     ) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
@@ -176,7 +163,7 @@ impl DirectoryCache {
         Ok(ids)
     }
 
-    pub fn entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
+    pub(crate) fn entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let mut follows_by_account: HashMap<String, Vec<String>> = HashMap::new();
@@ -415,6 +402,7 @@ impl DirectoryCache {
         self.search_graph_record(account_id_hex, now)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn put(&self, entry: &UserDirectoryRecord) -> Result<(), DirectoryError> {
         self.put_with_reason(entry, "directory")
     }

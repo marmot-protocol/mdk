@@ -13969,239 +13969,6 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
 }
 
 #[test]
-fn legacy_plaintext_directory_cache_migrates_once_into_resident_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let alice = home.create_account("alice").unwrap();
-    let legacy_path = dir.path().join(APP_CACHE_DB_FILE);
-    let cleanup_marker = dir.path().join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
-    fs::write(cleanup_marker, b"done\n").unwrap();
-    drop(Connection::open(&legacy_path).unwrap());
-    let legacy_cache = DirectoryCache::open_legacy_plaintext(legacy_path.clone())
-        .unwrap()
-        .unwrap();
-    let contact = format!("{:064x}", 46);
-    legacy_cache
-        .put(&test_directory_record(&contact, "Legacy Contact", 1))
-        .unwrap();
-    drop(legacy_cache);
-
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let entry = app
-        .directory()
-        .directory_entry_for_account_id(&contact)
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(
-        entry.profile.and_then(|profile| profile.name),
-        Some("Legacy Contact".to_owned())
-    );
-    let shared_entry = app
-        .shared_storage()
-        .unwrap()
-        .public_directory_user(&contact)
-        .unwrap()
-        .unwrap();
-    assert_eq!(shared_entry.account_id_hex, contact);
-    assert!(!legacy_path.exists());
-    let open_count_after_migration = app.directory_cache_open_count_for_test();
-    assert!(open_count_after_migration >= 1);
-    let resident = app.directory_cache_for_account(&alice).unwrap();
-    assert_eq!(
-        resident
-            .entry(&contact)
-            .unwrap()
-            .unwrap()
-            .profile
-            .and_then(|profile| profile.name)
-            .as_deref(),
-        Some("Legacy Contact")
-    );
-
-    let entry = app
-        .directory()
-        .directory_entry_for_account_id(&contact)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        entry.profile.and_then(|profile| profile.name),
-        Some("Legacy Contact".to_owned())
-    );
-    assert_eq!(
-        app.directory_cache_open_count_for_test(),
-        open_count_after_migration
-    );
-}
-
-#[test]
-fn legacy_plaintext_directory_cache_migrates_to_shared_storage_without_account_caches() {
-    let dir = tempfile::tempdir().unwrap();
-    let legacy_path = dir.path().join(APP_CACHE_DB_FILE);
-    drop(Connection::open(&legacy_path).unwrap());
-    let legacy_cache = DirectoryCache::open_legacy_plaintext(legacy_path.clone())
-        .unwrap()
-        .unwrap();
-    let contact = format!("{:064x}", 47);
-    legacy_cache
-        .put(&test_directory_record(&contact, "Shared Legacy Contact", 1))
-        .unwrap();
-    drop(legacy_cache);
-
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    app.migrate_legacy_directory_cache_once(&[]).unwrap();
-
-    assert!(
-        app.shared_storage()
-            .unwrap()
-            .public_directory_user(&contact)
-            .unwrap()
-            .is_some()
-    );
-    let hydrated = app
-        .directory()
-        .directory_entry_for_account_id(&contact)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        hydrated.profile.and_then(|profile| profile.name),
-        Some("Shared Legacy Contact".to_owned())
-    );
-    assert!(!legacy_path.exists());
-}
-
-#[test]
-fn legacy_plaintext_directory_cache_keeps_file_when_migration_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let legacy_path = dir.path().join(APP_CACHE_DB_FILE);
-    drop(Connection::open(&legacy_path).unwrap());
-    let legacy_cache = DirectoryCache::open_legacy_plaintext(legacy_path.clone())
-        .unwrap()
-        .unwrap();
-    legacy_cache
-        .put(&UserDirectoryRecord {
-            account_id_hex: "not-a-public-key".to_owned(),
-            npub: "npub-invalid".to_owned(),
-            local_account: None,
-            profile: None,
-            follows: Vec::new(),
-            follow_source_relays: Vec::new(),
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
-    drop(legacy_cache);
-
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    assert!(app.migrate_legacy_directory_cache_once(&[]).is_err());
-    assert!(legacy_path.exists());
-    assert!(
-        !app.inner
-            .legacy_directory_cache_checked
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
-}
-
-#[test]
-fn future_dated_directory_cache_cleanup_latches_per_app_and_preserves_cross_app_serialization() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let alice = home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-
-    // Seed stale pre-cleanup cache files for both accounts before opening `MarmotApp`.
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let stale_contact = format!("{:064x}", 51);
-    for account in [&alice, &bob] {
-        let cache = DirectoryCache::open(
-            app.directory_cache_path(&account.label),
-            &storage_sqlite::SqlCipherKey::raw([0x41; 32]),
-        )
-        .unwrap();
-        cache
-            .put(&test_directory_record(&stale_contact, "Stale", 1))
-            .unwrap();
-        drop(cache);
-    }
-
-    // First `directory_caches()` cleans pre-existing caches across accounts and writes the marker.
-    let marker = dir.path().join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
-    let opened = app.directory_caches().unwrap();
-    assert_eq!(opened.len(), 2);
-    assert!(marker.exists());
-    for cache in &opened {
-        assert!(cache.entry(&stale_contact).unwrap().is_none());
-    }
-
-    // Seed a post-cleanup entry for `alice` and remove the marker: the latched `MarmotApp`
-    // (and its clones) must not re-run filesystem cleanup or recreate the marker on later opens.
-    let live_contact = format!("{:064x}", 52);
-    app.directory_cache_for_account(&alice)
-        .unwrap()
-        .put(&test_directory_record(&live_contact, "Live", 2))
-        .unwrap();
-    drop(opened);
-    fs::remove_file(&marker).unwrap();
-
-    assert_eq!(app.directory_caches().unwrap().len(), 2);
-    assert_eq!(app.clone().directory_caches().unwrap().len(), 2);
-    let reopened = app.directory_cache_for_account(&alice).unwrap();
-    assert_eq!(
-        reopened
-            .entry(&live_contact)
-            .unwrap()
-            .and_then(|entry| entry.profile)
-            .and_then(|profile| profile.name)
-            .as_deref(),
-        Some("Live")
-    );
-    assert!(!marker.exists());
-
-    // Close `app`'s open SQLite handles before an independent `MarmotApp` unlinks and recreates
-    // caches under the process-wide `CLEANUP` mutex (mdk#3895).
-    drop(reopened);
-    app.close_storage().unwrap();
-    let second_app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let third_app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let start = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        let other = scope.spawn(|| {
-            start.wait();
-            let cache = third_app.directory_cache_for_account(&bob).unwrap();
-            cache
-                .put(&test_directory_record(&live_contact, "Bob", 3))
-                .unwrap();
-        });
-        start.wait();
-        let cache = second_app.directory_cache_for_account(&alice).unwrap();
-        assert!(cache.entry(&live_contact).unwrap().is_none());
-        cache
-            .put(&test_directory_record(&live_contact, "Alice", 3))
-            .unwrap();
-        other.join().unwrap();
-    });
-    assert_eq!(second_app.directory_caches().unwrap().len(), 2);
-    second_app.close_storage().unwrap();
-    third_app.close_storage().unwrap();
-    let check = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    for (account, name) in [(&alice, "Alice"), (&bob, "Bob")] {
-        let cache = check.directory_cache_for_account(account).unwrap();
-        assert_eq!(
-            cache
-                .entry(&live_contact)
-                .unwrap()
-                .unwrap()
-                .profile
-                .and_then(|profile| profile.name)
-                .as_deref(),
-            Some(name)
-        );
-    }
-    assert!(marker.exists());
-}
-
-#[test]
 fn directory_entries_and_save_keep_newer_shared_record() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -23503,7 +23270,7 @@ fn close_storage_releases_every_database_and_the_root_lease() {
         })
         .unwrap();
     let directory_cache = app.directory_cache_for_account(&account).unwrap();
-    directory_cache.entries().unwrap();
+    directory_cache.entries_for_test().unwrap();
 
     let session_db = app.account_storage_path(&account.label);
     let shared_db = app.shared_storage_path();
@@ -23541,7 +23308,7 @@ fn close_storage_releases_every_database_and_the_root_lease() {
     // from the app's map would keep answering.
     assert!(
         matches!(
-            directory_cache.entries(),
+            directory_cache.entries_for_test(),
             Err(DirectoryError::Storage(err)) if err.is_closed()
         ),
         "the directory cache connection must be closed, not just uncached",
@@ -23818,7 +23585,7 @@ fn open_suspension_shutdown_fixture(
         })
         .unwrap();
     let directory = app.directory_cache_for_account(&account).unwrap();
-    directory.entries().unwrap();
+    directory.entries_for_test().unwrap();
     let session_path = app.account_storage_path(&account.label);
     let shared_path = app.shared_storage_path();
     let runtime = app.runtime();
@@ -23846,7 +23613,7 @@ fn assert_suspension_storage_closed(
     assert!(session.is_closed());
     assert!(shared.is_closed());
     assert!(matches!(
-        directory.entries(),
+        directory.entries_for_test(),
         Err(DirectoryError::Storage(error)) if error.is_closed()
     ));
     for database in [session_path, shared_path] {

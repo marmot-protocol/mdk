@@ -404,13 +404,15 @@ async fn live_directory_forgery_cannot_change_persisted_metadata() {
         assert_eq!(entry.relay_lists.inbox.relays, [inbox]);
         assert_eq!(
             app.directory_caches().unwrap()[0]
-                .entry(&author)
+                .entry_for_test(&author)
                 .unwrap()
                 .unwrap(),
             entry
         );
         let snapshot = (
-            app.directory_caches().unwrap()[0].entry(&author).unwrap(),
+            app.directory_caches().unwrap()[0]
+                .entry_for_test(&author)
+                .unwrap(),
             app.shared_storage()
                 .unwrap()
                 .public_directory_user(&author)

@@ -34,13 +34,13 @@ A read alone does not repair a partial mirror. A later successful save of that d
 that needs stronger cross-store guarantees must introduce an explicit intent/reconciliation mechanism rather than
 assuming the two SQLite commits are atomic.
 
-## Legacy Imports
+## Retired Files
 
-The root-level `app-cache.sqlite3` is a legacy plaintext directory location that is imported and removed. It is not a
-fourth current store.
+Two files belonged to development builds from before 0.9.0, and no release wrote them. MDK no longer reads either:
 
-`accounts/<label>/app.sqlite3` belonged to development builds from before 0.9.0, and no release wrote it. MDK no longer
-reads it. Any copy still on disk is deleted with the account.
+- `accounts/<label>/app.sqlite3`, the old app database. Any copy still on disk is deleted with the account.
+- `app-cache.sqlite3` in the root directory, the old plaintext directory cache. Every release from 0.9.0 through 0.24.0
+  deletes it the first time it opens a directory cache.
 
 ## Migration Domains
 
@@ -59,8 +59,7 @@ cache validates history with reads only and skips applied migrations; a pending 
 the write lock to serialize concurrent openers. SQLite result codes and static history errors remain available without
 database-controlled error messages or legacy JSON values. Recorded names must match the compiled ordered history, and any newer recorded version
 returns `UnsupportedSchemaVersion` before a migration body runs. This refuses downgrades across a newer schema; it does
-not reverse committed migrations. SQLCipher hardening, owner-only files, terminal close behavior, and the legacy
-plaintext directory import remain in place.
+not reverse committed migrations. SQLCipher hardening, owner-only files, and terminal close behavior remain in place.
 
 Shared version `1 / 0001_shared_store` establishes `directory_users`, `directory_user_follows`,
 `relay_telemetry_settings`, `audit_log_settings`, and `telemetry_install`. It uses the same body-plus-ledger transaction,
