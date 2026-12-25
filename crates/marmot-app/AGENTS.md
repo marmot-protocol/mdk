@@ -91,7 +91,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   Steady-state sync passes must not rescan full retained state (no full `MlsGroup::load` sweeps, no full
   account-projection loads; cheap per-group probes are acceptable): the encrypted-media epoch-secret warm pass
   skips authoritative (`MlsGroup::load`) component re-checks at an unchanged group epoch
-  (`encrypted_media_not_required_epochs`, mdk#1380), and the sync checkpoint skips its second
+  (`encrypted_media_not_required_epochs`, mdk#1380) and skips copies that have ended (mdk#2701), and the sync checkpoint skips its second
   `refresh_group_routes` when the drained prefix carried zero deliveries and clean routes.
 - Keep app-defined custom events on the `AppMessageIntent::Custom` path in `src/messages/intents.rs`: kind, tags, and
   content pass through unchanged, except NIP-22 comments (kind 1111 with a lowercase `k` tag whose value parses as

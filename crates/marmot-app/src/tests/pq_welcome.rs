@@ -642,7 +642,7 @@ fn deliver_and_sync(
     })
 }
 
-async fn deliver_new_events(
+pub(super) async fn deliver_new_events(
     client: &mut AppClient,
     relay: &ScriptedPushRelayClient,
     cursor: &mut usize,

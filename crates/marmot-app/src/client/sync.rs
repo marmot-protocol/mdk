@@ -5708,7 +5708,7 @@ impl AppClient {
                     {
                         return Err(error);
                     }
-                    Err(_) => {
+                    Err(error) => {
                         // Late/legacy events can outlive their retained source
                         // exporter. Preserve that content and any existing
                         // cached material when historic keys are unavailable.
@@ -5716,6 +5716,7 @@ impl AppClient {
                             target: "marmot_app::media",
                             method = "project_received_message",
                             error_code = "encrypted_media_secret_cache_skipped",
+                            error_kind = error.privacy_safe_kind(),
                             "source media key unavailable for a legacy received message",
                         );
                         None

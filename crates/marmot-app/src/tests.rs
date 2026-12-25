@@ -24640,6 +24640,70 @@ fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
     });
 }
 
+/// A declined invite stays in the projection, still marked as requiring
+/// encrypted media. Once the group commits the departure its live MLS state is
+/// gone and no secret can be exported, so every pass failed and warned about it
+/// forever (mdk#2701).
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_media_warm_skips_a_declined_invite() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_dev_settlement_quiescence_ms(0),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let plane = MarmotRelayPlane::new(None, relay.clone());
+    let (mut alice, mut bob_client) = clients_for_invite(&app, &plane).await;
+    alice
+        .create_group_with_options(
+            "Invite",
+            &[&bob.account_id_hex],
+            AppCreateGroupOptions::default(),
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let joined = bob_client.sync().await.unwrap().joined_groups;
+    let [group_id] = joined.as_slice() else {
+        panic!("expected one invite, got {joined:?}");
+    };
+    let stats = bob_client.cache_current_encrypted_media_epoch_secrets();
+    assert_eq!((stats.warmed, stats.failures), (1, 0), "{stats:?}");
+
+    bob_client.decline_group_invite(group_id).await.unwrap();
+    let mut cursor = relay.published_events.lock().unwrap().len();
+    alice
+        .remove_members(group_id, &[&bob.account_id_hex])
+        .await
+        .unwrap();
+    pq_welcome::deliver_new_events(&mut bob_client, &relay, &mut cursor).await;
+    bob_client.retry_group_convergence(group_id).await.unwrap();
+    assert!(bob_client.runtime.group_record(group_id).unwrap().removed);
+    assert!(bob_client.state.groups[0].encrypted_media.required);
+    for _ in 0..2 {
+        let stats = bob_client.cache_current_encrypted_media_epoch_secrets();
+        assert_eq!(
+            stats,
+            crate::client::EncryptedMediaWarmStats {
+                groups_considered: 1,
+                skipped_terminal: 1,
+                ..Default::default()
+            }
+        );
+    }
+}
+
 /// A convergence pass merges every commit it adopts before the applications
 /// replayed between them are drained, and a delayed message is read from
 /// retained past-epoch secrets, so a media message can be projected after its

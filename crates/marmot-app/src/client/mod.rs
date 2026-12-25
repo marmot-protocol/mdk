@@ -8082,14 +8082,11 @@ impl AppClient {
         // The post-publish projection now durably references this source
         // epoch. Persist again so a prior final-reference retirement cannot
         // suppress the secret needed by the newly retained message.
-        if self
-            .remember_encrypted_media_epoch_secret(
-                &finish.group_id,
-                finish.source_epoch,
-                finish.media_secret.as_ref(),
-            )
-            .is_err()
-        {
+        if let Err(error) = self.remember_encrypted_media_epoch_secret(
+            &finish.group_id,
+            finish.source_epoch,
+            finish.media_secret.as_ref(),
+        ) {
             // Publication already succeeded. Do not report a false send
             // failure that could make the caller publish a duplicate; the
             // normal current-epoch cache pass can retry this durable write.
@@ -8097,6 +8094,7 @@ impl AppClient {
                 target: "marmot_app::media",
                 method = "finish_encrypted_media_upload",
                 error_code = "encrypted_media_secret_cache_skipped",
+                error_kind = error.privacy_safe_kind(),
                 "failed to cache encrypted media source epoch secret after publish",
             );
         }
@@ -9237,12 +9235,15 @@ impl AppClient {
         ))
     }
 
-    fn remember_current_encrypted_media_secret(&self, group_id: &GroupId) -> Result<(), AppError> {
+    fn remember_current_encrypted_media_secret(
+        &self,
+        group_id: &GroupId,
+        record: &cgka_traits::Group,
+    ) -> Result<(), AppError> {
         // Exporting the secret loads the full MLS group state, so skip it when
         // the current epoch's secret is already cached. The record epoch can
         // trail a staged commit by one epoch; that window is covered by the
         // live-export fallback in `encrypted_media_secret_for_epoch`.
-        let record = self.runtime.group_record(group_id)?;
         let component_id = Self::encrypted_media_component_id(record.protocol_profile);
         if self
             .cached_encrypted_media_epoch_secret(group_id, component_id, record.epoch.0)?
@@ -9334,6 +9335,16 @@ impl AppClient {
     }
 }
 
+fn warn_current_encrypted_media_secret_skipped(error: &AppError) {
+    tracing::warn!(
+        target: "marmot_app::media",
+        method = "cache_current_encrypted_media_epoch_secrets",
+        error_code = "encrypted_media_secret_cache_skipped",
+        error_kind = error.privacy_safe_kind(),
+        "failed to cache encrypted media epoch secret for one group",
+    );
+}
+
 /// Per-pass accounting for one encrypted-media epoch-secret warm sweep.
 /// Aggregate counts only (privacy-safe).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9346,6 +9357,10 @@ pub(crate) struct EncryptedMediaWarmStats {
     /// Authoritative component lookups (`MlsGroup::load`) performed. This
     /// is the expensive step the epoch map exists to bound.
     pub(crate) authoritative_checks: usize,
+    /// Groups skipped because this device's copy has ended (removed,
+    /// disbanded or replaced): no later epoch will need its secret, and a
+    /// removed copy can no longer export one (mdk#2701).
+    pub(crate) skipped_terminal: usize,
     /// Groups whose current-epoch secret was cached this pass.
     pub(crate) warmed: usize,
     /// Groups skipped after a transient lookup/warm failure (retried next
@@ -9387,6 +9402,22 @@ impl AppClient {
             if unhydrated.contains(&group_id) {
                 continue;
             }
+            let record = match self.runtime.group_record(&group_id) {
+                Ok(record) => record,
+                Err(error) => {
+                    // Transient read failure: leave the group unconfirmed so a
+                    // later pass retries it.
+                    if group.encrypted_media.required {
+                        warn_current_encrypted_media_secret_skipped(&error.into());
+                    }
+                    stats.failures += 1;
+                    continue;
+                }
+            };
+            if record.is_terminal() {
+                stats.skipped_terminal += 1;
+                continue;
+            }
             // The projected component is a positive-only fast path: `true`
             // warms without an MLS group load. A projected `false` may be
             // stale (a rebuild error can leave it lagging the signed
@@ -9397,15 +9428,7 @@ impl AppClient {
             // always advances the group epoch, so a confirmed-negative entry
             // keyed on the current engine epoch skips the re-check (mdk#1380).
             if !group.encrypted_media.required {
-                let epoch = match self.runtime.group_record(&group_id) {
-                    Ok(record) => record.epoch.0,
-                    Err(_) => {
-                        // Transient read failure: leave the group unconfirmed
-                        // so a later pass retries the authoritative lookup.
-                        stats.failures += 1;
-                        continue;
-                    }
-                };
+                let epoch = record.epoch.0;
                 if self
                     .encrypted_media_not_required_epochs
                     .get(&group.group_id_hex)
@@ -9432,16 +9455,8 @@ impl AppClient {
                 self.encrypted_media_not_required_epochs
                     .remove(&group.group_id_hex);
             }
-            if self
-                .remember_current_encrypted_media_secret(&group_id)
-                .is_err()
-            {
-                tracing::warn!(
-                    target: "marmot_app::media",
-                    method = "cache_current_encrypted_media_epoch_secrets",
-                    error_code = "encrypted_media_secret_cache_skipped",
-                    "failed to cache encrypted media epoch secret for one group",
-                );
+            if let Err(error) = self.remember_current_encrypted_media_secret(&group_id, &record) {
+                warn_current_encrypted_media_secret_skipped(&error);
                 stats.failures += 1;
             } else {
                 stats.warmed += 1;
@@ -9942,6 +9957,7 @@ impl AppClient {
             phase,
             groups_considered = stats.groups_considered,
             skipped_unchanged_epoch = stats.skipped_unchanged_epoch,
+            skipped_terminal = stats.skipped_terminal,
             authoritative_checks = stats.authoritative_checks,
             warmed = stats.warmed,
             failures = stats.failures,
