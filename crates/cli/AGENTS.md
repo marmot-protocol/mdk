@@ -91,6 +91,8 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - Runtime subscriptions should keep local signing accounts current; explicit catch-up remains a diagnostic/repair path.
 - Keep daemon status JSON useful for scripts: running state, pid, socket, log path, last runtime activity summary,
   and relay health.
+- A daemon feed writes out the app runtime's own subscription and nothing else: that subscription already applies the
+  account, group, kind and block-list rules, so a second source in `wnd` would have to repeat them.
 - Keep daemon streaming output newline-delimited and typed. The current user-facing subscription feeds are
   `messages subscribe` and `chats subscribe`. `messages timeline subscribe`, `chats subscribe-archived`,
   `groups subscribe-state`, and `notifications subscribe` are deprecated (they served the removed TUI): keep them
@@ -119,9 +121,9 @@ behavior and JSON fields are documented in the README; the rules below are the o
   `commands::<namespace>::*_with_runtime` handlers and shared `commands::account` helpers.
   `mod.rs` keeps the accept loop / request dispatch (`run_server`, `handle_connection`) and re-exports the
   submodules: `protocol` (request/response wire types, framing, `DaemonClient`), `responses` (stream-response
-  construction + subscription matching), `subscriptions` (the streaming `handle_*_subscription` handlers),
-  `runtime_host` (app-runtime reconciliation, event bridge, hosted command dispatch), and `lifecycle`
-  (start/stop/status, pid/log/socket files). `tests.rs` holds the daemon unit tests.
+  construction), `subscriptions` (the streaming `handle_*_subscription` handlers), `runtime_host` (app-runtime
+  reconciliation, runtime activity, hosted command dispatch), and `lifecycle` (start/stop/status, pid/log/socket
+  files). `tests.rs` holds the daemon unit tests.
 - `tests/cli.rs`: end-to-end CLI/daemon integration tests asserting real `wn`/`wnd` behavior and JSON shapes.
 
 ## Verification

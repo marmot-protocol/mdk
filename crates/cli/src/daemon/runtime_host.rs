@@ -115,10 +115,9 @@ pub(crate) fn app_runtime_enabled(defaults: &DaemonDefaults) -> bool {
 pub(crate) async fn reconcile_and_clone_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Option<marmot_app::MarmotAppRuntime> {
-    reconcile_runtime_workers(defaults, state, events, workers)
+    reconcile_runtime_workers(defaults, state, workers)
         .await
         .runtime
         .runtime
@@ -128,11 +127,10 @@ pub(crate) async fn reconcile_and_clone_runtime(
 async fn reconcile_runtime_workers<'a>(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &'a SharedDaemonWorkers,
 ) -> tokio::sync::MutexGuard<'a, DaemonWorkers> {
     let mut guard = workers.lock().await;
-    reconcile_app_runtime(defaults, state, events, &mut guard.runtime).await;
+    reconcile_app_runtime(defaults, state, &mut guard.runtime).await;
     guard
 }
 
@@ -141,7 +139,6 @@ pub(crate) async fn handle_app_runtime_nip46_request(
     import_bunker: &mut Option<ImportBunkerUri>,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Option<CliOutput> {
     if !app_runtime_enabled(defaults)
@@ -157,7 +154,7 @@ pub(crate) async fn handle_app_runtime_nip46_request(
             Err(crate::WnError::MissingNip46Mode { command: "nip46" }),
         ));
     }
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, events, workers).await else {
+    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
         return Some(crate::command_output_result(
             cli.json,
             Err(crate::WnError::MissingRelay),
@@ -193,10 +190,9 @@ pub(crate) async fn handle_nip46_pair_connection(
     stream: &mut UnixStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, events, workers).await else {
+    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
         let output = crate::command_output_result(cli.json, Err(crate::WnError::MissingRelay));
         let _ = write_stream_response(
             stream,
@@ -327,7 +323,6 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
     import_nsec: &mut Option<crate::ImportNsec>,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Option<CliOutput> {
     if !app_runtime_enabled(defaults) {
@@ -338,7 +333,7 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
         Ok(None) => return None,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, events, workers).await else {
+    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
         return Some(crate::command_output_result(
             cli.json,
             Err(crate::WnError::MissingRelay),
@@ -365,7 +360,6 @@ pub(crate) async fn handle_app_runtime_command_request(
     cli: &Cli,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Option<CliOutput> {
     if !app_runtime_enabled(defaults) || !is_hosted_runtime_command(cli) {
@@ -397,7 +391,7 @@ pub(crate) async fn handle_app_runtime_command_request(
         return output;
     }
     let (runtime, relay_list_edits) = {
-        let guard = reconcile_runtime_workers(defaults, state, events, workers).await;
+        let guard = reconcile_runtime_workers(defaults, state, workers).await;
         (
             guard.runtime.runtime.clone(),
             guard.relay_list_edits.clone(),
@@ -743,7 +737,6 @@ pub(crate) fn app_runtime_refresh_after_execute(cli: &Cli) -> AppRuntimeRefresh 
 pub(crate) async fn refresh_app_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
     refresh: AppRuntimeRefresh,
 ) {
@@ -753,7 +746,7 @@ pub(crate) async fn refresh_app_runtime(
     match refresh {
         AppRuntimeRefresh::None => {}
         AppRuntimeRefresh::Reconcile => {
-            let _ = reconcile_and_clone_runtime(defaults, state, events, workers).await;
+            let _ = reconcile_and_clone_runtime(defaults, state, workers).await;
         }
         AppRuntimeRefresh::RestartSelected(selector) => {
             // Bring the runtime up under the lock if it is missing (matching the original
@@ -762,13 +755,7 @@ pub(crate) async fn refresh_app_runtime(
             let runtime = {
                 let mut guard = workers.lock().await;
                 if guard.runtime.runtime.is_none() {
-                    reconcile_app_runtime(
-                        defaults,
-                        state.clone(),
-                        events.clone(),
-                        &mut guard.runtime,
-                    )
-                    .await;
+                    reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
                     None
                 } else {
                     guard.runtime.runtime.clone()
@@ -784,13 +771,11 @@ pub(crate) async fn refresh_app_runtime(
             } else {
                 // Account not resolvable → reconcile as the original fallback did.
                 let mut guard = workers.lock().await;
-                reconcile_app_runtime(defaults, state.clone(), events.clone(), &mut guard.runtime)
-                    .await;
+                reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
             }
         }
         AppRuntimeRefresh::CatchUpAll => {
-            let runtime =
-                reconcile_and_clone_runtime(defaults, state.clone(), events, workers).await;
+            let runtime = reconcile_and_clone_runtime(defaults, state.clone(), workers).await;
             if let Some(runtime) = runtime
                 && let Err(err) = runtime.catch_up_accounts().await
             {
@@ -812,7 +797,6 @@ pub(crate) async fn resolve_app_runtime_account_id(
 pub(crate) async fn reconcile_app_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     host: &mut AppRuntimeHost,
 ) {
     if !app_runtime_enabled(defaults) {
@@ -844,11 +828,7 @@ pub(crate) async fn reconcile_app_runtime(
             record_runtime_activity_error(&state, err.to_string());
             return;
         }
-        host.bridge = Some(spawn_app_runtime_bridge(
-            state.clone(),
-            events.clone(),
-            receiver,
-        ));
+        host.bridge = Some(spawn_app_runtime_bridge(state.clone(), receiver));
         host.runtime = Some(runtime);
         return;
     }
@@ -862,7 +842,7 @@ pub(crate) async fn reconcile_app_runtime(
             .as_ref()
             .is_none_or(|handle| handle.is_finished())
         {
-            host.bridge = Some(spawn_app_runtime_bridge(state, events, runtime.subscribe()));
+            host.bridge = Some(spawn_app_runtime_bridge(state, runtime.subscribe()));
         }
     }
 }
@@ -885,14 +865,13 @@ pub(crate) fn open_app_runtime(
 
 pub(crate) fn spawn_app_runtime_bridge(
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     mut receiver: broadcast::Receiver<marmot_app::MarmotAppEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match receiver.recv().await {
                 Ok(event) => {
-                    handle_app_runtime_event(state.clone(), events.clone(), event);
+                    handle_app_runtime_event(state.clone(), event);
                 }
                 Err(broadcast::error::RecvError::Lagged(count)) => {
                     record_runtime_activity_error(
@@ -908,7 +887,6 @@ pub(crate) fn spawn_app_runtime_bridge(
 
 pub(crate) fn handle_app_runtime_event(
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     event: marmot_app::MarmotAppEvent,
 ) {
     let started_at = unix_now();
@@ -925,14 +903,16 @@ pub(crate) fn handle_app_runtime_event(
         }
         marmot_app::MarmotAppEvent::GroupStateUpdated { .. } => {}
         marmot_app::MarmotAppEvent::ProjectionUpdated(_) => {}
-        marmot_app::MarmotAppEvent::MessageReceived(message) => publish_received_message(
-            &state,
-            &events,
-            started_at,
-            &message.account_id_hex,
-            &message.account_label,
-            message.message,
-        ),
+        marmot_app::MarmotAppEvent::MessageReceived(message) => {
+            let summary = marmot_app::SyncSummary {
+                messages: vec![message.message],
+                ..marmot_app::SyncSummary::default()
+            };
+            record_runtime_activity_report(
+                &state,
+                runtime_activity_report_from_summary(started_at, 1, &summary),
+            );
+        }
         marmot_app::MarmotAppEvent::GroupEvent(group_event) => {
             let summary = marmot_app::SyncSummary {
                 events: vec![group_event.event],
@@ -1003,30 +983,6 @@ pub(crate) fn handle_app_runtime_event(
         // devices.
         marmot_app::MarmotAppEvent::DeviceUnlinked { .. } => {}
     }
-}
-
-/// Publish a received message to the daemon's message subscribers and record
-/// it as runtime activity.
-fn publish_received_message(
-    state: &Arc<Mutex<DaemonState>>,
-    events: &DaemonEventHub,
-    started_at: u64,
-    account_id_hex: &str,
-    account_label: &str,
-    message: marmot_app::ReceivedMessage,
-) {
-    events.publish_message(message_stream_response(
-        runtime_message_json(&message, account_id_hex, account_label),
-        "MessageReceived",
-    ));
-    let summary = marmot_app::SyncSummary {
-        messages: vec![message],
-        ..marmot_app::SyncSummary::default()
-    };
-    record_runtime_activity_report(
-        state,
-        runtime_activity_report_from_summary(started_at, 1, &summary),
-    );
 }
 
 pub(crate) fn empty_runtime_activity_report(started_at: u64) -> DaemonRuntimeActivityReport {

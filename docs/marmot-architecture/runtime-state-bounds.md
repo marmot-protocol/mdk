@@ -227,8 +227,6 @@ defaults off until native local access/removal and policy controls land. C8-C3 a
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
 | Daemon connections | `MAX_DAEMON_CONNECTIONS` semaphore (256) | Over-cap connections are closed at accept time; permits release on disconnect. Finished per-connection task handles are reaped every accept iteration. |
-| `DaemonEventHub.recent_messages` replay ring | 256 (`DAEMON_EVENT_REPLAY_LIMIT`) | Oldest popped on publish. |
-| Per-subscription dedup ids | 256 (`MESSAGE_SUBSCRIPTION_DEDUP_LIMIT`) | FIFO eviction; dropped with the subscription. |
 
 ### `transport-nostr-adapter` (`src/lib.rs`, `src/telemetry.rs`)
 
