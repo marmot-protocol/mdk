@@ -381,8 +381,7 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual(len(data["tests"]), 1)
         flaky = data["tests"][0]
         self.assertEqual((flaky["test"], flaky["flaky_attempts"], flaky["runs_seen"]), ("flaky", 2, 2))
-        self.assertEqual(flaky["stress"], "just flake-stress wn-cli 'binary_id(wn-cli::cli) & test(=flaky)' "
-                                          "40 --features test-policy-overrides")
+        self.assertEqual(flaky["stress"], "just flake-stress wn-cli 'binary_id(wn-cli::cli) & test(=flaky)'")
         self.assertEqual(len(data["failed_tests"]), 1)
         broken = data["failed_tests"][0]
         self.assertEqual((broken["test"], broken["failed_attempts"], broken["flaky_attempts"], broken["runs_seen"]),

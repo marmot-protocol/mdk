@@ -99,15 +99,6 @@ RETRY_DELAYS = (2.0, 10.0)
 MAX_REPORT_BYTES = 256 * 1024 * 1024
 MAX_MESSAGE_CHARS = 240
 MAX_SAMPLES = 5
-# The features ci.yml builds these packages' tests with; without them some
-# tests do not exist or behave differently.
-STRESS_FEATURES = {
-    "cgka-engine": "test-policy-overrides,test-crash-hooks",
-    "marmot-app": "test-policy-overrides",
-    "marmot-app-tests": "test-policy-overrides",
-    "marmot-session": "test-policy-overrides",
-    "wn-cli": "test-policy-overrides",
-}
 
 
 class MalformedReport(ValueError):
@@ -698,10 +689,7 @@ def partition_leaderboard(summaries: list[dict]) -> tuple[list[dict], list[dict]
             len(hard) > 1 and not all(runs[hard[0]:hard[-1] + 1]))
         # nextest names a unit-test binary after its package and an
         # integration binary `<package>::<target>`, as the JUnit classname does.
-        features = STRESS_FEATURES.get(row["package"])
-        row["stress"] = (f"just flake-stress {row['package']} "
-                         f"'binary_id({row['binary_id']}) & test(={row['test']})'"
-                         + (f" 40 --features {features}" if features else ""))
+        row["stress"] = f"just flake-stress {row['package']} 'binary_id({row['binary_id']}) & test(={row['test']})'"
     flaky_rows = sorted(
         (row for row in rows.values() if row["intermittent"]),
         key=lambda row: (-row["flaky_attempts"], -row["failed_attempts"], row["binary_id"], row["test"],

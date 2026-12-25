@@ -16,6 +16,7 @@ when `wn-cli` is in scope. It leaves out `cgka-conformance-simulator` (the
 land-change smoke and `just simulator-smoke` cover it).
 
 Usage: python3 scripts/dependents_nextest.py [base] [--base origin/master] [--features <pkg/feat,...>] [--full] [--print]
+       python3 scripts/dependents_nextest.py --features <pkg/feat,...> --print-features <crate>
 """
 
 from __future__ import annotations
@@ -138,18 +139,9 @@ def test_filter(files: list[str], selected: list[str], *, full: bool = False) ->
 
 def workspace_graph(metadata: dict) -> tuple[dict[str, Path], dict[str, set[str]]]:
     """Return each workspace package's directory and its workspace dependencies (all dependency kinds)."""
-    members = set(metadata["workspace_members"])
-    root = Path(metadata["workspace_root"])
-    names = {pkg["id"]: pkg["name"] for pkg in metadata["packages"] if pkg["id"] in members}
-    dirs = {
-        pkg["name"]: Path(pkg["manifest_path"]).parent.relative_to(root)
-        for pkg in metadata["packages"]
-        if pkg["id"] in members
-    }
-    deps: dict[str, set[str]] = {name: set() for name in names.values()}
-    for node in metadata["resolve"]["nodes"]:
-        if node["id"] in names:
-            deps[names[node["id"]]] = {names[d["pkg"]] for d in node["deps"] if d["pkg"] in names}
+    root, packages = Path(metadata["workspace_root"]), metadata["packages"]
+    dirs = {pkg["name"]: Path(pkg["manifest_path"]).parent.relative_to(root) for pkg in packages}
+    deps = {pkg["name"]: {dep["name"] for dep in pkg["dependencies"]} & dirs.keys() for pkg in packages}
     return dirs, deps
 
 
@@ -206,6 +198,15 @@ def _kept_features(packages: list[str], deps: dict[str, set[str]], features: lis
     # Cargo accepts `pkg/feature` only for a selected package or a direct dependency of one.
     in_scope = set(packages).union(*(deps[name] for name in packages))
     return [f for f in features if f.split("/", 1)[0] in in_scope]
+
+
+def stress_features(crate: str, metadata: dict, features: list[str]) -> list[str]:
+    """The features `crate` is tested with when it is the only one changed, so that `just flake-stress` shares the build."""
+    _dirs, deps = workspace_graph(metadata)
+    # `just simulator-smoke` builds the simulator, with default features. Cargo itself rejects an unknown crate.
+    if crate in EXCLUDED_PACKAGES or crate not in deps:
+        return []
+    return _kept_features([crate], deps, features)
 
 
 def check_commands(
@@ -284,21 +285,30 @@ def main(argv: list[str] | None = None) -> int:
         help="Run nextest across all reverse-dependent crates instead of cargo-checking dependents",
     )
     parser.add_argument("--print", action="store_true", help="Print the commands instead of running them")
+    parser.add_argument(
+        "--print-features",
+        metavar="CRATE",
+        help="Only print which of --features CRATE is tested with when nothing else changed (for `just flake-stress`)",
+    )
     args = parser.parse_args(argv)
     if args.positional_base and args.base:
         parser.error("specify base either positionally or with --base, not both")
     base = args.base or args.positional_base or "origin/master"
 
+    # `--no-deps` lists only the workspace and never touches Cargo.lock, which is stale while a manifest is being edited.
     metadata = json.loads(
         subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--locked"],
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
             cwd=ROOT,
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
             text=True,
         ).stdout
     )
     features = [f for f in args.features.split(",") if f]
+    if args.print_features is not None:
+        print(",".join(stress_features(args.print_features, metadata, features)))
+        return 0
     files = git_changed_files(base)
     checks = check_commands(files, metadata, features, full=args.full)
     commands = nextest_commands(files, metadata, features, full=args.full)

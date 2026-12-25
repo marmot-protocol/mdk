@@ -7,7 +7,7 @@ from typing import Callable, Iterable
 
 from .models import Bucket, ClassificationResult, FailureSignal, RunVerdict
 
-# Features CI compiles these packages' tests with (mirrors scripts/flake_report.py).
+# Features CI compiles these packages' tests with; without them some tests do not exist or behave differently.
 STRESS_FEATURES: dict[str, str] = {
     "cgka-engine": "test-policy-overrides,test-crash-hooks",
     "marmot-app": "test-policy-overrides",
