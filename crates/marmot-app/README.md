@@ -626,9 +626,10 @@ when reconciling those changes. The existing `messages_with_query` limit selects
   [conversation presentation contract](../../docs/marmot-architecture/further-context/conversation-presentation.md).
 - **Live window.** `MarmotAppRuntime::open_conversation_window` combines that presentation with bounded history,
   retained read state, and the selected draft in one initial/live handle. It opens at first unread or latest, follows
-  new arrivals in latest mode, preserves explicit/history anchors, and serializes paging with refreshes. Capture
-  failures keep timed retries; account teardown and subscription drop close the handle. It never marks read or loads
-  attachment bytes. UniFFI and C expose the same handle.
+  new arrivals in latest mode, preserves explicit/history anchors, and serializes paging with refreshes. A draft save
+  with no other change re-reads only the draft: the replacement keeps its rows and asks nothing of the account worker.
+  Capture failures keep timed retries; account teardown and subscription drop close the handle. It never marks read or
+  loads attachment bytes. UniFFI and C expose the same handle.
 
 `MarmotAppRuntime::submit_media_attachments` admits previously uploaded references
 with an optional `reply_to_message_id` before its client-token argument. A target

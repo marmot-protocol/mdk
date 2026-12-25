@@ -57,8 +57,14 @@ App save/clear and legacy mutations emit post-commit draft wakeups. Acceptance i
 engine writer, which uses a separate SQLite handle from app projection reads, and emits after the durable handoff
 but before waiting on relay delivery. The observer carries only account/group routing information; consumers reload
 the durable revision. Nested acceptance defers its wakeup until the owning transaction commits; rollback, panic
-and failed commit discard pending wakeups. Callbacks run after releasing transaction ownership. The raw broadcast receiver may lag; subscribe-before-read and reload-on-lag are required. M4 will
-integrate this with live conversation window reset/eviction handling. M5 owns native bindings.
+and failed commit discard pending wakeups. Callbacks run after releasing transaction ownership. The raw broadcast
+receiver may lag; subscribe-before-read and reload-on-lag are required.
+
+An open conversation window answers a draft wakeup with a read of the selected draft alone, away from the account
+worker, and publishes its current snapshot with that draft. Any other change in the same interval, or a missed wakeup,
+needs a full capture, which includes the draft. So does a cleared draft: local admission clears it in the write that
+adds the message, and the two must appear together. A send's checkpoint can predate the draft shown, so the window keeps
+the newer revision of the two (mdk#4829).
 
 ## Validation
 

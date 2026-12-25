@@ -335,6 +335,22 @@ impl Fixture {
         .await
         .expect("expected conversation capture to run");
     }
+    /// Returns once the window's actor has nothing left to refresh. Needs a
+    /// `current_thread` test: paused time moves on only while nothing runs.
+    async fn settled(&self, sub: &RuntimeConversationWindowSubscription) {
+        tokio::time::pause();
+        tokio::time::sleep(10 * REFRESH_DELAY).await;
+        // The actor answers a stale command only between reads.
+        let stale = ConversationWindowRevision {
+            generation: format!("{}-sync", sub.snapshot.revision.generation),
+            ..sub.snapshot.revision.clone()
+        };
+        assert!(matches!(
+            sub.window_handle().return_to_latest(&stale).await,
+            Err(ConversationWindowError::StaleWindow)
+        ));
+        tokio::time::resume();
+    }
     async fn close(self) {
         self.runtime.shutdown_and_close().await.unwrap();
     }
@@ -522,6 +538,325 @@ async fn commands_quoting_a_revision_replaced_only_by_new_content_apply_to_the_c
     f.close().await;
 }
 
+/// Saving a draft re-reads the draft alone: no worker capture, and no rows
+/// read or presented again (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn draft_saves_alone_deliver_the_draft_without_a_capture() {
+    let f = Fixture::new(12).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    let reads = || {
+        let operations = f
+            .runtime
+            .shared
+            .app_performance_telemetry()
+            .snapshot()
+            .runtime_operations;
+        [
+            RuntimeOp::ConversationLocalRead,
+            RuntimeOp::ConversationPresentation,
+        ]
+        .map(|operation| {
+            operations
+                .iter()
+                .find(|sample| sample.operation == operation)
+                .map_or(0, |sample| sample.started)
+        })
+    };
+    let before = (f.captures.load(Ordering::SeqCst), reads());
+    let mut shown = sub.snapshot.clone();
+    for content in ["h", "he", "hello"] {
+        f.draft(content);
+        let update = next(&mut sub).await;
+        assert_eq!(update.draft.draft.as_ref().unwrap().content, content);
+        assert_eq!(update.revision.sequence, shown.revision.sequence + 1);
+        assert_eq!(ids(&update), ids(&shown));
+        shown = update;
+    }
+    assert_eq!((f.captures.load(Ordering::SeqCst), reads()), before);
+    // The delivered revision is the current one, so it authorizes a clear.
+    // A send can clear the draft and add the message in one write, so the two
+    // must arrive together even before the message's own signal.
+    f.add(12);
+    f.app
+        .clear_message_draft_if_revision("alice", &shown.draft.revision)
+        .unwrap();
+    let update = next(&mut sub).await;
+    assert!(update.draft.draft.is_none());
+    assert_eq!(ids(&update).last(), Some(&id(12)));
+    f.close().await;
+}
+
+/// A command may interrupt the draft read. The draft still arrives, without a
+/// capture (mdk#4829).
+#[test]
+fn a_command_during_the_draft_read_does_not_lose_the_draft() {
+    // With the only blocking thread occupied, the draft read waits.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let f = Fixture::new(5).await;
+            let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+            f.settled(&sub).await;
+            let before = f.captures.load(Ordering::SeqCst);
+            let (entered, blocked) = oneshot::channel();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = hold.recv();
+            });
+            blocked.await.unwrap();
+            tokio::time::pause();
+            f.draft("read twice");
+            // The window hears the save, waits its delay and starts the read.
+            for _ in 0..20 {
+                tokio::time::advance(REFRESH_DELAY).await;
+            }
+            let stale = ConversationWindowRevision {
+                generation: "another window".into(),
+                ..sub.snapshot.revision.clone()
+            };
+            assert!(matches!(
+                sub.window_handle().return_to_latest(&stale).await,
+                Err(ConversationWindowError::StaleWindow)
+            ));
+            tokio::time::resume();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            next_with_draft(&mut sub, "read twice").await;
+            assert_eq!(f.captures.load(Ordering::SeqCst), before);
+            f.close().await;
+        });
+}
+
+/// A draft from a store that replaced the window's is not shown under the old
+/// rows. The window ends, as for any other change (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn a_draft_save_in_a_replaced_store_closes_the_window() {
+    let f = Fixture::new(5).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    f.store
+        .execute_batch_for_test(
+            "UPDATE chat_presentation_meta SET store_epoch = randomblob(16) WHERE id = 1",
+        )
+        .unwrap();
+    f.draft("belongs to the other store");
+    assert!(matches!(
+        timeout(Duration::from_secs(5), sub.recv()).await.unwrap(),
+        Err(ConversationWindowError::Closed)
+    ));
+    assert!(sub.recv().await.unwrap().is_none());
+    f.close().await;
+}
+
+/// A jump discards the signals queued before its read. If the jump then fails,
+/// the change they announced must still arrive.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_jump_does_not_hide_a_message_that_arrived_before_it() {
+    let f = Fixture::new(5).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    // Nothing awaits before the jump is queued, so the window sees both.
+    f.add(5);
+    f.projection_event(&f.account, &f.group_hex());
+    let revision = sub.snapshot.revision.clone();
+    assert!(matches!(
+        sub.window_handle()
+            .jump_to_message(&revision, &id(77))
+            .await,
+        Err(ConversationWindowError::Query(_))
+    ));
+    assert_eq!(ids(&next(&mut sub).await).last(), Some(&id(5)));
+    f.close().await;
+}
+
+/// Anything else that changed in the same interval needs a full capture, which
+/// brings the draft with it, whichever signal came first (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_arriving_with_a_draft_save_is_captured_with_the_draft() {
+    let f = Fixture::new(5).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    let arrive = |i| {
+        f.add(i);
+        f.projection_event(&f.account, &f.group_hex());
+    };
+    // Nothing awaits between the two changes, so the window sees both at once.
+    f.draft("draft first");
+    arrive(5);
+    let update = next(&mut sub).await;
+    assert_eq!(update.draft.draft.as_ref().unwrap().content, "draft first");
+    assert_eq!(ids(&update).last(), Some(&id(5)));
+    arrive(6);
+    f.draft("message first");
+    let update = next(&mut sub).await;
+    assert_eq!(
+        update.draft.draft.as_ref().unwrap().content,
+        "message first"
+    );
+    assert_eq!(ids(&update).last(), Some(&id(6)));
+    f.close().await;
+}
+
+/// A draft saved while a capture runs is not in that capture, and still
+/// arrives without another one (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn a_draft_saved_during_a_capture_is_delivered_after_it() {
+    let f = Fixture::new(5).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    let before = f.captures.load(Ordering::SeqCst);
+    f.mode.store(3, Ordering::SeqCst);
+    f.signal();
+    timeout(Duration::from_secs(5), f.captured.notified())
+        .await
+        .unwrap();
+    f.draft("saved during the capture");
+    f.mode.store(0, Ordering::SeqCst);
+    f.release.notify_one();
+    next_with_draft(&mut sub, "saved during the capture").await;
+    assert_eq!(f.captures.load(Ordering::SeqCst), before + 1);
+    f.close().await;
+}
+
+/// A send's checkpoint can predate a draft the window already shows. Its rows
+/// are used, and its older draft is not (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn an_older_checkpoint_does_not_bring_back_an_older_draft() {
+    let f = Fixture::new(5).await;
+    f.draft("older");
+    let (initial, worker, query, epoch) = f.latest_window(50).await;
+    let capture = Arc::new(SendCapture::new(
+        f.group.clone(),
+        epoch.clone(),
+        query.clone(),
+    ));
+    let (reader, sources) = f.reader_and_sources(
+        worker.clone(),
+        epoch.clone(),
+        f.runtime.shared.observer.performance().clone(),
+        capture.clone(),
+    );
+    let resets = f.app.inner.presentation_signals.account_resets.subscribe();
+    let (commands, command_rx) = mpsc::channel(8);
+    let (updates, mut changes) = watch::channel(Ok(initial.clone()));
+    let captures = f.captures.load(Ordering::SeqCst);
+    let actor = tokio::spawn(run(
+        reader,
+        query.clone(),
+        initial,
+        sources,
+        resets,
+        command_rx,
+        updates,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    f.wait_captures(captures + 1).await;
+    // The window hears of neither the row nor the capture that holds it.
+    f.add(99);
+    let (respond, response) = ReadReply::unobserved();
+    worker
+        .send(AccountWorkerCommand::CaptureConversation {
+            queued: None,
+            group_id: f.group.clone(),
+            query: Box::new(query),
+            store_epoch: epoch,
+            observer: None,
+            respond,
+        })
+        .await
+        .unwrap();
+    let checkpoint = response.await.unwrap().unwrap();
+    f.draft("newer");
+    let mut next_change = async || {
+        timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        changes.borrow_and_update().clone().unwrap()
+    };
+    while next_change().await.draft.draft.unwrap().content != "newer" {}
+    // Hold the follow-up capture, so the checkpoint is what the window shows.
+    f.mode.store(5, Ordering::SeqCst);
+    {
+        let mut state = capture.state.lock().unwrap();
+        state.generation += 1;
+        state.pending = Some(checkpoint);
+    }
+    capture.changed.send_replace(());
+    let shown = next_change().await;
+    assert_eq!(ids(&shown).last(), Some(&id(99)));
+    assert_eq!(shown.draft.draft.unwrap().content, "newer");
+    drop(commands);
+    drop(changes);
+    actor.await.unwrap();
+    f.close().await;
+}
+
+/// Without live state the window keeps asking the worker on its own timer.
+/// Typing neither adds a request nor puts the next one off (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn typing_in_a_window_without_live_state_leaves_its_retry_alone() {
+    let f = Fixture::new(5).await;
+    f.mode.store(1, Ordering::SeqCst);
+    let mut sub = f
+        .runtime
+        .open_conversation_window("alice", &f.group, ConversationOpenQuery::default())
+        .await
+        .unwrap();
+    f.wait_captures(1).await;
+    f.settled(&sub).await;
+    let before = f.captures.load(Ordering::SeqCst);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let mut typed = 0;
+    while f.captures.load(Ordering::SeqCst) == before {
+        typed += 1;
+        f.draft(&format!("draft {typed}"));
+        next_with_draft(&mut sub, &format!("draft {typed}")).await;
+        assert!(
+            started.elapsed() < 2 * RETRY_DELAY,
+            "typing must not put off the next request for live state"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        typed > 5,
+        "each save must not ask the worker (typed={typed})"
+    );
+    tokio::time::resume();
+    f.close().await;
+}
+
+/// A draft save on a window whose worker is gone ends the window as any other
+/// change does (mdk#4829).
+#[tokio::test(flavor = "current_thread")]
+async fn a_draft_save_after_the_worker_stopped_closes_the_window() {
+    let f = Fixture::new(5).await;
+    let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    f.settled(&sub).await;
+    let worker = f
+        .runtime
+        .accounts
+        .workers
+        .lock()
+        .await
+        .remove(&f.account)
+        .unwrap();
+    worker.shutdown().await;
+    f.draft("nobody can capture this");
+    assert!(matches!(
+        timeout(Duration::from_secs(5), sub.recv()).await.unwrap(),
+        Err(ConversationWindowError::Closed)
+    ));
+    assert!(sub.recv().await.unwrap().is_none());
+    f.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_dropped_by_a_background_replacement_is_stale_for_an_older_revision() {
     let f = Fixture::new(20).await;
@@ -591,6 +926,7 @@ async fn mutations_during_initial_capture_are_reconciled_after_delivery() {
             .await
             .unwrap();
         f.add_sender(5, &"cc".repeat(32));
+        f.signal();
         f.draft("arrived during capture");
         f.mode.store(0, Ordering::SeqCst);
         f.release.notify_one();
@@ -646,6 +982,7 @@ async fn quiet_busy_retries_keep_cancelled_command_position() {
     );
     f.mode.store(2, Ordering::SeqCst);
     f.draft("retry me");
+    f.signal(); // a draft alone needs no capture
     assert!(matches!(
         timeout(Duration::from_secs(3), sub.recv()).await.unwrap(),
         Err(ConversationWindowError::App(_))
@@ -780,7 +1117,8 @@ async fn viewport_move_abandoned_after_its_target_expires_does_not_supersede_rev
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// One thread: the window cannot read a signal before the queue overflows.
+#[tokio::test(flavor = "current_thread")]
 async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_handle() {
     let f = Fixture::new(12).await;
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
@@ -791,17 +1129,11 @@ async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_han
             .await,
         Err(ConversationWindowError::Query(_))
     ));
-    // Synchronize through the actor loop so any erroneous stream publication
-    // from the failed jump would already be visible on `sub.recv()`.
-    let stale = ConversationWindowRevision {
-        generation: format!("{}-sync", sub.snapshot.revision.generation),
-        ..sub.snapshot.revision.clone()
-    };
-    assert!(matches!(
-        handle.return_to_latest(&stale).await,
-        Err(ConversationWindowError::StaleWindow)
-    ));
+    // Let the capture that follows the failed jump finish. Any erroneous stream
+    // publication would then be visible on `sub.recv()`.
+    f.settled(&sub).await;
     assert!(futures::FutureExt::now_or_never(sub.recv()).is_none());
+    let captures = f.captures.load(Ordering::SeqCst);
     f.store
         .app_storage()
         .save_message_draft(&f.group_hex(), "newest", None, &[])
@@ -820,6 +1152,10 @@ async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_han
     }
     let refreshed = next(&mut sub).await;
     assert_eq!(refreshed.draft.draft.unwrap().content, "newest");
+    assert!(
+        f.captures.load(Ordering::SeqCst) > captures,
+        "a missed signal needs a full capture"
+    );
     let latest = handle.return_to_latest(&refreshed.revision).await.unwrap();
     assert_eq!(ids(&latest).last(), Some(&id(11)));
     f.close().await;
@@ -1738,14 +2074,14 @@ async fn cold_open_returns_stored_history_while_authority_is_not_ready() {
     tokio::time::pause();
     let paused_start = tokio::time::Instant::now();
     f.draft("local update during catch-up");
-    f.wait_captures(captures_before_draft + 1).await;
+    let local = next(&mut sub).await;
     let draft_delay = paused_start.elapsed();
     tokio::time::resume();
     assert!(
         draft_delay < Duration::from_millis(500),
         "local draft invalidation must fire before the one-second quiet retry timer (elapsed={draft_delay:?})"
     );
-    let local = next(&mut sub).await;
+    assert_eq!(f.captures.load(Ordering::SeqCst), captures_before_draft);
     assert_eq!(
         local.draft.draft.as_ref().unwrap().content,
         "local update during catch-up"
@@ -2141,6 +2477,7 @@ async fn busy_live_window_does_not_disable_composer() {
     tokio::time::pause();
     f.mode.store(1, Ordering::SeqCst);
     f.draft("changed while sync is busy");
+    f.signal(); // a draft alone needs no capture
     assert!(
         timeout(Duration::from_millis(150), sub.recv())
             .await

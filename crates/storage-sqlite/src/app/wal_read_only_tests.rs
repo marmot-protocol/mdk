@@ -197,6 +197,7 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
             .is_some()
     );
     assert_eq!(app.account_attention_total().unwrap().unread_count, 1);
+    assert!(app.selected_message_draft(GROUP).unwrap().draft.is_none());
     assert_eq!(app.account_unread_total().unwrap().unread_count, 1);
     assert!(app.chat_presentation(GROUP).is_ok());
     assert!(!app.chat_presentation_work_pending().unwrap());
