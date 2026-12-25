@@ -23,8 +23,17 @@ use zeroize::Zeroizing;
 // compares both transports so an SDK upgrade cannot silently diverge.
 const SDK_USER_AGENT: &str = "nostr-sdk/0.45.6";
 
+/// Maximum combined UTF-8 byte length of SOCKS5 username plus password.
+///
+/// RFC 1929 allows 255 bytes per field, but `hyper-util` 0.1.22 shares a
+/// 262-byte SOCKS5 handshake send buffer across negotiation (3 bytes),
+/// authentication (`3 + username + password`), and an IPv6 CONNECT (22 bytes).
+/// Capping the combined length at `262 - 28 = 234` bytes keeps validation
+/// aligned with what the HTTP connector can send on both IPv4 and IPv6.
+pub const MAX_COMBINED_CREDENTIAL_BYTES: usize = 234;
+
 /// Privacy-safe error for invalid process proxy configuration.
-pub const CONFIG_ERROR: &str = "invalid SOCKS5 configuration: WN_SOCKS5_PROXY requires a numeric IP and nonzero port; WN_SOCKS5_USERNAME and WN_SOCKS5_PASSWORD must both be empty or both be 1..255 UTF-8 bytes without NUL, with a proxy endpoint";
+pub const CONFIG_ERROR: &str = "invalid SOCKS5 configuration: WN_SOCKS5_PROXY requires a numeric IP and nonzero port; WN_SOCKS5_USERNAME and WN_SOCKS5_PASSWORD must both be empty or both be nonempty UTF-8 without NUL totaling at most 234 bytes, with a proxy endpoint";
 
 /// Validated SOCKS5 endpoint and optional credentials.
 #[derive(Clone)]
@@ -40,9 +49,9 @@ pub struct ProxyConfig {
 /// Validated RFC 1929 credentials, zeroized when released.
 #[derive(Clone)]
 pub struct Credentials {
-    /// Username as 1..255 UTF-8 bytes without NUL.
+    /// Nonempty UTF-8 username without NUL (`username.len() + password.len() <= MAX_COMBINED_CREDENTIAL_BYTES`).
     pub username: Zeroizing<String>,
-    /// Password as 1..255 UTF-8 bytes without NUL.
+    /// Nonempty UTF-8 password without NUL (`username.len() + password.len() <= MAX_COMBINED_CREDENTIAL_BYTES`).
     pub password: Zeroizing<String>,
 }
 
@@ -283,7 +292,8 @@ fn validate_credential_values(username: &str, password: &str) -> Result<(), &'st
     }
     if [username, password]
         .iter()
-        .any(|value| !(1..=255).contains(&value.len()) || value.as_bytes().contains(&0))
+        .any(|value| value.is_empty() || value.as_bytes().contains(&0))
+        || username.len().saturating_add(password.len()) > MAX_COMBINED_CREDENTIAL_BYTES
     {
         return Err(CONFIG_ERROR);
     }
@@ -1459,13 +1469,15 @@ mod tests {
         };
         assert!(parse("", "").unwrap().is_none());
         assert!(parse("u", "p").unwrap().is_some());
-        assert!(parse(&"u".repeat(255), &"p".repeat(255)).is_ok());
-        assert!(parse(&"é".repeat(127), "p").is_ok());
+        assert!(parse(&"u".repeat(117), &"p".repeat(117)).is_ok());
+        assert!(parse(&"u".repeat(233), "p").is_ok());
+        assert!(parse(&"é".repeat(116), "p").is_ok());
         for (username, password) in [("u", ""), ("", "p"), ("u\0", "p"), ("u", "p\0")] {
             assert!(parse(username, password).is_err());
         }
-        assert!(parse(&"é".repeat(128), "p").is_err());
-        assert!(parse("u", &"p".repeat(256)).is_err());
+        assert!(parse(&"u".repeat(118), &"p".repeat(117)).is_err());
+        assert!(parse(&"é".repeat(117), "p").is_err());
+        assert!(parse("u", &"p".repeat(234)).is_err());
     }
 
     #[test]

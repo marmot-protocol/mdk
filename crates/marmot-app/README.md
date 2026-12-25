@@ -241,7 +241,7 @@ Legacy environment variables remain supported until a host installs a policy:
 | Variable | Value |
 | --- | --- |
 | `WN_SOCKS5_PROXY` | Numeric IP and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
-| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Both empty, or both 1–255 UTF-8 bytes without NUL. |
+| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Both empty, or both nonempty UTF-8 without NUL totaling at most 234 bytes. |
 | `WN_SOCKS5_TOR` | `1` explicitly enables Tor remote resolution; empty or `0` disables it. Any other value is a configuration error. |
 | `WN_NETWORK_MODE` | `off` selects direct routing before stale proxy settings are read; `required` requires an endpoint. |
 

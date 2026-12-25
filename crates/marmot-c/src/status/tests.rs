@@ -309,6 +309,15 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
         },
         MarmotKitError::AccountWorkerBusy,
         MarmotKitError::AccountWorkerResponseTimedOut,
+        MarmotKitError::Refused {
+            code: "device_group_busy".into(),
+        },
+        MarmotKitError::NetworkPolicyUnavailable {
+            details: "d".into(),
+        },
+        MarmotKitError::InvalidNetworkPolicy {
+            details: "d".into(),
+        },
     ];
     assert_eq!(MarmotStatus::GroupInviteNotPending as i32, 61);
     assert_eq!(MarmotStatus::MissingMemberInboxRoute as i32, 62);

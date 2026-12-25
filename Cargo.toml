@@ -111,6 +111,9 @@ x25519-dalek = { version = "3.0", default-features = false, features = ["precomp
 openssl = { version = "0.10", features = ["vendored"] }
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+# Require >=0.1.22 so reqwest's SOCKS5 connector strips IPv6 brackets and sends
+# ATYP 0x04 even in downstream Rust workspaces with their own Cargo.lock.
+hyper-util = { version = "0.1.22", default-features = false }
 async-wsocket = "0.17"
 tokio-happy-eyeballs = "0.1.0"
 tokio-socks = "0.5.2"

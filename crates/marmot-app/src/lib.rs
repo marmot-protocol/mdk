@@ -2367,9 +2367,10 @@ impl MarmotApp {
         mut config: MarmotAppConfig,
     ) -> Self {
         // These relay-only constructors are dev/test entry points (production
-        // opens through `with_relays_and_account_home*`). Explicit test-policy
-        // builds default them to instant settlement so multi-client tests are
-        // deterministic. Normal debug and release builds keep the pinned window.
+        // opens through `try_with_relays_and_account_home_and_config` or
+        // `with_prepared_root`). Explicit test-policy builds default them to
+        // instant settlement so multi-client tests are deterministic. Normal
+        // debug and release builds keep the pinned window.
         if cfg!(feature = "test-policy-overrides") && config.dev_settlement_quiescence_ms.is_none()
         {
             config.dev_settlement_quiescence_ms = Some(0);

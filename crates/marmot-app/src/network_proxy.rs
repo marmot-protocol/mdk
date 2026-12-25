@@ -41,7 +41,13 @@ pub(crate) fn routed_client_builder(
             let mut proxy = reqwest::Proxy::all(format!("socks5://{}", config.addr))
                 .map_err(|_| process_proxy::CONFIG_ERROR)?;
             if let Some(credentials) = &config.credentials {
-                proxy = proxy.basic_auth(&credentials.username, &credentials.password);
+                // reqwest stores proxy credentials in URL userinfo, where
+                // `Url::set_username`/`set_password` leave `%` unescaped while
+                // hyper-util percent-decodes userinfo for SOCKS5 auth. Escape
+                // literal `%` so sequences like `%41` and `%25` match relays.
+                let username = zeroize::Zeroizing::new(credentials.username.replace('%', "%25"));
+                let password = zeroize::Zeroizing::new(credentials.password.replace('%', "%25"));
+                proxy = proxy.basic_auth(&username, &password);
             }
             Ok(builder.proxy(proxy))
         }

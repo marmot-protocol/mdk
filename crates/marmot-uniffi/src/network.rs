@@ -15,8 +15,9 @@ pub enum NetworkModeFfi {
 }
 
 /// Host-supplied network policy. Credentials are write-only: both username
-/// and password must be nonempty to enable authentication, or both empty for
-/// an unauthenticated proxy. The endpoint must be a numeric IP and port.
+/// and password must be nonempty UTF-8 without NUL totaling at most 234 bytes
+/// to enable authentication, or both empty for an unauthenticated proxy. The
+/// endpoint must be a numeric IP and port.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NetworkPolicyFfi {
     pub mode: NetworkModeFfi,

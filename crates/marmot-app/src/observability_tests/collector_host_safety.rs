@@ -77,8 +77,8 @@ async fn socks5_pins_dns_fail_closed() {
 
     const CHILD: &str = "WN_PROXY_ROUTING_TEST_CHILD";
     const MODE: &str = "WN_PROXY_ROUTING_TEST_MODE";
-    const USERNAME: &str = "proxy-ü:@/%";
-    const PASSWORD: &str = "proxy-secret:@/%";
+    const USERNAME: &str = "proxy-ü:@/%41%25";
+    const PASSWORD: &str = "proxy-secret:@/%41%25";
     let directory = |relay: String| async move {
         let request = DirectoryFetchRequest::new(
             vec![TransportEndpoint(relay)],
@@ -487,4 +487,182 @@ async fn reqwest_uses_only_pinned_addresses_and_ignores_proxies() {
             .await
             .is_err()
     );
+}
+
+/// Explicit `tor_egress` resolves through Tor RESOLVE, preserves numeric IPv6
+/// destinations as SOCKS5 ATYP `0x04` (never a bracketed domain name), and
+/// completes authenticated HTTP at the maximum accepted combined credential
+/// length (including `%41` and `%25` sequences).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_http_pins_ipv6_and_max_length_credentials() {
+    use std::net::Ipv6Addr;
+    use transport_nostr_adapter::network_proxy::{
+        Credentials, MAX_COMBINED_CREDENTIAL_BYTES, NetworkPolicy, ProxyConfig, set_network_policy,
+    };
+    use zeroize::Zeroizing;
+
+    const CHILD_PROXY: &str = "WN_PROXY_IPV6_TEST_PROXY";
+    const TARGET_HOST: &str = "tor-ipv6-only.invalid";
+    const TARGET_PORT: u16 = 8443;
+    const TARGET_IPV6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+    let half = MAX_COMBINED_CREDENTIAL_BYTES / 2;
+    let username = format!("u%41%25{}", "u".repeat(half - 7));
+    let password = format!(
+        "p%41%25{}",
+        "p".repeat(MAX_COMBINED_CREDENTIAL_BYTES - half - 7)
+    );
+    assert_eq!(
+        username.len() + password.len(),
+        MAX_COMBINED_CREDENTIAL_BYTES
+    );
+
+    if let Ok(proxy_addr) = std::env::var(CHILD_PROXY) {
+        hand_in_http_builder(crate::network_proxy::http_builder);
+        set_network_policy(&NetworkPolicy::Required(ProxyConfig {
+            addr: proxy_addr.parse().unwrap(),
+            credentials: Some(Credentials {
+                username: Zeroizing::new(username),
+                password: Zeroizing::new(password),
+            }),
+            tor_egress: true,
+        }))
+        .unwrap();
+
+        let resolved = marmot_observability::system_resolve(TARGET_HOST.to_owned(), TARGET_PORT)
+            .await
+            .unwrap();
+        assert_eq!(resolved, vec![IpAddr::V6(TARGET_IPV6)]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pin = PinnedCollector::new_for_test(
+            Url::parse(&format!("http://{TARGET_HOST}:{TARGET_PORT}/metrics")).unwrap(),
+            vec![std::net::SocketAddr::new(resolved[0], TARGET_PORT)],
+        );
+        let client = pin
+            .build_client_with_for_test(CONNECT_TIMEOUT, REQUEST_TIMEOUT, |builder| {
+                builder.dns_resolver(Arc::new(ForbiddenDns(calls.clone())))
+            })
+            .unwrap();
+        let response = client.post(pin.url().clone()).send().await.unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "HTTP over SOCKS5 must use the vetted IPv6 pin without resolving again"
+        );
+        return;
+    }
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let expected_user = username.into_bytes();
+    let expected_pass = password.into_bytes();
+    let server = tokio::spawn(async move {
+        let serve = async {
+            for expect_resolve in [true, false] {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut greeting = [0; 2];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting[0], 5);
+                let mut methods = vec![0; greeting[1] as usize];
+                stream.read_exact(&mut methods).await.unwrap();
+                assert!(methods.contains(&2));
+                stream.write_all(&[5, 2]).await.unwrap();
+
+                assert_eq!(stream.read_u8().await.unwrap(), 1);
+                let ulen = stream.read_u8().await.unwrap() as usize;
+                let mut got_user = vec![0; ulen];
+                stream.read_exact(&mut got_user).await.unwrap();
+                let plen = stream.read_u8().await.unwrap() as usize;
+                let mut got_pass = vec![0; plen];
+                stream.read_exact(&mut got_pass).await.unwrap();
+                assert_eq!(
+                    got_user, expected_user,
+                    "SOCKS5 username must match verbatim"
+                );
+                assert_eq!(
+                    got_pass, expected_pass,
+                    "SOCKS5 password must match verbatim"
+                );
+                stream.write_all(&[1, 0]).await.unwrap();
+
+                let mut req = [0; 4];
+                stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], 5);
+                assert_eq!(req[2], 0);
+                if expect_resolve {
+                    assert_eq!(req[1], 0xF0, "expected Tor RESOLVE command");
+                    assert_eq!(req[3], 3, "Tor RESOLVE sends domain ATYP 0x03");
+                    let len = stream.read_u8().await.unwrap() as usize;
+                    let mut domain = vec![0; len];
+                    stream.read_exact(&mut domain).await.unwrap();
+                    assert_eq!(domain, TARGET_HOST.as_bytes());
+                    assert_eq!(stream.read_u16().await.unwrap(), TARGET_PORT);
+                    let mut reply = vec![5, 0, 0, 4];
+                    reply.extend_from_slice(&TARGET_IPV6.octets());
+                    reply.extend_from_slice(&0u16.to_be_bytes());
+                    stream.write_all(&reply).await.unwrap();
+                } else {
+                    assert_eq!(req[1], 1, "expected SOCKS5 CONNECT command");
+                    assert_eq!(
+                        req[3], 4,
+                        "pinned IPv6 HTTP destination must use SOCKS5 IPv6 ATYP 0x04, not domain"
+                    );
+                    let mut ip = [0; 16];
+                    stream.read_exact(&mut ip).await.unwrap();
+                    assert_eq!(Ipv6Addr::from(ip), TARGET_IPV6);
+                    assert_eq!(stream.read_u16().await.unwrap(), TARGET_PORT);
+                    stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .unwrap();
+
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        headers.push(stream.read_u8().await.unwrap());
+                        assert!(headers.len() < 8192);
+                    }
+                    let headers = String::from_utf8(headers).unwrap().to_lowercase();
+                    assert!(headers.starts_with("post /metrics http/1.1\r\n"));
+                    assert!(headers.contains(&format!("host: {TARGET_HOST}:{TARGET_PORT}\r\n")));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), serve)
+            .await
+            .unwrap();
+    });
+
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "observability_tests::collector_host_safety::socks5_http_pins_ipv6_and_max_length_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD_PROXY, proxy_addr.to_string())
+            .env_remove("WN_NETWORK_MODE")
+            .env_remove("WN_SOCKS5_PROXY")
+            .env_remove("WN_SOCKS5_USERNAME")
+            .env_remove("WN_SOCKS5_PASSWORD")
+            .env_remove("WN_SOCKS5_TOR")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.await.unwrap();
 }
