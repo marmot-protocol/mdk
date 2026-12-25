@@ -5937,6 +5937,46 @@ async fn advance_held_clock(by: Duration) {
     }
 }
 
+/// Wait for startup session maintenance, its guaranteed post-run
+/// `WorkerMaintenanceNextDue` re-read (read #2), and any late startup turns to
+/// settle on `account_ref`.
+///
+/// Fencing each step through `worker_round_trip` (a read command served after
+/// the worker loop's due-read check that does not dirty `maintenance_due_dirty`)
+/// prevents a `spawn_blocking` turn on a loaded runner from outliving
+/// `advance_held_clock`'s yields and leaving a pending startup re-read to fire
+/// during a later assertion (mdk#4878).
+async fn settle_startup_maintenance_reads(runtime: &MarmotAppRuntime, account_ref: &str) -> u64 {
+    let count = |operation| startup_stage_snapshot(runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup session maintenance completed");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..8 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        crate::worker_fences::worker_round_trip(runtime, account_ref)
+            .await
+            .expect("worker round trip while settling startup maintenance reads");
+        let current = reads();
+        if current >= 2 && current == settled {
+            quiet = true;
+            break;
+        }
+        settled = current;
+    }
+    assert!(
+        quiet,
+        "WorkerMaintenanceNextDue settled for {account_ref} (last={settled})"
+    );
+    settled
+}
+
 /// On an idle account the account worker samples the push fetch clock only
 /// while push timing is owed (mdk#2923 step B). A token change on an
 /// unsettled clock goes out at once as a plain self-update and owes an
@@ -6941,24 +6981,7 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
         .expect("bob startup finished");
     let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
-    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("bob startup session maintenance completed");
-    let mut settled = reads();
-    let mut quiet = false;
-    for _ in 0..6 {
-        advance_held_clock(Duration::from_secs(2)).await;
-        if reads() == settled {
-            quiet = true;
-            break;
-        }
-        settled = reads();
-    }
-    assert!(quiet, "bob WorkerMaintenanceNextDue settled before receive");
+    let settled = settle_startup_maintenance_reads(&bob_runtime, "bob").await;
 
     // Alice sends a live group message; Bob's worker admits it through the
     // native replay ingress (`LiveDeliveryOutcome::Skipped` -> `admit_native_turn`).
@@ -7052,24 +7075,7 @@ async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog()
         .expect("alice startup finished");
     let count = |operation| startup_stage_snapshot(&alice_runtime, operation).completed;
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
-    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("alice startup session maintenance completed");
-    let mut settled = reads();
-    let mut quiet = false;
-    for _ in 0..6 {
-        advance_held_clock(Duration::from_secs(2)).await;
-        if reads() == settled {
-            quiet = true;
-            break;
-        }
-        settled = reads();
-    }
-    assert!(quiet, "alice WorkerMaintenanceNextDue settled before send");
+    let settled = settle_startup_maintenance_reads(&alice_runtime, "alice").await;
 
     let alice_account_id = alice_app
         .account_home()
@@ -7190,6 +7196,17 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
     })
     .await
     .expect("alice startup maintenance finished");
+    // Incomplete onboarding gates `worker_round_trip`, so wait under the
+    // deadline for the guaranteed post-`WorkerMaintenanceDue` re-read (read #2)
+    // before checking for a quiet step (mdk#4878).
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("post-maintenance WorkerMaintenanceNextDue completed");
     let mut settled = reads();
     let mut quiet = false;
     for _ in 0..6 {
@@ -7273,24 +7290,7 @@ async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake(
 
     let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
-    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("alice startup maintenance finished");
-    let mut settled = reads();
-    let mut quiet = false;
-    for _ in 0..6 {
-        advance_held_clock(Duration::from_secs(2)).await;
-        if reads() == settled {
-            quiet = true;
-            break;
-        }
-        settled = reads();
-    }
-    assert!(quiet, "WorkerMaintenanceNextDue settled");
+    let settled = settle_startup_maintenance_reads(&runtime, "alice").await;
 
     let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     // Raw label does not match the `account_id_hex`-only wake filter.
@@ -7298,6 +7298,9 @@ async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake(
         .device_group_wakes
         .maintenance_state_changed("alice");
     advance_held_clock(Duration::from_secs(2)).await;
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("alice worker processed non-matching wake");
     assert_eq!(
         reads(),
         settled,
@@ -7487,25 +7490,7 @@ async fn live_welcome_admission_arms_post_join_without_watchdog() {
         .expect("open alice");
 
     let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
-    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
-    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("bob startup maintenance finished");
-    let mut settled = reads();
-    let mut quiet = false;
-    for _ in 0..6 {
-        advance_held_clock(Duration::from_secs(2)).await;
-        if reads() == settled {
-            quiet = true;
-            break;
-        }
-        settled = reads();
-    }
-    assert!(quiet, "bob WorkerMaintenanceNextDue settled before Welcome");
+    let _ = settle_startup_maintenance_reads(&bob_runtime, "bob").await;
 
     let post_join_before = count(RuntimeOp::WorkerMaintenancePostJoin);
     let mut bob_events = bob_runtime.subscribe();
