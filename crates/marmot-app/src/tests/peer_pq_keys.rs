@@ -7,6 +7,8 @@
 
 use super::*;
 use crate::PeerPqKeyAlertSource;
+#[cfg(feature = "test-policy-overrides")]
+use crate::client::read_state::{UploadsInFlight, read_state_channel};
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, pq_pubkey_hash};
 
 /// Alice and a Bob on one home, a second Bob holding the same `nsec` on
@@ -215,6 +217,13 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         .expect("alice is invited");
     deliver_publications(&mut alice, &fixture.relay, &mut cursor).await;
     alice.accept_group_invite(&group).unwrap();
+    // Alice publishes her read state from here, as her worker would between
+    // two units.
+    alice.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    alice.close_read_state_unit();
+    alice.publish_read_state_without_oracle();
+    let published = alice.subscribe_read_state().unwrap();
+    assert!(published.borrow().peer_pq_key_alerts().unwrap().is_empty());
     other_bob.publish_key_package().await.unwrap();
     carol
         .invite_members(&group, &[fixture.bob_id.as_str()])
@@ -227,6 +236,10 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
 
     let alerts = alice.peer_pq_key_alerts().unwrap();
     assert_eq!(alerts.len(), 1, "{alerts:?}");
+    // The Commit marked every answer, so the next publish holds its alert.
+    alice.close_read_state_unit();
+    alice.publish_read_state_without_oracle();
+    assert_eq!(published.borrow().peer_pq_key_alerts().unwrap(), alerts);
     let alert = &alerts[0];
     assert_eq!(alert.source, PeerPqKeyAlertSource::Commit);
     assert_eq!(alert.account_id_hex, fixture.bob_id);
@@ -263,4 +276,70 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         Some(pins),
         alert.pinned_pq_key_hash_hex.clone().map(|pin| vec![pin])
     );
+}
+
+/// Hosts read the alerts on every conversation open and invite, so they
+/// answer while the worker is inside a long unit (mdk#4819), and an answer
+/// the user gives shows in the next read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_key_alerts_answer_while_the_worker_is_held_and_follow_the_users_answers() {
+    const WAIT: Duration = Duration::from_secs(5);
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    // Bob is pinned to one key, then offers KeyPackages with two others.
+    let bob = nostr::prelude::Keys::generate().public_key().to_hex();
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    for (keys, now) in [(vec![[1; 32]], 1), (vec![[2; 32], [3; 32]], 2)] {
+        let packages: Vec<_> = keys
+            .into_iter()
+            .map(|key| (bob.clone(), Some(key)))
+            .collect();
+        storage.check_key_package_pq_keys(&packages, now).unwrap();
+    }
+
+    let runtime = MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    let hold = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_catch_up_barrier(&alice.account_id_hex, hold.clone());
+    let catching_up = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.catch_up_accounts().await }
+    });
+    tokio::time::timeout(WAIT, hold.wait())
+        .await
+        .expect("the catch-up holds the worker");
+    let observed = || async {
+        tokio::time::timeout(WAIT, runtime.peer_pq_key_alerts("alice"))
+            .await
+            .expect("the alerts wait for no worker unit")
+            .unwrap()
+            .into_iter()
+            .map(|alert| alert.observed_pq_key_hash_hex.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let [second, third] = [[2; 32], [3; 32]].map(hex::encode::<[u8; 32]>);
+    assert_eq!(observed().await, [second.clone(), third.clone()]);
+    hold.wait().await;
+    catching_up.await.unwrap().unwrap();
+
+    runtime
+        .dismiss_peer_pq_key_alert("alice", &bob, Some(&second))
+        .await
+        .unwrap();
+    assert_eq!(observed().await, std::slice::from_ref(&third));
+    runtime
+        .confirm_peer_pq_key("alice", &bob, Some(&third))
+        .await
+        .unwrap();
+    assert!(observed().await.is_empty());
+    runtime.shutdown_and_close().await.unwrap();
 }

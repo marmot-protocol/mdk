@@ -133,7 +133,14 @@ async fn an_unmarked_publish_reads_nothing_and_a_marked_group_rebuilds_alone() {
     fn trace(event: rusqlite::trace::TraceEvent<'_>) {
         if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
             STATEMENTS.fetch_add(1, AtomicOrdering::Relaxed);
-            if sql.contains("prepared_group_image") || sql.contains("history_import") {
+            if [
+                "prepared_group_image",
+                "history_import",
+                "peer_pq_key_alerts",
+            ]
+            .iter()
+            .any(|table| sql.contains(table))
+            {
                 ACCOUNT_READS.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }

@@ -78,7 +78,7 @@ use crate::{
     AccountRecoveryStatus, AppError, AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState,
     AppGroupRecord, AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState,
     AppQuarantinedGroup, BackupRestoreStatus, BackupRestoreWatch, ChatHistoryImport,
-    GroupCommitDelivery, GroupRecoveryStatus, HistoryNotice,
+    GroupCommitDelivery, GroupRecoveryStatus, HistoryNotice, PeerPqKeyAlert,
 };
 
 const TRACE_TARGET: &str = "marmot_app::read_state";
@@ -153,6 +153,8 @@ pub(crate) struct AccountAnswers {
     pub(crate) device_link_activity: Option<Vec<crate::DeviceLinkAttempt>>,
     pub(crate) started_fresh: ReadAnswer<bool>,
     pub(crate) chat_history_imports: ReadAnswer<Vec<ChatHistoryImport>>,
+    /// The peer key alerts the user has not dismissed (mdk#4819).
+    pub(crate) peer_pq_key_alerts: ReadAnswer<Vec<PeerPqKeyAlert>>,
     /// The account's recovery status, whose notices `HistoryNotices` lists
     /// (mdk#3273 PR 8). Shared with the publisher's kept answer.
     pub(crate) recovery_status: ReadAnswer<Arc<AccountRecoveryStatus>>,
@@ -175,6 +177,7 @@ impl AccountAnswers {
             device_link_activity: _,
             started_fresh,
             chat_history_imports,
+            peer_pq_key_alerts,
             recovery_status,
         } = self;
         key_package_maintenance_status.is_ok()
@@ -183,6 +186,7 @@ impl AccountAnswers {
             && prepared_group_images.is_ok()
             && started_fresh.is_ok()
             && chat_history_imports.is_ok()
+            && peer_pq_key_alerts.is_ok()
             && recovery_status.is_ok()
     }
 
@@ -202,6 +206,7 @@ impl AccountAnswers {
             device_link_activity,
             started_fresh,
             chat_history_imports,
+            peer_pq_key_alerts,
             recovery_status,
         } = self;
         *quarantined_groups == other.quarantined_groups
@@ -233,6 +238,7 @@ impl AccountAnswers {
             && *device_link_activity == other.device_link_activity
             && same_answer(started_fresh, &other.started_fresh)
             && same_answer(chat_history_imports, &other.chat_history_imports)
+            && same_answer(peer_pq_key_alerts, &other.peer_pq_key_alerts)
             && same_recovery_status(recovery_status, &other.recovery_status)
     }
 }
@@ -726,6 +732,11 @@ impl ReadState {
     pub(crate) fn chat_history_imports(&self) -> ReadAnswer<Vec<ChatHistoryImport>> {
         self.account.chat_history_imports.clone()
     }
+
+    /// The peer key alerts the user has not dismissed, the earliest first.
+    pub(crate) fn peer_pq_key_alerts(&self) -> ReadAnswer<Vec<PeerPqKeyAlert>> {
+        self.account.peer_pq_key_alerts.clone()
+    }
 }
 
 /// The account's recovery reads (R9, mdk#3273 PR 8), from this version
@@ -1006,6 +1017,7 @@ fn empty_account_answers() -> AccountAnswers {
         device_link_activity: None,
         started_fresh: Ok(false),
         chat_history_imports: Ok(Vec::new()),
+        peer_pq_key_alerts: Ok(Vec::new()),
         recovery_status: Ok(Arc::default()),
     }
 }
@@ -2165,6 +2177,7 @@ fn account_answers(
         device_link_activity: client.device_link_activity(),
         started_fresh: arc_err(client.started_fresh()),
         chat_history_imports: arc_err(client.chat_history_imports()),
+        peer_pq_key_alerts: arc_err(client.peer_pq_key_alerts()),
         recovery_status,
     }
 }
@@ -3076,6 +3089,12 @@ pub(crate) mod oracle {
             "chat history imports",
             &state.account.chat_history_imports,
             &client.chat_history_imports(),
+        );
+        same(
+            window,
+            "peer key alerts",
+            &state.account.peer_pq_key_alerts,
+            &client.peer_pq_key_alerts(),
         );
 
         // Every stored group is in this version or listed quarantined: a

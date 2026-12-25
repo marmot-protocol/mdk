@@ -1807,9 +1807,13 @@ impl AccountManager {
         &self,
         account_ref: &str,
     ) -> Result<Vec<crate::PeerPqKeyAlert>, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::PeerPqKeyAlerts { respond }
-        })
+        self.read_from_state(
+            account_ref,
+            ReadClass::R6,
+            StateRead::DiagnosedLocal,
+            ReadState::peer_pq_key_alerts,
+            |respond| AccountWorkerCommand::PeerPqKeyAlerts { respond },
+        )
         .await
     }
 

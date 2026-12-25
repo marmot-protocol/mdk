@@ -3392,7 +3392,9 @@ impl MarmotAppRuntime {
     /// an invite's group holds such a leaf, `accept_group_invite` is refused
     /// with `PeerPqKeyUnconfirmed`, and a KeyPackage with such a key is not
     /// used to invite. An alert from a Commit stays until its leaf goes or
-    /// the user answers. Refresh on `PeerPqKeyAlertsChanged`.
+    /// the user answers. Answers from the account's last published state, so
+    /// it waits for no running work and can miss an alert that work raised
+    /// but has not published yet. Refresh on `PeerPqKeyAlertsChanged`.
     pub async fn peer_pq_key_alerts(
         &self,
         account_ref: &str,

@@ -2321,7 +2321,9 @@ not hold its account's key yet, so ask the user to check with them:
   pinned keys and drops the account's alerts for it; a held invite is accepted once each of its keys is pinned.
   `dismiss_peer_pq_key_alert` hides them and keeps the pins. A key the contact's devices all moved off is unpinned by
   itself.
-- Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group.
+- Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group. The list is the account's last
+  published state: it waits for no running work, such as a catch-up, and can miss an alert that work raised but has not
+  published yet. `accept_group_invite` checks the keys itself.
 
 ## External ratchet-tree invite consent
 
