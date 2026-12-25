@@ -279,9 +279,10 @@ Notes:
   `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`; set `CC_wasm32_unknown_unknown` to a Clang with a
   wasm32 backend if needed). It does not claim browser support for storage, the runtime, bindings, or the CLI.
 - **Debug info and incremental builds.** Dev and test builds keep only line tables (file:line backtraces) for workspace
-  crates, build dependencies at opt-level 1 without debug info, and skip incremental compilation, whose caches were
-  most of a local `target/`. Build with `CARGO_PROFILE_DEV_DEBUG=full` when you need locals in a debugger, and with
-  `CARGO_INCREMENTAL=1` for a tight edit-rebuild loop on one crate. The Nix shell also compresses linked line tables.
+  crates, build dependencies at opt-level 1 without debug info, and compile the three crates that dominate rebuilds
+  (`marmot-app`, `cgka-engine`, `storage-sqlite`) incrementally. Those caches are about half of a local `target/`: on a
+  small disk, export `CARGO_INCREMENTAL=0` and accept slower rebuilds. Build with `CARGO_PROFILE_DEV_DEBUG=full` when
+  you need locals in a debugger. The Nix shell also compresses linked line tables.
 - **Bindings libraries.** Test builds skip the bindings' staticlibs (and `marmot-c`'s cdylib); `marmot-uniffi` keeps
   its cdylib for the Swift smokes. Packaging scripts request `cargo rustc --lib --crate-type cdylib,staticlib,lib`.
 - **Workspace-hack.** Every crate takes the generated [`workspace-hack`](crates/workspace-hack/README.md) as a
