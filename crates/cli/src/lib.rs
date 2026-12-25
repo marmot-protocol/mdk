@@ -758,7 +758,7 @@ async fn execute_inner(
         Command::Whoami => {
             commands::account::whoami_command(&account_home, &app, runtime_info, account_flag)
         }
-        Command::Logout { pubkey } => commands::account::logout_command(&account_home, pubkey),
+        Command::Logout { pubkey } => commands::account::logout_command(&app, pubkey).await,
         Command::ExportNsec { pubkey } => commands::account::export_nsec_command(pubkey),
         Command::Account { command } | Command::Accounts { command } => {
             commands::account::account_command(
@@ -860,9 +860,6 @@ async fn execute_inner(
 fn daemon_socket_for_client(cli: &Cli, home: &Path) -> Option<PathBuf> {
     let socket = daemon_socket_path_for_client(cli, home);
     let explicit_daemon_socket = cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
-    if matches!(cli.command, Command::Logout { .. }) && !explicit_daemon_socket {
-        return None;
-    }
     if explicit_daemon_socket || socket.exists() {
         Some(socket)
     } else {
@@ -1571,9 +1568,9 @@ mod tests {
     };
     use super::commands::relay_stats::{relay_stats_output, relay_stats_plain};
     use super::{
-        Cli, Command, WnError, daemon, daemon_socket_for_client, default_home_from_env,
-        insert_chat_projection, npub_for_account_id, relay_endpoints,
-        resolve_dev_settlement_quiescence_ms, resolve_relay, run_from,
+        Cli, Command, WnError, daemon, default_home_from_env, insert_chat_projection,
+        npub_for_account_id, relay_endpoints, resolve_dev_settlement_quiescence_ms, resolve_relay,
+        run_from,
     };
 
     use serde_json::{Value, json};
@@ -1810,59 +1807,6 @@ mod tests {
         assert_eq!(
             resolve_dev_settlement_quiescence_ms(None, true).unwrap(),
             None
-        );
-    }
-
-    fn test_cli(command: Command) -> Cli {
-        Cli {
-            home: None,
-            socket: Some(PathBuf::from("/tmp/wnd.sock")),
-            relay: None,
-            daemon_discovery_relays: Vec::new(),
-            daemon_default_account_relays: Vec::new(),
-            secret_store: None,
-            keychain_service: None,
-            account: None,
-            json: true,
-            command,
-        }
-    }
-
-    #[test]
-    fn daemon_execute_socket_skips_implicit_logout() {
-        // WN_SOCKET makes the socket selection explicit; this regression covers
-        // the auto-discovered daemon socket path that previously forwarded
-        // `wn logout` even though the user did not pass `--socket`.
-        assert!(
-            std::env::var_os("WN_SOCKET").is_none(),
-            "run this implicit-socket regression with WN_SOCKET unset"
-        );
-
-        let home = tempfile::tempdir().expect("temp home");
-        let socket = daemon::default_socket_path(home.path());
-        std::fs::create_dir_all(socket.parent().expect("socket parent"))
-            .expect("create socket dir");
-        std::fs::File::create(&socket).expect("create placeholder socket file");
-
-        let mut cli = test_cli(Command::Logout {
-            pubkey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        });
-        cli.socket = None;
-
-        assert_eq!(daemon_socket_for_client(&cli, home.path()), None);
-    }
-
-    #[test]
-    fn daemon_execute_socket_keeps_explicit_logout() {
-        let home = Path::new("/tmp/wn-home");
-        let socket = Path::new("/tmp/wnd.sock");
-        let cli = test_cli(Command::Logout {
-            pubkey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        });
-
-        assert_eq!(
-            daemon_socket_for_client(&cli, home).as_deref(),
-            Some(socket)
         );
     }
 

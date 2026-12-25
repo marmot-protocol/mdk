@@ -473,7 +473,7 @@ fn apply_defaults_adds_daemon_account_relays_to_account_create() {
 }
 
 #[test]
-fn destructive_execute_commands_are_refused_over_daemon() {
+fn reset_is_refused_over_daemon() {
     let reset =
         blocked_daemon_execute_output(&daemon_test_cli(crate::Command::Reset { confirm: true }))
             .expect("reset should be blocked");
@@ -482,16 +482,6 @@ fn destructive_execute_commands_are_refused_over_daemon() {
     assert_eq!(reset.code, 1);
     assert_eq!(reset_json["error"]["code"], "daemon_forbidden");
     assert_eq!(reset_json["error"]["command"], "reset");
-
-    let logout = blocked_daemon_execute_output(&daemon_test_cli(crate::Command::Logout {
-        pubkey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-    }))
-    .expect("logout should be blocked");
-    let logout_json: serde_json::Value =
-        serde_json::from_str(logout.stdout.trim()).expect("logout error JSON");
-    assert_eq!(logout.code, 1);
-    assert_eq!(logout_json["error"]["code"], "daemon_forbidden");
-    assert_eq!(logout_json["error"]["command"], "logout");
 }
 
 #[tokio::test]

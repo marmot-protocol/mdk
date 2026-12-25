@@ -4,7 +4,7 @@ use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayListStatus, AccountSetupRequest, AccountSetupResult, AppError, AppStatus,
-    MarmotApp, MissingRelayListKind,
+    MarmotApp, MarmotAppRuntime, MissingRelayListKind,
 };
 use serde_json::{Value, json};
 
@@ -155,12 +155,22 @@ fn accounts_list_output(
     })
 }
 
-pub(crate) fn logout_command(
-    account_home: &AccountHome,
+pub(crate) async fn logout_command(
+    app: &MarmotApp,
+    pubkey: String,
+) -> Result<CommandOutput, WnError> {
+    let runtime = app.runtime();
+    let result = logout_command_with_runtime(&runtime, pubkey).await;
+    runtime.shutdown().await;
+    result
+}
+
+pub(crate) async fn logout_command_with_runtime(
+    runtime: &MarmotAppRuntime,
     pubkey: String,
 ) -> Result<CommandOutput, WnError> {
     let account_id = parse_public_key(&pubkey)?;
-    account_home.remove_account(&account_id)?;
+    runtime.accounts().remove_account(&account_id).await?;
     Ok(CommandOutput {
         plain: format!("logged out {}", npub_for_account_id(&account_id)?),
         json: json!({

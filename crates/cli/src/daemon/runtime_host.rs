@@ -358,8 +358,9 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
 /// Execute-path entry: reconcile under the lock, then dispatch the hosted command off the lock
 /// against a cloned runtime handle (#633). This is the common `wn group|message|chats|…` path.
 ///
-/// Local-only hosted commands (such as `wn relays repair` preview without `--apply`) bypass
-/// worker reconciliation so a preview never starts stopped workers or dials relays.
+/// Local-only hosted commands (a `wn relays repair` preview without `--apply`, and `wn logout`)
+/// bypass worker reconciliation, so they never start stopped workers or dial relays. Logout also
+/// has to work when a damaged account keeps the runtime from starting.
 pub(crate) async fn handle_app_runtime_command_request(
     cli: &Cli,
     defaults: &DaemonDefaults,
@@ -414,9 +415,10 @@ pub(crate) async fn handle_app_runtime_command_request(
 fn is_local_only_hosted_command(cli: &Cli) -> bool {
     matches!(
         &cli.command,
-        crate::Command::Relays {
-            command: crate::RelaysCommand::Repair { apply: false, .. },
-        }
+        crate::Command::Logout { .. }
+            | crate::Command::Relays {
+                command: crate::RelaysCommand::Repair { apply: false, .. },
+            }
     )
 }
 
@@ -435,6 +437,9 @@ async fn dispatch_hosted_runtime_command(
     };
 
     let output = match cli.command.clone() {
+        crate::Command::Logout { pubkey } => {
+            crate::commands::account::logout_command_with_runtime(runtime, pubkey).await
+        }
         crate::Command::Devices { command } => {
             crate::commands::devices::devices_command_with_runtime(
                 &account_home,
@@ -597,6 +602,7 @@ async fn dispatch_hosted_runtime_command(
 
 pub(crate) fn is_hosted_runtime_command(cli: &Cli) -> bool {
     match &cli.command {
+        crate::Command::Logout { .. } => true,
         crate::Command::Devices { .. } => true,
         crate::Command::UsageDiagnostics { .. } => true,
         crate::Command::Group { .. } | crate::Command::Groups { .. } => true,
