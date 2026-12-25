@@ -120,7 +120,6 @@ fn host_reads(
         Waits UnrecognizedSignIns {}
         Waits RemovedDeviceLeftoverChats {}
         Waits CompromiseWarning {}
-        Waits PeerPqKeyAlerts {}
         Waits KeyPackageRefreshOverdue {}
         Waits BackupSettings {}
         Waits ChatsClosedToLinkedDevices {}
@@ -145,10 +144,10 @@ fn host_reads(
     }
 }
 
-/// The reads that answer from A (mdk#3273 PRs 3, 4, 5 and 8), each through its
-/// host wrapper while `behind` holds the worker: every one answers before the
-/// unit ends, and none queues on the worker, so neither its class's series
-/// nor the unit's counts it. The group reads find their group hydrated, so
+/// The reads that answer from A (mdk#3273 PRs 3, 4, 5 and 8; mdk#4819), each
+/// through its host wrapper while `behind` holds the worker: every one answers
+/// before the unit ends, and none queues on the worker, so neither its class's
+/// series nor the unit's counts it. The group reads find their group hydrated, so
 /// they send no hydration request.
 async fn reads_from_published_state(
     accounts: &AccountManager,
@@ -164,6 +163,7 @@ async fn reads_from_published_state(
             RuntimeOp::ReadQueueR2,
             RuntimeOp::ReadQueueR3,
             RuntimeOp::ReadQueueR4,
+            RuntimeOp::ReadQueueR6,
             RuntimeOp::ReadQueueR7,
             RuntimeOp::ReadQueueR9,
         ]
@@ -225,6 +225,7 @@ async fn reads_from_published_state(
     ));
     answers!(started_fresh).unwrap();
     answers!(chat_history_imports).unwrap();
+    answers!(peer_pq_key_alerts).unwrap();
     answers!(history_notices).unwrap();
     answers!(account_recovery_status).unwrap();
     answers!(group_recovery_status, group).unwrap();

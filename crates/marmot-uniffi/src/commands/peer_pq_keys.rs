@@ -15,7 +15,9 @@ impl Marmot {
     /// devices not yet holding its account's key; ask the user to check with
     /// them. While an invite's group holds such a key, `accept_group_invite`
     /// fails with `PeerPqKeyUnconfirmed`.
-    /// Refresh on `PeerPqKeyAlertsChanged`.
+    /// Answers from the account's last published state: it waits for no
+    /// running work, and can miss an alert that work raised but has not
+    /// published yet. Refresh on `PeerPqKeyAlertsChanged`.
     pub async fn peer_pq_key_alerts(
         &self,
         account_ref: String,

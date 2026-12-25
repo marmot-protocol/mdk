@@ -839,9 +839,10 @@ the [shared contract](../marmot-uniffi/README.md#compromise-warning).
 
 ## Peer key alerts
 
-`marmot_peer_pq_key_alerts` blocks on the account worker, reads local state only, and writes the account's peer key
-alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`. `source` is a
-`MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
+`marmot_peer_pq_key_alerts` answers from the account's last published state, without a wait for running work, and
+writes its peer key alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`.
+`source` is a `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a
+`MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
 `marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
 the key seen, adding it to the account's pinned keys; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the
 pins. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
