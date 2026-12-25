@@ -3126,6 +3126,145 @@ async fn reordering_queued_work_wakes_the_worker_only_when_the_order_changes() {
     );
 }
 
+/// Approve automatic downloads as a host does. The update that comes first
+/// revokes the previous approval and pauses automatic work.
+async fn approve_automatic_downloads(runtime: &crate::MarmotAppRuntime) {
+    let generation = runtime
+        .begin_attachment_permission_update("alice")
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .set_attachment_automatic_permission("alice", generation, all_attachment_permission())
+            .await
+            .unwrap()
+    );
+}
+
+/// A repeated request for a paused download resumes it when the host permits
+/// it again, keeps its retry delay and wakes the worker once. Without approval
+/// the request changes and wakes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_request_resumes_a_paused_download_only_once_permitted() {
+    let (_dir, mut client, storage, _reference) = offline_fixture().await;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
+    let runtime = client.app.runtime();
+    let app = storage.app_storage();
+    let group = GroupId::new(vec![0xab; 16]);
+    let request = || async {
+        runtime
+            .request_automatic_attachment("alice", &group, automatic_target())
+            .await
+            .unwrap()
+    };
+    let state =
+        |request: &crate::AutomaticAttachmentRequest| request.status.as_ref().unwrap().state;
+    approve_automatic_downloads(&runtime).await;
+    assert!(request().await.newly_queued);
+    let now = crate::unix_now_seconds();
+    let retry_at = now + 600;
+    let job = claim_due(&storage, &first_due(&storage, now), now);
+    assert!(
+        app.fail_attachment_acquisition(&job, Some(retry_at))
+            .unwrap()
+    );
+    runtime
+        .begin_attachment_permission_update("alice")
+        .await
+        .unwrap();
+    let mut work = client.app.inner.presentation_signals.subscribe_work();
+    work.mark_unchanged();
+
+    let refused = request().await;
+    assert_eq!(
+        state(&refused),
+        storage_sqlite::AttachmentTransferState::Paused
+    );
+    assert!(!refused.newly_queued);
+    assert!(
+        !work.has_changed().unwrap(),
+        "nothing to do without approval"
+    );
+
+    // The approval is in place, but no pass has released the download yet.
+    approve_automatic_downloads(&runtime).await;
+    work.mark_unchanged();
+    let resumed = request().await;
+    assert_eq!(
+        state(&resumed),
+        storage_sqlite::AttachmentTransferState::Queued
+    );
+    assert!(resumed.newly_queued);
+    assert!(
+        work.has_changed().unwrap(),
+        "the worker learns of the download"
+    );
+    let due = |at| app.due_attachment_acquisitions(at, 1).unwrap().len();
+    assert_eq!(
+        (due(retry_at - 1), due(retry_at)),
+        (0, 1),
+        "retry delay kept"
+    );
+
+    work.mark_unchanged();
+    assert!(!request().await.newly_queued);
+    assert!(!work.has_changed().unwrap(), "a repeat wakes nothing");
+}
+
+/// A download paused while it runs and approved again before its lease ends
+/// resumes in the pass that finds the lease over. That pass has no successor
+/// to leave it to: a paused row has no due time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pass_after_a_paused_lease_resumes_a_permitted_download() {
+    let (dir, mut client, storage, _reference) = offline_fixture().await;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
+    let runtime = client.app.runtime();
+    let app = storage.app_storage();
+    let (http, _completions) = context();
+    let mut admission = Admission::default();
+    // The worker's once-only restart reclaim happens before the attempt.
+    schedule_through_permit(&client, &runtime.shared, &http, &mut admission).await;
+    // From here on no pass may start a transfer.
+    admission.permit = None;
+    let _permits = http.permits.clone().acquire_many_owned(4).await.unwrap();
+    approve_automatic_downloads(&runtime).await;
+    let group = GroupId::new(vec![0xab; 16]);
+    let request = || async {
+        runtime
+            .request_automatic_attachment("alice", &group, automatic_target())
+            .await
+            .unwrap()
+    };
+    request().await;
+    let now = crate::unix_now_seconds();
+    let _unrecorded = claim_due(&storage, &first_due(&storage, now), now);
+    approve_automatic_downloads(&runtime).await;
+    let repeated = request().await;
+    assert_eq!(
+        repeated.status.unwrap().state,
+        storage_sqlite::AttachmentTransferState::Paused
+    );
+    assert!(!repeated.newly_queued, "the running attempt settles first");
+    schedule(&client, &runtime.shared, &http, &mut admission).unwrap();
+    assert!(
+        app.due_attachment_acquisitions(now + LEASE_SECONDS - 1, 1)
+            .unwrap()
+            .is_empty(),
+        "the running attempt keeps its lease"
+    );
+
+    let lease_over = now + LEASE_SECONDS;
+    test_clock::set_now(dir.path(), lease_over);
+    schedule(&client, &runtime.shared, &http, &mut admission).unwrap();
+    assert_eq!(
+        transfer_status(&app, GROUP, lease_over).state,
+        storage_sqlite::AttachmentTransferState::Queued
+    );
+    test_clock::clear(dir.path());
+}
+
 /// Teardown (`deactivate_account` / `remove_account`) must wait for every
 /// worker-spawned blocking housekeeping task (`media_sweep`, `legacy_migration`,
 /// `upload_promotion`, `wipe_stale`) to drain before dropping caches and

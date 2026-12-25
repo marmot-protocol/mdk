@@ -184,11 +184,13 @@ impl SqliteAppStorage {
         if !host_allowed || !allowed_categories.into_iter().any(|allowed| allowed) {
             return Ok(0);
         }
-        // The common worker tick stays read-only. A concurrent pause after this
-        // check is picked up by the next tick; the transaction reselects rows.
+        // A pass with nothing paused stays read-only. The approval that ends a
+        // later pause wakes its own pass; the transaction reselects rows.
+        let now = u64_to_i64(now)?;
         let paused: bool = self.lock()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition WHERE permission_paused=1 AND state=5)",
-            [], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition WHERE permission_paused=1 AND state=5)
+                OR EXISTS(SELECT 1 FROM attachment_acquisition WHERE permission_paused=1 AND state=1 AND due<=?1)",
+            [now], |row| row.get(0),
         ).storage()?;
         if !paused {
             return Ok(0);
@@ -196,6 +198,15 @@ impl SqliteAppStorage {
         let own_lower = own_account_id_hex.to_ascii_lowercase();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
+            // An attempt paused while running whose lease ended without a
+            // recorded result. Parked here, before the selection, it resumes in
+            // this pass; parked later it would wait for a wake nobody owes it.
+            conn.execute(
+                "UPDATE attachment_acquisition SET state=5,due=NULL,attempt=NULL
+                 WHERE permission_paused=1 AND state=1 AND due<=?1",
+                [now],
+            )
+            .storage()?;
             let mut tokens = Vec::new();
             for (category, allowed) in allowed_categories.into_iter().enumerate() {
                 if !allowed {
@@ -246,7 +257,7 @@ impl SqliteAppStorage {
                 conn.execute(
                     "UPDATE attachment_acquisition SET state=0,due=max(?2,retry_not_before),permission_paused=0
                      WHERE token=?1",
-                    params![token, u64_to_i64(now)?],
+                    params![token, now],
                 )
                 .storage()?;
             }
@@ -464,7 +475,28 @@ impl SqliteAppStorage {
             }
             if let Some(reference) = status.as_ref().and_then(|s| s.reference.as_ref()) {
                 let paused: bool = self.lock()?.query_row("SELECT permission_paused FROM attachment_acquisition WHERE token=?1", [&reference.token], |r| r.get(0)).storage()?;
-                if paused { return Ok((status, false, false)); }
+                if paused {
+                    // Permitted again but not yet released by a pass: resume it
+                    // under its existing backoff. An attempt still running
+                    // (state 1) settles first.
+                    let released = automatic
+                        && self.lock()?.execute(
+                            "UPDATE attachment_acquisition SET state=0,due=max(?2,retry_not_before),permission_paused=0
+                             WHERE token=?1 AND state=5",
+                            params![reference.token, u64_to_i64(now)?],
+                        ).storage()? == 1;
+                    if !released { return Ok((status, false, false)); }
+                    let status = self.attachment_transfer_status(
+                        group,
+                        &selected.message_id_hex,
+                        &selected.source_message_id_hex,
+                        index,
+                        now,
+                        automatic,
+                    )?;
+                    let reprioritized = self.prioritize_queued_automatic(status.as_ref(), now)?;
+                    return Ok((status, true, reprioritized));
+                }
             }
             if let Some(reason) = effective_block_reason {
                 return Ok((

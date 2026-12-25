@@ -2221,10 +2221,10 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
         );
         assert_eq!(partial_usage(&store), 6);
         assert_eq!(
-            automatic_request(&app, "one", true).0.unwrap().state,
+            automatic_request(&app, "one", false).0.unwrap().state,
             AttachmentTransferState::Paused
         );
-        assert!(!automatic_request(&app, "one", true).1);
+        assert!(!automatic_request(&app, "one", false).1);
         assert!(candidates(&app, now + 1000, true).is_empty());
         assert_eq!(
             app.resume_permitted_attachments(now + 2, [false; 4])
@@ -2471,6 +2471,45 @@ fn attachment_terminal_failure_clears_permission_pause() {
             assert!(app.due_attachment_acquisitions(40, 64).unwrap().is_empty());
         }
     }
+}
+
+/// Attempts paused while running that never record a result stay charged and
+/// wait out the retry delay of their pause, so they cannot restart in a loop.
+#[test]
+fn an_expired_paused_lease_keeps_its_retry_delay_and_its_charge() {
+    let (_store, app, asset) = requested_automatically("one");
+    let mut now = 12;
+    for _ in 0..4 {
+        claim(&app, &asset, now, now + 10);
+        app.pause_automatic_attachments(now + 9).unwrap();
+        let (lease_over, retry_at) = (now + 10, now + 9 + 15);
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over - 1, [true; 4])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over, [false; 4])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over, [true; 4])
+                .unwrap(),
+            1
+        );
+        assert_eq!(due(&app, &asset), Some(retry_at));
+        now = retry_at;
+    }
+    assert!(
+        app.claim_attachment_acquisition(&asset, now, now + 10)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        transfer(&app, "one", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
 }
 
 #[test]
