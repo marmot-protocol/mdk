@@ -3271,15 +3271,13 @@ async fn recovery_runner_hears_the_pools_reconnects() {
     let cooling = || account.health(RELAY).cooldown.is_some();
     // The pool publishes the relay's URL as it parsed it, with a slash.
     let published = format!("{RELAY}/");
-    // A connection made before the runner first looks ends nothing.
-    host.connect(&published);
     let (runner, handle) = runner(&host, policy);
     let task = runner.spawn();
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(cooling());
     assert_eq!(relay.requests(), 0, "every unit is cooling");
 
-    // The pool connects it again: the idle task wakes, ends the cooldown,
+    // The pool connects it: the idle task wakes, ends the cooldown,
     // and the survey that follows reads the tails.
     let turns = host.debt_turns();
     host.connect(&published);
@@ -3289,6 +3287,183 @@ async fn recovery_runner_hears_the_pools_reconnects() {
 
     handle.shutdown();
     task.await.unwrap();
+}
+
+/// A cooldown an earlier session stored does not hold live frames for its
+/// whole length once a new runner finds the relay connected (mdk#4908).
+#[tokio::test(start_paused = true)]
+async fn a_new_runner_probes_a_connected_relays_stored_cooldown() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(every([1; 32], t0 - HOUR, t0, 20 * 60))
+        .build();
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let policy = account.cool_relay(&route, t0);
+    host.set_capture(vec![route.clone()], t0 - HOUR, t0);
+    host.connect(&format!("{RELAY}/"));
+    assert!(!host.fences().await.is_empty(), "live frames wait");
+
+    let (runner, handle) = runner(&host, policy);
+    let task = runner.spawn();
+    wait_until("the probe", WAIT, || {
+        account.health(RELAY).cooldown.is_none()
+    })
+    .await;
+    account.assert_recovered(RELAY);
+    wait_until("the missed history", WAIT, || {
+        account.admitted_events() == 3
+    })
+    .await;
+    let admitted = account.admitted();
+    assert!(admitted.is_sorted(), "oldest first: {admitted:?}");
+    assert!(host.fences().await.is_empty(), "then live frames go out");
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_startup_probe_waits_for_a_new_signal_and_keeps_the_backoff() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    relay.set_reachable(false);
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let policy = account.cool_relay(&route, t0);
+    let stored = account.health(RELAY);
+    host.connect(RELAY);
+
+    let (mut runner, handle) = runner(&host, policy);
+    clock.advance(1);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    let failed = account.health(RELAY);
+    assert_eq!(failed.cooldown_step, stored.cooldown_step + 1);
+    let ((stored_since, stored_until), (since, until)) =
+        (stored.cooldown.unwrap(), failed.cooldown.unwrap());
+    assert_eq!(since, stored_since, "the same outage");
+    assert!(until > stored_until);
+
+    // Neither time inside the cooldown nor a flap grants a second one.
+    clock.advance(policy.unit.unreachable_retry_seconds);
+    assert!(idle(runner.step().await).is_some());
+    host.connect(RELAY);
+    assert!(idle(runner.step().await).is_some());
+
+    relay.set_reachable(true);
+    handle.connectivity_restored();
+    host.connect(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    account.assert_recovered(RELAY);
+}
+
+/// A relay that owes no history but only a due re-check is probed too, as
+/// after a reconnect.
+#[tokio::test(start_paused = true)]
+async fn a_new_runner_probes_a_cooling_relay_that_only_a_recheck_waits_on() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    record_caps(&account.app, RELAY, caps(500, true), t0);
+    account.live_boundary(&route, RELAY, t0 - HOUR, t0);
+    assert!(account.debt(&route, RELAY, t0 - 1).is_empty());
+    let policy = account.cool_relay(&route, t0);
+    let last_check = t0 - policy.unit.recheck_interval_seconds;
+    account.rechecked(&route, RELAY, last_check);
+    host.connect(RELAY);
+    let (mut runner, _handle) = runner(&host, policy);
+    let _ = run_until_idle(&mut runner, 10).await;
+    assert!(!relay.comparisons().is_empty());
+    account.assert_recovered(RELAY);
+}
+
+/// While maintenance is paused, only the relay a held live frame waits on is
+/// probed; the quiet one keeps its probe for the resume.
+#[tokio::test(start_paused = true)]
+async fn a_paused_new_runner_probes_only_the_relay_a_held_frame_waits_on() {
+    let (account, clock, t0) = timed_account();
+    let (held, quiet) = (group(1), group(2));
+    let policy = account.cool_relay(&held, t0);
+    for _ in 0..policy.unit.cooldown_after_unreachable {
+        account
+            .app
+            .settle_recovery_unit(&quiet, OTHER_RELAY, Outcome::Unreachable, &policy.unit, t0)
+            .unwrap();
+    }
+    let held_relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let quiet_relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&held, &[RELAY]), required(&quiet, &[OTHER_RELAY])],
+        &[&held_relay, &quiet_relay],
+    );
+    for (route, relay) in [(&held, RELAY), (&quiet, OTHER_RELAY)] {
+        account.goal(route, t0 - HOUR);
+        host.tails.stand(route, relay, t0);
+        host.connect(relay);
+    }
+    host.set_held_frames(BTreeSet::from([held.clone()]));
+
+    let (runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+    let task = runner.spawn();
+    wait_until("the held probe", WAIT, || {
+        account.health(RELAY).cooldown.is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(quiet_relay.requests(), 0, "paused");
+
+    handle.set_paused(false);
+    wait_until("the quiet probe", WAIT, || {
+        account.health(OTHER_RELAY).cooldown.is_none()
+    })
+    .await;
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// Without a cooldown, a connection made before the first look still changes
+/// nothing: a short retry wait an earlier session stored runs its course.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_connection_ends_no_wait_without_a_cooldown() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let policy = test_policy();
+    account
+        .app
+        .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
+        .unwrap();
+    host.connect(RELAY);
+    let (mut runner, _handle) = runner(&host, policy);
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + policy.unit.unreachable_retry_seconds)
+    );
+    assert_eq!(relay.requests(), 0);
+}
+
+/// Only a cooldown found at the first look earns the startup probe: a relay
+/// that starts to cool in this session waits, as before.
+#[tokio::test(start_paused = true)]
+async fn a_cooldown_that_starts_in_this_session_earns_no_startup_probe() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    relay.set_reachable(false);
+    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    host.connect(RELAY);
+    let policy = test_policy();
+    let (mut runner, _handle) = runner(&host, policy);
+    for attempt in 0..policy.unit.cooldown_after_unreachable {
+        if attempt > 0 {
+            clock.advance(policy.unit.unreachable_retry_seconds);
+        }
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    }
+    let (_, until) = account.health(RELAY).cooldown.unwrap();
+    assert!(clock.now() < until, "still cooling");
+    assert!(idle(runner.step().await).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

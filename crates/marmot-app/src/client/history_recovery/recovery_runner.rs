@@ -830,6 +830,9 @@ pub(crate) struct RecoveryRunner<H> {
     reconnect_failures: u32,
     /// The relay pool's connection feed, once the host has a pool.
     connections: Option<Connections>,
+    /// Relays that had already connected at the first look at the pool and that
+    /// no survey has met yet ([`Self::note_stored_cooldowns`]).
+    first_connected: BTreeSet<String>,
     /// The account breaker's pause last reported, so each pause logs once.
     reported_pause: Option<u64>,
     /// Routes that were in a survey's held scope while catching up, so the next
@@ -1109,6 +1112,9 @@ impl PrepareExit {
 
 struct PreparedPick {
     survey: select::Survey,
+    /// Whether the survey met a relay's stored cooldown and added it to the
+    /// reconnects.
+    stored_cooldowns: bool,
     hints: PriorityHints,
     admission_due: Option<u64>,
     now: u64,
@@ -2394,6 +2400,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             survey_failures: 0,
             reconnect_failures: 0,
             connections: None,
+            first_connected: BTreeSet::new(),
             reported_pause: None,
             paused_catching_up_held: BTreeSet::new(),
             known_catching_up: Arc::new(BTreeSet::new()),
@@ -2846,7 +2853,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn prepare_pick(
         &mut self,
         pass: Option<&PassBound>,
-        active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
+        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<PreparedPick, PrepareExit> {
         if pass.is_none() {
             let _ = self.wake.borrow_and_update();
@@ -2893,14 +2900,22 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             return Ok(prepared);
         }
-        let _ = self.take_reconnects_with_lanes(pass, active, None).await?;
-        self.survey_for_pick(pass).await
+        let lanes = active
+            .as_mut()
+            .map(|(lanes, in_flight)| (&mut **lanes, &mut **in_flight));
+        let _ = self.take_reconnects_with_lanes(pass, lanes, None).await?;
+        let prepared = self.survey_for_pick(pass).await?;
+        if prepared.stored_cooldowns && self.take_reconnects_with_lanes(pass, active, None).await? {
+            return self.survey_for_pick(pass).await;
+        }
+        Ok(prepared)
     }
 
     /// Shared survey preparation for both background multi-lane planning and
     /// foreground single-step passes: drains admission, runs the survey debt
     /// turn (races, suspensions, epoch-gap visits, unit survey), reports any
-    /// account pause, merges priority hints, and enforces [`WakeScope`].
+    /// account pause, merges priority hints, enforces [`WakeScope`], and notes
+    /// stored cooldowns.
     async fn survey_for_pick(
         &mut self,
         pass: Option<&PassBound>,
@@ -3177,8 +3192,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     .retain(|candidate| hints.held.contains(&candidate.key.route));
             }
         }
+        let stored_cooldowns = self.note_stored_cooldowns(&survey);
         Ok(PreparedPick {
             survey,
+            stored_cooldowns,
             hints,
             admission_due,
             now,
@@ -3199,6 +3216,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             admission_due,
             now,
             wake_scope,
+            ..
         } = match self.prepare_pick(None, Some((lanes, in_flight))).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit,
@@ -3320,6 +3338,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             admission_due,
             now,
             wake_scope,
+            ..
         } = match self.prepare_pick(pass, None).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit.into_step(),
@@ -3767,9 +3786,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     }
 
     /// Add the relays the pool has connected again since the last look to
-    /// the reconnects. The first look, once the host has a pool, only takes
-    /// the generations it publishes then: a connection made before it ends
-    /// no cooldown, as one made before the runner was built never did.
+    /// the reconnects. The first look, once the host has a pool, takes the
+    /// generations it publishes then; what those connections earn waits for a
+    /// survey ([`Self::note_stored_cooldowns`]).
     fn note_reconnects(&mut self) {
         let moved = match self.connections.as_mut() {
             Some(connections) => connections.moved(),
@@ -3778,12 +3797,42 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     let seen = feed.borrow_and_update().clone();
                     Connections { feed, seen }
                 });
+                if let Some(connections) = &self.connections {
+                    self.first_connected = connections
+                        .seen
+                        .keys()
+                        .map(|relay| transport_nostr::canonical_relay(relay))
+                        .collect();
+                }
                 return;
             }
         };
         if !moved.is_empty() {
             self.reconnected().extend(moved);
         }
+    }
+
+    /// Add to the reconnects each relay that had connected by the first look
+    /// and that `survey`, the first to meet it, finds cooling: an earlier
+    /// session stored that cooldown, and this one's connection earns the one
+    /// probe a reconnect would (mdk#4908). A relay met without a cooldown is
+    /// done, so one that starts later in the session waits as before. Returns
+    /// whether it added any.
+    fn note_stored_cooldowns(&mut self, survey: &select::Survey) -> bool {
+        if self.first_connected.is_empty() {
+            return false;
+        }
+        let mut cooling = BTreeSet::new();
+        for candidate in survey.candidates.iter().chain(&survey.rechecks) {
+            if self.first_connected.remove(&candidate.key.relay)
+                && candidate.relay_cooldown.is_some()
+            {
+                cooling.insert(candidate.key.relay.clone());
+            }
+        }
+        let added = !cooling.is_empty();
+        self.reconnected().extend(cooling);
+        added
     }
 
     /// When an idle task wakes: at `next_due`, or sooner while a reconnect
