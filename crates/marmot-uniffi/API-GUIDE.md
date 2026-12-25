@@ -27,6 +27,8 @@ its lifetime helpers and compatibility-only entry points.
   **Lower-level** means an intentional custom-client/primitive surface.
   **Compatibility** means a newer path is recommended for that listed use case; it is not
   a formal deprecation annotation, removal promise or requirement to rewrite custom clients.
+  **Deprecated** means the method is going away: its entry names the release that announced it and
+  what to use instead. It works in that release and the next one, and a later one may remove it.
   **Host callback** means implement it in the host, not call it as a runtime command.
 - In the generated reference, source links lead to the Rust definitions. DTO field and variant
   definitions live in [conversions](src/conversions/), [errors](src/errors.rs),
@@ -3197,7 +3199,7 @@ Clear all explicitly trusted sender public keys for this account. Returns whethe
 
 ### `Marmot::begin_attachment_permission_update`
 
-Deprecated compatibility shim: revoke automatic permission for this account before asynchronous network/preference evaluation. Prefer `begin_network_class_update` and `set_runtime_network_class`. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+**Deprecated since 0.24.0:** use `begin_network_class_update`. Revoke automatic permission for this account before asynchronous network/preference evaluation. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 ### `Marmot::request_automatic_attachment`
 
@@ -3205,7 +3207,7 @@ Submit idempotent automatic demand for an authoritative original source slot. Re
 
 ### `Marmot::set_attachment_automatic_permission`
 
-Apply media-category permission using the generation captured before evaluating host policy. False means stale, foreign or already consumed; it is not permission to retry with a fresh token. Approval is runtime-only and cannot override the durable automatic policy. See the [permission lifecycle](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+**Deprecated since 0.24.0:** use `set_runtime_network_class`, and `set_automatic_fetch_policy` for the media categories. Apply media-category permission using the generation captured before evaluating host policy. False means stale, foreign or already consumed; it is not permission to retry with a fresh token. Approval is runtime-only. It replaces the category rules of `set_automatic_fetch_policy`, but `AttachmentDownloadPolicy.automatic=false` and the sender and host rules still apply. See the [permission lifecycle](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 </details>
 

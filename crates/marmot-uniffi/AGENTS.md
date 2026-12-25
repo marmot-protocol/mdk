@@ -129,6 +129,10 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
   a supported primitive as deprecated simply because a chat-screen projection exists. State a
   replacement and its scope for compatibility recommendations; claim formal deprecation only when
   the source actually declares it. Preserve non-chat consumers.
+- Retire a method in two steps. First mark it in its rustdoc and in both guides, "Deprecated since <version>: use
+  `<replacement>`", with a `### Deprecated` fragment for each binding. It keeps working in that release and the next.
+  After that, once no White Noise app (iOS, Mac, Android, Linux) calls it outside its copy of the generated bindings,
+  delete it together with its C function, under `### Breaking changes`.
 - Keep detailed contracts in `CHAT-LIST-ROWS.md`, `CONVERSATION-WINDOW.md`, `LOCAL-SENDS.md`, `POLLS.md`,
   `ATTACHMENT-HISTORY.md`, `ATTACHMENT-ACCESS.md` and linked architecture docs; make the README the discoverable
   entry point rather than accumulating unindexed release snippets. Source/binary pairing, ownership, cancellation,

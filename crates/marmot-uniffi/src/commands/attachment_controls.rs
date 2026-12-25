@@ -116,8 +116,8 @@ impl Marmot {
             .clear_trusted_fetch_senders(&account_ref)
             .await?)
     }
-    /// Deprecated compatibility shim: revoke automatic permission before
-    /// evaluating new host network policy. Prefer `begin_network_class_update`.
+    /// Deprecated since 0.24.0: use `begin_network_class_update`.
+    /// Revoke automatic permission before evaluating new host network policy.
     pub async fn begin_attachment_permission_update(
         &self,
         account_ref: String,
@@ -127,6 +127,8 @@ impl Marmot {
             .begin_attachment_permission_update(&account_ref)
             .await?)
     }
+    /// Deprecated since 0.24.0: use `set_runtime_network_class`, and
+    /// `set_automatic_fetch_policy` for the media categories.
     /// Apply a single-use generation; false means stale, foreign, or already used.
     pub async fn set_attachment_automatic_permission(
         &self,
