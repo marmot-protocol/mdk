@@ -432,22 +432,20 @@ pub enum MarmotKitError {
     /// space is available.
     #[error("storage full: {details}")]
     StorageFull { details: String },
+    // This and the next four are typed, not `Runtime`, so a key-backup screen
+    // need not parse text (#543, #544).
     /// The account exists but its raw private key could not be located in the
     /// keystore — e.g. a public-only / watch-only account, or a secret that was
-    /// never loaded. Distinct, typed variant (#543) so a key-backup surface can
-    /// tell "this account has no exportable key" apart from a generic runtime
-    /// failure without string-parsing.
+    /// never loaded.
     #[error("account secret not found: {details}")]
     SecretNotFound { details: String },
     /// The platform secret store / keychain is locked, uninitialized, or
-    /// otherwise unavailable, so the raw private key could not be read. Typed
-    /// variant (#543) so a key-backup surface can prompt the user to unlock the
-    /// keystore rather than reporting an opaque runtime error.
+    /// otherwise unavailable, so the raw private key could not be read. Prompt
+    /// the user to unlock it.
     #[error("account keystore unavailable: {details}")]
     KeystoreUnavailable { details: String },
     /// The user supplied an empty passphrase for NIP-49 encrypted key export.
-    /// Distinct typed variant (#544) so backup UI can keep the user in the
-    /// passphrase sheet instead of showing a generic runtime failure.
+    /// Keep them in the passphrase sheet.
     #[error("passphrase cannot be empty")]
     EmptyPassphrase,
     /// NIP-49 encryption failed after keystore access succeeded. Carries only
@@ -455,9 +453,7 @@ pub enum MarmotKitError {
     #[error("encrypted secret-key export failed: {details}")]
     EncryptionFailed { details: String },
     /// A filesystem IO error while reading the key, appending the reveal audit
-    /// entry, or persisting the NIP-49 key-security byte. Typed variant (#543)
-    /// so a key-backup surface can distinguish disk failures from arbitrary
-    /// runtime faults.
+    /// entry, or persisting the NIP-49 key-security byte.
     #[error("io error: {details}")]
     Io { details: String },
     /// The account is configured for external signing, but this runtime has no
@@ -546,6 +542,11 @@ pub enum MarmotKitError {
     /// Recovery must restart its authenticated challenge, not retry the grant.
     #[error("group recovery requires a fresh challenge")]
     GroupRecoverySourceMismatch { group_id_hex: String },
+    /// MDK refused this, and `code` says why. The API guide names the codes to
+    /// act on under each method; handle any other as a plain failure.
+    // The text is the bare code because C hosts read it from the last error.
+    #[error("{code}")]
+    Refused { code: String },
     #[error("marmot runtime error: {details}")]
     Runtime { details: String },
     /// The account worker is completing an exclusive catch-up and definitely
@@ -695,9 +696,12 @@ impl From<&AppError> for MarmotKitError {
                     account_ref: account_ref.clone(),
                 }
             }
+            AppError::DeviceGroupRefused(code) => Self::Refused {
+                code: (*code).to_owned(),
+            },
             // A device-group root opened with device groups turned off.
-            AppError::ExperimentalDeviceGroupsRequired => Self::Runtime {
-                details: "experimental_device_groups_required".to_owned(),
+            AppError::ExperimentalDeviceGroupsRequired => Self::Refused {
+                code: "experimental_device_groups_required".to_owned(),
             },
             // #543: reveal_nsec must surface its required failure modes as typed
             // FFI errors, not the untyped `Runtime` bucket, so a key-backup
@@ -1726,13 +1730,26 @@ mod tests {
         );
     }
 
-    /// mdk#3012: refusing a device-group root opened with device groups off
-    /// reaches hosts as the code the README documents.
+    /// Hosts act on the code of a device-group refusal, a root opened with
+    /// device groups off (mdk#3012) included, so it crosses unchanged.
     #[test]
-    fn a_device_group_root_refusal_crosses_ffi_as_its_documented_code() {
-        let ffi: MarmotKitError = (&AppError::ExperimentalDeviceGroupsRequired).into();
-        assert!(matches!(ffi, MarmotKitError::Runtime { details }
-            if details == "experimental_device_groups_required"));
+    fn a_device_group_refusal_crosses_ffi_as_its_documented_code() {
+        for (refusal, documented) in [
+            (
+                AppError::DeviceGroupRefused("device_group_busy"),
+                "device_group_busy",
+            ),
+            (
+                AppError::ExperimentalDeviceGroupsRequired,
+                "experimental_device_groups_required",
+            ),
+        ] {
+            let ffi = MarmotKitError::from(refusal);
+            assert!(
+                matches!(&ffi, MarmotKitError::Refused { code } if code == documented),
+                "{ffi:?}"
+            );
+        }
     }
 
     /// mdk#2158: an attachment whose epoch the group left, or whose group is

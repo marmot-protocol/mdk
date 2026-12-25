@@ -1,0 +1,3 @@
+### Breaking changes
+
+- A refused device-group call, such as renaming or linking a device, now fails with the new `MarmotKitError.Refused { code }` instead of `Runtime` (#4936). `code` is the reason alone, for example `device_group_busy`; before, it had to be cut out of `Runtime.details`, `device group refused: device_group_busy`. The reasons themselves have not changed. **Code that looks for them in `Runtime.details` still compiles but no longer finds them**, so move it to `code` in the same app release that takes this library: `case .Refused(let code)` in Swift, `is MarmotKitException.Refused` in Kotlin.

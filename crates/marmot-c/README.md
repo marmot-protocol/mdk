@@ -161,6 +161,10 @@ Keep native retry work and confirmed state, including when a crash or expired bo
 none of the group's relays is one MDK may send to, so nothing was sent and a retry fails the same way while the
 group's relays stay the same.
 
+`MARMOT_STATUS_REFUSED` (145) reports the shared [coded refusal](../marmot-uniffi/README.md#runtime-lifecycle-threads-and-errors):
+`marmot_last_error_message()` is then exactly the code, such as `device_group_busy`, so compare the whole string. The
+[shared guide](../marmot-uniffi/API-GUIDE.md) names the codes to act on under the method of the same name.
+
 ## Rules of the road
 
 - Every fallible function returns `MarmotStatus` (`MARMOT_STATUS_OK` is

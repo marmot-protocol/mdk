@@ -1,0 +1,3 @@
+### Breaking changes
+
+- A refused device-group call, such as renaming or linking a device, now returns the new `MARMOT_STATUS_REFUSED` (145) instead of `MARMOT_STATUS_RUNTIME` (31), and `marmot_last_error_message()` is then exactly the reason, for example `device_group_busy` (#4936). Before, it read `marmot runtime error: device group refused: device_group_busy`. The reasons themselves have not changed. **Code that checks for `MARMOT_STATUS_RUNTIME` or cuts off that prefix still compiles but no longer finds them**, so check the new status and compare the whole message in the same release that takes this library.

@@ -37,7 +37,7 @@ impl Marmot {
     /// Rename one of this account's devices, this one included, by its
     /// `slot_id_hex` from `linked_devices`: one roster commit in the device
     /// group. Any device may rename any device. The label is at most 64
-    /// bytes of UTF-8; empty clears it. Refused with `DeviceGroupRefused`:
+    /// bytes of UTF-8; empty clears it. Fails with `Refused`:
     /// `roster_unsupported` (device groups unavailable for this client), `label_too_long`,
     /// `no_device_group`, `unknown_device`, `roster_unavailable`, or
     /// `device_group_busy` while the device group has an earlier change in
@@ -89,7 +89,7 @@ impl Marmot {
     /// its KeyPackage slot so inviters stop adding it. The decision is
     /// recorded at once and carried out as the device group allows;
     /// `linked_devices` shows the device with `removal_pending` until the
-    /// device group takes it. Refused with `DeviceGroupRefused`:
+    /// device group takes it. Fails with `Refused`:
     /// `roster_unsupported` (device groups unavailable for this client), `no_device_group`,
     /// `unknown_device`, `this_device` (sign out instead),
     /// `device_link_pending` while the device's link may still fail, or
