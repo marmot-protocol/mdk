@@ -80,6 +80,10 @@ Build output is the one thing on a shared machine that grows without bound, so c
   running `just prune-checkouts`. For
   this repository's checkouts whose PR merged at their current head and that hold no other work, it removes an ovnfs
   checkout, and deletes a worktree's `target/` and prints the command that removes the rest.
+- Dev and test builds of `marmot-app`, `cgka-engine` and `storage-sqlite` are incremental: after a `marmot-app` edit,
+  the `land-change` checks compile in about 3.5 minutes instead of 10 and leave a 23 GB `target/` instead of 11 GB.
+  Leave `CARGO_INCREMENTAL` unset: `1` caches every crate, which takes a whole-workspace run past the limit below. If
+  the disk is too small for the caches, export `0` for the whole session: switching keeps two sets of artifacts.
 - The dev shell (`flake.nix`) deletes `target/` (or `CARGO_TARGET_DIR`) on entry once it passes 50 GB
   (`MDK_TARGET_LIMIT_GB`); a running build or test keeps it. Reaching the limit means something built far more
   variants than it needed: find out what instead of raising the limit.

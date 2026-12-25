@@ -219,6 +219,7 @@ jobs:
       CANDIDATE_VERSION: ${{ needs.plan.outputs.version }}
       CANDIDATE_SHA: ${{ needs.plan.outputs.source_sha }}
       WORKSPACE_VERSION: ${{ needs.plan.outputs.workspace_version }}
+      CARGO_INCREMENTAL: "0"
       RUST_MIN_STACK: "4194304"
 
     steps:
