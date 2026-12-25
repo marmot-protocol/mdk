@@ -82,11 +82,29 @@ class SkillRulesTest(unittest.TestCase):
         files = clean_files(**{".agents/skills/demo/SKILL.md": SKILL_MD + "Then `just gone`.\n"})
         self.assertOnly(self.check(Tree(files, (".agents/skills/demo/scripts/go.sh",))), "[skill-just-recipe]", "just gone")
 
+    def test_rules_for_a_skill_name_only_what_exists(self):
+        rules = "Run `just known`, then `just gone`.\nSee .agents/skills/demo/SKILL.md and scripts/gone.py.\n"
+        files = clean_files(**{".agents/demo.md": rules})
+        violations = self.check(Tree(files, (".agents/skills/demo/scripts/go.sh",)))
+        self.assertEqual([v.split("[")[1] for v in violations], ["skill-just-recipe]", "skill-path]"])
+        self.assertTrue(all(v.startswith(".agents/demo.md:") for v in violations), violations)
+
     def test_script_must_be_executable_and_named(self):
         self.assertOnly(self.check(Tree(clean_files())), "[skill-script]", "not executable")
         files = clean_files(**{".agents/skills/demo/scripts/extra.sh": "#!/bin/sh\n"})
         tree = Tree(files, (".agents/skills/demo/scripts/go.sh", ".agents/skills/demo/scripts/extra.sh"))
         self.assertOnly(self.check(tree), "[skill-script]", "extra.sh")
+        by_file_name = SKILL_MD.replace(".agents/skills/demo/scripts/go.sh", "/path/to/demo/scripts/go.sh")
+        files = clean_files(**{".agents/skills/demo/SKILL.md": by_file_name})
+        self.assertEqual(self.check(Tree(files, (".agents/skills/demo/scripts/go.sh",))), [])
+
+    def test_a_longer_script_name_does_not_name_the_shorter_one(self):
+        files = clean_files(**{
+            ".agents/skills/demo/SKILL.md": SKILL_MD.replace("go.sh", "cargo.sh"),
+            ".agents/skills/demo/scripts/cargo.sh": "#!/bin/sh\n",
+        })
+        tree = Tree(files, (".agents/skills/demo/scripts/go.sh", ".agents/skills/demo/scripts/cargo.sh"))
+        self.assertOnly(self.check(tree), "[skill-script]", "scripts/go.sh")
 
 
 class ShellScriptsTest(unittest.TestCase):

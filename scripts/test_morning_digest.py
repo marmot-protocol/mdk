@@ -54,12 +54,12 @@ class MorningDigestTest(unittest.TestCase):
             },
         )
 
-        # Canonical template in gh-create-pr/SKILL.md must parse cleanly with a valid tier.
-        skill_text = (REPO_ROOT / ".agents" / "skills" / "gh-create-pr" / "SKILL.md").read_text(encoding="utf-8")
-        from_skill = md.parse_mdk_metrics(skill_text)
-        self.assertIsNotNone(from_skill)
-        assert from_skill is not None
-        self.assertIn(from_skill.get("tier"), md.KNOWN_TIERS)
+        # The template that agents copy must parse cleanly with a valid tier.
+        rules_text = (REPO_ROOT / ".agents" / "gh-create-pr.md").read_text(encoding="utf-8")
+        from_rules = md.parse_mdk_metrics(rules_text)
+        self.assertIsNotNone(from_rules)
+        assert from_rules is not None
+        self.assertIn(from_rules.get("tier"), md.KNOWN_TIERS)
 
         # Malformed JSON or invalid/negative/boolean fields degrade cleanly.
         self.assertIsNone(md.parse_mdk_metrics("<!-- mdk-metrics: {not json} -->"))

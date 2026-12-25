@@ -1,4 +1,10 @@
-# Code review checks
+# Reviewing an mdk change
+
+This repository's rules for the `review-local` skill. The author reads them, and each reviewer gets this file as it is at the merge-base.
+
+Section 3 of `karpathy-guidelines.md` (surgical changes) gives way to the [design rules](../AGENTS.md#design-rules). A change may redesign working code when the new requirement calls for it, matches the existing style where it fits the new design, and removes dead code in the code it touches. Dead code elsewhere is reported, not deleted.
+
+A teammate without one of the reviewers' CLIs adds a seat to the skill's `launch-review.sh` in agent-tools, from another model family and with equivalent restrictions.
 
 Apply every relevant check to the committed diff. Report findings and material gaps, not a checklist of passes.
 
