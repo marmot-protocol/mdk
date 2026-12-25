@@ -235,6 +235,22 @@ async fn next_health_change(events: &mut broadcast::Receiver<MarmotAppEvent>, id
     .expect("a RelayHealthChanged for the account");
 }
 
+/// Runs a check, then drops every event sent so far.
+///
+/// `account_relay_health` can show a check's result or a relay's NIP-11
+/// document before the worker announces it, so a test that waited for a state
+/// by reading may still have that announcement ahead of it. A finished check
+/// has announced everything a read showed before it, so what a later check
+/// announces is its own.
+async fn catch_up_on_announcements(
+    runtime: &crate::MarmotAppRuntime,
+    label: &str,
+    events: &mut broadcast::Receiver<MarmotAppEvent>,
+) {
+    runtime.check_account_relays(label).await.unwrap();
+    while events.try_recv().is_ok() {}
+}
+
 /// A local-key account's worker checks its inbox relays once at its start.
 /// A relay that serves the inbox, after demanding authentication or not, is
 /// `Healthy`; one that closes the inbox read as `ERROR: auth-required:` and
@@ -339,6 +355,7 @@ async fn the_worker_start_check_fails_only_a_relay_that_refuses_the_local_key() 
 
     // Asked again, every relay answers as before: nothing to announce. The
     // worker takes the check's wake before a command sent after it.
+    catch_up_on_announcements(&runtime, &account.label, &mut events).await;
     let checked = runtime.check_account_relays(&account.label).await.unwrap();
     assert_eq!(rows(&checked), expected);
     runtime
@@ -3246,6 +3263,7 @@ async fn proactive_nip11_warming_projects_capabilities_warnings_and_fires_change
 
     // 2. Subsequent `check_account_relays` skips already-fresh NIP-11 entries
     //    and emits no spurious `RelayHealthChanged`.
+    catch_up_on_announcements(&runtime, &account.label, &mut events).await;
     let _ = runtime.check_account_relays(&account.label).await.unwrap();
     assert_eq!(
         bad_relay.nip11_fetches.load(Ordering::SeqCst),
