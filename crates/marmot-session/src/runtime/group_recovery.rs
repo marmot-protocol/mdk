@@ -851,8 +851,7 @@ where
                 self.session.epoch_state(group_id),
                 Some(EpochState::Unrecoverable { .. })
             )
-            || self.session.leave_in_progress(group_id)?
-            || self.session.disbanding_in_progress(group_id)?
+            || self.departure_pending(group_id)?
         {
             return Ok(None);
         }

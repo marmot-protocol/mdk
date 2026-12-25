@@ -138,10 +138,8 @@ where
             if sent >= MAX_ACCOUNT_DEVICES_ACTIVATIONS_PER_PASS {
                 break;
             }
-            // A pending departure refuses every send but its own; one that
-            // cannot be read waits for a later pass too.
-            let staying = matches!(self.session.leave_in_progress(&group_id), Ok(false))
-                && matches!(self.session.disbanding_in_progress(&group_id), Ok(false));
+            // A departure that cannot be read waits for a later pass too.
+            let staying = matches!(self.departure_pending(&group_id), Ok(false));
             if !staying || !self.device_group_takes_commit(&group_id, held)? {
                 continue;
             }
@@ -169,7 +167,8 @@ where
     }
 
     /// Each due activation, for [`Self::maintenance_due`]: a held group's
-    /// waits for its hold to end, as its self-update does.
+    /// waits for its hold to end, as its self-update does, and one in a group
+    /// this device is leaving or disbanding waits for that to end.
     pub(super) fn account_devices_activations_due(
         &self,
         held: &[(GroupId, Timestamp)],
@@ -179,6 +178,9 @@ where
             return;
         }
         for (group_id, at) in &self.account_devices_activation_due {
+            if matches!(self.departure_pending(group_id), Ok(true)) {
+                continue;
+            }
             let hold = held
                 .iter()
                 .find(|(held, _)| held == group_id)

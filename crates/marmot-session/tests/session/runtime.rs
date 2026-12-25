@@ -3670,6 +3670,16 @@ async fn assert_obligation_waits(runtime: &mut SelfUpdateRuntime, id: &MessageId
         after, before,
         "the obligation waits untouched until the {gate} resolves"
     );
+    assert_sleeps(runtime, 100_000);
+}
+
+/// Nothing is due at `now` and nothing is owed, so the worker does not wake
+/// for maintenance again until a later time or a change.
+#[track_caller]
+fn assert_sleeps(runtime: &SelfUpdateRuntime, now: u64) {
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert!(!due.retry_while_owed, "{due:?}");
+    assert!(due.at.is_none_or(|at| at.0 > now), "{due:?}");
 }
 
 fn maintenance_state(
@@ -4012,6 +4022,48 @@ async fn maintenance_waits_on_an_obligation_while_a_disband_is_in_progress() {
     assert!(runtime.session().disbanding_in_progress(&group_id).unwrap());
     let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
     assert_obligation_waits(&mut runtime, &obligation_id, "disband").await;
+}
+
+/// While paused, maintenance starts no self-update, so an obligation that waits
+/// for one must not wake it either. One wake remains: at its target it is marked
+/// overdue. The resume makes it due again.
+#[tokio::test]
+async fn a_paused_obligation_wakes_maintenance_only_to_be_marked_overdue() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = raw_test_key("marmot paused obligation key");
+    let (group_id, _) = manual_only_group(&database, &key, "paused obligation").await;
+    let wall = Arc::new(TestWallClock::new(100_000));
+    let mut runtime = timed_runtime(
+        local_runtime(current_session(database, &key, b"alice")),
+        wall.clone(),
+        0,
+    )
+    .with_maintenance_timing(MaintenanceTiming::immediate());
+    let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
+    let target = Timestamp(100_060);
+    let obligation = cgka_traits::MaintenanceObligation {
+        operational_target_at: Some(target),
+        ..stored_obligation(&runtime, &obligation_id)
+    };
+    runtime
+        .session()
+        .put_maintenance_obligation(&obligation)
+        .unwrap();
+
+    runtime.pause_maintenance();
+    runtime.run_due_maintenance().await.unwrap();
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert_eq!((due.at, due.retry_while_owed), (Some(target), false));
+
+    wall.set(target.0);
+    runtime.run_due_maintenance().await.unwrap();
+    assert!(stored_obligation(&runtime, &obligation_id).overdue);
+    assert_sleeps(&runtime, target.0);
+
+    runtime.resume_maintenance();
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert!(due.at.is_some_and(|at| at <= target), "{due:?}");
 }
 
 fn assert_relay_causes(
