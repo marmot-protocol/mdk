@@ -4058,6 +4058,24 @@ fn push_token_apply_takes_immediate_write_lock_under_wal_contention() {
     });
 }
 
+/// `with_write_tx` starts without the write lock, and SQLite refuses the first
+/// write of a transaction that has read while another connection is writing.
+/// Such a write must wait for that connection instead of failing.
+#[test]
+fn a_write_that_reads_first_waits_for_the_other_connection() {
+    let db = SharedDatabase::new();
+    let app = db.open().app_storage();
+
+    under_wal_contention(&db, INSERT_HOLDER, || {
+        app.insert_device_group(&crate::DeviceGroupRecord {
+            group_id_hex: "aa".repeat(16),
+            trust: crate::DeviceGroupTrust::Creating,
+            key_package_ref_hex: Some("ab".into()),
+            recorded_at: 1,
+        })
+    });
+}
+
 #[test]
 fn apply_group_push_token_keeps_sibling_leaves_distinct() {
     // Two devices of one account (same member id, same platform+server, different
