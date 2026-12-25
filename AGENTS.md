@@ -57,6 +57,7 @@ before adding behavior or bindings.
 | Writing, reviewing, or pruning tests | `.agents/skills/test-audit/SKILL.md` |
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md`, with this repository's rules in `.agents/land-change.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md`, with this repository's rules in `.agents/gh-create-pr.md` |
+| Triaging open pull requests, and what was decided before | `.agents/pr-triage.md` |
 
 ## Design rules
 
