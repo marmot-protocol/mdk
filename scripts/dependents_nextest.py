@@ -312,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             print("dependents-nextest: " + " ".join(command), flush=True)
         return 0
     # Lazy import keeps isolated check_pr_trailers tests independent of with_verify_lock.py.
-    from with_verify_lock import acquire_verify_lock, run_command
+    from with_verify_lock import acquire_verify_lock, run_command, test_tmpdir
 
     # Typecheck reverse dependents (fast mode) and compile every test binary before
     # taking a verify slot so holding a slot never idles the machine on compilation.
@@ -342,10 +342,10 @@ def main(argv: list[str] | None = None) -> int:
     if commands and not runnable:
         return 1
     if runnable:
-        with acquire_verify_lock("dependents-nextest"):
+        with acquire_verify_lock("dependents-nextest"), test_tmpdir("dependents-nextest") as options:
             for command in runnable:
                 print("dependents-nextest: " + " ".join(command), flush=True)
-                rc, cancelled = run_command(command, cwd=ROOT)
+                rc, cancelled = run_command(command, cwd=ROOT, **options)
                 if cancelled is not None:
                     return rc
                 failed |= rc != 0

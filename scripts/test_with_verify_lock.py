@@ -26,7 +26,7 @@ import with_verify_lock  # noqa: E402
 
 def _base_env(lock_path: Path | None = None, **overrides: str | None) -> dict[str, str]:
     env = os.environ.copy()
-    for key in ("MDK_VERIFY_LOCK", "MDK_VERIFY_LOCK_PATH", "MDK_VERIFY_SLOTS"):
+    for key in ("MDK_VERIFY_LOCK", "MDK_VERIFY_LOCK_PATH", "MDK_VERIFY_SLOTS", "MDK_TEST_TMPDIR"):
         env.pop(key, None)
     if lock_path is not None:
         env["MDK_VERIFY_LOCK_PATH"] = str(lock_path)
@@ -297,6 +297,128 @@ class WithVerifyLockTests(unittest.TestCase):
                         proc.kill()
                         proc.wait(timeout=5)
             _assert_lock_free(lock_path)
+
+
+@unittest.skipUnless(sys.platform == "linux", "test runs get their own TMPDIR on Linux only")
+class TestTmpdirTests(unittest.TestCase):
+    # Prints its directory, then waits for the end of its input.
+    HOLDER = "import os, sys; print(os.environ['TMPDIR'], os.getpid(), flush=True); sys.stdin.read()"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.runs = self.root / f"mdk-test-{os.getuid()}"
+
+    def _start(self, code: str, *args: str) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, SCRIPT, "--test-tmpdir", "--", sys.executable, "-c", code, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_base_env(MDK_VERIFY_LOCK="0", MDK_TEST_TMPDIR=str(self.root)),
+        )
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def _start_holder(self) -> tuple[subprocess.Popen[str], Path, int]:
+        proc = self._start(self.HOLDER)
+        assert proc.stdout is not None
+        path, pid = _readline(proc.stdout).split()
+        return proc, Path(path), int(pid)
+
+    def test_a_finished_run_deletes_its_private_directory_and_reports_what_was_left(self) -> None:
+        code = (
+            "import os, pathlib, sys\n"
+            "tmp = pathlib.Path(os.environ['TMPDIR'])\n"
+            "print(tmp, oct(tmp.stat().st_mode & 0o777))\n"
+            "(tmp / 'leaked.db').write_bytes(b'x' * 2_000_000)\n"
+            # What a test leaves when it fails before restoring a mode it took away.
+            "(tmp / 'locked').mkdir()\n"
+            "(tmp / 'locked' / 'file').touch()\n"
+            "(tmp / 'locked').chmod(0)\n"
+            "sys.exit(int(sys.argv[1]))\n"
+        )
+        paths = set()
+        for exit_code in (0, 3):
+            with self.subTest(exit_code=exit_code):
+                proc = self._start(code, str(exit_code))
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, exit_code, err)
+                path, mode = out.split()
+                self.assertEqual((Path(path).parent, mode), (self.runs, "0o700"))
+                self.assertIn(f"tests left 2 entries (2 MB) in {path}, deleted", err)
+                self.assertEqual(list(self.runs.iterdir()), [])
+                paths.add(path)
+        self.assertEqual(len(paths), 2)
+
+    def test_a_cancelled_run_deletes_its_directory(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                proc, path, _pid = self._start_holder()
+                self.assertTrue(path.is_dir())
+                proc.send_signal(sig)
+                _out, err = proc.communicate(timeout=10)
+                self.assertNotEqual(proc.returncode, 0, err)
+                self.assertEqual(list(self.runs.iterdir()), [])
+
+    def test_a_later_run_deletes_only_the_directories_of_killed_runs(self) -> None:
+        def later_run() -> str:
+            proc = self._start("")
+            _out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+            return err
+
+        unrelated = self.root / "mdk-test-results"
+        unrelated.mkdir()
+        live, live_path, _pid = self._start_holder()
+        killed, killed_path, orphan = self._start_holder()
+        killed.kill()
+        killed.wait(timeout=10)
+        # The tests of the killed run are still going, in their own process group.
+        later_run()
+        self.assertEqual(set(self.runs.iterdir()), {live_path, killed_path})
+
+        os.kill(orphan, signal.SIGKILL)
+        assert killed.stdout is not None
+        self.assertEqual(_readline(killed.stdout), "")  # Its end of the pipe closes with the process.
+        self.assertIn(f"a killed run left 0 entries (0 MB) in {killed_path}, deleted", later_run())
+        self.assertEqual(list(self.runs.iterdir()), [live_path])
+        live.communicate("", timeout=10)
+        self.assertEqual(list(self.runs.iterdir()), [])
+        self.assertEqual(set(self.root.iterdir()), {self.runs, unrelated})
+
+    def test_tmpdir_stays_the_callers_without_a_usable_in_memory_filesystem(self) -> None:
+        def tmpdir_options(
+            room: int = 0, free: int = 1 << 60, flags: int = 0, platform: str = "linux", configured: str = ""
+        ) -> dict:
+            stats = mock.Mock(f_flag=flags, f_bavail=free, f_frsize=1)
+            with (
+                mock.patch.dict(os.environ, {"MDK_TEST_TMPDIR": configured}),
+                mock.patch.object(with_verify_lock, "TEST_TMPDIR_ROOT", self.root),
+                mock.patch.object(with_verify_lock, "TEST_TMPDIR_ROOM", room),
+                mock.patch.object(sys, "platform", platform),
+                mock.patch.object(os, "statvfs", return_value=stats),
+                mock.patch("sys.stderr", new_callable=io.StringIO),
+                with_verify_lock.test_tmpdir("verify") as options,
+            ):
+                return options
+
+        self.assertEqual(Path(tmpdir_options()["env"]["TMPDIR"]).parent, self.runs)
+        for case in (
+            {"configured": "0"},
+            {"configured": str(self.root / "missing")},
+            {"platform": "darwin"},
+            {"flags": os.ST_NOEXEC},
+            {"room": 1, "free": 0},
+            {"room": 1 << 60},  # Within the filesystem's limit, but more than the memory of any machine.
+        ):
+            with self.subTest(**case):
+                self.assertEqual(tmpdir_options(**case), {})
+        self.runs.chmod(0o755)  # Others could have put something in it.
+        self.assertEqual(tmpdir_options(), {})
 
 
 if __name__ == "__main__":

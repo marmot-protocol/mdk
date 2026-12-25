@@ -133,9 +133,11 @@ checkout-hygiene-contract:
 # Run a filter `count` times with no retries; the summary gives failed and
 # passed iterations. Iterations run one after another, so load the machine
 # by widening the filter and raising FLAKE_STRESS_THREADS (default num-cpus);
-# the test groups in .config/nextest.toml still cap their binaries.
+# the test groups in .config/nextest.toml still cap their binaries. The run
+# takes no verify slot, only the in-memory TMPDIR.
 flake-stress package filter count="40" *args="":
-    cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
+    cargo nextest run -p {{quote(package)}} --no-run {{args}}
+    MDK_VERIFY_LOCK=0 python3 scripts/with_verify_lock.py --label flake-stress --test-tmpdir -- cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
 
 # Test directly changed crates and cargo-check reverse dependents (pass `--full` to
 # run nextest across all reverse dependents, or pass a base ref like `origin/canary`).
@@ -285,7 +287,7 @@ conformance-slow:
 # serialized process suite runs in the nightly lane below.
 simulator-smoke:
     nice -n 10 cargo nextest run -p cgka-conformance-simulator --locked --no-run
-    python3 scripts/with_verify_lock.py --label simulator-smoke -- bash -euo pipefail -c 'cargo nextest run -p cgka-conformance-simulator --locked --profile ci -E "$1" && cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked --profile ci -E "$2"' _ {{quote(simulator-smoke-filter)}} {{quote(simulator-process-filter)}}
+    python3 scripts/with_verify_lock.py --label simulator-smoke --test-tmpdir -- bash -euo pipefail -c 'cargo nextest run -p cgka-conformance-simulator --locked --profile ci -E "$1" && cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked --profile ci -E "$2"' _ {{quote(simulator-smoke-filter)}} {{quote(simulator-process-filter)}}
 
 # Complete generic simulator coverage for the nightly lane. Only the property
 # target uses wider conformance-slow counts; a crate-wide feature build duplicates

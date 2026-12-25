@@ -76,6 +76,11 @@ def features(command: list[str]) -> list[str]:
     return command[command.index("--features") + 1].split(",") if "--features" in command else []
 
 
+@contextmanager
+def fake_test_tmpdir(_label: str):
+    yield {"env": {"TMPDIR": "/in-memory"}}
+
+
 class DependentsNextestTests(unittest.TestCase):
     def test_c_build_inputs_run_workspace_c_tests(self):
         graph = metadata({
@@ -218,17 +223,23 @@ class DependentsNextestTests(unittest.TestCase):
             finally:
                 events.append(f"exit:{label}")
 
-        def fake_run_command(cmd, cwd=None, **_kwargs):
+        def fake_run_command(cmd, cwd=None, env=None):
             if "check" in cmd:
                 events.append("check:dependents")
             else:
                 events.append(("build:" if "--no-run" in cmd else "run:") + cmd[cmd.index("nextest") + 2])
+            if env is not None:
+                events[-1] += " in " + env["TMPDIR"]
             return 0, None
 
         with (
             mock.patch.dict(
                 sys.modules,
-                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=fake_run_command, test_tmpdir=fake_test_tmpdir
+                    )
+                },
             ),
             mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
             mock.patch(
@@ -248,8 +259,8 @@ class DependentsNextestTests(unittest.TestCase):
                 "build:--no-run",
                 "build:--no-run",
                 "enter:dependents-nextest",
-                "run:--locked",
-                "run:--locked",
+                "run:--locked in /in-memory",
+                "run:--locked in /in-memory",
                 "exit:dependents-nextest",
             ],
         )
@@ -259,7 +270,11 @@ class DependentsNextestTests(unittest.TestCase):
         with (
             mock.patch.dict(
                 sys.modules,
-                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=fake_run_command, test_tmpdir=fake_test_tmpdir
+                    )
+                },
             ),
             mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
             mock.patch(
@@ -279,7 +294,7 @@ class DependentsNextestTests(unittest.TestCase):
                 "check:dependents",
                 "build:--no-run",
                 "enter:dependents-nextest",
-                "run:--locked",
+                "run:--locked in /in-memory",
                 "exit:dependents-nextest",
             ],
         )
@@ -446,7 +461,11 @@ class DependentsNextestTests(unittest.TestCase):
         with (
             mock.patch.dict(
                 sys.modules,
-                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=fake_run_command, test_tmpdir=fake_test_tmpdir
+                    )
+                },
             ),
             mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
             mock.patch(
@@ -509,6 +528,7 @@ class DependentsNextestTests(unittest.TestCase):
 
             env = os.environ.copy()
             env["MDK_VERIFY_LOCK_PATH"] = str(lock_path)
+            env["MDK_TEST_TMPDIR"] = "0"
             env.pop("MDK_VERIFY_LOCK", None)
 
             with subprocess.Popen(
