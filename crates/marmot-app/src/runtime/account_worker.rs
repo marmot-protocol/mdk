@@ -43,7 +43,9 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant as TokioInstant, MissedTickBehavior, Sleep, interval, sleep, timeout};
+#[cfg(test)]
+use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, MissedTickBehavior, Sleep, interval, sleep};
 use zeroize::Zeroizing;
 
 use super::conversation_window::{
@@ -4815,11 +4817,9 @@ async fn run_key_package_catch_up(
         "catch_up",
         crate::ProductUnit::Attempt,
     );
-    let catch_up = timeout(
-        Duration::from_secs(15),
-        client.sync_automatically_with_partial_progress(),
-    )
-    .await;
+    let catch_up = client
+        .sync_automatically_within(Duration::from_secs(15))
+        .await;
     let outcome = match &catch_up {
         Ok(Ok(_)) => KeyPackageMaintenanceCatchUpOutcome::Completed,
         Ok(Err(_)) => KeyPackageMaintenanceCatchUpOutcome::Failed,

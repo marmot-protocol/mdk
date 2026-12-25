@@ -1511,7 +1511,9 @@ pub struct AppClient {
     /// order. Only announcing touches it, so a cancelled receive or sync
     /// cannot lose it (mdk#3359).
     pub(crate) unannounced_summaries: Vec<crate::SyncSummary>,
-    /// Native checkpoints already committed; retained across drain cancellation.
+    /// Native output the running drain has already saved. The drain returns it
+    /// at its end, or hands it over when its time limit cuts it off
+    /// ([`AppClient::sync_automatically_within`]), so none is left between drains.
     pub(super) pending_native_sync_summary: crate::SyncSummary,
     pub(super) native_sync_deliveries: u64,
     /// Fences native live-tail cursor promotion while an ordinary bounded drain
