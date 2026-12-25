@@ -84,8 +84,8 @@ impl AppClient {
     ///
     /// Rows that have expired but that the sweep defers because they are
     /// still unread have no deadline of their own and are left out: they wait
-    /// for the account to read them, or for their sender to be blocked, not
-    /// for a time.
+    /// for the account to read them, or to block their sender or whoever sent
+    /// the unanswered invite they belong to, not for a time.
     ///
     /// A sweep whose prune fails leaves its rows, so the answer stays due
     /// now: back off between sweeps rather than sweeping again at once. A due

@@ -5701,6 +5701,44 @@ fn retention_scan_without_read_cursor_prunes_sent_and_blocked_while_keeping_rece
     assert!(app.timeline_message(GROUP, "their-msg").unwrap().is_some());
 }
 
+/// The user hides an unanswered invite by blocking whoever sent it. Its messages
+/// then never count as unread, so they expire on time, whoever wrote them.
+#[test]
+fn retention_lets_the_messages_of_a_blocked_users_invite_expire() {
+    let inviter = "ee".repeat(32);
+    for marked in [false, true] {
+        let store = setup_store_with_group(StoredAccountGroup {
+            pending_confirmation: true,
+            welcomer_account_id_hex: Some(inviter.clone()),
+            ..group()
+        });
+        let app = store.app_storage();
+        if marked {
+            app.record_app_event(&chat("seen", REMOTE, 1, "read"))
+                .unwrap();
+            read_through(&app, "seen");
+        }
+        record_expiring(&app, &chat("message", REMOTE, 100, "another member")).unwrap();
+        record_expiring(&app, &reaction("reaction", REMOTE, "message", 110)).unwrap();
+        let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+        assert!(scan.expired_unread, "marked read: {marked}");
+        assert!(!scan.prunable_expired_rows, "marked read: {marked}");
+
+        write_sql(
+            &store,
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            params![&inviter],
+        );
+        let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+        assert!(!scan.expired_unread, "marked read: {marked}");
+        assert!(scan.prunable_expired_rows, "marked read: {marked}");
+        let pruned = app
+            .secure_prune_read_expired_app_events(GROUP, 195, LOCAL, &no_mentions)
+            .unwrap();
+        assert_eq!(pruned.pruned_messages, 2, "marked read: {marked}");
+    }
+}
+
 #[test]
 fn retention_scan_stitched_successor_with_only_protected_modifier_does_not_schedule_empty_prune() {
     use cgka_traits::group::GroupReInitLineageEdge;
