@@ -265,10 +265,9 @@ For `N` active signing accounts whose stores have been opened, this is up to `2N
 The two directory tiers are reconcilable caches, but normal upgrades should preserve them, and `shared.sqlite3` also
 holds durable installation settings that are not disposable. The per-account cache has its own numbered
 `app_cache_schema_migrations` ledger and refuses versions newer than the binary supports. Each migration commits its
-schema/data changes and ledger row atomically; version 1 validates and adopts existing unversioned tables and converts
-legacy JSON records without discarding directory or search data. Invalid shapes or migration names fail closed. The
-shared store still initializes tables without a numbered ledger; neither tier uses the session database's migration
-version.
+schema/data changes and ledger row atomically; version 1 validates and adopts existing unversioned tables without
+discarding directory or search data. Invalid shapes or migration names fail closed. The shared store still initializes
+tables without a numbered ledger; neither tier uses the session database's migration version.
 
 ## Account bootstrap and KeyPackages
 

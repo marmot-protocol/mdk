@@ -45,13 +45,6 @@ type SearchProfile = (
     u8,
 );
 
-#[cfg(test)]
-thread_local! {
-    // Count successful writes before an injected failure, even if SQLite has
-    // already rolled back the transaction when it returns SQLITE_FULL.
-    static LEGACY_RECORDS_CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Clone, Debug)]
 pub struct DirectoryCache {
     conn: Arc<CloseableConnection>,
@@ -478,99 +471,6 @@ impl DirectoryCache {
         Self::remember_known_reason(conn, &entry.account_id_hex, reason, now)
     }
 
-    /// Frozen v1-schema insert used only during migration 1 (`migrate_legacy_json_records`),
-    /// before migration 4 adds `follows_created_at`. Do not modify its v1 column list.
-    fn put_v1_record_locked(
-        conn: &Connection,
-        entry: &UserDirectoryRecord,
-        reason: &str,
-    ) -> Result<(), DirectoryError> {
-        let now = unix_now_seconds() as i64;
-        conn.execute(
-            "INSERT INTO directory_users (
-                account_id_hex,
-                npub,
-                local_account_json,
-                profile_json,
-                relay_lists_json,
-                key_package_json,
-                updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(account_id_hex) DO UPDATE SET
-                npub = excluded.npub,
-                local_account_json = excluded.local_account_json,
-                profile_json = excluded.profile_json,
-                relay_lists_json = excluded.relay_lists_json,
-                key_package_json = excluded.key_package_json,
-                updated_at = excluded.updated_at",
-            params![
-                &entry.account_id_hex,
-                &entry.npub,
-                optional_json(&entry.local_account)?,
-                optional_json(&entry.profile)?,
-                serde_json::to_string(&entry.relay_lists)?,
-                optional_json(&entry.key_package)?,
-                now,
-            ],
-        )?;
-        Self::put_user_follows(conn, entry, reason, now)?;
-        let follows_known = !entry.follows.is_empty();
-        let follows_updated_at = follows_known.then_some(now);
-        let metadata_updated_at = entry
-            .profile
-            .as_ref()
-            .and_then(|profile| i64::try_from(profile.created_at).ok());
-        conn.execute(
-            "INSERT INTO directory_search_graph_users (
-                account_id_hex,
-                npub,
-                profile_json,
-                metadata_updated_at,
-                metadata_expires_at,
-                follows_known,
-                follows_updated_at,
-                created_at,
-                updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?7)
-             ON CONFLICT(account_id_hex) DO UPDATE SET
-                npub = excluded.npub,
-                profile_json = excluded.profile_json,
-                metadata_updated_at = excluded.metadata_updated_at,
-                metadata_expires_at = excluded.metadata_expires_at,
-                follows_known = CASE
-                    WHEN ?8 THEN excluded.follows_known
-                    ELSE directory_search_graph_users.follows_known
-                END,
-                follows_updated_at = CASE
-                    WHEN ?8 THEN excluded.follows_updated_at
-                    ELSE directory_search_graph_users.follows_updated_at
-                END,
-                updated_at = excluded.updated_at",
-            params![
-                &entry.account_id_hex,
-                &entry.npub,
-                optional_json(&entry.profile)?,
-                metadata_updated_at,
-                i64::from(follows_known),
-                follows_updated_at,
-                now,
-                follows_known,
-            ],
-        )?;
-        if follows_known {
-            Self::replace_follow_rows(
-                conn,
-                FollowTable::SearchGraph,
-                &entry.account_id_hex,
-                &entry.follows,
-                now,
-            )?;
-        }
-        Ok(())
-    }
-
     fn directory_user_row(
         conn: &Connection,
         account_id_hex: &str,
@@ -947,33 +847,6 @@ impl DirectoryCache {
         Ok(statement
             .query_map([account_id_hex], |row| row.get(0))?
             .collect::<Result<_, _>>()?)
-    }
-
-    fn migrate_legacy_json_records(conn: &Connection) -> Result<(), DirectoryError> {
-        if !Self::table_exists_locked(conn, "user_directory_records")? {
-            return Ok(());
-        }
-        let mut statement =
-            conn.prepare("SELECT entry_json FROM user_directory_records ORDER BY account_id_hex")?;
-        let json_entries = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-
-        for json in json_entries {
-            let entry = serde_json::from_str::<UserDirectoryRecord>(&json)?;
-            Self::put_v1_record_locked(conn, &entry, "directory")?;
-            #[cfg(test)]
-            LEGACY_RECORDS_CONVERTED.with(|count| count.set(count.get() + 1));
-        }
-        conn.execute_batch("DROP TABLE user_directory_records;")?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn table_exists(&self, table: &str) -> Result<bool, DirectoryError> {
-        let conn = self.lock()?;
-        Self::table_exists_locked(&conn, table)
     }
 
     fn table_exists_locked(conn: &Connection, table: &str) -> Result<bool, DirectoryError> {
@@ -1980,45 +1853,6 @@ mod tests {
     }
 
     #[test]
-    fn migration_legacy_failure_rolls_back_schema_and_data() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE user_directory_records (account_id_hex TEXT PRIMARY KEY, entry_json TEXT NOT NULL)").unwrap();
-        conn.execute(
-            "INSERT INTO user_directory_records VALUES ('a', ?1)",
-            [
-                serde_json::to_string(&directory_record(account_id(1), vec![account_id(2)]))
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO user_directory_records VALUES ('b', ?1)",
-            [r#"{"account_id_hex": "private-profile", "npub": 123}"#],
-        )
-        .unwrap();
-        let error = migrations::run_all(&mut conn).unwrap_err();
-        assert!(!error.to_string().contains("private-profile"));
-        assert!(!DirectoryCache::table_exists_locked(&conn, "directory_users").unwrap());
-        assert!(
-            !DirectoryCache::table_exists_locked(&conn, "app_cache_schema_migrations").unwrap()
-        );
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM user_directory_records", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, 2);
-        conn.execute(
-            "DELETE FROM user_directory_records WHERE account_id_hex = 'b'",
-            [],
-        )
-        .unwrap();
-        migrations::run_all(&mut conn).unwrap();
-        assert_eq!(migration_rows(&conn).len(), 7);
-        assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
-    }
-
-    #[test]
     #[cfg(unix)]
     fn directory_cache_db_is_owner_only_on_disk() {
         use std::os::unix::fs::PermissionsExt;
@@ -2241,54 +2075,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(graph_record.follows, vec![bob]);
-    }
-
-    #[test]
-    fn open_migrates_legacy_json_records_into_structured_tables() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("directory.sqlite3");
-        let key = SqlCipherKey::raw([0x42; 32]);
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "key", key.as_secret_str())
-            .unwrap();
-        let _: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
-            .unwrap();
-        let alice = account_id(1);
-        let bob = account_id(2);
-        conn.execute_batch(
-            "CREATE TABLE user_directory_records (
-                account_id_hex TEXT PRIMARY KEY NOT NULL,
-                entry_json TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO user_directory_records (account_id_hex, entry_json, updated_at)
-             VALUES (?1, ?2, ?3)",
-            params![
-                &alice,
-                serde_json::to_string(&directory_record(alice.clone(), vec![bob.clone()])).unwrap(),
-                1_700_000_001_i64,
-            ],
-        )
-        .unwrap();
-        drop(conn);
-
-        let cache = DirectoryCache::open(path, &key).unwrap();
-        let entry = cache.entry(&alice).unwrap().unwrap();
-        let conn = cache.lock().unwrap();
-        let user_count: i64 = conn
-            .query_row("SELECT count(*) FROM directory_users", [], |row| row.get(0))
-            .unwrap();
-        drop(conn);
-        let legacy_table_exists = cache.table_exists("user_directory_records").unwrap();
-
-        assert_eq!(entry.follows, vec![bob]);
-        assert_eq!(user_count, 1);
-        assert!(!legacy_table_exists);
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 7);
     }
 
     #[test]

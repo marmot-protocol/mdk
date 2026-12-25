@@ -51,15 +51,14 @@ installation-wide `shared.sqlite3` uses `shared_schema_migrations`. Each runner 
 Cache version 1 creates the six directory/search tables and indexes. Existing unversioned tables are adopted only
 after their columns, types, nullability, defaults, primary keys and index columns match the version-1 shape. Missing
 tables and indexes are created, but malformed existing tables fail rather than being silently marked migrated.
-The legacy `user_directory_records` JSON conversion and removal of its retired table are part of the same migration.
 
 Each migration runs under a write transaction together with its ledger insertion. A failure rolls back that migration's
-schema changes, converted records and ledger row; earlier committed migrations remain intact. Reopening a current
-cache validates history with reads only and skips applied migrations; a pending migration rechecks history under
-the write lock to serialize concurrent openers. SQLite result codes and static history errors remain available without
-database-controlled error messages or legacy JSON values. Recorded names must match the compiled ordered history, and any newer recorded version
-returns `UnsupportedSchemaVersion` before a migration body runs. This refuses downgrades across a newer schema; it does
-not reverse committed migrations. SQLCipher hardening, owner-only files, and terminal close behavior remain in place.
+schema changes and ledger row; earlier committed migrations remain intact. Reopening a current cache validates history
+with reads only and skips applied migrations; a pending migration rechecks history under the write lock to serialize
+concurrent openers. SQLite result codes and static history errors remain available without database-controlled error
+messages. Recorded names must match the compiled ordered history, and any newer recorded version returns
+`UnsupportedSchemaVersion` before a migration body runs. This refuses downgrades across a newer schema; it does not
+reverse committed migrations. SQLCipher hardening, owner-only files, and terminal close behavior remain in place.
 
 Shared version `1 / 0001_shared_store` establishes `directory_users`, `directory_user_follows`,
 `relay_telemetry_settings`, `audit_log_settings`, and `telemetry_install`. It uses the same body-plus-ledger transaction,
