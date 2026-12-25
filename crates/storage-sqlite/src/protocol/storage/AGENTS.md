@@ -25,7 +25,7 @@ Map for Marmot engine-side SQLite tables (the `cgka_traits` storage traits). App
 | `convergence_passes.rs` | `ConvergencePassStorage`: durable bounded convergence passes. |
 | `deferred_peel_generations.rs` | `DeferredPeelGenerationStorage`: deferred-peel generation barriers. |
 | `leave_requests.rs`, `disband_requests.rs` | Durable leave and disband requests (plus disband candidates/tombstones). |
-| `maintenance.rs` | `MaintenanceStorage`: maintenance and publication-recovery records. |
+| `maintenance.rs` | `MaintenanceStorage`: maintenance and publication-recovery records. A KeyPackage lifecycle read reuses the last decoded value while the row holds the same bytes. |
 | `commit_refusals.rs` | The relays that refused this device's confirmed commits (mdk#2333, migration 0207): one record per commit, merged before its fanout is deleted and kept, acknowledged, until then. Session-only inherent methods, not a storage trait. Outside every snapshot; rows go with the group's `cgka_groups` row and outlive an active chat wipe. |
 | `welcome_delivery_ledger.rs` | The sender's record of each outbound Welcome's delivery (mdk#1706, migration 0225): one record per Welcome: its invite and its attempt counts, never its state; a pass's counts are saved with its retry record in one transaction (`put_transport_fanout_with_welcome_delivery`), and an invite's new records are inserted together, all of them or none (`insert_missing_welcome_delivery_records`). Session-only inherent methods, not a storage trait. Outside every snapshot; rows go with the group's `cgka_groups` row. |
 | `private_key_packages.rs` | `PrivateKeyPackageStorage`: one issuer record per private KeyPackage handed to a sibling (mdk#2628 item 3.4b); the key itself stays in the OpenMLS bundle store. |
