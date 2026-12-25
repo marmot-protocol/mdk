@@ -1642,8 +1642,8 @@ fn disband_status_json(group: &AppGroupRecord, mls: Option<&AppGroupMlsState>) -
     })
 }
 
-/// Management output keeps its existing shape; Leave hints use the same core
-/// capability selector as native bindings. Commands still recheck live authority.
+/// What this account may do in the group, by the same core rules the native
+/// bindings use. Commands still recheck live authority.
 fn group_management_json(
     my_account_id_hex: &str,
     group: &AppGroupRecord,
@@ -1657,27 +1657,15 @@ fn group_management_json(
         .iter()
         .filter(|member| is_admin(&member.member_id_hex))
         .count();
-    // A sibling device keeps this account on the roster after this device's own
-    // leaf is removed; only the local membership says whether this device is in.
-    let self_member = members
-        .iter()
-        .find(|member| member.member_id_hex == my_account_id_hex)
-        .filter(|_| group.self_membership == marmot_app::SelfMembership::Member);
-    let is_self_admin = self_member.is_some_and(|member| is_admin(&member.member_id_hex));
-    let is_last_admin = is_self_admin && admin_count == 1;
-    let lifecycle_terminal = matches!(
-        mls.lifecycle_state,
-        AppGroupLifecycleState::Disbanded | AppGroupLifecycleState::Reinitialized
-    );
-    let ordinary_actions_enabled = !mls.disbanding && !lifecycle_terminal;
-    let leave_request_pending = group.leave_requested_at_ms.is_some();
-    let leave = marmot_app::conversation_presentation::ConversationAuthority {
-        is_member: self_member.is_some(),
+    let authority = marmot_app::conversation_presentation::ConversationAuthority {
+        is_member: members
+            .iter()
+            .any(|member| member.member_id_hex == my_account_id_hex),
         self_membership: group.self_membership,
-        is_admin: is_self_admin,
+        is_admin: is_admin(my_account_id_hex),
         admin_count,
         pending_confirmation: group.pending_confirmation,
-        leave_request_pending,
+        leave_request_pending: group.leave_requested_at_ms.is_some(),
         leave_blocked: group.leave_blocked,
         lifecycle: mls.lifecycle_state,
         unrecoverable: group.unrecoverable || mls.unrecoverable,
@@ -1685,52 +1673,40 @@ fn group_management_json(
         disbanding_enabled: mls.disbanding_enabled,
         has_disbanding_blockers: mls.has_disbanding_blockers,
         admin_leave_steps_down,
-    }
-    .capabilities();
-    let stable = matches!(mls.lifecycle_state, AppGroupLifecycleState::Stable);
+    };
+    let capabilities = authority.capabilities();
     let member_actions = members
         .iter()
         .map(|member| {
             let member_is_admin = is_admin(&member.member_id_hex);
             let is_self = member.member_id_hex == my_account_id_hex;
-            let would_remove_last_admin = member_is_admin && admin_count == 1;
+            let actions = authority.member_actions(is_self, member_is_admin);
             json!({
                 "member_id": member.member_id_hex,
                 "is_self": is_self,
                 "is_admin": member_is_admin,
-                "can_remove": is_self_admin
-                    && ordinary_actions_enabled
-                    && !is_self
-                    && !would_remove_last_admin,
-                "can_promote": is_self_admin && ordinary_actions_enabled && !member_is_admin,
-                "can_demote": is_self_admin
-                    && ordinary_actions_enabled
-                    && member_is_admin
-                    && !is_self
-                    && !would_remove_last_admin,
+                "can_remove": actions.can_remove,
+                "can_promote": actions.can_promote,
+                "can_demote": actions.can_demote,
             })
         })
         .collect::<Vec<_>>();
     json!({
         "group_id": group.group_id_hex,
         "my_account_id": my_account_id_hex,
-        "is_self_admin": is_self_admin,
-        "is_last_admin": is_last_admin,
-        "can_invite": is_self_admin && ordinary_actions_enabled,
-        "can_leave": leave.can_leave,
-        "requires_self_demote_before_leave": leave.requires_self_demote_before_leave,
-        "leave_request_pending": leave_request_pending,
+        "is_self_admin": capabilities.is_self_admin,
+        "is_last_admin": capabilities.is_last_admin,
+        "can_invite": capabilities.can_invite,
+        "can_leave": capabilities.can_leave,
+        "requires_self_demote_before_leave": capabilities.requires_self_demote_before_leave,
+        "leave_request_pending": authority.leave_request_pending,
         "leave_requested_at_ms": group.leave_requested_at_ms,
         "leave_blocked": group.leave_blocked,
         "lifecycle_state": mls.lifecycle_state,
         "disbanding_enabled": mls.disbanding_enabled,
         "disbanding": mls.disbanding,
-        "can_enable_disbanding": is_self_admin
-            && ordinary_actions_enabled
-            && stable
-            && !mls.disbanding_enabled
-            && !mls.has_disbanding_blockers,
-        "can_disband": is_self_admin && ordinary_actions_enabled && stable && mls.disbanding_enabled,
+        "can_enable_disbanding": capabilities.can_enable_disbanding,
+        "can_disband": capabilities.can_disband,
         "has_disbanding_blockers": mls.has_disbanding_blockers,
         "own_account_blocks_disbanding": mls.own_account_blocks_disbanding,
         "disbanding_blockers": mls.disbanding_blockers,
@@ -2212,8 +2188,8 @@ mod tests {
         assert_eq!(reinit_terminal["reinitialized"], true);
     }
 
-    #[test]
-    fn management_rows_apply_admin_membership_and_disband_guards() {
+    /// Two admins, `me` and `peer`, and one `member`.
+    fn managed_group() -> (AppGroupRecord, Vec<AppGroupMemberRecord>, [String; 3]) {
         let me = "11".repeat(32);
         let peer = "22".repeat(32);
         let member = "33".repeat(32);
@@ -2227,7 +2203,13 @@ mod tests {
                 local: id == &me,
                 device_count: 1,
             })
-            .collect::<Vec<_>>();
+            .collect();
+        (group, members, [me, peer, member])
+    }
+
+    #[test]
+    fn management_rows_apply_admin_membership_and_disband_guards() {
+        let (mut group, members, [me, peer, member]) = managed_group();
         let mut mls = sample_mls(&group);
         let state = group_management_json(&me, &group, &members, &mls, false);
         assert_eq!(state["is_last_admin"], false);
@@ -2297,6 +2279,51 @@ mod tests {
                 for flag in ["can_remove", "can_promote", "can_demote"] {
                     assert_eq!(row[flag], false, "{flag}");
                 }
+            }
+        }
+    }
+
+    /// The apps offer an admin no change while the invitation is unconfirmed, a
+    /// leave is pending or the group is unrecoverable, and neither may this.
+    #[test]
+    fn management_offers_an_admin_no_change_the_apps_refuse() {
+        let (group, members, [me, ..]) = managed_group();
+        let mls = sample_mls(&group);
+        let can_disband = AppGroupMlsState {
+            disbanding_enabled: true,
+            ..mls.clone()
+        };
+        let unconfirmed = AppGroupRecord {
+            pending_confirmation: true,
+            ..group.clone()
+        };
+        let leaving = AppGroupRecord {
+            leave_requested_at_ms: Some(19),
+            ..group.clone()
+        };
+        let unrecoverable = AppGroupRecord {
+            unrecoverable: true,
+            ..group.clone()
+        };
+        for (case, group, offered) in [
+            ("healthy group", group, true),
+            ("unconfirmed invitation", unconfirmed, false),
+            ("pending leave", leaving, false),
+            ("unrecoverable group", unrecoverable, false),
+        ] {
+            let state = group_management_json(&me, &group, &members, &mls, true);
+            let disband = group_management_json(&me, &group, &members, &can_disband, true);
+            assert_eq!(state["is_self_admin"], true, "{case}");
+            let [_, peer, member] = [0, 1, 2].map(|row| &state["member_actions"][row]);
+            for (flag, value) in [
+                ("can_invite", &state["can_invite"]),
+                ("can_enable_disbanding", &state["can_enable_disbanding"]),
+                ("can_disband", &disband["can_disband"]),
+                ("can_demote", &peer["can_demote"]),
+                ("can_remove", &member["can_remove"]),
+                ("can_promote", &member["can_promote"]),
+            ] {
+                assert_eq!(value, offered, "{case}: {flag}");
             }
         }
     }
