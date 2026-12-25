@@ -6910,16 +6910,21 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
+    /// Visit `group_id`'s rows in `states` that carry no OpenMLS message, as no
+    /// Welcome payload does ([`OpenMlsContentFilter::NoOpenMlsMessage`]). Chat
+    /// history is therefore never read or decoded here (mdk#4839).
     fn visit_group_welcome_records(
         &self,
         group_id: &GroupId,
         states: &[MessageState],
         mut visit: impl FnMut(MessageId, MessageState, StoredMessagePayload) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        for record in self
-            .storage
-            .list_messages_in_states(group_id, states, EpochId(0))?
-        {
+        for record in self.storage.list_openmls_messages_in_states(
+            group_id,
+            states,
+            EpochId(0),
+            OpenMlsContentFilter::NoOpenMlsMessage,
+        )? {
             let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
                 continue;
             };
