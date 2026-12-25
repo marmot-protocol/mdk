@@ -102,9 +102,9 @@ Clippy runs twice because CI does: code used only by feature-gated tests is
 dead in the default build (#3826 broke `master` that way).
 
 Stress every test you add or change, alone and without retries: `just
-flake-stress <crate> 'test(=<name>)' 5`, adding `--features
-test-policy-overrides` when its module needs it. A test that fails once in
-five is a flake you are about to merge.
+flake-stress <crate> 'test(=<name>)' 5`. It adds the test features that `just
+dependents-nextest` uses, so do not pass them yourself. A test that fails once
+in five is a flake you are about to merge.
 
 Then run the end-to-end smokes when your change touches the core runtime,
 protocol, transport, or CLI stack (`cgka-traits`, `cgka-engine`,

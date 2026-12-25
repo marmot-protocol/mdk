@@ -219,7 +219,8 @@ header and both API references for review. External/fork pull requests and PRs l
 the full `ci.yml` matrix on GitHub-hosted runners; `ci:apple` adds both macOS jobs on a team PR regardless of changed
 paths. Master pushes only refresh CI's Rust caches, and only when a dependency or toolchain input changes.
 
-While iterating, run only the test you are working on. Before each push, run once:
+While iterating, run only the test you are working on: `just flake-stress <crate> 'test(=<name>)' 1`. Before each push,
+run once:
 
 ```sh
 cargo fmt --all
@@ -254,6 +255,8 @@ just dependents-nextest                                                        #
   (mirroring `flake.nix` on Linux while keeping CI and release builds vendored).
   Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
+  It adds the test features `just dependents-nextest` uses, so when only that crate changed, both run the same build. A
+  test that exists only without those features needs a plain `cargo nextest run`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
   `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; install docs and shell scripts →
   `just install-example-sha256-gate`; new or renamed paths → `just naming-gate`.

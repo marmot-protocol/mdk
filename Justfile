@@ -131,13 +131,24 @@ checkout-hygiene-contract:
     python3 scripts/test_prune_merged_checkouts.py
 
 # Run a filter `count` times with no retries; the summary gives failed and
-# passed iterations. Iterations run one after another, so load the machine
-# by widening the filter and raising FLAKE_STRESS_THREADS (default num-cpus);
-# the test groups in .config/nextest.toml still cap their binaries. The run
-# takes no verify slot, only the in-memory TMPDIR.
+# passed iterations. A count of 1 is the quick way to run one test. Builds with
+# the test features `dependents-nextest` uses when only this package changed, so
+# that neither compiles it again after the other; `--features` adds to them.
+# Iterations run one after another, so load the machine by widening the filter
+# and raising FLAKE_STRESS_THREADS (default num-cpus); the test groups in
+# .config/nextest.toml still cap their binaries. The run takes no verify slot,
+# only the in-memory TMPDIR.
 flake-stress package filter count="40" *args="":
-    cargo nextest run -p {{quote(package)}} --no-run {{args}}
-    MDK_VERIFY_LOCK=0 python3 scripts/with_verify_lock.py --label flake-stress --test-tmpdir -- cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    features="$(python3 scripts/dependents_nextest.py --features {{test-features}} --print-features {{quote(package)}})"
+    (set -x; cargo nextest run -p {{quote(package)}} --features "$features" --no-run {{args}})
+    status=0
+    (set -x; MDK_VERIFY_LOCK=0 python3 scripts/with_verify_lock.py --label flake-stress --test-tmpdir -- cargo nextest run -p {{quote(package)}} --features "$features" -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}) || status=$?
+    if [ "$status" -eq 4 ]; then # nextest's code for "no tests to run"
+        echo "flake-stress: nothing ran, no test in" {{quote(package)}} "matches the filter (test features added: ${features:-none})" >&2
+    fi
+    exit "$status"
 
 # Test directly changed crates and cargo-check reverse dependents (pass `--full` to
 # run nextest across all reverse dependents, or pass a base ref like `origin/canary`).

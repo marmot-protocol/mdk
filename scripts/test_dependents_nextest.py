@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,21 +33,18 @@ FEATURES = ["wn-cli/test-policy-overrides", "cgka-engine/test-policy-overrides",
 
 
 def metadata(packages: dict[str, tuple[str, list[str]]]) -> dict:
-    """Build minimal `cargo metadata` output: name -> (directory, workspace dependencies)."""
+    """Build minimal `cargo metadata --no-deps` output: name -> (directory, workspace dependencies)."""
     root = "/ws"
     return {
         "workspace_root": root,
-        "workspace_members": [f"{name}-id" for name in packages],
         "packages": [
-            {"id": f"{name}-id", "name": name, "manifest_path": f"{root}/{d}/Cargo.toml"}
-            for name, (d, _) in packages.items()
+            {
+                "name": name,
+                "manifest_path": f"{root}/{d}/Cargo.toml",
+                "dependencies": [{"name": dep} for dep in [*deps, "a-crate-from-the-registry"]],
+            }
+            for name, (d, deps) in packages.items()
         ],
-        "resolve": {
-            "nodes": [
-                {"id": f"{name}-id", "deps": [{"pkg": f"{dep}-id"} for dep in deps]}
-                for name, (_, deps) in packages.items()
-            ]
-        },
     }
 
 
@@ -73,7 +71,14 @@ def packages(command: list[str]) -> list[str]:
 
 
 def features(command: list[str]) -> list[str]:
-    return command[command.index("--features") + 1].split(",") if "--features" in command else []
+    listed = command[command.index("--features") + 1] if "--features" in command else ""
+    return [feature for feature in listed.split(",") if feature]
+
+
+def justfile_test_features() -> list[str]:
+    justfile = (SCRIPT_DIR.parent / "Justfile").read_text(encoding="utf-8")
+    line = next(l for l in justfile.splitlines() if l.startswith("test-features :="))
+    return line.split('"', 2)[1].split(",")
 
 
 @contextmanager
@@ -402,16 +407,13 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertEqual(dependents_nextest.check_commands(["crates/marmot-ffi-runtime/src/lib.rs"], graph, FEATURES, full=False), [])
 
     def test_justfile_test_features_preserve_policy_overrides_in_fast_mode(self):
-        justfile = (SCRIPT_DIR.parent / "Justfile").read_text(encoding="utf-8")
-        line = next(l for l in justfile.splitlines() if l.startswith("test-features :="))
-        justfile_features = line.split('"', 2)[1].split(",")
         for path, expected_feature in (
             ("crates/marmot-app/src/lib.rs", "marmot-app/test-policy-overrides"),
             ("crates/marmot-session/src/lib.rs", "marmot-session/test-policy-overrides"),
             ("crates/marmot-app/tests/relay_runtime.rs", "marmot-app-tests/test-policy-overrides"),
         ):
             with self.subTest(path=path):
-                cmd = nextest_commands([path], WORKSPACE, justfile_features, full=False)[0]
+                cmd = nextest_commands([path], WORKSPACE, justfile_test_features(), full=False)[0]
                 self.assertIn(expected_feature, features(cmd))
 
     def test_main_propagates_failed_reverse_dependent_check(self):
@@ -574,6 +576,89 @@ class DependentsNextestTests(unittest.TestCase):
                 fcntl.flock(probe, fcntl.LOCK_UN)
             finally:
                 os.close(probe)
+
+
+@unittest.skipUnless(shutil.which("just"), "needs just to run the recipe")
+class FlakeStressRecipeTests(unittest.TestCase):
+    """Runs `just flake-stress` with a `cargo` that records its arguments instead of building."""
+
+    FAKE_CARGO = """#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1] == "metadata":
+    if "--no-deps" not in sys.argv:
+        sys.exit("would update a stale Cargo.lock, also when the caller passes --locked")
+    print(os.environ["FAKE_METADATA"])
+    sys.exit()
+with open(os.environ["FAKE_LOG"], "a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+sys.exit(0 if "--no-run" in sys.argv else int(os.environ["FAKE_EXIT_CODE"]))
+"""
+
+    def stress(self, *args: str, exit_code: int = 0, **env: str) -> tuple[list[str], list[str], str]:
+        """The arguments of the recipe's build and of its test run, and what it printed to stderr."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo, log = Path(tmp) / "cargo", Path(tmp) / "log"
+            cargo.write_text(self.FAKE_CARGO)
+            cargo.chmod(0o755)
+            fakes = {
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "FAKE_LOG": str(log),
+                "FAKE_METADATA": json.dumps(WORKSPACE),
+                "FAKE_EXIT_CODE": str(exit_code),
+                "FLAKE_STRESS_THREADS": "",
+                "MDK_TEST_TMPDIR": "0",
+            }
+            run = subprocess.run(
+                ["just", "flake-stress", *args],
+                cwd=SCRIPT_DIR.parent,
+                env=os.environ | fakes | env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, exit_code, run.stderr)
+            build, test_run = (json.loads(line) for line in log.read_text().splitlines())
+            return build, test_run, run.stderr
+
+    def test_a_crate_gets_the_features_dependents_nextest_tests_it_with(self):
+        # With other features Cargo compiles the crate again, which takes minutes for `marmot-app`.
+        for crate, path in (
+            ("marmot-app", "crates/marmot-app/src/lib.rs"),
+            ("wn-cli", "crates/cli/src/main.rs"),
+            ("marmot-markdown", "crates/marmot-markdown/src/lib.rs"),
+        ):
+            with self.subTest(crate=crate):
+                suite = nextest_command([path], WORKSPACE, justfile_test_features(), full=False)
+                assert suite is not None
+                build, test_run, _ = self.stress(crate, "test(=a)")
+                self.assertEqual(features(build), features(suite))
+                self.assertEqual(features(test_run), features(suite))
+
+    def test_the_simulator_keeps_the_default_features_of_simulator_smoke(self):
+        # `marmot-app` is a direct dependency, so Cargo would accept its test features here.
+        build, test_run, _ = self.stress("cgka-conformance-simulator", "test(=a)")
+        self.assertEqual((features(build), features(test_run)), ([], []))
+
+    def test_caller_arguments_reach_both_commands(self):
+        build, test_run, _ = self.stress("marmot-app", "test(=a) | test(=b)")
+        self.assertEqual(build[-1], "--no-run")
+        for option, value in (("-E", "test(=a) | test(=b)"), ("--stress-count", "40"), ("--test-threads", "num-cpus")):
+            self.assertEqual(test_run[test_run.index(option) + 1], value)
+
+        extra = ["--features", "otlp-export", "--lib"]
+        build, test_run, _ = self.stress("marmot-app", "test(=a)", "5", *extra, FLAKE_STRESS_THREADS="3")
+        self.assertEqual((build[-3:], test_run[-3:]), (extra, extra))
+        self.assertIn("marmot-app/test-policy-overrides", features(build))
+        for option, value in (("--stress-count", "5"), ("--test-threads", "3")):
+            self.assertEqual(test_run[test_run.index(option) + 1], value)
+
+    def test_a_filter_without_a_match_fails_and_names_the_features(self):
+        # nextest reports every empty iteration as passed before it exits with 4.
+        message = "no test in marmot-app matches the filter"
+        *_, stderr = self.stress("marmot-app", "test(=absent)", exit_code=4)
+        self.assertIn(message, stderr)
+        self.assertIn("marmot-app/test-policy-overrides", stderr.split(message, 1)[1])
+        *_, stderr = self.stress("marmot-app", "test(=failing)", exit_code=100)
+        self.assertNotIn(message, stderr)
 
 
 if __name__ == "__main__":
