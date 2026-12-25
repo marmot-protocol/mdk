@@ -2679,3 +2679,164 @@ async fn push_v2_token_fingerprint_is_group_and_member_salted_across_shares_and_
         g2_tombs[0].removal.token_fingerprint
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg.clone());
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server_hex = Keys::generate().public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x53);
+
+    let group = alice
+        .client
+        .create_group("Push V2 Delayed Removal", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, "v2-token-1", &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 1. Push off with a failed removal.
+    relay.script([false]);
+    let cleared = bob
+        .client
+        .clear_and_share_push_registration()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status, PushRegistrationShareStatus::Pending);
+    assert_eq!(
+        app.pending_push_registration_removals("bob").unwrap().len(),
+        1
+    );
+
+    // Restart Bob between clear and re-enable.
+    drop(bob);
+    let reopened_bob_app = app_at_with_config(&dir, relay.clone(), cfg.clone());
+    let mut bob_client = reopened_bob_app.client("bob").await.unwrap();
+
+    // 2. Push back on for the same platform and server: removal fails again,
+    //    v2 share succeeds.
+    relay.script([false, true]);
+    let reenabled = bob_client
+        .upsert_and_share_push_registration_v2(
+            PushPlatform::Fcm,
+            "v2-token-1",
+            &server_hex,
+            Some(&pk),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reenabled.share.status,
+        PushRegistrationShareStatus::Complete
+    );
+    assert!(
+        reopened_bob_app
+            .pending_push_registration_shares(
+                "bob",
+                &reenabled.registration.token_fingerprint,
+                reenabled.registration.updated_at_ms,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened_bob_app
+            .pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Restart Bob again before a later retry pass.
+    drop(bob_client);
+    drop(reopened_bob_app);
+    let reopened_bob_app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut bob_client = reopened_bob_app.client("bob").await.unwrap();
+    let published_before_retry = relay.attempted_event_ids().len();
+    relay.script([true]);
+    let retry = bob_client.share_push_registration().await.unwrap();
+    assert_eq!(retry.attempted_groups, 0);
+    assert_eq!(retry.pending_groups, 0);
+    assert_eq!(relay.attempted_event_ids().len(), published_before_retry);
+
+    alice.deliver(&relay).await;
+    assert_eq!(
+        reopened_bob_app
+            .active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. With push kept off, a failed removal still retries until published.
+    relay.script([false]);
+    let cleared_again = bob_client
+        .clear_and_share_push_registration()
+        .await
+        .unwrap();
+    assert_eq!(cleared_again.status, PushRegistrationShareStatus::Pending);
+    assert_eq!(
+        reopened_bob_app
+            .pending_push_registration_removals("bob")
+            .unwrap()
+            .len(),
+        1
+    );
+    relay.script([true]);
+    let drained = bob_client.share_push_registration().await.unwrap();
+    assert_eq!(drained.status, PushRegistrationShareStatus::Complete);
+    assert!(
+        reopened_bob_app
+            .pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty()
+    );
+    alice.deliver(&relay).await;
+    assert!(
+        reopened_bob_app
+            .active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+}
