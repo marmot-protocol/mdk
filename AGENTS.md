@@ -55,8 +55,8 @@ before adding behavior or bindings.
 | Restate the last response in plain language | `.agents/skills/bro/SKILL.md` |
 | Releases | `release.md` |
 | Writing, reviewing, or pruning tests | `.agents/skills/test-audit/SKILL.md` |
-| Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
-| Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
+| Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md`, with this repository's rules in `.agents/land-change.md` |
+| Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md`, with this repository's rules in `.agents/gh-create-pr.md` |
 
 ## Design rules
 
@@ -74,9 +74,9 @@ Build output is the one thing on a shared machine that grows without bound, so c
 
 - Work in a separate checkout per task: an ovnfs checkout when ovnfs is installed, otherwise a git worktree
   (`wt switch --create <branch>` with [worktrunk](https://worktrunk.dev), or `git worktree add -b <branch> <path>`).
-  Once its PR merges, remove it: `ovnfs rm --force <name>`, `wt remove -D <branch>`, or `git worktree remove <path>`
-  then `git branch -D <branch>` (squash merges leave the branch commits unreachable, hence the forced deletion).
-  When a PR stops in report mode or merges outside your session, checkouts can accumulate, so start every task by
+  Once its PR merges, remove it: an ovnfs checkout with `ovnfs rm --force <name>`, a git worktree and its branch with
+  the `close-out` skill's script, which first checks that nothing would be lost (`.agents/skills/close-out`).
+  When you stop at a ready PR, or it merges outside your session, checkouts can accumulate, so start every task by
   running `just prune-checkouts`. For
   this repository's checkouts whose PR merged at their current head and that hold no other work, it removes an ovnfs
   checkout, and deletes a worktree's `target/` and prints the command that removes the rest.
@@ -89,7 +89,7 @@ Build output is the one thing on a shared machine that grows without bound, so c
 Every change reaches `master` through a reviewed, signed squash PR; nobody pushes directly to `master` and there is
 no merge queue. The shipping flow is:
 
-1. **Local verification & review:** Run scoped checks plus the end-to-end smoke (`.agents/skills/land-change`), get two
+1. **Local verification & review:** Run scoped checks plus the end-to-end smoke (`.agents/land-change.md`), get two
    independent cross-model reviews (`.agents/skills/review-local`) until both recommend merge, and record three commit
    trailers on the final signed commit (which GitHub preserves in squash commits under `COMMIT_MESSAGES`, verified
    locally with `just pr-trailers-check`):
@@ -105,14 +105,14 @@ no merge queue. The shipping flow is:
    `marmotkit-native-host`) to a team PR regardless of changed paths. When Meltdown Mode sets the `tree-state` branch
    (`state.json` = `"red"`), `Required CI` fails at check time unless labelled `tree-fix` or `revert` (PRs whose
    `Required CI` already passed before the freeze are not retroactively invalidated by GitHub, so step 3 /
-   `land-change` Step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
+   `.agents/land-change.md` step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
    need `Re-run all jobs` once `tree-state` returns to `"green"`).
-3. **Squash-merge (default in land mode; report mode when asked):** `master` requires `Required CI`, signed commits,
+3. **Squash-merge (the default; stop at the ready PR when asked):** `master` requires `Required CI`, signed commits,
    conflict-free mergeability, and an up-to-date branch whenever strict status checks are enabled on the branch ruleset
    (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is `REVIEW_REQUIRED` or
    `CHANGES_REQUESTED`, or `latestReviews` contains `CHANGES_REQUESTED`). A ready PR can merge a minute after it opens:
-   finish step 1 before opening it. `land-change` defaults to land mode (squash-merging once ready and green) unless
-   asked to stop in report mode (`.agents/skills/land-change`). Unless labelled `tree-fix` or `revert`, confirm
+   finish step 1 before opening it. `land-change` squash-merges it once it is ready and green, unless asked to stop
+   there (`.agents/land-change.md`). Unless labelled `tree-fix` or `revert`, confirm
    `origin/tree-state:state.json` is `"green"` right before merging, confirm `headRefOid` matches the reviewed head, and
    run `gh pr merge <pr> --squash --match-head-commit <sha>`; never `--auto`, `--admin`, or a direct push.
 4. **Post-merge `Canary`, Bisect Agent & daily SemVer RCs:** Bare-metal Linux Canary on `mdk-ci-1` verifies `master`
@@ -145,6 +145,10 @@ no merge queue. The shipping flow is:
 - Do not add `CLAUDE.md` files or `CLAUDE.md` symlinks; `AGENTS.md` is the single agent-instruction file.
 - Shared agent skills live in `.agents/skills/<name>/SKILL.md`, which Codex and Cursor read. Claude Code reads only
   `.claude/skills`, so that path is a symlink to `../.agents/skills`; keep it, and add skills to `.agents/skills` only.
+  The skills listed in `.agents/skills/.vendored` are exact copies from
+  [agent-tools](https://github.com/erskingardner/agent-tools), so do not edit them here. What MDK does differently goes
+  in `.agents/<skill>.md`, which each of them reads first and which wins. What should change for every repository goes
+  to agent-tools; its `scripts/vendor-skills.sh` then updates the copies.
 
 ## Invariants
 

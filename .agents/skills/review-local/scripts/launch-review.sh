@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run one read-only reviewer seat against a round made by prepare-round.sh.
-# The review goes to <out-dir>/<seat>.md, its first line stamped with the seat
-# and model, and the CLI's noise to <out-dir>/<seat>.log. Exits with the
-# reviewer's exit code.
+# The review goes to <out-dir>/<seat>.md, its first line stamped with the seat,
+# model and role, and the CLI's noise to <out-dir>/<seat>.log. Exits with the
+# reviewer's exit code. A seat that hangs is killed (exit 137).
 #
 # usage: launch-review.sh <seat> <review-dir> <out-dir>
 #
@@ -37,6 +37,14 @@ if [[ $# -ne 3 ]]; then
   exit 2
 fi
 
+# A seat that hangs would never wake whoever waits for its exit, so the whole
+# run gets 30 minutes. timeout (Linux, current macOS, coreutils) also ends what
+# the CLI started, and KILL leaves none of it a choice.
+if [[ -z "${REVIEW_SEAT_LIMITED:-}" ]]; then
+  export REVIEW_SEAT_LIMITED=1
+  exec timeout -s KILL "${REVIEW_SEAT_LIMIT:-1800}" bash "$0" "$@" < /dev/null
+fi
+
 seat=$1
 review_dir=$2
 out_dir=$3
@@ -50,23 +58,17 @@ for path in "$checkout" "$input/prompt.md" "$out_dir"; do
   fi
 done
 
-mode="review"
-if [[ -f "$review_dir/.mode" ]]; then
-  mode="$(cat "$review_dir/.mode")"
-fi
-verdict_re='^[[:space:]]*VERDICT: (merge|changes-needed)[[:space:]]*$'
-if [[ "$mode" == "arbiter" ]]; then
-  verdict_re='^[[:space:]]*ARBITER_VERDICT: (override-merge|one-more-round|redesign|escalate-human)[[:space:]]*$'
+# A Staff Arbiter round (prepare-round.sh --arbiter) runs at higher effort.
+effort=medium
+if [[ "$(cat "$review_dir/.mode" 2>/dev/null || true)" == arbiter ]]; then
+  effort=high
+  [[ "$seat" != claude ]] || effort=max
 fi
 
 rc=0
 case "$seat" in
   codex)
     model=gpt-6.3-astra
-    effort=medium
-    if [[ "$mode" == "arbiter" ]]; then
-      effort=high
-    fi
     # --ignore-user-config also drops model_reasoning_effort, leaving effort none.
     codex exec --ignore-user-config -c model_reasoning_effort="\"$effort\"" -s read-only -m "$model" \
       -C "$checkout" -o "$out_dir/codex.md" - \
@@ -76,11 +78,7 @@ case "$seat" in
   claude)
     # Pin the exact id: the `opus` alias tracks the newest Opus.
     # Use -p (print and exit), never --bg, which leaves a session running.
-    model=claude-opus-5-5
-    effort=medium
-    if [[ "$mode" == "arbiter" ]]; then
-      effort=max
-    fi
+    model=claude-opus-5-6
     (cd "$checkout" && claude -p --restricted --tools Read Grep Glob --strict-mcp-config \
       --add-dir "$input" --model "$model" --effort "$effort" \
       < "$input/prompt.md") > "$out_dir/claude.md" 2> "$out_dir/claude.log" || rc=$?
@@ -88,10 +86,6 @@ case "$seat" in
 
   antigravity)
     model=gemini-4-neon
-    effort=medium
-    if [[ "$mode" == "arbiter" ]]; then
-      effort=high
-    fi
     settings_file="$review_dir/antigravity-settings.json"
     cat > "$settings_file" <<'EOF'
 {
@@ -171,7 +165,7 @@ EOF
         -m "numes/$model" "$(cat "$input/prompt.md")") \
         < /dev/null > "$out_dir/opencode.md" 2>> "$out_dir/opencode.log" || rc=$?
       if [[ $rc -eq 0 ]] && grep -v '^[[:space:]]*$' "$out_dir/opencode.md" | tail -1 |
-        grep -qE "$verdict_re"; then
+        grep -qE '^[[:space:]]*VERDICT: (merge|changes-needed)[[:space:]]*$'; then
         break
       fi
       echo "=== $model failed (exit $rc or no VERDICT line)" >> "$out_dir/opencode.log"
@@ -184,12 +178,12 @@ EOF
     ;;
 esac
 
-# Stamp the seat and model on the review. The verdict stays the last line.
+# Stamp the seat, model and role on the review. The verdict stays the last line.
 review="$out_dir/$seat.md"
 if [[ -f "$review" ]]; then
   stamped="$(mktemp "$out_dir/.$seat.XXXXXX")"
   # shellcheck disable=SC2016  # the backticks are literal Markdown
-  { printf 'Reviewer: %s seat, model `%s`\n\n' "$seat" "$model"; cat "$review"; } > "$stamped"
+  { printf 'Reviewer: %s seat, model `%s`, %s\n\n' "$seat" "$model" "$(cat "$input/role")"; cat "$review"; } > "$stamped"
   mv "$stamped" "$review"
 fi
 exit "$rc"
