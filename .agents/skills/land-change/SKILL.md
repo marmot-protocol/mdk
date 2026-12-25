@@ -175,8 +175,8 @@ It says when to stop patching, who decides, and what to report.
 
 Push the branch and open a ready (not draft) PR into `<base>` (`gh pr create
 --base <base>`), with a description from the `gh-create-pr` skill, including
-its Verification section. Put `Fixes #<n>` below Problem and Fix when there is
-an issue.
+its Verification section. When there is an issue, put `Fixes #<n>` below
+Problem and Fix, or `Part of #<n>` if more has to land before it is solved.
 
 ## 5. Make it ready
 

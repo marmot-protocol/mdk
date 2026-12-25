@@ -35,7 +35,7 @@ head on your machine.
 | `claude` | `claude-opus-5-6` (not the `opus` alias), `--effort medium` |
 | `antigravity` | `gemini-4-neon`, `--effort medium` (via `agy`) |
 | `cursor` | alternative / first fallback: the newest `grok-*-medium-fast` in `agent --list-models`, resolved at launch (Cursor names the reasoning level in the model id) |
-| `opencode` | last-resort fallback, through `numes run opencode`: the first of Kimi K3.1 Pro `#medium`, GLM 5.3 Flash `#high`, DeepSeek V4.1 Flash `#high`, Nemotron 3 Ultra `#high` (all `:free`) that finishes with a verdict |
+| `opencode` | last-resort fallback, through `numes run opencode`: the first of the `:free` models in `numes run opencode models`, looked up at launch and run at `#high`, that finishes with a verdict |
 
 Your seat is your **host product**, not the model in this session:
 
