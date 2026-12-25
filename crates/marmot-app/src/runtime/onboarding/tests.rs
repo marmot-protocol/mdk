@@ -305,7 +305,7 @@ impl DirectoryRelayFetcher for Network {
             && let Some(authenticated) = self
                 .inbox_authentication
                 .lock()
-                .get(&relay_key(&request.endpoints[0].0))
+                .get(&canonical_relay(&request.endpoints[0].0))
                 .cloned()
         {
             return if signer.is_some() {
@@ -4541,7 +4541,7 @@ async fn repairs_publish_to_host_and_declared_relays_never_to_indexers() {
         assert!(endpoints.iter().all(|endpoint| {
             !indexers
                 .iter()
-                .any(|indexer| relay_key(&indexer.0) == relay_key(endpoint))
+                .any(|indexer| canonical_relay(&indexer.0) == canonical_relay(endpoint))
         }));
     }
     second.shutdown_and_close().await.unwrap();
@@ -4559,7 +4559,7 @@ fn public_indexers_join_discovery_except_on_loopback_routes() {
     assert!(indexers.iter().all(|indexer| {
         sources
             .iter()
-            .filter(|source| relay_key(source) == relay_key(&indexer.0))
+            .filter(|source| canonical_relay(source) == canonical_relay(&indexer.0))
             .count()
             == 1
     }));
@@ -5750,7 +5750,7 @@ async fn external_inbox_lookup_precedes_signer_availability_and_auth_probe() {
     ));
     for relay in ["wss://inbox-one.example", "wss://inbox-two.example"] {
         network.inbox_authentication.lock().insert(
-            relay_key(relay),
+            canonical_relay(relay),
             Err(transport_nostr::DirectoryInspectionError::AuthenticationTimedOut),
         );
     }
@@ -5854,8 +5854,8 @@ async fn assert_inbox_retry_fails_over_after_reopen(
         started: Arc::new(Notify::new()),
     };
     let inbox = OnboardingStep::InboxRelays;
-    let relay_a = relay_key("wss://inbox-a.example");
-    let relay_b = relay_key("wss://inbox-b.example");
+    let relay_a = canonical_relay("wss://inbox-a.example");
+    let relay_b = canonical_relay("wss://inbox-b.example");
     let now = unix_now_seconds();
     let inbox_tags = vec![
         vec!["relay".into(), relay_a.clone()],
@@ -9851,7 +9851,8 @@ async fn a_removal_only_cleanup_keeps_the_last_route_of_each_role() {
     let manager = runtime.accounts();
     let setup = manager.account_setup();
     let unusable = BTreeMap::from([(
-        relay_key("wss://members.example"),
+        // Spelled as an older version saved it in a checkpoint.
+        "wss://members.example/".to_owned(),
         OnboardingRelayRemovalReason::AuthenticationRequired,
     )]);
     let removed = |repair: &OnboardingRelayRepair| {
@@ -9932,7 +9933,7 @@ async fn a_removal_only_cleanup_keeps_the_last_route_of_each_role() {
     );
     let mut both_refused = unusable.clone();
     both_refused.insert(
-        relay_key("wss://paid.example"),
+        canonical_relay("wss://paid.example"),
         OnboardingRelayRemovalReason::PaymentRequired,
     );
     let (one_kept, _, write) = setup.minimal_relay_repair(
@@ -11166,9 +11167,9 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
         .inspected_endpoints
         .lock()
         .iter()
-        .map(|e| relay_key(e))
+        .map(|e| canonical_relay(e))
         .collect();
-    assert!(inspected.contains(&relay_key("wss://inbox-primary.example")));
+    assert!(inspected.contains(&canonical_relay("wss://inbox-primary.example")));
     let inbox_target_idx = network
         .attempts
         .lock()
@@ -11179,7 +11180,7 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
     assert!(!targets.is_empty());
     for target in &targets {
         assert!(
-            inspected.contains(&relay_key(target)),
+            inspected.contains(&canonical_relay(target)),
             "published to unchecked target {target}"
         );
         assert!(
@@ -11190,7 +11191,7 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
     assert!(
         targets
             .iter()
-            .any(|t| relay_key(t) == relay_key("wss://inbox-primary.example"))
+            .any(|t| canonical_relay(t) == canonical_relay("wss://inbox-primary.example"))
     );
 
     // Directory cache was updated immediately with the created inbox list.

@@ -5,9 +5,8 @@
 //! can narrow it but never widen it, so a retry, resume or later login that
 //! leaves the option at its default cannot undo a restriction.
 use cgka_traits::TransportEndpoint;
-use transport_nostr::RelayEndpointPolicy;
+use transport_nostr::{RelayEndpointPolicy, canonical_relay};
 
-use crate::relay_repair::canonical_relay_key;
 use crate::{AccountSetupRequest, AppError, MarmotApp};
 
 /// A relay account setup may contact, with every reason it may do so.
@@ -163,7 +162,7 @@ impl MarmotApp {
             .classify_relay_endpoints(endpoints.into_iter().map(|e| e.0).collect())
             .into_iter()
             .filter(|c| c.policy == RelayEndpointPolicy::Allowed)
-            .map(|c| canonical_relay_key(&c.endpoint))
+            .map(|c| canonical_relay(&c.endpoint))
             .collect()
     }
 }

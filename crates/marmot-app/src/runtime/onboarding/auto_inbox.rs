@@ -69,10 +69,10 @@ pub(super) fn auto_inbox_discovery_complete(
     completed: &HashMap<String, CompletedInspectionSource>,
     recommended: &str,
 ) -> bool {
-    completed.contains_key(&relay_key(recommended))
+    completed.contains_key(&canonical_relay(recommended))
         && sources
             .iter()
-            .all(|endpoint| completed.contains_key(&relay_key(endpoint)))
+            .all(|endpoint| completed.contains_key(&canonical_relay(endpoint)))
 }
 
 impl AccountSetup<'_> {
@@ -115,7 +115,7 @@ impl AccountSetup<'_> {
         if let Some(relay) = recommended
             && !non_indexers
                 .iter()
-                .any(|existing| relay_key(existing) == relay_key(relay))
+                .any(|existing| canonical_relay(existing) == canonical_relay(relay))
         {
             non_indexers.push(relay.to_owned());
         }
@@ -157,9 +157,10 @@ impl AccountSetup<'_> {
         }
         if cached.created_at == event.created_at {
             let event_keys: HashSet<String> = crate::relay_list_state_from_event(event)
-                .map(|state| state.relays.iter().map(|r| relay_key(r)).collect())
+                .map(|state| state.relays.iter().map(|r| canonical_relay(r)).collect())
                 .unwrap_or_default();
-            let cached_keys: HashSet<String> = cached.relays.iter().map(|r| relay_key(r)).collect();
+            let cached_keys: HashSet<String> =
+                cached.relays.iter().map(|r| canonical_relay(r)).collect();
             if cached_keys != event_keys {
                 return Ok(Some(cached));
             }
@@ -178,7 +179,7 @@ impl AccountSetup<'_> {
     ) -> Vec<String> {
         let candidates: Vec<TransportEndpoint> = non_indexer_sources
             .into_iter()
-            .filter(|endpoint| completed.contains_key(&relay_key(endpoint)))
+            .filter(|endpoint| completed.contains_key(&canonical_relay(endpoint)))
             .map(TransportEndpoint)
             .collect();
         let safe = self
@@ -189,7 +190,7 @@ impl AccountSetup<'_> {
         let targets: Vec<String> = safe.into_iter().map(|endpoint| endpoint.0).collect();
         if targets
             .iter()
-            .any(|endpoint| relay_key(endpoint) == relay_key(recommended))
+            .any(|endpoint| canonical_relay(endpoint) == canonical_relay(recommended))
         {
             targets
         } else {

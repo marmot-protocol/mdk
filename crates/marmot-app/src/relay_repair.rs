@@ -152,7 +152,7 @@ impl ParsedRelayTag {
     /// Canonical endpoint key when this tag declares a relevant relay route.
     pub(crate) fn canonical_endpoint(&self) -> Option<String> {
         (self.role != RelayTagRole::Other)
-            .then(|| self.endpoint.as_deref().map(canonical_relay_key))
+            .then(|| self.endpoint.as_deref().map(canonical_relay))
             .flatten()
     }
 }
@@ -189,13 +189,6 @@ impl<R: fmt::Debug> fmt::Debug for RelayTagChange<R> {
             .field("removal_reason", &self.removal_reason)
             .finish()
     }
-}
-
-/// Canonical comparison key for a relay endpoint, normalizing case, default
-/// ports, whitespace, and a bare root trailing slash identically to
-/// `relay_health.rs`.
-pub(crate) fn canonical_relay_key(endpoint: &str) -> String {
-    canonical_relay(endpoint)
 }
 
 /// Parse one raw Nostr tag vector into a lossless [`ParsedRelayTag`].
@@ -242,7 +235,7 @@ pub(crate) fn tags_from_inbox_relays(relays: &[String]) -> Vec<Vec<String>> {
         if trimmed.is_empty() {
             continue;
         }
-        let key = canonical_relay_key(trimmed);
+        let key = canonical_relay(trimmed);
         if seen.insert(key.clone()) {
             tags.push(vec!["relay".into(), key]);
         }
@@ -264,7 +257,7 @@ pub(crate) fn tags_from_nip65_relays(
             if trimmed.is_empty() {
                 continue;
             }
-            let key = canonical_relay_key(trimmed);
+            let key = canonical_relay(trimmed);
             let entry = roles.entry(key.clone()).or_insert_with(|| {
                 order.push(key);
                 (false, false)
@@ -1025,7 +1018,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
         if trimmed.is_empty() {
             continue;
         }
-        let key = canonical_relay_key(trimmed);
+        let key = canonical_relay(trimmed);
         for &reason in reasons {
             if reason.is_health_fault() {
                 normalized_faults
@@ -1051,7 +1044,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
         if trimmed.is_empty() {
             continue;
         }
-        let key = canonical_relay_key(trimmed);
+        let key = canonical_relay(trimmed);
         if normalized_faults.contains_key(&key) {
             continue;
         }
@@ -1685,7 +1678,7 @@ fn build_list_input(
 ) -> (RelayRepairInput, HashSet<String>) {
     let eligible_defaults: Vec<String> = allowed_defaults
         .iter()
-        .map(|url| canonical_relay_key(url))
+        .map(|url| canonical_relay(url))
         .filter(|url| {
             default_is_eligible(
                 url,
@@ -1709,7 +1702,7 @@ fn build_list_input(
         if !applies {
             continue;
         }
-        let key = canonical_relay_key(&row.url);
+        let key = canonical_relay(&row.url);
         let (reasons, tiebreak) = diagnose_row_for_list(row, list_kind, now_unix);
         if !reasons.is_empty() {
             if reasons.iter().any(|reason| reason.is_health_fault()) {

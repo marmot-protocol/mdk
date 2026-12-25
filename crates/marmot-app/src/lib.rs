@@ -1138,16 +1138,16 @@ impl QuorumCancelledDelivery {
         let mut settled = outcome
             .accepted
             .iter()
-            .map(|receipt| relay_endpoint_key(&receipt.endpoint))
+            .map(|receipt| transport_nostr::canonical_relay(receipt.endpoint.as_str()))
             .chain(
                 outcome
                     .failed
                     .iter()
-                    .map(|failure| relay_endpoint_key(&failure.endpoint)),
+                    .map(|failure| transport_nostr::canonical_relay(failure.endpoint.as_str())),
             )
             .collect::<HashSet<_>>();
         for endpoint in attempted {
-            if settled.insert(relay_endpoint_key(endpoint)) {
+            if settled.insert(transport_nostr::canonical_relay(endpoint.as_str())) {
                 self.requests.push(NostrEventPublishRequest {
                     endpoints: vec![endpoint.clone()],
                     event: event.clone(),
@@ -1188,13 +1188,6 @@ impl QuorumCancelledDelivery {
             );
         }
     }
-}
-
-/// Compare relay endpoints the way the transport reports them in receipts.
-fn relay_endpoint_key(endpoint: &TransportEndpoint) -> String {
-    nostr::prelude::RelayUrl::parse(endpoint.as_str())
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| endpoint.0.clone())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -5,7 +5,9 @@ use super::*;
 use nostr::prelude::{EventBuilder, FinalizeUnsignedEvent, Kind, PublicKey, Tag, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord, RelayEndpointPolicy};
+use transport_nostr::{
+    DirectoryEventQuery, DirectoryRelayEventRecord, RelayEndpointPolicy, canonical_relay,
+};
 use transport_nostr_peeler::NostrTransportEvent;
 
 mod analytics;
@@ -762,7 +764,7 @@ impl InboxAuthDeclaration {
         // inbox list whether it came from a relay or the directory cache.
         let routes: BTreeSet<_> = endpoints
             .iter()
-            .map(|endpoint| relay_key(endpoint))
+            .map(|endpoint| canonical_relay(endpoint))
             .collect();
         let mut digest = Sha256::new();
         for route in routes {
@@ -929,10 +931,10 @@ impl OnboardingCheckpoint {
         let writes: HashSet<_> = crate::relay_list_state_from_event(event)
             .into_iter()
             .flat_map(|state| state.write_relays)
-            .map(|relay| relay_key(&relay))
+            .map(|relay| canonical_relay(&relay))
             .collect();
         self.options.default_relays.iter().all(|relay| {
-            let key = relay_key(relay);
+            let key = canonical_relay(relay);
             inherited.contains(&key) && !writes.contains(&key)
         })
     }
@@ -995,7 +997,7 @@ impl OnboardingCheckpoint {
                 self.options
                     .defaults_for(step)
                     .iter()
-                    .any(|relay| !inherited.contains(&relay_key(relay)))
+                    .any(|relay| !inherited.contains(&canonical_relay(relay)))
             })
     }
     /// A relay step the user may edit now, with or without defaults.
@@ -1218,7 +1220,9 @@ fn declared_capabilities(
                 _ => None,
             }
         };
-        let existing = capabilities.entry(relay_key(endpoint)).or_insert(None);
+        let existing = capabilities
+            .entry(canonical_relay(endpoint))
+            .or_insert(None);
         *existing = match (*existing, capability) {
             (Read, Write) | (Write, Read) | (ReadAndWrite, _) | (_, ReadAndWrite) => ReadAndWrite,
             (None, role) => role,
@@ -3269,11 +3273,11 @@ fn attempt_may_have_published(
         return true;
     }
     !endpoints.iter().all(|target| {
-        let target_key = relay_key(&target.0);
+        let target_key = canonical_relay(&target.0);
         let mut matched = false;
         for failure in failures
             .iter()
-            .filter(|failure| relay_key(&failure.endpoint.0) == target_key)
+            .filter(|failure| canonical_relay(&failure.endpoint.0) == target_key)
         {
             matched = true;
             if !endpoint_failure_definitively_not_published(failure) {
@@ -3297,7 +3301,7 @@ fn publish_failure_findings(
     sorted.sort_by(|a, b| a.endpoint.0.cmp(&b.endpoint.0));
     for failure in sorted {
         let declared_capability = capabilities
-            .and_then(|caps| caps.get(&relay_key(&failure.endpoint.0)).copied())
+            .and_then(|caps| caps.get(&canonical_relay(&failure.endpoint.0)).copied())
             .unwrap_or_default();
         findings.push(OnboardingFinding {
             endpoint: Some(failure.endpoint.0.clone()),
@@ -3416,7 +3420,7 @@ impl AccountSetup<'_> {
             .app()
             .discovery_indexer_relays()
             .iter()
-            .map(|endpoint| relay_key(&endpoint.0))
+            .map(|endpoint| canonical_relay(&endpoint.0))
             .collect();
         let mut capped = 0;
         for c in classifications {
@@ -3448,7 +3452,7 @@ impl AccountSetup<'_> {
             if !seen.insert(url) {
                 continue;
             }
-            if !indexers.contains(&relay_key(&endpoint)) {
+            if !indexers.contains(&canonical_relay(&endpoint)) {
                 capped += 1;
                 if capped > MAX_RELAYS {
                     if capped == MAX_RELAYS + 1 {
@@ -3600,7 +3604,7 @@ impl AccountSetup<'_> {
         let mut tasks = JoinSet::new();
         let mut completed = HashMap::new();
         for endpoint in selected {
-            let key = relay_key(&endpoint);
+            let key = canonical_relay(&endpoint);
             if let Some(answered) = reuse_completed.and_then(|prior| prior.get(&key)) {
                 completed.insert(key, answered.clone());
                 continue;
@@ -3716,7 +3720,7 @@ impl AccountSetup<'_> {
                         }
                     }
                     completed.insert(
-                        relay_key(&endpoint),
+                        canonical_relay(&endpoint),
                         CompletedInspectionSource {
                             endpoint,
                             event_ids,
@@ -3807,21 +3811,27 @@ impl AccountSetup<'_> {
             .app()
             .discovery_indexer_relays()
             .iter()
-            .map(|endpoint| relay_key(&endpoint.0))
+            .map(|endpoint| canonical_relay(&endpoint.0))
             .collect();
         let indexer_searched = sources
             .iter()
-            .any(|source| indexers.contains(&relay_key(source)));
+            .any(|source| indexers.contains(&canonical_relay(source)));
         let declared: HashSet<String> = c.records[OnboardingStep::Relays.index()]
             .as_ref()
             .and_then(crate::relay_list_state_from_event)
-            .map(|state| state.relays.iter().map(|relay| relay_key(relay)).collect())
+            .map(|state| {
+                state
+                    .relays
+                    .iter()
+                    .map(|relay| canonical_relay(relay))
+                    .collect()
+            })
             .unwrap_or_default();
         let host: HashSet<String> = c
             .options
             .discovery_relays
             .iter()
-            .map(|relay| relay_key(relay))
+            .map(|relay| canonical_relay(relay))
             .collect();
         completed
             .keys()
@@ -4124,7 +4134,7 @@ impl AccountSetup<'_> {
         let capabilities: HashMap<String, OnboardingRelayCapability> = cached_inbox
             .relays
             .iter()
-            .map(|endpoint| (relay_key(endpoint), OnboardingRelayCapability::Inbox))
+            .map(|endpoint| (canonical_relay(endpoint), OnboardingRelayCapability::Inbox))
             .collect();
         let raw = cached_inbox.relays.clone();
         let relay_status = self
@@ -4171,7 +4181,7 @@ impl AccountSetup<'_> {
                     && !is_onion_relay(&classified.endpoint)
             })
             .map(|classified| {
-                relay_key(
+                canonical_relay(
                     classified
                         .normalized_endpoint
                         .as_deref()
@@ -4191,7 +4201,7 @@ impl AccountSetup<'_> {
             };
             findings.push(OnboardingFinding {
                 declared_capability: capabilities
-                    .get(&relay_key(&classified.endpoint))
+                    .get(&canonical_relay(&classified.endpoint))
                     .copied()
                     .unwrap_or_default(),
                 endpoint: Some(classified.endpoint),
@@ -4206,12 +4216,12 @@ impl AccountSetup<'_> {
                 || state
                     .read_relays
                     .iter()
-                    .any(|endpoint| allowed.contains(&relay_key(endpoint)));
+                    .any(|endpoint| allowed.contains(&canonical_relay(endpoint)));
             // NIP-65 needs an allowed outbox; a read-only route cannot satisfy it.
             let has_write_or_inbox_route = state
                 .relays
                 .iter()
-                .any(|endpoint| allowed.contains(&relay_key(endpoint)));
+                .any(|endpoint| allowed.contains(&canonical_relay(endpoint)));
             if !has_read_route || !has_write_or_inbox_route {
                 findings.push(finding(OnboardingIssue::NoUsableRoute).in_context(
                     OnboardingFindingContext::PublishedDeclaration,
@@ -4232,18 +4242,18 @@ impl AccountSetup<'_> {
                 }
                 // Policy rejections already have declaration-validation
                 // findings; they are not attempted directory queries.
-                endpoints.retain(|endpoint| allowed.contains(&relay_key(endpoint)));
+                endpoints.retain(|endpoint| allowed.contains(&canonical_relay(endpoint)));
                 let defaults = c
                     .options
                     .defaults_for(step)
                     .iter()
-                    .map(|relay| relay_key(relay))
+                    .map(|relay| canonical_relay(relay))
                     .collect::<HashSet<_>>();
                 // Keep the dial cap from hiding appended defaults behind an old long list.
-                endpoints.sort_by_cached_key(|relay| !defaults.contains(&relay_key(relay)));
+                endpoints.sort_by_cached_key(|relay| !defaults.contains(&canonical_relay(relay)));
                 let declared_keys: HashSet<String> = endpoints
                     .iter()
-                    .map(|endpoint| relay_key(endpoint))
+                    .map(|endpoint| canonical_relay(endpoint))
                     .collect();
                 // EOSE proves an actual query completed, not merely a TCP
                 // connection. The declaration supplies read/write roles;
@@ -4288,7 +4298,7 @@ impl AccountSetup<'_> {
                     failure.declared_capability = failure
                         .endpoint
                         .as_deref()
-                        .and_then(|endpoint| capabilities.get(&relay_key(endpoint)))
+                        .and_then(|endpoint| capabilities.get(&canonical_relay(endpoint)))
                         .copied()
                         .unwrap_or_default();
                     failure
@@ -4492,7 +4502,7 @@ impl AccountSetup<'_> {
             for relays in [&mut reads, &mut writes] {
                 let mut seen = HashSet::new();
                 for relay in relays.iter_mut() {
-                    let url = relay_key(relay);
+                    let url = canonical_relay(relay);
                     *relay = known.entry(url).or_insert_with(|| relay.clone()).clone();
                 }
                 relays.retain(|relay| seen.insert(relay.clone()));
@@ -4502,7 +4512,7 @@ impl AccountSetup<'_> {
                 .map(raw_relay_keys)
                 .unwrap_or_default();
             for relay in c.options.defaults_for(step) {
-                let url = relay_key(relay);
+                let url = canonical_relay(relay);
                 if inherited.contains(&url) || known.contains_key(&url) {
                     continue;
                 }
@@ -4806,7 +4816,7 @@ impl AccountSetup<'_> {
         let complete = !completed.is_empty()
             && sources
                 .iter()
-                .all(|endpoint| completed.contains_key(&relay_key(endpoint)))
+                .all(|endpoint| completed.contains_key(&canonical_relay(endpoint)))
             && !(records.is_empty() && !failures.is_empty());
         // Unless the user approves a proposal displayed as inconclusive. Then a
         // completed source that vouches for the account's records must itself
@@ -5332,9 +5342,12 @@ fn append_public_indexers(
     if loopback {
         return;
     }
-    let mut known: HashSet<String> = sources.iter().map(|source| relay_key(source)).collect();
+    let mut known: HashSet<String> = sources
+        .iter()
+        .map(|source| canonical_relay(source))
+        .collect();
     for indexer in indexers {
-        if known.insert(relay_key(&indexer.0)) {
+        if known.insert(canonical_relay(&indexer.0)) {
             sources.push(indexer.0.clone());
         }
     }
@@ -5347,10 +5360,6 @@ fn is_loopback_relay(endpoint: &str) -> bool {
     })
 }
 
-fn relay_key(endpoint: &str) -> String {
-    url::Url::parse(endpoint).map_or_else(|_| endpoint.to_owned(), |url| url.to_string())
-}
-
 fn raw_relay_keys(event: &NostrTransportEvent) -> HashSet<String> {
     let name = if event.kind == 10002 { "r" } else { "relay" };
     event
@@ -5358,7 +5367,7 @@ fn raw_relay_keys(event: &NostrTransportEvent) -> HashSet<String> {
         .iter()
         .filter(|tag| tag.first().is_some_and(|value| value == name))
         .filter_map(|tag| tag.get(1))
-        .map(|relay| relay_key(relay))
+        .map(|relay| canonical_relay(relay))
         .collect()
 }
 
@@ -5550,7 +5559,7 @@ fn relay_repair_event(
         }
     }
     for relay in relays {
-        if inherited.contains(&relay_key(&relay)) {
+        if inherited.contains(&canonical_relay(&relay)) {
             continue;
         }
         let mut tag = vec![tag_name.to_owned(), relay.clone()];

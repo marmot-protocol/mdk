@@ -8,8 +8,7 @@
 use super::*;
 use crate::relay_repair::{
     LosslessTagDiff, ParsedRelayTag, RelayCapability, RelayListKind, RelayTagChange,
-    RelayTagDisposition, RelayTagRole, TagDiffBuilder, canonical_relay_key, parse_relay_tag,
-    parse_relay_tags,
+    RelayTagDisposition, RelayTagRole, TagDiffBuilder, parse_relay_tag, parse_relay_tags,
 };
 
 fn list_kind(step: OnboardingStep) -> RelayListKind {
@@ -145,7 +144,7 @@ pub(super) fn unusable_routes(
                 OnboardingIssue::PaymentRequired => OnboardingRelayRemovalReason::PaymentRequired,
                 _ => return None,
             };
-            Some((relay_key(finding.endpoint.as_deref()?), reason))
+            Some((canonical_relay(finding.endpoint.as_deref()?), reason))
         })
         .collect()
 }
@@ -202,11 +201,10 @@ impl AccountSetup<'_> {
             );
         }
 
-        // Canonicalize unusable keys so persisted checkpoints written with
-        // trailing-slash URL keys still match `canonical_relay_key`.
+        // Older versions saved these keys with a trailing slash.
         let canonical_unusable: BTreeMap<String, OnboardingRelayRemovalReason> = unusable
             .iter()
-            .map(|(endpoint, &reason)| (canonical_relay_key(endpoint), reason))
+            .map(|(endpoint, &reason)| (canonical_relay(endpoint), reason))
             .collect();
 
         let classifications = self.app().inner.relay_plane.classify_relay_endpoints(
@@ -221,11 +219,7 @@ impl AccountSetup<'_> {
             .collect();
         let unusable_reason = |endpoint: &str| {
             (policies.get(endpoint) == Some(&RelayEndpointPolicy::Allowed))
-                .then(|| {
-                    canonical_unusable
-                        .get(&canonical_relay_key(endpoint))
-                        .copied()
-                })
+                .then(|| canonical_unusable.get(&canonical_relay(endpoint)).copied())
                 .flatten()
         };
 
@@ -242,9 +236,7 @@ impl AccountSetup<'_> {
                 };
                 let (read, write, inbox) = tag.role.declared_roles();
                 if unusable_reason(endpoint).is_some() {
-                    let roles = unusable_roles
-                        .entry(canonical_relay_key(endpoint))
-                        .or_default();
+                    let roles = unusable_roles.entry(canonical_relay(endpoint)).or_default();
                     *roles = (roles.0 || read, roles.1 || write, roles.2 || inbox);
                 } else if policies.get(endpoint) == Some(&RelayEndpointPolicy::Allowed) {
                     covered = (covered.0 || read, covered.1 || write, covered.2 || inbox);
@@ -254,7 +246,7 @@ impl AccountSetup<'_> {
                 let Some(endpoint) = tag.endpoint.as_deref() else {
                     continue;
                 };
-                let key = canonical_relay_key(endpoint);
+                let key = canonical_relay(endpoint);
                 let Some(&(read, write, inbox)) = unusable_roles.get(&key) else {
                     continue;
                 };
@@ -286,7 +278,7 @@ impl AccountSetup<'_> {
         let mut builder =
             TagDiffBuilder::<OnboardingRelayRemovalReason>::with_removals(kind, before, |tag| {
                 let endpoint = tag.endpoint.as_deref()?;
-                let key = canonical_relay_key(endpoint);
+                let key = canonical_relay(endpoint);
                 if let Some(reason) = unusable_reason(endpoint)
                     && !kept.contains(&key)
                 {
@@ -348,7 +340,7 @@ impl AccountSetup<'_> {
                     continue;
                 }
                 let endpoint = classified.endpoint.trim().to_owned();
-                let key = canonical_relay_key(&endpoint);
+                let key = canonical_relay(&endpoint);
                 if !canonical_unusable.contains_key(&key) && seen.insert(key) {
                     copied.push(endpoint);
                 }
@@ -378,12 +370,12 @@ impl AccountSetup<'_> {
                 .filter(|classified| classified.policy == RelayEndpointPolicy::Allowed)
                 .map(|classified| classified.endpoint.trim().to_owned())
                 // Never put back a route this preview treats as unusable.
-                .filter(|endpoint| !canonical_unusable.contains_key(&canonical_relay_key(endpoint)))
+                .filter(|endpoint| !canonical_unusable.contains_key(&canonical_relay(endpoint)))
                 .collect::<Vec<_>>();
             let can_add_new = step == OnboardingStep::Relays || safe_endpoints.len() < MAX_RELAYS;
             let candidate = allowed_defaults
                 .iter()
-                .find_map(|endpoint| safe_endpoints.get(&canonical_relay_key(endpoint)))
+                .find_map(|endpoint| safe_endpoints.get(&canonical_relay(endpoint)))
                 .or_else(|| can_add_new.then(|| allowed_defaults.first()).flatten());
             let Some(endpoint) = candidate else {
                 return manual(builder);
