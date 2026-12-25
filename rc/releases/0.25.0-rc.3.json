@@ -1,0 +1,180 @@
+{
+  "base_version": "0.25.0",
+  "baseline_sha": "17ed88612429cab69d16886fd2660a4572bbfd75",
+  "baseline_tag": "v0.24.0",
+  "channel": "rc",
+  "date": "2026-12-25",
+  "impact": "minor",
+  "impact_report_path": "rc/impact_report.json",
+  "impact_triggers": [
+    "UniFFI breaking ABI changes (17): changed UniFFI signature `Marmot::create_identity`, changed UniFFI signature `Marmot::create_identity_with_initial_profile`, changed UniFFI signature `Marmot::create_identity_with_profile`, changed UniFFI signature `Marmot::login`, changed UniFFI signature `Marmot::login_external_signer`",
+    "C ABI breaking changes (15): changed C signature `marmot_create_identity`, changed C signature `marmot_create_identity_with_initial_profile`, changed C signature `marmot_create_identity_with_profile`, changed C signature `marmot_login`, changed C signature `marmot_login_recovering_incomplete_setup`",
+    "SQLite storage migrations (94): migrations.rs, migrations.rs, 0011_chat_list_avatar_url.rs, 0072_chat_list_pages.rs, 0073_message_draft_revisions.rs",
+    "Pending changelog.d fragment contains `### Breaking changes`",
+    "Commit trailer `Release-Impact: minor` (19): ffbfe8f85 (feat(app,bindings): expose active group encryption status (#4516)), 3cb8a00c0 (Keep the local relay and property generators out of production builds (#4575)), cb1103ec5 (Remove 47,645 lines of dead code, v4 schemas, and fixture bloat (#4534))"
+  ],
+  "integration_notes_path": "rc/integration-notes.md",
+  "schema": 2,
+  "signature_delta_path": "rc/signature_delta.json",
+  "source_sha": "74de60948a5d955d8fde1374e993ad8c20ca5793",
+  "tracks": {
+    "marmotc": {
+      "assets": [
+        {
+          "name": "marmot-c-linux-x86_64-0.25.0-rc.3.zip",
+          "sha256": "aee0179bcc1289e9db1dfad73578b910a8e8b851b3f473a88459146e9311cb09",
+          "size": 275003612,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.25.0-rc.3/marmot-c-linux-x86_64-0.25.0-rc.3.zip"
+        },
+        {
+          "name": "marmot-c-linux-x86_64-0.25.0-rc.3.zip.sha256",
+          "sha256": "dd48bb7c88525a1ad5784cf5db5becdf3f110594ea4e0e154676da0ce00f6325",
+          "size": 104,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotc-v0.25.0-rc.3/marmot-c-linux-x86_64-0.25.0-rc.3.zip.sha256"
+        }
+      ],
+      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotc-v0.25.0-rc.3",
+      "tag": "marmotc-v0.25.0-rc.3"
+    },
+    "marmotkit": {
+      "assets": [
+        {
+          "name": "API-REFERENCE.md",
+          "sha256": "9da0d99023930a18c2f471b549dfc9b7be6f2abfe0bec0b86703ef27a5c8c772",
+          "size": 413468,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/API-REFERENCE.md"
+        },
+        {
+          "name": "MarmotKit-0.25.0-rc.3.swift",
+          "sha256": "ca8a5b6024258bad948ad09d022505b7d068ca5f46eddd5d85cdfea5e2c6c9af",
+          "size": 2956927,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKit-0.25.0-rc.3.swift"
+        },
+        {
+          "name": "MarmotKitFFI-0.25.0-rc.3.xcframework.zip",
+          "sha256": "c200a072386075aca41a8b20e24c9715d17b6a02a517ead074fe6e74548b8e32",
+          "size": 88536420,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-0.25.0-rc.3.xcframework.zip"
+        },
+        {
+          "name": "MarmotKitFFI-0.25.0-rc.3.xcframework.zip.sha256",
+          "sha256": "1547e681932b83473f2b840ff44ecdc22b68c21b8f0a44f44e2cb8dac9664df1",
+          "size": 107,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-0.25.0-rc.3.xcframework.zip.sha256"
+        },
+        {
+          "name": "MarmotKitFFI-0.25.0-rc.3.xcframework.zip.swiftpm-checksum",
+          "sha256": "067642286f8ac3f8d2f1768a57b54894da3a1feb941b8b146a91a8ad0d6d16ab",
+          "size": 65,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-0.25.0-rc.3.xcframework.zip.swiftpm-checksum"
+        },
+        {
+          "name": "MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip",
+          "sha256": "a9e0297d89957f0e9da9336d231906599eae344ab5fd704744ef4ae7b5e51923",
+          "size": 44685043,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip"
+        },
+        {
+          "name": "MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip.sha256",
+          "sha256": "da74484a4f0a79da26dbc7d34c282c2237a4f295d3a94f37c49e72927e363e32",
+          "size": 113,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip.sha256"
+        },
+        {
+          "name": "MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip.swiftpm-checksum",
+          "sha256": "8973dca9825c17b9580c600307abed03f1bac7f81aa1c52019500427cd3fb853",
+          "size": 65,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/MarmotKitFFI-macos-0.25.0-rc.3.xcframework.zip.swiftpm-checksum"
+        },
+        {
+          "name": "PrivacyInfo-ios-0.25.0-rc.3.xcprivacy",
+          "sha256": "3759ff2493741386342599b39673989a461f491ad1fb207a7133a2b0035140f7",
+          "size": 5447,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/PrivacyInfo-ios-0.25.0-rc.3.xcprivacy"
+        },
+        {
+          "name": "PrivacyInfo-ios-0.25.0-rc.3.xcprivacy.sha256",
+          "sha256": "379fdc2992f4227b0587ada6cbb9b327dbc64f143a5cd35ae4a90bf7ccbb2350",
+          "size": 104,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/PrivacyInfo-ios-0.25.0-rc.3.xcprivacy.sha256"
+        },
+        {
+          "name": "PrivacyInfo-macos-0.25.0-rc.3.xcprivacy",
+          "sha256": "3759ff2493741386342599b39673989a461f491ad1fb207a7133a2b0035140f7",
+          "size": 5447,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/PrivacyInfo-macos-0.25.0-rc.3.xcprivacy"
+        },
+        {
+          "name": "PrivacyInfo-macos-0.25.0-rc.3.xcprivacy.sha256",
+          "sha256": "f5c2a3df6b2e9ad0e62c36d86ba756c1f14323c38b67d8d6c8deb60811b1715f",
+          "size": 106,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/PrivacyInfo-macos-0.25.0-rc.3.xcprivacy.sha256"
+        },
+        {
+          "name": "marmotkit-android-0.25.0-rc.3.zip",
+          "sha256": "f1b7f30d85dd50f36aee3da51be4f7cdbc3545e9f2650b7bf9160dc6446b9268",
+          "size": 134439392,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-android-0.25.0-rc.3.zip"
+        },
+        {
+          "name": "marmotkit-android-0.25.0-rc.3.zip.sha256",
+          "sha256": "2d281554cd354294ac0c178b90b3c346bcfe2e547f6d32a678602cb1e89f395e",
+          "size": 100,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-android-0.25.0-rc.3.zip.sha256"
+        },
+        {
+          "name": "marmotkit-ios-0.25.0-rc.3.checksums.txt",
+          "sha256": "8cc3ef3784cc2886d932db6a30d22ecdef5741c5134b1816baf534c14c1395fd",
+          "size": 662,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-ios-0.25.0-rc.3.checksums.txt"
+        },
+        {
+          "name": "marmotkit-ios-0.25.0-rc.3.manifest.json",
+          "sha256": "1e7fdeeaeee6f2dbe7e1ff3e7e8613642848d329a79ade648b8fc103c303ef4c",
+          "size": 1887,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-ios-0.25.0-rc.3.manifest.json"
+        },
+        {
+          "name": "marmotkit-ios-0.25.0-rc.3.zip",
+          "sha256": "8542e007ef5666da0fd579396ca7cbe0bd2d358abb039dd21893f1ce90631279",
+          "size": 88905153,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-ios-0.25.0-rc.3.zip"
+        },
+        {
+          "name": "marmotkit-ios-0.25.0-rc.3.zip.sha256",
+          "sha256": "5d6fe2693f177f37f14fe2eb318a7d7155c56494b63f3d4188b4b13466713efb",
+          "size": 96,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-ios-0.25.0-rc.3.zip.sha256"
+        },
+        {
+          "name": "marmotkit-macos-0.25.0-rc.3.checksums.txt",
+          "sha256": "d7e0e68edd691902551e7f32a341e359ee71206e3efbc7daaf7924d806f96f79",
+          "size": 680,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-macos-0.25.0-rc.3.checksums.txt"
+        },
+        {
+          "name": "marmotkit-macos-0.25.0-rc.3.manifest.json",
+          "sha256": "aa8c039711f9b7fa6e32a761972022cf917240eb37369c638f064830f8f0bbf8",
+          "size": 1690,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-macos-0.25.0-rc.3.manifest.json"
+        },
+        {
+          "name": "marmotkit-macos-0.25.0-rc.3.zip",
+          "sha256": "cbc7a7501790315abe6e1fb48617a218ed9269d4eeaf503c5604e99a1b9d1a8d",
+          "size": 45053501,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-macos-0.25.0-rc.3.zip"
+        },
+        {
+          "name": "marmotkit-macos-0.25.0-rc.3.zip.sha256",
+          "sha256": "04426718f382150dc02f177a9a109a2eb92b4227a43982fec1fc85f41cca1235",
+          "size": 98,
+          "url": "https://github.com/marmot-protocol/mdk/releases/download/marmotkit-v0.25.0-rc.3/marmotkit-macos-0.25.0-rc.3.zip.sha256"
+        }
+      ],
+      "release_url": "https://github.com/marmot-protocol/mdk/releases/tag/marmotkit-v0.25.0-rc.3",
+      "tag": "marmotkit-v0.25.0-rc.3"
+    }
+  },
+  "version": "0.25.0-rc.3",
+  "workflow_run": "https://github.com/marmot-protocol/mdk/actions/runs/51695014055"
+}

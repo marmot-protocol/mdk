@@ -98,6 +98,11 @@
           "source": "crates/marmot-c/abi.json"
         },
         {
+          "name": "marmot_submit_tagged_poll",
+          "signature": "MarmotStatus marmot_submit_tagged_poll(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *question, const char *const *options, uintptr_t options_len, uint32_t poll_type, uint8_t has_ends_at, uint64_t ends_at, const struct MarmotStringArray *tags, uintptr_t tags_len, const char *client_token, struct MarmotLocalSendAcceptance **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
           "name": "marmot_subscribe_notification_events",
           "signature": "MarmotStatus marmot_subscribe_notification_events(const struct MarmotClient *client, struct MarmotNotificationsSubscription **out_sub);",
           "source": "crates/marmot-c/abi.json"
@@ -367,7 +372,7 @@
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.25.0",
-  "target_sha": "ee399ff72e3ca9bd56a06cac1515eab2fd69df6b",
+  "target_sha": "74de60948a5d955d8fde1374e993ad8c20ca5793",
   "uniffi": {
     "breaking": [
       "changed UniFFI signature `Marmot::create_identity`",
@@ -439,6 +444,11 @@
           "name": "Marmot::set_chat_notification_mode",
           "signature": "pub fn set_chat_notification_mode( &self, account_ref: String, group_id_hex: String, mode: ChatNotificationModeFfi, ) -> Result<ChatNotificationSettingsFfi, MarmotKitError>",
           "source": "src/commands/chat_list.rs#L249"
+        },
+        {
+          "name": "Marmot::submit_tagged_poll",
+          "signature": "pub async fn submit_tagged_poll( &self, account_ref: String, group_id_hex: String, question: String, options: Vec<String>, poll_type: PollTypeFfi, ends_at: Option<u64>, tags: Vec<Vec<String>>, client_token: String, ) -> Result<LocalSendAcceptanceFfi, MarmotKitError>",
+          "source": "src/commands/local_submissions.rs#L256"
         },
         {
           "name": "Marmot::subscribe_notification_events",
