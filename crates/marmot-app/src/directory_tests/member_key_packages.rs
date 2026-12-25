@@ -10,7 +10,10 @@ use nostr_directory::MemberResolutionStatus::{
     Incomplete, InvalidKeyPackage, MissingInboxRoute, MissingKeyPackage, Selected,
 };
 use nostr_directory::error::DirectoryError;
-use nostr_directory::{MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionStatus};
+use nostr_directory::{
+    MemberKeyPackageReadCoverage, MemberResolutionOutcome, MemberResolutionPolicy,
+    MemberResolutionStatus,
+};
 use nostr_sdk::prelude::FinalizeEvent;
 
 fn group_request(name: &str) -> cgka_traits::engine::CreateGroupRequest {
@@ -1076,11 +1079,25 @@ async fn member_with_useful_relay_last_of(
 async fn member_outboxes_past_one_route_are_read() {
     let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(24).await;
 
-    let resolved =
-        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
-            .await
-            .expect("the last listed relay serves the member's records");
-    assert_eq!(resolved.len(), 1);
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the last listed relay serves the member's records");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 1,
+            incomplete_reads: 0,
+            relays_asked: 24,
+            relays_answered: 24,
+        }
+    );
     for request in fetcher.requests.lock().unwrap().iter() {
         assert!(request.endpoints.len() <= 16, "{request:?}");
     }
@@ -1128,11 +1145,76 @@ async fn member_outboxes_past_the_read_limit_are_read_in_listed_order() {
         .tags
         .reverse();
 
-    let resolved =
-        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
-            .await
-            .expect("the first listed relay serves the member's records");
-    assert_eq!(resolved.len(), 1);
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the first listed relay serves the member's records");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 0,
+            incomplete_reads: 1,
+            relays_asked: 32,
+            relays_answered: 32,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The per-member fallback read also counts only the bounded endpoints it
+/// actually asked when a shared write-relay list exceeds the read limit.
+async fn member_fallback_past_the_read_limit_counts_only_asked_relays() {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (_directory, app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(2, false).await;
+    let relays = (0..40)
+        .rev()
+        .map(|index| format!("wss://outbox-{index:02}.example"))
+        .collect::<Vec<_>>();
+    let (mut relay_lists, served) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_NIP65_RELAY_LIST);
+    for relay_list in &mut relay_lists {
+        relay_list.tags = relays
+            .iter()
+            .map(|relay| vec!["r".into(), relay.clone(), "write".into()])
+            .collect();
+    }
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), relay_lists),
+        (relays[0].clone(), served),
+    ]);
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_ids(&accounts),
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the first listed relay serves both members' records");
+    assert_eq!(resolved.key_packages.len(), 2);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 0,
+            incomplete_reads: 2,
+            relays_asked: 64,
+            relays_answered: 64,
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
