@@ -79,8 +79,8 @@ impl AppClient {
     /// Whether linking has anything its timers still run: state in memory,
     /// a pairing message to read, a roster change to check failed links
     /// against, or stored linking still under way (mdk#3265). A settled
-    /// device group and its decided links owe nothing. Never with device
-    /// pairing compiled out or device groups off.
+    /// device group and its decided links owe nothing. Never while device
+    /// groups are off.
     pub(crate) fn device_pairing_owed(&self) -> bool {
         if self.app.device_groups_enabled() && !self.signing_out() {
             return self.device_pairing.has_state()

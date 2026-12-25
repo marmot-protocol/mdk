@@ -908,8 +908,9 @@ capability claim. Existing apps need to adopt the updated localization against a
 published, immutable binding artifact; the MDK update cannot replace installed UI
 strings. Discovery, consent and publication policy stay in MDK.
 
-Device-group linking remains disabled in normal released builds. Do not add a
-working Link action to this notice or promise automatic chat/history restoration.
+Linking starts once setup is complete: until then `start_device_link` fails with
+`OnboardingRequired`. So do not add a working Link action to this notice, and do
+not promise automatic chat/history restoration.
 Acknowledging it does not approve a sign-in, link devices, or replace sign-in and
 code-comparison prompts.
 
@@ -2062,10 +2063,10 @@ changes, a source device's rename or removal included; re-read rows on `LinkedDe
 one roster commit in the device group:
 
 - Only the label changes. It is at most 64 bytes of UTF-8; an empty label clears it.
-- It is refused with nothing sent (`MarmotKitError.Refused`) in ordinary
-  opens, for a label that is too long, without a device group, for a slot the roster doesn't list, and while the device group has an earlier change of this device's
-  in flight (`device_group_busy`). Retry that last one later; a commit then could build on a roster that is about to
-  change.
+- It is refused with nothing sent (`MarmotKitError.Refused`) while device groups are off, for a label that is too long,
+  without a device group, for a slot the roster doesn't list, and while the device group has an earlier change of this
+  device's in flight (`device_group_busy`). Retry that last one later; a commit then could build on a roster that is
+  about to change.
 - A rename whose commit loses a fork is made again on a later maintenance pass, unless another rename or settings edit of that device
   won; that one stands. Show the label `linked_devices` returns after `LinkedDevicesChanged`, not the one the user typed.
 
@@ -2155,7 +2156,7 @@ device group to move only that device. Keep showing the existing group while `De
 `WaitingForWelcome` or `Joining`. Joining the destination alone does not switch trust: `Made` requires this device's
 first selected authenticated change there. Its trust then switches once, with ordinary full small-state synchronization
 at unchanged versions. Chats and chat membership stay in place; the move does not promise delivery between the two
-device groups. Released binding builds still provide no working linking entry.
+device groups.
 
 At most one confirmed move link is kept, with its Welcome expectation while that Welcome is pending. After restart
 another code comparison can begin, but if the earlier move is still pending at confirmation the new exchange ends
@@ -2387,8 +2388,10 @@ Use `beginRecoveryWords(accountRef)` to generate 24 new BIP-39 words for Recover
 words at the two returned **1-based** `confirmPositions`, in order, and pass those answers to `confirmRecoveryWords`.
 `cancelRecoveryWords` forgets the pending setup; `backupSettings` reads selected account settings. Existing unreplaced
 32-byte v1 roster keys continue writing v1 backups until replaced with new 24-word v2 words.
-`turnOffBackups` disables future account backups without deleting existing archives. A busy or failed confirmation
-keeps the core setup available for another try. Read settings again rather than treating a submitted choice as settled.
+`turnOffBackups` disables future account backups without deleting existing archives. A refused confirmation keeps the
+words for another try, except `recovery_words_not_started`: there are none to confirm, so begin again. After any other
+error the words may have been accepted all the same, and nothing shows for certain which words are current. Have the
+user keep these words and any earlier ones. Read settings again rather than treating a submitted choice as settled.
 
 Report `setRuntimeBackupBackgroundConditions(wifi, charging)` once per runtime, before workers exist and on
 changes. Background writer work requires **both Wi-Fi and charging**. Reports survive account-worker restarts; a new

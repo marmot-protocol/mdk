@@ -12,7 +12,8 @@ impl Marmot {
     /// warning is open. An item means someone holding the account's signing
     /// key, or a session with its remote signer, published where the
     /// account's devices did not. The app writes the wording, and never says
-    /// the account's devices stopped them. Always empty unless the host turns device groups on. Refresh on `CompromiseWarningChanged`.
+    /// the account's devices stopped them. Always empty while device groups
+    /// are off. Refresh on `CompromiseWarningChanged`.
     pub async fn compromise_warning(
         &self,
         account_ref: String,

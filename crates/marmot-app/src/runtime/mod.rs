@@ -3241,8 +3241,8 @@ impl MarmotAppRuntime {
 
     /// This account's own devices, from the roster of the device group this
     /// device trusts: this device first, then by when each was linked. Empty
-    /// until this device trusts a device group, and unless the host
-    /// turns device groups on. Refresh on `LinkedDevicesChanged`.
+    /// until this device trusts a device group, and while device groups are
+    /// off. Refresh on `LinkedDevicesChanged`.
     /// An unreadable roster is `DeviceGroupRefused("roster_unavailable")`.
     pub async fn linked_devices(
         &self,
@@ -3272,9 +3272,8 @@ impl MarmotAppRuntime {
     /// inviters stop treating it as fresh, so a host warns the user. True
     /// once its publication is a week old with the refresh still held back;
     /// a routine refresh never shows.
-    /// Always false until this device trusts a device group, and unless the
-    /// host turns device groups on. Refresh on
-    /// `KeyPackageRefreshOverdueChanged`.
+    /// Always false until this device trusts a device group, and while device
+    /// groups are off. Refresh on `KeyPackageRefreshOverdueChanged`.
     pub async fn key_package_refresh_overdue(&self, account_ref: &str) -> Result<bool, AppError> {
         self.accounts.key_package_refresh_overdue(account_ref).await
     }
@@ -3284,8 +3283,8 @@ impl MarmotAppRuntime {
     /// KeyPackage in a slot neither this device nor its device group's roster
     /// knows. One that `before_this_device` was signed in before this device
     /// was; ask whether the user still has it. Any other is new; ask whether
-    /// it was them. Always empty unless the host turns device groups
-    /// on. Refresh on `UnrecognizedSignInsChanged`.
+    /// it was them. Always empty while device groups are off. Refresh on
+    /// `UnrecognizedSignInsChanged`.
     pub async fn unrecognized_sign_ins(
         &self,
         account_ref: &str,
@@ -3334,7 +3333,7 @@ impl MarmotAppRuntime {
 
     /// Whether this device started fresh and still has no device group, so
     /// the host can say that only chats it is invited to from now on are
-    /// here. Always false unless the host turns device groups on.
+    /// here. Always false while device groups are off.
     /// Refresh on `UnrecognizedSignInsChanged`.
     pub async fn started_fresh(&self, account_ref: &str) -> Result<bool, AppError> {
         self.accounts.started_fresh(account_ref).await
@@ -3347,9 +3346,8 @@ impl MarmotAppRuntime {
     /// a session with its remote signer, published where the account's
     /// devices did not; the host writes the wording and never says the
     /// account's devices stopped them. Rejections already in the first
-    /// roster this device trusts count as seen. Always empty unless the host
-    /// turns device groups on. Refresh on
-    /// `CompromiseWarningChanged`.
+    /// roster this device trusts count as seen. Always empty while device
+    /// groups are off. Refresh on `CompromiseWarningChanged`.
     pub async fn compromise_warning(
         &self,
         account_ref: &str,
@@ -3486,9 +3484,8 @@ impl MarmotAppRuntime {
     /// longer has, because the chat doesn't take a same-account removal; a
     /// chat admin can remove it. The device is one this account removed, or
     /// one its device group stopped listing, as after a failed link. Zero
-    /// until this device trusts a device group, and unless the host
-    /// turns device groups on. Read it when showing the
-    /// device list; it is not evented.
+    /// until this device trusts a device group, and while device groups are
+    /// off. Read it when showing the device list; it is not evented.
     pub async fn removed_device_leftover_chats(&self, account_ref: &str) -> Result<u32, AppError> {
         self.accounts
             .removed_device_leftover_chats(account_ref)
@@ -3508,9 +3505,8 @@ impl MarmotAppRuntime {
     /// passed over and not listed, so an empty list does not mean the new
     /// device reaches every chat. A chat admin can turn the component on;
     /// removing a device frees its leaves.
-    /// Empty until this device trusts a device group, and unless the host
-    /// turns device groups on. Read it when
-    /// showing the device list; it is not evented.
+    /// Empty until this device trusts a device group, and while device groups
+    /// are off. Read it when showing the device list; it is not evented.
     pub async fn chats_closed_to_linked_devices(
         &self,
         account_ref: &str,
@@ -3526,7 +3522,7 @@ impl MarmotAppRuntime {
     /// device's own account post-quantum key, and each of its KeyPackage
     /// slots, primary first. Keys are SHA-256 hashes, as peer key alerts
     /// show them; nothing secret is read. `device_group` is `None` until this
-    /// device trusts one, and unless the host turns device groups on. An
+    /// device trusts one, and while device groups are off. An
     /// unreadable roster is `DeviceGroupRefused("roster_unavailable")`.
     /// Refresh on `LinkedDevicesChanged`; it is not otherwise evented.
     pub async fn device_security_status(
@@ -3551,11 +3547,12 @@ impl MarmotAppRuntime {
     /// are ignored. Their key becomes the account's recovery key, in its
     /// device group's roster, or kept by this device until it has one, and
     /// the words are forgotten once their commit went out. Refused with
-    /// `DeviceGroupRefused`, keeping the words for another try:
-    /// `roster_unsupported` (device groups are off), `recovery_words_not_started`,
-    /// `recovery_words_mismatch`, `device_group_busy` (retry later) or
-    /// `roster_unavailable`. Any other error keeps them too; trying again
-    /// with them commits nothing if the roster already holds their key.
+    /// `DeviceGroupRefused`: `roster_unsupported` (device groups are off),
+    /// `recovery_words_not_started` (none to confirm), or, keeping the words
+    /// for another try, `recovery_words_mismatch`, `device_group_busy` (retry
+    /// later) or `roster_unavailable`. After any other error the words may have
+    /// been accepted all the same, and nothing shows for certain which words
+    /// are current. Have the user keep these words and any earlier ones.
     pub async fn confirm_recovery_words(
         &self,
         account_ref: &str,
@@ -5514,8 +5511,8 @@ impl MarmotAppRuntime {
     /// Linking a new device of this account (mdk#2628 item 3.3b), on the new
     /// device: ask a device already signed in to link this one. When this
     /// device already trusts a group, the confirmed link moves only this
-    /// device to the answering group, keeping old trust until Made. Refused unless
-    /// the host turns device groups on.
+    /// device to the answering group, keeping old trust until Made. Refused while
+    /// device groups are off.
     pub async fn start_device_link(
         &self,
         account_ref: &str,

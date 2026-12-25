@@ -25,8 +25,12 @@ impl Marmot {
             .await?
             .into())
     }
-    /// Confirm the two words at MDK's positions, in order. A busy/error result
-    /// keeps the core confirmation flow; hosts clear their managed input copies.
+    /// Confirm the two words at MDK's positions, in order. A refusal keeps the
+    /// words for another try, except `recovery_words_not_started`: there are
+    /// none to confirm. After any other error the words may have been accepted
+    /// all the same, and nothing shows for certain which words are current.
+    /// Have the user keep these words and any earlier ones. Hosts clear their
+    /// managed input copies.
     pub async fn confirm_recovery_words(
         &self,
         account_ref: String,

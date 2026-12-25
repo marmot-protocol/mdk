@@ -131,8 +131,8 @@ Load-bearing departures from the original plan; each is also documented at its s
    require a component only when asked and never add account-devices (0x800d); only `SendIntent::EnableAccountDevices`
    does, sent on the host's request or by `marmot-session`'s automatic activation. Creation requires account-devices,
    unasked, exactly when the creator's leaf and every founding KeyPackage advertise it (`group_lifecycle.rs`). The
-   device roster (0x800e, mdk#2628 3.1) is advertisable in every build; `marmot-app` lists it only when the host turns
-   device groups on. The host never lists
+   device roster (0x800e, mdk#2628 3.1) is advertisable in every build; `marmot-app` lists it unless the host turns
+   device groups off. The host never lists
    the device tag (0x800f): the engine advertises it on exactly the leaves it tags, and only a device group gives it
    a roster to tag from. `0x8013` (`marmot.member.leaf-instance.v1`) is advertised in KeyPackage and active-leaf
    `app_components`, omitted from all KeyPackage bodies (`30443`/`460`/`463`), initialized lazily on founding or leaf
