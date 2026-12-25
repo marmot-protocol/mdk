@@ -216,6 +216,10 @@ until publication is confirmed.
 If publication fails, the engine clears the staged commit and re-derives Marmot metadata from the still-unmerged OpenMLS
 group. Auto-publish and explicit `send` paths now share the same publish-before-apply rule.
 
+If the other members would refuse the staged commit, the engine clears it without publishing and drops its schedule, so
+that other sends go on. A restart or a failed publication in the same epoch schedules the proposal again and meets the
+same refusal. The departure waits for the next epoch, in which the leaving device renews its proposal.
+
 ## Outbound Intent Gating
 
 If a group has unresolved convergence input, `send(intent)` MUST store the intent durably and return

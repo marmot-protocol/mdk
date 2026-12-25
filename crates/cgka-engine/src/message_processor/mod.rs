@@ -1543,7 +1543,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         // device-group.md, "Linking a device": a device joins the device
         // group only through `LinkDevice`. The sender rule in
-        // `authorize_own_staged_commit` refuses every other own Commit that
+        // `validate_own_commit` refuses every other own Commit that
         // adds a leaf there; this answers an Invite or a same-account Add
         // before anything is queued, with a reason that names it.
         let adds_devices = match intent {

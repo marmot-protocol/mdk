@@ -11,7 +11,7 @@
 //! requires the roster, the KeyPackage is this account's and advertises what
 //! the group requires, and the update sets exactly one device entry. The
 //! staged Commit then meets the sender rule for every own device-group Commit
-//! that adds a leaf (`commit_class::authorize_own_staged_commit`: one Add, by
+//! that adds a leaf (`Engine::validate_own_commit`: one Add, by
 //! value, whose entry the same Commit sets for a new slot) and the
 //! resulting-state rules: the roster's own invariants (at most 20 devices, no
 //! slot both a device and rejected), one account per device group, and the
@@ -127,13 +127,7 @@ impl<S: StorageProvider> Engine<S> {
         let staged_commit = mls_group
             .pending_commit()
             .ok_or_else(|| EngineError::Backend("link device produced no pending commit".into()))?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        self.validate_staged_membership(&mls_group, &group_id, staged_commit)?;
+        self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
         let parsed_kps = vec![parsed_kp];
         crate::capability_manager::check_key_packages_carry_profile(
             existing.protocol_profile,
@@ -253,7 +247,7 @@ impl<S: StorageProvider> Engine<S> {
         let staged_commit = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("unlink device produced no pending commit".into())
         })?;
-        self.validate_staged_removal(&mls_group, &group_id, staged_commit)?;
+        self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
 
         let commit_bytes = commit_out
             .tls_serialize_detached()

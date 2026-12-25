@@ -11,7 +11,9 @@
     reason = "tests load OpenMLS state directly to assert what the engine persisted"
 )]
 
-use crate::support::{group_request, route_group_message};
+use crate::support::{
+    app_payload_for, encode_admin_policy_for_test, group_request, route_group_message,
+};
 use crate::support::{pad32, selfremove_registry};
 
 use cgka_engine::canonicalization::DroppedMessageReason;
@@ -1336,6 +1338,165 @@ fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
         }
         other => panic!("expected AdminDepletion, got {other:?}"),
     }
+}
+
+/// Replay never checks this device's own Commits, so each send path holds the
+/// Commit it built to the rules the other members' replay applies. This group
+/// lists an admin who has no member leaf, and replay refuses every Commit that
+/// leaves such a list in place. No current client makes one: raw OpenMLS
+/// removes Carol here and keeps her on the list.
+#[test]
+fn no_send_path_publishes_a_commit_the_other_members_would_refuse() {
+    let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
+    let open = |id: &[u8], storage: &SqliteAccountStorage| {
+        let mut engine = current_builder(id, storage.clone())
+            .convergence_clock(std::sync::Arc::new(clock.clone()))
+            .build()
+            .unwrap();
+        engine.hydrate_all_stored_groups().unwrap();
+        engine
+    };
+    let (alice_storage, bob_storage) = (memory(), memory());
+    let mut alice = open(b"alice-orphaned-admin", &alice_storage);
+    let mut bob = open(b"bob-orphaned-admin", &bob_storage);
+    let mut carol = current(b"carol-orphaned-admin");
+    let (alice_id, bob_id, carol_id) = (alice.self_id(), bob.self_id(), carol.self_id());
+    let request = CreateGroupRequest {
+        initial_admins: vec![carol_id.clone()],
+        ..group_request(
+            "orphaned-admin",
+            vec![
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
+            ],
+        )
+    };
+    let (group_id, mut welcomes) = found_group(&mut alice, request);
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    drop((alice, bob));
+
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let (mut group, signer) = load_group_and_signer(&alice_storage, &alice_id, &group_id);
+    let carols_leaf = group
+        .members()
+        .find(|member| member.credential.serialized_content() == carol_id.as_slice())
+        .unwrap()
+        .index;
+    let (removal, _, _) = group
+        .remove_members(&provider, &signer, &[carols_leaf])
+        .unwrap();
+    group.merge_pending_commit(&provider).unwrap();
+    let removal = MlsMessageIn::from(removal)
+        .try_into_protocol_message()
+        .unwrap();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob_storage.mls_storage());
+    let (mut group, _) = load_group_and_signer(&bob_storage, &bob_id, &group_id);
+    let ProcessedMessageContent::StagedCommitMessage(staged) = group
+        .process_message(&provider, removal)
+        .unwrap()
+        .into_content()
+    else {
+        panic!("the raw removal is a commit")
+    };
+    group.merge_staged_commit(&provider, *staged).unwrap();
+    for storage in [&alice_storage, &bob_storage] {
+        use cgka_traits::storage::GroupStorage as _;
+        let mut record = storage.get_group(&group_id).unwrap();
+        record.epoch.0 += 1;
+        record.members.retain(|member| member.id != carol_id);
+        storage.put_group(&record).unwrap();
+    }
+
+    let mut alice = open(b"alice-orphaned-admin", &alice_storage);
+    let mut bob = open(b"bob-orphaned-admin", &bob_storage);
+    let epoch = alice.epoch(&group_id).unwrap();
+    let is_the_orphan = |refusal: &cgka_traits::EngineError| {
+        matches!(
+            refusal,
+            cgka_traits::EngineError::UnknownMember { member, .. } if *member == carol_id
+        )
+    };
+    for (path, intent) in [
+        (
+            "self-update",
+            SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            },
+        ),
+        (
+            "group data",
+            SendIntent::UpdateGroupData {
+                group_id: group_id.clone(),
+                name: Some("renamed".into()),
+                description: None,
+            },
+        ),
+        (
+            "member add",
+            SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: vec![current(b"dave-orphaned-admin").fresh_key_package().unwrap()],
+                initial_admins: vec![],
+            },
+        ),
+    ] {
+        let refusal = alice.send(intent).expect_err(path);
+        assert!(is_the_orphan(&refusal), "{path}: {refusal:?}");
+    }
+
+    let SendResult::Proposal { msg: departure } = bob
+        .send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("a member leaves with a proposal")
+    };
+    alice
+        .ingest(route_group_message(departure, &group_id))
+        .unwrap();
+    let due = alice
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("Bob's departure waits for a commit");
+    clock.advance_ms(due);
+    alice.advance_convergence(&group_id).unwrap();
+    assert!(alice.drain_auto_publish().is_empty(), "departure");
+    assert_eq!(
+        alice
+            .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+            .unwrap(),
+        None,
+        "asking again in this epoch gives the same answer"
+    );
+
+    assert_eq!(alice.epoch(&group_id).unwrap(), epoch);
+    let (group, _) = load_group_and_signer(&alice_storage, &alice_id, &group_id);
+    assert!(group.pending_commit().is_none(), "nothing stays staged");
+
+    // The waiting departure holds up neither messages nor the repair.
+    let message = alice
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&alice, "still here"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    assert!(matches!(message, SendResult::ApplicationMessage { .. }));
+    let repair = alice
+        .send(SendIntent::UpdateAppComponents {
+            group_id: group_id.clone(),
+            updates: vec![AppComponentData {
+                component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                data: encode_admin_policy_for_test(&[alice_id.as_slice().to_vec()]),
+            }],
+        })
+        .unwrap();
+    assert!(matches!(repair, SendResult::GroupEvolution { .. }));
 }
 
 #[test]

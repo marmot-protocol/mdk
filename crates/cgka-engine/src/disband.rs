@@ -324,21 +324,7 @@ impl<S: StorageProvider> Engine<S> {
         let staged = mls_group
             .pending_commit()
             .ok_or_else(|| EngineError::Backend("disband produced no pending commit".into()))?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            group_id,
-            self.identity.self_id(),
-            staged,
-        )?;
-        crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-            &mls_group, group_id, staged,
-        )?;
-        crate::app_components::validate_app_component_integrity_for_staged_commit(
-            &mls_group, group_id, staged,
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group, staged, own_leaf,
-        )?;
+        self.validate_own_commit(&mls_group, group_id, staged)?;
         let commit_bytes = commit
             .tls_serialize_detached()
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;

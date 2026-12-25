@@ -1700,7 +1700,6 @@ pub(crate) fn validate_admin_leaf_coupling_for_staged_commit(
 ///    validators before the commit was staged.
 pub(crate) fn validate_app_component_integrity_for_staged_commit(
     mls_group: &MlsGroup,
-    _group_id: &GroupId,
     staged: &StagedCommit,
 ) -> Result<(), EngineError> {
     let current = mls_group.extensions().app_data_dictionary();
@@ -5384,9 +5383,8 @@ mod tests {
         ] {
             let remove = Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::remove(id)));
             let staged = build_and_process_commit(&mut alice, &mut bob, vec![], vec![remove]);
-            let error =
-                validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &staged)
-                    .expect_err("legacy drop of a required component must fail");
+            let error = validate_app_component_integrity_for_staged_commit(&bob.group, &staged)
+                .expect_err("legacy drop of a required component must fail");
             assert!(error.to_string().contains(expected), "{error}");
             clear_pending(&mut alice, &mut bob);
         }
