@@ -117,3 +117,19 @@ impl<S: StorageProvider> Engine<S> {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Availability, ChangeStamp};
+
+    #[test]
+    fn a_store_that_counts_no_writes_never_reads_as_unchanged() {
+        let stamp = |durable| ChangeStamp {
+            durable,
+            availability: Availability::Open,
+            lifecycle: None,
+        };
+        assert!(stamp(Some(1)).unchanged_since(&stamp(Some(1))));
+        assert!(!stamp(None).unchanged_since(&stamp(None)));
+    }
+}

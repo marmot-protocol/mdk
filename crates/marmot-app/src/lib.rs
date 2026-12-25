@@ -3200,6 +3200,7 @@ impl MarmotApp {
             ratchet_tree_repair_failed_locators: HashMap::new(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
+            group_facts: Default::default(),
             checkpoint_route_refresh_recomputes: 0,
             device_pairing: Box::new(client::device_pairing::DevicePairing::new(
                 open.pairing_inbox,
