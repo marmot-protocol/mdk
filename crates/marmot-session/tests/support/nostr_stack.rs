@@ -224,7 +224,7 @@ impl NostrStackHarness {
                 account_id: client.account_id.clone(),
                 group_subscriptions: vec![TransportGroupSubscription {
                     group_id: group_id.clone(),
-                    transport_group_id,
+                    transport_group_id: transport_group_id.clone(),
                     endpoints: vec![self.group_endpoint.clone()],
                     retained_since: None,
                 }],
@@ -232,6 +232,16 @@ impl NostrStackHarness {
             })
             .await
             .unwrap();
+        // Report the end of stored events, as a relay does. Until it comes,
+        // the adapter holds group deliveries back, for up to 30 seconds.
+        let subscription_id = self
+            .adapter
+            .group_route_subscription_id(&client.account_id, &transport_group_id)
+            .await
+            .unwrap();
+        self.adapter
+            .handle_relay_eose(self.group_endpoint.clone(), subscription_id)
+            .await;
     }
 
     pub async fn publish_welcome(
