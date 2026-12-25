@@ -898,6 +898,17 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                 self.assertNotIn("Swatinem/rust-cache", text)
                 self.assertNotIn("actions/cache", text)
 
+    def test_every_rust_job_states_its_incremental_setting(self):
+        # Cargo.toml makes some crates incremental for local rebuilds. CI starts
+        # cold, so there the caches would only cost build time and disk.
+        silent = []
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+            shared = workflow.read_text().split("\njobs:\n", 1)[0]
+            for name, job in _workflow_job_blocks(f".github/workflows/{workflow.name}").items():
+                if re.search(r"\b(cargo|rustup) ", job) and "CARGO_INCREMENTAL:" not in shared + job:
+                    silent.append(f"{workflow.name}: {name}")
+        self.assertEqual(silent, [])
+
 
 class RcReleasePolicyTests(unittest.TestCase):
     DAY = dt.date(2026, 11, 26)
