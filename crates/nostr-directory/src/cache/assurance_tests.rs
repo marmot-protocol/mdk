@@ -30,8 +30,8 @@ fn encrypted_connection(path: &std::path::Path) -> Connection {
 /// ordering. Migration 4 appends `follows_created_at INTEGER NOT NULL DEFAULT 0`
 /// to `directory_users` and `directory_search_graph_users`; comparing v1 columns
 /// verifies every historical column and rowid stays unchanged.
-fn snapshot(conn: &Connection, tables: &[&str], limit: i64) -> Vec<(u64, Vec<u8>)> {
-    tables
+fn snapshot(conn: &Connection) -> Vec<(u64, Vec<u8>)> {
+    TABLES
         .iter()
         .map(|table| {
             let columns_sql = match *table {
@@ -46,9 +46,7 @@ fn snapshot(conn: &Connection, tables: &[&str], limit: i64) -> Vec<(u64, Vec<u8>
                 _ => "rowid, *",
             };
             let mut statement = conn
-                .prepare(&format!(
-                    "SELECT {columns_sql} FROM {table} ORDER BY rowid LIMIT {limit}"
-                ))
+                .prepare(&format!("SELECT {columns_sql} FROM {table} ORDER BY rowid"))
                 .unwrap();
             let columns = statement.column_count();
             let mut rows = statement.query([]).unwrap();
@@ -100,137 +98,39 @@ fn seed_structured(conn: &mut Connection, users: i64) {
     tx.commit().unwrap();
 }
 
-fn seed_legacy(conn: &mut Connection, users: u64) -> Vec<crate::UserDirectoryRecord> {
-    conn.execute_batch(
-        "CREATE TABLE user_directory_records (
-            account_id_hex TEXT PRIMARY KEY NOT NULL,
-            entry_json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
-    )
-    .unwrap();
-    let tx = conn.transaction().unwrap();
-    let mut expected = Vec::new();
-    for n in 1..=users {
-        let record = crate::UserDirectoryRecord {
-            account_id_hex: format!("{:064x}", n + 1_000_000),
-            npub: format!("synthetic-legacy-{n}"),
-            local_account: None,
-            profile: Some(crate::UserProfileMetadata {
-                name: Some(format!("legacy-{n}")),
-                about: Some("synthetic profile ".repeat(128)),
-                ..Default::default()
-            }),
-            follows: vec!["synthetic-follow".into()],
-            follow_source_relays: vec!["wss://synthetic.example".into()],
-            follows_created_at: 0,
-            relay_lists: crate::AccountRelayListStatus::empty(),
-            key_package: None,
-        };
-        tx.execute(
-            "INSERT INTO user_directory_records VALUES (?1, ?2, 0)",
-            params![
-                record.account_id_hex,
-                serde_json::to_string(&record).unwrap()
-            ],
-        )
-        .unwrap();
-        expected.push(record);
-    }
-    tx.commit().unwrap();
-    expected
-}
-
-fn assert_converted(conn: &Connection, expected: &[crate::UserDirectoryRecord]) {
-    for record in expected {
-        let row = DirectoryCache::directory_user_row(conn, &record.account_id_hex)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            DirectoryCache::record_from_directory_user_row(conn, row).unwrap(),
-            *record
-        );
-    }
-}
-
 #[test]
 fn populated_historical_encrypted_cache_preserves_all_120000_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app-cache.sqlite3");
     let mut conn = encrypted_connection(&path);
     seed_structured(&mut conn, 20_000);
-    let before = snapshot(&conn, TABLES, -1);
+    let before = snapshot(&conn);
     assert!(before.iter().all(|(count, _)| *count == 20_000));
     drop(conn);
 
     let cache = DirectoryCache::open(path.clone(), &SqlCipherKey::raw([0x41; 32])).unwrap();
-    assert_eq!(snapshot(&cache.lock().unwrap(), TABLES, -1), before);
+    assert_eq!(snapshot(&cache.lock().unwrap()), before);
     cache.close().unwrap();
     let conn = encrypted_connection(&path);
-    assert_eq!(snapshot(&conn, TABLES, -1), before);
+    assert_eq!(snapshot(&conn), before);
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(integrity, "ok");
 }
 
-#[test]
-fn legacy_conversion_disk_full_preserves_both_tiers_and_retries() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut conn = encrypted_connection(&dir.path().join("app-cache.sqlite3"));
-    seed_structured(&mut conn, 25);
-    let expected = seed_legacy(&mut conn, 1_000);
-    let tables = [TABLES, &["user_directory_records"]].concat();
-    let before = snapshot(&conn, &tables, -1);
-    let pages: i64 = conn
-        .pragma_query_value(None, "page_count", |r| r.get(0))
-        .unwrap();
-    // Permit the ledger and some converted records, but not the full conversion.
-    // The progress assertion below guards this premise against allocation changes.
-    conn.pragma_update(None, "max_page_count", pages + 64)
-        .unwrap();
-    super::super::LEGACY_RECORDS_CONVERTED.with(|count| count.set(0));
-    let error = run_all(&mut conn).unwrap_err();
-    assert!(
-        super::super::LEGACY_RECORDS_CONVERTED.with(|count| count.get()) > 0,
-        "disk exhaustion must occur after at least one legacy record was converted"
-    );
-    assert!(
-        super::super::LEGACY_RECORDS_CONVERTED.with(|count| count.get()) < expected.len(),
-        "disk exhaustion must interrupt legacy conversion"
-    );
-    assert!(
-        matches!(error, DirectoryError::Sqlite(rusqlite::Error::SqliteFailure(code, None))
-        if code.code == rusqlite::ErrorCode::DiskFull)
-    );
-    assert_eq!(snapshot(&conn, &tables, -1), before);
-    assert!(!DirectoryCache::table_exists_locked(&conn, "app_cache_schema_migrations").unwrap());
-    conn.pragma_update(None, "max_page_count", pages + 10_000)
-        .unwrap();
-    run_all(&mut conn).unwrap();
-    assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
-    let count: i64 = conn
-        .query_row("SELECT count(*) FROM directory_users", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 1_025);
-    assert_converted(&conn, &expected);
-    // Existing structured rows remain unchanged even alongside legacy records.
-    assert_eq!(snapshot(&conn, TABLES, 25), before[..6]);
-}
-
 /// This test is also the child process: exit bypasses every Rust/SQLite
-/// destructor after conversion and table removal, before the ledger commit.
+/// destructor after migration 4 added its columns, before the ledger commit.
 #[test]
-fn interrupted_encrypted_legacy_upgrade_recovers_without_losing_records() {
+fn interrupted_encrypted_upgrade_recovers_without_losing_records() {
     const CHILD_PATH: &str = "MDK_DIRECTORY_UPGRADE_CRASH_TEST_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let mut conn = encrypted_connection(std::path::Path::new(&path));
-        let interrupted = [Migration {
-            version: 1,
-            name: MIGRATIONS[0].name,
-            apply: |tx| {
-                version_1(tx)?;
-                std::process::exit(77);
-            },
-        }];
+        let mut interrupted = MIGRATIONS[..4].to_vec();
+        interrupted[3].apply = |tx| {
+            version_4(tx)?;
+            std::process::exit(77);
+        };
         run(&mut conn, &interrupted).unwrap();
         panic!("child must exit inside the transaction");
     }
@@ -240,31 +140,21 @@ fn interrupted_encrypted_legacy_upgrade_recovers_without_losing_records() {
         let mut conn = encrypted_connection(&path);
         conn.pragma_update(None, "journal_mode", journal).unwrap();
         seed_structured(&mut conn, 25);
-        let expected = seed_legacy(&mut conn, 1_000);
-        let tables = [TABLES, &["user_directory_records"]].concat();
-        let before = snapshot(&conn, &tables, -1);
+        let before = snapshot(&conn);
         drop(conn);
 
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact",
-                "cache::migrations::assurance_tests::interrupted_encrypted_legacy_upgrade_recovers_without_losing_records",
+                "cache::migrations::assurance_tests::interrupted_encrypted_upgrade_recovers_without_losing_records",
                 "--nocapture"])
             .env(CHILD_PATH, &path)
             .status().unwrap();
         assert_eq!(status.code(), Some(77), "{journal}");
         let mut conn = encrypted_connection(&path);
-        assert_eq!(snapshot(&conn, &tables, -1), before, "{journal}");
-        assert!(
-            !DirectoryCache::table_exists_locked(&conn, "app_cache_schema_migrations").unwrap()
-        );
+        assert_eq!(snapshot(&conn), before, "{journal}");
+        assert_eq!(applied_count(&conn, MIGRATIONS).unwrap(), 3, "{journal}");
         run_all(&mut conn).unwrap();
-        assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM directory_users", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1_025);
-        assert_converted(&conn, &expected);
-        assert_eq!(snapshot(&conn, TABLES, 25), before[..6]);
+        assert_eq!(snapshot(&conn), before, "{journal}");
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();

@@ -67,9 +67,6 @@ pub(super) fn run_all(conn: &mut Connection) -> Result<(), DirectoryError> {
         DirectoryError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) => {
             DirectoryError::Sqlite(rusqlite::Error::SqliteFailure(code, None))
         }
-        DirectoryError::Json(_) => {
-            StorageError::Serialization("invalid legacy directory cache record".into()).into()
-        }
         _ => StorageError::Backend("directory cache schema migration failed".into()).into(),
     })
 }
@@ -157,8 +154,7 @@ fn invalid_shape() -> DirectoryError {
 
 fn version_1(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
     tx.execute_batch(VERSION_1_SQL)?;
-    validate_version_1(tx)?;
-    DirectoryCache::migrate_legacy_json_records(tx)
+    validate_version_1(tx)
 }
 
 fn version_2(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
