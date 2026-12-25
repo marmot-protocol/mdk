@@ -2176,14 +2176,16 @@ fn notification_update_from_classified_group_state(
         Err(err) => return Err(err),
     };
     // A group-state notice is never a direct mention, so a muted chat or a
-    // `DirectMentionsOnly` one drops it.
+    // `DirectMentionsOnly` one drops it — except `RemovedFromGroup`: losing
+    // this account's access must still reach the user (mdk#4906). Timed
+    // mutes keep dropping it, as they silence everything else.
     let (muted, mentions_only) =
         match resolver.chat_filter(app, &storage, account_label, notice.group_id_hex) {
             Ok(filter) => filter,
             Err(AppError::UnknownGroup(_)) => (false, false),
             Err(err) => return Err(err),
         };
-    if muted || mentions_only {
+    if muted || (mentions_only && notice.trigger != NotificationTrigger::RemovedFromGroup) {
         return Ok(None);
     }
     let receiver = resolver.user(app, account_id_hex)?;
