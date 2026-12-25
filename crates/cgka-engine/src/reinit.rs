@@ -2486,9 +2486,6 @@ impl<S: StorageProvider> Engine<S> {
             staged,
             mls_group.own_leaf_index(),
         )?;
-        if staged.update_path_leaf_node().is_some() {
-            return Err(ReInitAuthorizationFailed("reinit_commit_must_have_no_path"));
-        }
 
         let commit_bytes = commit_out
             .tls_serialize_detached()
