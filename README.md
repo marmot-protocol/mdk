@@ -283,6 +283,8 @@ Notes:
   (`marmot-app`, `cgka-engine`, `storage-sqlite`) incrementally. Those caches are about half of a local `target/`: on a
   small disk, export `CARGO_INCREMENTAL=0` and accept slower rebuilds. Build with `CARGO_PROFILE_DEV_DEBUG=full` when
   you need locals in a debugger. The Nix shell also compresses linked line tables.
+  `cgka-traits` is built at opt-level 1 too, because tests spend much of their time in it. To step through it, pass
+  `--config 'profile.dev.package.cgka-traits.opt-level=0'`.
 - **Bindings libraries.** Test builds skip the bindings' staticlibs (and `marmot-c`'s cdylib); `marmot-uniffi` keeps
   its cdylib for the Swift smokes. Packaging scripts request `cargo rustc --lib --crate-type cdylib,staticlib,lib`.
 - **Workspace-hack.** Every crate takes the generated [`workspace-hack`](crates/workspace-hack/README.md) as a

@@ -212,6 +212,16 @@ incremental = true
 debug = false
 opt-level = 1
 
+# cgka-traits gets basic optimization too. Rust compiles a generic function in
+# the crate that uses it, so the setting above misses the JSON decoding of
+# stored records, which is compiled into cgka-traits. Optimizing it takes the
+# marmot-app test suite from 79 to 58 minutes of CPU time, and makes rebuilding
+# cgka-traits and its tests about 5 seconds slower. Debug assertions and
+# overflow checks stay on. storage-sqlite would save another 6% of that time,
+# but its tests would take three times as long to rebuild after an edit.
+[profile.dev.package.cgka-traits]
+opt-level = 1
+
 # Build the bundled SQLCipher C code optimized in dev and test builds too. Every
 # test that opens a database replays the migrations, and at -O0 SQLite's own SQL
 # parsing was a fifth of the workspace test lane's CPU (mdk#2738). Release
