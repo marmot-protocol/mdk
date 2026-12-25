@@ -1,5 +1,6 @@
 //! Local-first bounded windows with optional coherent live-authority capture.
-//! Account-owned fields share a read boundary; directory enrichment is separate.
+//! Account-owned fields share a read boundary, except that a draft change alone
+//! replaces only the draft; directory enrichment is separate.
 use super::account_worker::{AccountWorkerCommand, ReadClass, WorkerLane};
 use super::event_routing::{projection_update_from_event, runtime_group_event_route};
 use super::{AccountManager, MarmotAppRuntime, blocking_app_task, wait_for_runtime_shutdown};
@@ -10,7 +11,9 @@ use crate::conversation_presentation::{
     ConversationWindowPresentation,
 };
 use crate::drafts::MessageDraftInvalidation;
-use crate::{AppClient, AppError, MarmotApp, MarmotAppEvent, SelectedMessageDraft};
+use crate::{
+    AppClient, AppError, MarmotApp, MarmotAppEvent, MessageDraftRevision, SelectedMessageDraft,
+};
 use cgka_traits::{GroupId, StorageError};
 use marmot_observability::PerformanceRecorder;
 use marmot_observability::{Observation, Outcome as TelemetryOutcome};
@@ -932,6 +935,40 @@ impl Reader {
         .await
     }
 
+    /// The window's draft as stored now, for a refresh that only draft changes
+    /// asked for. `None` if the window needs a full capture instead: its worker
+    /// stopped, its chat or store was replaced, or the read failed. The capture
+    /// then reports why.
+    ///
+    /// Borrows nothing, so it can wait beside the full read in one `select!`.
+    fn read_draft(
+        &self,
+        shown: MessageDraftRevision,
+    ) -> impl Future<Output = Option<SelectedMessageDraft>> + use<> {
+        let stopped = matches!(self.worker.borrow().as_ref(), Some(Ok(worker)) if worker.commands.is_closed());
+        let app = self.app.clone();
+        let label = self.label.clone();
+        let account_id = self.account_id.clone();
+        let group = hex::encode(self.group.as_slice());
+        async move {
+            if stopped {
+                return None;
+            }
+            let draft = blocking_app_task(move || {
+                if app.account_home().account(&label)?.account_id_hex != account_id {
+                    return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
+                }
+                Ok(app
+                    .account_storage(&label)?
+                    .app_storage()
+                    .selected_message_draft(&group)?)
+            })
+            .await
+            .ok()?;
+            (draft.revision >= shown).then_some(draft)
+        }
+    }
+
     async fn present(
         &self,
         captured: CapturedConversation,
@@ -1292,6 +1329,12 @@ fn command_position(
     }
     Ok(next)
 }
+enum Invalidation {
+    /// Only the draft changed.
+    Draft,
+    /// Anything else, or a missed signal.
+    Window,
+}
 struct Sources {
     avatars: broadcast::Receiver<String>,
     events: broadcast::Receiver<MarmotAppEvent>,
@@ -1320,27 +1363,34 @@ impl Sources {
         super::drain_window_invalidations(&mut self.presentation);
         super::drain_window_invalidations(&mut self.drafts);
     }
-    async fn invalidated(&mut self, reader: &Reader, current: &ConversationWindowSnapshot) {
+    /// While `draft_pending`, further draft signals stay queued: the pending
+    /// refresh covers them.
+    async fn invalidated(
+        &mut self,
+        reader: &Reader,
+        current: &ConversationWindowSnapshot,
+        draft_pending: bool,
+    ) -> Invalidation {
         let group_hex = hex::encode(reader.group.as_slice());
         loop {
             tokio::select! {
-                event = self.avatars.recv() => match event { Ok(label) if label == reader.label => return, Err(_) => return, _ => {} },
+                event = self.avatars.recv() => match event { Ok(label) if label == reader.label => return Invalidation::Window, Err(_) => return Invalidation::Window, _ => {} },
                 event = self.events.recv() => match event {
                     Ok(event) if projection_update_from_event(&event).is_some_and(|u|u.account_id_hex == reader.account_id && u.update.group_id_hex == group_hex)
-                        || runtime_group_event_route(&event).is_some_and(|(account,group)| account == reader.account_id && group == &reader.group) => return,
-                    Err(_) => return, _ => {},
+                        || runtime_group_event_route(&event).is_some_and(|(account,group)| account == reader.account_id && group == &reader.group) => return Invalidation::Window,
+                    Err(_) => return Invalidation::Window, _ => {},
                 },
                 profile = self.profiles.recv() => match profile {
-                    Ok(profile) if current.presentation.depends_on_profile(&profile) => return,
-                    Err(_) => return, _ => {},
+                    Ok(profile) if current.presentation.depends_on_profile(&profile) => return Invalidation::Window,
+                    Err(_) => return Invalidation::Window, _ => {},
                 },
                 event = self.presentation.recv() => match event {
-                    Ok(event) if event.account_label == reader.label => return,
-                    Err(_) => return, _ => {},
+                    Ok(event) if event.account_label == reader.label => return Invalidation::Window,
+                    Err(_) => return Invalidation::Window, _ => {},
                 },
-                event = self.drafts.recv() => match event {
-                    Ok(event) if event.account_label == reader.label && event.group_id_hex == group_hex => return,
-                    Err(_) => return, _ => {},
+                event = self.drafts.recv(), if !draft_pending => match event {
+                    Ok(event) if event.account_label == reader.label && event.group_id_hex == group_hex => return Invalidation::Draft,
+                    Err(_) => return Invalidation::Window, _ => {},
                 },
             }
         }
@@ -1370,6 +1420,9 @@ async fn run(
     // A dirty interval owns one deadline. Repeated checkpoint notifications
     // may advance it but cannot debounce a usable snapshot until a burst ends.
     let mut refresh_at = tokio::time::Instant::now() + REFRESH_DELAY;
+    // When to re-read the draft alone. A full refresh due meanwhile brings the
+    // draft with it.
+    let mut draft_at = None;
     let mut last_good_position = position.clone();
     // First published sequence showing the viewport the latest command moved to.
     // A move kept through a quiet failure takes effect when a retry publishes it.
@@ -1377,6 +1430,7 @@ async fn run(
     let mut deferred_command = None;
     loop {
         let mut stopping = sources.stopping.clone();
+        let mut draft_only = false;
         let command = tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut stopping) => return,
@@ -1410,11 +1464,20 @@ async fn run(
                 }
                 continue;
             },
-            _ = sources.invalidated(&reader, &current), if !dirty => {
+            invalidation = sources.invalidated(&reader, &current, draft_at.is_some()), if !dirty => {
                 let next = tokio::time::Instant::now() + REFRESH_DELAY;
-                refresh_at = if authority_pending { refresh_at.min(next) } else { next };
-                dirty = true;
+                match invalidation {
+                    Invalidation::Draft => draft_at = Some(next),
+                    Invalidation::Window => {
+                        refresh_at = if authority_pending { refresh_at.min(next) } else { next };
+                        dirty = true;
+                    }
+                }
                 continue;
+            },
+            _ = tokio::time::sleep_until(draft_at.unwrap_or(refresh_at)), if draft_at.is_some() && !dirty => {
+                draft_only = true;
+                None
             },
         };
         let next = match command
@@ -1440,7 +1503,12 @@ async fn run(
         };
         // `last_good_position` is the viewport `current` shows.
         let moves_viewport = next != last_good_position;
-        sources.drain(); // only the queued prefix; mutations during capture remain queued
+        // Only the queued prefix; mutations during a read remain queued.
+        if draft_only {
+            super::drain_window_invalidations(&mut sources.drafts);
+        } else {
+            sources.drain();
+        }
         // Following the tail may use the send's coherent pre-publication capture.
         // capture_live sets the requested query first, invalidating any capture
         // from a different viewport/generation. Other navigation commands still
@@ -1462,20 +1530,38 @@ async fn run(
             incoming = commands.recv(), if command.is_none() => {
                 let Some(incoming) = incoming else { return; };
                 deferred_command = Some(incoming);
-                dirty = true;
+                dirty |= !draft_only;
                 continue;
             },
-            result = reader.read(&next, current.revision.clone(), current.presentation.header.epoch.is_none(), allow_checkpoint) => result,
+            draft = reader.read_draft(current.draft.revision.clone()), if draft_only => {
+                draft_at = None;
+                match draft {
+                    Some(draft) if draft.revision == current.draft.revision => {}
+                    // A send can clear the draft and add the message in one
+                    // write. A full capture shows both at once.
+                    Some(draft) if draft.draft.is_some() || current.draft.draft.is_none() => {
+                        current.draft = draft;
+                        current.revision.sequence = next_sequence(&current);
+                        let _ = updates.send_replace(Ok(current.clone()));
+                    }
+                    _ => {
+                        dirty = true;
+                        refresh_at = tokio::time::Instant::now();
+                    }
+                }
+                continue;
+            },
+            result = reader.read(&next, current.revision.clone(), current.presentation.header.epoch.is_none(), allow_checkpoint), if !draft_only => result,
         };
         match result {
             Ok((mut replacement, checkpoint)) => {
+                // A checkpoint can predate a draft read since it was taken.
+                if replacement.draft.revision < current.draft.revision {
+                    replacement.draft = current.draft.clone();
+                }
                 let changed = command.is_some() || !replacement.same_content(&current);
                 if changed {
-                    replacement.revision.sequence = current
-                        .revision
-                        .sequence
-                        .checked_add(1)
-                        .expect("window sequence exhausted");
+                    replacement.revision.sequence = next_sequence(&current);
                 }
                 position = retain_anchor(next, &replacement);
                 reader.send_capture.set_query(&position);
@@ -1512,6 +1598,7 @@ async fn run(
                 // conservative extra read is self-limiting: sends publish only
                 // finitely many checkpoints, each before a transport wait.
                 dirty = checkpoint;
+                draft_at = None;
                 failed = false;
                 refresh_at = tokio::time::Instant::now()
                     + if authority_pending && !dirty {
@@ -1537,6 +1624,12 @@ async fn run(
                 }
                 if let Some(command) = command {
                     let _ = command.reply.send(Err(error));
+                    if query_error && !dirty {
+                        // The window stays where it was, but the signals
+                        // discarded for this read still need a capture.
+                        dirty = true;
+                        refresh_at = tokio::time::Instant::now() + REFRESH_DELAY;
+                    }
                 } else if query_error {
                     // An explicit jump retained through a transient failure can
                     // disappear before retry. Report it, then resume the last
@@ -1567,6 +1660,13 @@ async fn run(
             }
         }
     }
+}
+fn next_sequence(current: &ConversationWindowSnapshot) -> u64 {
+    current
+        .revision
+        .sequence
+        .checked_add(1)
+        .expect("window sequence exhausted")
 }
 async fn wait_for_account_reset(resets: &mut broadcast::Receiver<String>, label: &str) {
     loop {

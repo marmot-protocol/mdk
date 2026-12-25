@@ -9,6 +9,15 @@ pub struct MessageDraftRevision {
     revision: i64,
 }
 
+/// Orders the states of one chat's draft in one store, oldest first. Revisions
+/// of another store or group have no order.
+impl PartialOrd for MessageDraftRevision {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.same_store(other)
+            .then(|| self.revision.cmp(&other.revision))
+    }
+}
+
 /// Read-only chat-row metadata. It cannot authorize a draft mutation.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatListDraftVersion {
@@ -111,7 +120,7 @@ impl SqliteAppStorage {
     /// resolved to its head inside the snapshot; never hydrates attachment
     /// plaintext.
     pub fn selected_message_draft(&self, group: &str) -> StorageResult<SelectedMessageDraft> {
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             selected_tx(
                 conn,
                 &crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, group)?,

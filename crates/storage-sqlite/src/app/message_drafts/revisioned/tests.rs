@@ -30,9 +30,11 @@ fn chat_list_versions_preserve_newer_identical_drafts_and_reject_foreign_owners(
         .unwrap()
         .revision;
     assert!(!sending.includes_chat_list_version(&foreign.chat_list_version()));
+    assert_eq!(sending.partial_cmp(&foreign), None);
     let mut foreign_group = sending.clone();
     foreign_group.group_id_hex = "33".repeat(16);
     assert!(!sending.includes_chat_list_version(&foreign_group.chat_list_version()));
+    assert_eq!(sending.partial_cmp(&foreign_group), None);
 }
 #[test]
 fn legacy_save_delete_recreate_never_reuses_a_draft_revision() {
@@ -63,9 +65,7 @@ fn legacy_save_delete_recreate_never_reuses_a_draft_revision() {
         deleted.revision,
         recreated.revision,
     ];
-    for (i, a) in versions.iter().enumerate() {
-        assert!(versions[i + 1..].iter().all(|b| a != b));
-    }
+    assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
 use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent, StorageProvider};
