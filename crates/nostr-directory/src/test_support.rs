@@ -28,6 +28,17 @@ use crate::service::{Directory, DirectoryState};
 use crate::sync::DirectorySyncHandle;
 
 impl DirectoryCache {
+    pub fn entry_for_test(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
+        self.entry(account_id_hex)
+    }
+
+    pub fn entries_for_test(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
+        self.entries()
+    }
+
     pub fn availability_evidence_revision_for_test(
         &self,
         follow_account_id_hex: &str,

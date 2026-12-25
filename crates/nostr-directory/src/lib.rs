@@ -58,7 +58,6 @@ pub use records::{
     UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh,
     UserDirectorySearchResult, UserProfileMetadata, display_name_for_profile,
     display_name_for_profile_summary, followed_account_id, follows_from_tags, profile_content_json,
-    public_directory_user_record,
 };
 pub use reference::{
     DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
@@ -69,7 +68,6 @@ pub use search::{
     UserSearchUpdate, sort_user_search_results,
 };
 pub use service::{Directory, DirectoryState};
-pub use store::hydrate_directory_record;
 pub use sync::{DirectorySyncHandle, DirectorySyncRunSummary};
 
 // Root paths the directory's own modules use.
@@ -99,9 +97,11 @@ pub use published_records::{
     validated_cached_key_package,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use records::MAX_FOLLOW_LIST_ENTRIES;
+pub use records::{MAX_FOLLOW_LIST_ENTRIES, public_directory_user_record};
 #[cfg(any(test, feature = "test-support"))]
 pub use search::MAX_SUPPORTED_SEARCH_RADIUS;
+#[cfg(any(test, feature = "test-support"))]
+pub use store::hydrate_directory_record;
 #[cfg(any(test, feature = "test-support"))]
 pub use sync::{DirectorySyncCommand, run_directory_sync_worker};
 

@@ -2,12 +2,10 @@
 //!
 //! Opening, keying, evicting and closing the per-account directory caches stays
 //! in `marmot-app`, beside its other per-account resources, rather than in
-//! `nostr-directory`. So do the legacy
-//! cache import, the future-dated cleanup, and the label-based wrappers that
-//! resolve an account before calling the directory.
+//! `nostr-directory`. So do the label-based wrappers that resolve an account
+//! before calling the directory.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use marmot_account::AccountSummary;
 
@@ -15,15 +13,11 @@ use cgka_traits::TransportEndpoint;
 use storage_sqlite::SqliteSharedStorage;
 
 use crate::{
-    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError,
-    DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER, MarmotApp, SqlcipherDatabaseKind,
-    remove_sqlite_file_set,
+    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError, MarmotApp, SqlcipherDatabaseKind,
 };
 use crate::{ProductFamily, ProductUnit};
 use marmot_observability::ProductOperation;
 use nostr_directory::error::DirectoryError;
-use nostr_directory::hydrate_directory_record;
-use nostr_directory::public_directory_user_record;
 use nostr_directory::{
     Directory, DirectoryAccount, DirectoryCache, DirectoryConfig, DirectoryObservation,
     DirectoryObserver, DirectoryResources, ObservedFamily, ObservedUnit,
@@ -291,10 +285,6 @@ impl MarmotApp {
         self.account_dir(label).join(APP_CACHE_DB_FILE)
     }
 
-    fn legacy_directory_cache_path(&self) -> PathBuf {
-        self.inner.root.join(APP_CACHE_DB_FILE)
-    }
-
     #[cfg(test)]
     pub(crate) fn directory_cache_for_account(
         &self,
@@ -310,17 +300,6 @@ impl MarmotApp {
     /// The account's cache, from the handle map or opened under the storage
     /// gate.
     fn open_directory_cache(
-        &self,
-        label: &str,
-        account_id_hex: &str,
-        local_signing: bool,
-    ) -> Result<DirectoryCache, AppError> {
-        self.ensure_storage_open("directory cache")?;
-        self.clean_future_dated_directory_caches_for_all_accounts_once()?;
-        self.open_directory_cache_after_cleanup(label, account_id_hex, local_signing)
-    }
-
-    fn open_directory_cache_after_cleanup(
         &self,
         label: &str,
         account_id_hex: &str,
@@ -383,142 +362,23 @@ impl MarmotApp {
         Ok(caches.entry(label.to_owned()).or_insert(cache).clone())
     }
 
-    fn active_directory_accounts(&self) -> Result<Vec<AccountSummary>, AppError> {
-        let mut accounts = self.account_home().accounts()?;
-        accounts.retain(|account| account.is_active_signing());
-        Ok(accounts)
-    }
-
     pub(crate) fn directory_caches(&self) -> Result<Vec<DirectoryCache>, AppError> {
         #[cfg(test)]
         self.inner
             .directory_handle_acquire_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let accounts = self.active_directory_accounts()?;
-        self.clean_future_dated_directory_caches_once(&accounts)?;
-
-        let mut caches = Vec::with_capacity(accounts.len());
-        for account in accounts {
-            caches.push(self.open_directory_cache_after_cleanup(
-                &account.label,
-                &account.account_id_hex,
-                account.local_signing,
-            )?);
-        }
-
-        self.migrate_legacy_directory_cache_once(&caches)?;
-        Ok(caches)
-    }
-
-    pub(crate) fn migrate_legacy_directory_cache_once(
-        &self,
-        caches: &[DirectoryCache],
-    ) -> Result<(), AppError> {
-        let checked = &self.inner.legacy_directory_cache_checked;
-        if checked.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _guard = self
-            .inner
-            .legacy_directory_cache_migration_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if checked.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let legacy_path = self.legacy_directory_cache_path();
-        let legacy_entries = DirectoryCache::open_legacy_plaintext(legacy_path.clone())?
-            .map(|cache| cache.entries())
-            .transpose()?;
-
-        let Some(entries) = legacy_entries else {
-            checked.store(true, Ordering::Release);
-            return Ok(());
-        };
-
-        let local_accounts = self.directory().local_accounts_by_id()?;
-        let entries = entries
-            .into_iter()
-            .map(|entry| hydrate_directory_record(entry, &local_accounts))
-            .collect::<Result<Vec<_>, _>>()?;
-        let shared_storage = self.shared_storage()?;
-        for entry in &entries {
-            shared_storage.put_public_directory_user(&public_directory_user_record(entry)?)?;
-            // Each row commits independently; a later import error must not hide this work.
-            let _ = self
-                .inner
-                .presentation_signals
-                .profile_updates
-                .send(entry.account_id_hex.clone());
-            self.inner.presentation_signals.wake();
-        }
-        for cache in caches {
-            for entry in &entries {
-                cache.put(entry)?;
-            }
-        }
-        for entry in &entries {
-            let id = &entry.account_id_hex;
-            if shared_storage.public_directory_user(id)?.is_none() {
-                return Err(AppError::MissingDirectoryEntry(id.clone()));
-            }
-            for cache in caches {
-                if cache.entry(id)?.is_none() {
-                    return Err(AppError::MissingDirectoryEntry(id.clone()));
-                }
-            }
-        }
-        remove_sqlite_file_set(&legacy_path)?;
-        checked.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn clean_future_dated_directory_caches_once(
-        &self,
-        accounts: &[AccountSummary],
-    ) -> Result<(), AppError> {
-        let cleaned = &self.inner.future_dated_directory_cache_cleaned;
-        if cleaned.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Every cache open runs this first, so holding one lock from the
-        // marker check to the marker write means no cache opens before the
-        // cleanup finishes. Without it, a caller that saw no marker could
-        // delete a cache another caller had just opened (mdk#3895). The lock
-        // is process-wide because two `MarmotApp`s can share a root; the root
-        // lease covers other processes.
-        static CLEANUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _cleanup = CLEANUP
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cleaned.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let marker_path = self
-            .inner
-            .root
-            .join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
-        if !marker_path.exists() {
-            fs_private::create_missing_dirs_private(&self.inner.root)?;
-            remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
-            for account in accounts {
-                remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
-            }
-            fs_private::write_private(&marker_path, b"done\n")?;
-        }
-        cleaned.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn clean_future_dated_directory_caches_for_all_accounts_once(&self) -> Result<(), AppError> {
-        if self
-            .inner
-            .future_dated_directory_cache_cleaned
-            .load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        self.clean_future_dated_directory_caches_once(&self.active_directory_accounts()?)
+        self.account_home()
+            .accounts()?
+            .iter()
+            .filter(|account| account.is_active_signing())
+            .map(|account| {
+                self.open_directory_cache(
+                    &account.label,
+                    &account.account_id_hex,
+                    account.local_signing,
+                )
+            })
+            .collect()
     }
 }
 

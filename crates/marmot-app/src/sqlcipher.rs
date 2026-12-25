@@ -70,8 +70,8 @@ static SQLCIPHER_MIGRATION_PROBE_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// - A durable migration marker always forces the probe, verdict or not: the
 ///   marker means a migration may have been interrupted, and those crash
 ///   windows must keep the mdk#568 self-heal.
-/// - A cache miss, an invalidated entry, or any doubt means probe. Eviction
-///   and removal-invalidation only ever cause an *extra* probe.
+/// - A cache miss, or any doubt, means probe. Eviction only ever causes an
+///   *extra* probe.
 static SQLCIPHER_V2_VERDICTS: LazyLock<Mutex<SqlcipherV2VerdictCache>> =
     LazyLock::new(|| Mutex::new(SqlcipherV2VerdictCache::new()));
 
@@ -122,12 +122,6 @@ impl SqlcipherV2VerdictCache {
         }
     }
 
-    fn invalidate(&mut self, db_path: &Path) {
-        if self.by_path.remove(db_path).is_some() {
-            self.insertion_order.retain(|path| path != db_path);
-        }
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.by_path.len()
@@ -154,10 +148,6 @@ fn sqlcipher_v2_verdict_cached(db_path: &Path, salt: &[u8; SQLCIPHER_SALT_LEN]) 
 
 fn sqlcipher_v2_verdict_record(db_path: &Path, salt: &[u8; SQLCIPHER_SALT_LEN]) {
     lock_sqlcipher_v2_verdicts().record(sqlcipher_verdict_cache_key(db_path), *salt);
-}
-
-fn sqlcipher_v2_verdict_invalidate(db_path: &Path) {
-    lock_sqlcipher_v2_verdicts().invalidate(&sqlcipher_verdict_cache_key(db_path));
 }
 
 /// Test-only per-path count of recovery probes actually executed, so tests can
@@ -725,23 +715,6 @@ fn rekey_sqlcipher_connection(
     clear_raw_sqlcipher_marker(db_path)
 }
 
-pub(crate) fn remove_sqlite_file_set(path: &Path) -> Result<(), AppError> {
-    // The database file is going away: any cached verdict for it is stale.
-    sqlcipher_v2_verdict_invalidate(path);
-    for candidate in [
-        path.to_path_buf(),
-        PathBuf::from(format!("{}-wal", path.display())),
-        PathBuf::from(format!("{}-shm", path.display())),
-    ] {
-        match fs::remove_file(candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -1264,44 +1237,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlcipher_verdict_invalidation_forces_reprobe_after_file_set_removal() {
-        // A cached verdict must never cause a legacy-keyed database to be
-        // opened with the wrong assumption. Removing the database file set
-        // invalidates the verdict, so when a legacy-keyed database later
-        // appears at the same path (with the salt still durable), the probe
-        // runs again and self-heals it.
-        let (_dir, app, keys, session_path) = probed_database();
-
-        // The database goes away (account/cache reset); the salt survives.
-        remove_sqlite_file_set(&session_path).unwrap();
-        assert!(!session_path.exists());
-
-        // A legacy-keyed database appears at the same path.
-        let _legacy_key = create_legacy_database(&keys, &session_path, "restored");
-
-        let recovered_key = app
-            .sqlcipher_key(
-                "alice",
-                &keys,
-                &session_path,
-                SqlcipherDatabaseKind::Session,
-            )
-            .unwrap();
-        assert_eq!(
-            probe_attempts_for_test(&session_path),
-            2,
-            "an invalidated verdict must force the probe again"
-        );
-        let conn = Connection::open(&session_path).unwrap();
-        conn.pragma_update(None, "key", recovered_key.as_secret_str())
-            .unwrap();
-        let value: String = conn
-            .query_row("SELECT value FROM marker", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(value, "restored");
-    }
-
-    #[test]
     fn sqlcipher_probe_runs_when_database_appears_after_salt_only_open() {
         // The fresh-database path (salt durable, no database file yet) must not
         // record a verdict: no database has been observed opening under the v2
@@ -1689,25 +1624,6 @@ mod tests {
                 "recent entries must survive eviction"
             );
         }
-    }
-
-    #[test]
-    fn sqlcipher_v2_verdict_cache_invalidate_removes_the_entry() {
-        let mut cache = SqlcipherV2VerdictCache::new();
-        let path = PathBuf::from("/tmp/mdk-verdict-cache-invalidate.sqlite");
-        let other = PathBuf::from("/tmp/mdk-verdict-cache-invalidate-other.sqlite");
-        let salt = [0x5a; SQLCIPHER_SALT_LEN];
-
-        cache.record(path.clone(), salt);
-        cache.record(other.clone(), salt);
-        cache.invalidate(&path);
-
-        assert!(!cache.contains(&path, &salt));
-        assert!(cache.contains(&other, &salt));
-        // Re-recording after invalidation works and keeps the bound intact.
-        cache.record(path.clone(), salt);
-        assert!(cache.contains(&path, &salt));
-        assert_eq!(cache.len(), 2);
     }
 
     #[test]

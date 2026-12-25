@@ -528,7 +528,10 @@ async fn a_profile_resolved_from_a_relay_is_cached_without_promoting_the_strange
     assert_eq!(cached_profile.extra, result_profile.extra);
     assert!(!cached_profile.extra.contains_key("custom_blob"));
     assert!(
-        cache.entry(&stranger.account_id_hex).unwrap().is_none(),
+        cache
+            .entry_for_test(&stranger.account_id_hex)
+            .unwrap()
+            .is_none(),
         "caching a search result must not promote them into directory_users"
     );
 }

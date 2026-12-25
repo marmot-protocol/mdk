@@ -186,7 +186,7 @@ The runtime owns these local SQLite stores:
   it upgrades from directly.
 - **Per-account directory cache** (`accounts/<label>/app-cache.sqlite3`, SQLCipher): the Nostr user directory —
   local-account links, profile metadata, follow-list caches, bounded search-graph edges, discovered user relay lists,
-  and KeyPackages. A root-level `app-cache.sqlite3` is a legacy location that is migrated and then removed.
+  and KeyPackages.
 - **Installation-wide `shared.sqlite3`** (owner-only, unencrypted): a provenance-stripped public-directory mirror,
   relay-telemetry and audit-log preferences, and the telemetry installation id.
 
