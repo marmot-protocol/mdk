@@ -25,6 +25,9 @@ Prefer `marmot_client_new_with_configuration` when combining options, prepared c
 conversation windows for standard screens, and attachment history/access/controls for
 new media UI. Older primitives remain supported.
 
+**Deprecated** means the function is going away: its entry names the release that announced it
+and what to use instead. It works in that release and the next one, and a later one may remove it.
+
 Add guidance here for each new C function and remove entries for deleted functions.
 `just binding-docs-gate` generates the header and both references. It requires one entry
 per exported function; review the prose against the implementation separately.
@@ -3392,7 +3395,7 @@ Deep-free the returned automatic-request record and its nested status/reference.
 
 ### `marmot_begin_attachment_permission_update`
 
-Blocking revocation and generation issuance for HostManaged mode. Inputs are borrowed; free the returned generation with marmot_string_free. Call before asynchronous policy evaluation and keep the token with that evaluation. See the [shared permission contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+**Deprecated since 0.24.0:** use `marmot_begin_network_class_update`. Blocking revocation and generation issuance for HostManaged mode. Inputs are borrowed; free the returned generation with marmot_string_free. Call before asynchronous policy evaluation and keep the token with that evaluation. See the [shared permission contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 ### `marmot_request_automatic_attachment`
 
@@ -3400,7 +3403,7 @@ Blocking, idempotent automatic demand for the exact source slot. Inputs are borr
 
 ### `marmot_set_attachment_automatic_permission`
 
-Blocking application of runtime-only category permission. All inputs are borrowed; boolean input integers use nonzero for true. False output means the generation was stale, foreign or already consumed. Required output validation occurs before mutation. See the [shared permission contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+**Deprecated since 0.24.0:** use `marmot_set_runtime_network_class`, and `marmot_set_automatic_fetch_policy` for the media categories. Blocking application of runtime-only category permission. All inputs are borrowed; boolean input integers use nonzero for true. False output means the generation was stale, foreign or already consumed. Required output validation occurs before mutation. See the [shared permission contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 </details>
 

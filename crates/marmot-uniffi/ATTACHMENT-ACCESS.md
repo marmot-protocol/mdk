@@ -61,7 +61,8 @@ device-bound, so a restored copy could not be read anyway.
 The call reads only a bounded header of each available body (4 KiB, plus a ZIP's tail and
 up to 256 KiB of its directory) and starts no download or engine worker. Automatic
 acquisition defaults on in `NativeAutomatic` mode when the account runtime is running.
-`HostManaged` starts denied until the host grants permission. Use the C8-D2 controls below
+`HostManaged` starts denied until the host reports its network or, with the deprecated
+calls, grants permission. Use the C8-D2 controls below
 to observe transfers, remove local files, or change the durable per-account policy.
 Local access is useful only when MDK has acquired/published the bytes. Coordinate client
 adoption of those controls with the binding release (C9); publishing an MDK release alone
@@ -363,19 +364,23 @@ their retry behavior; opting a job in is durable even if runtime mode later chan
 Host-managed automatic permission starts denied for every account on each runtime
 construction, including newly created/imported accounts. Sign-out/removal also
 invalidates approval and pending callbacks; signing back into retained storage needs
-fresh approval. Permission updates while signed out are rejected. It is an additional gate;
+a fresh network report or, with the deprecated calls, a fresh grant. Updates while
+signed out are rejected. It is an additional gate;
 `AttachmentDownloadPolicy.automatic=false` still denies automatic work. Explicit
 user downloads remain eligible, and frozen runtimes still perform no acquisition.
 Do not use `automatic=false` as a substitute for selecting host-managed mode.
 
-For every network or preference change:
+Store the user's media preferences with `setAutomaticFetchPolicy(account, policy)`: for
+images, videos, audio and files (Documents, including APKs) it says on which networks
+MDK may download them automatically. The policy is durable and takes effect at once.
 
-1. Call `beginAttachmentPermissionUpdate(account)` before asynchronous policy
-   evaluation. It revokes existing approval and pauses automatic network work,
+For every network change, including Lockdown Mode:
+
+1. Call `beginNetworkClassUpdate(account)` before evaluating the network
+   asynchronously. It revokes existing approval and pauses automatic network work,
    returning a fresh runtime/account/store-scoped generation.
-2. Evaluate the host's current network and media preferences. Call
-   `setAttachmentAutomaticPermission(account, generation, permission)` once with
-   booleans for images, videos, audio and files (Documents, including APKs).
+2. Evaluate the host's current network. Call
+   `setRuntimeNetworkClass(account, generation, networkClass)` once.
    `false` means the generation is stale, already consumed, or belongs to another
    runtime/account. Never obtain a fresh generation from an old callback to bypass
    that result. To revoke without enabling anything, step 1 alone is sufficient.
@@ -387,9 +392,9 @@ For every network or preference change:
 Use an ordered host policy coordinator: process the revocation step in event order,
 then perform asynchronous evaluation with that event's captured generation. Do not
 persist generations or Wi-Fi approval. Re-evaluate after runtime reconstruction.
-Permission and automatic-request APIs require HostManaged mode; calling them in
-NativeAutomatic returns `AttachmentModeRequired`. Beginning approval for a signed-out
-account returns `AttachmentAccountSignedOut`. Neither is a media-corruption error.
+The network calls work in both modes. `requestAutomaticAttachment` requires HostManaged
+mode and returns `AttachmentModeRequired` in NativeAutomatic. Beginning an update for a
+signed-out account returns `AttachmentAccountSignedOut`. Neither is a media-corruption error.
 MDK checks the shared parser's MIME category, source and policy during admission and
 before HTTP attempts, including transport retry, redirects and locator fallback.
 Revocation cancels active work; bytes already in flight cannot be retracted.
@@ -398,6 +403,13 @@ body may still finish its receipt and local publication after network permission
 revoked. Explicit cancellation/removal, expiry and source replacement still fence
 publication. Paused jobs have no retry timer; approval readmits existing demand
 without resetting its retry deadline or discarding its resumable ciphertext.
+
+Before 0.24.0 the host applied the media preferences itself:
+`beginAttachmentPermissionUpdate(account)` was step 1, and step 2 was
+`setAttachmentAutomaticPermission(account, generation, permission)` with one boolean per
+category. Both are deprecated, still work, and require HostManaged mode. Such a
+permission replaces the category rules of `setAutomaticFetchPolicy` until the next
+`beginNetworkClassUpdate`.
 
 `AutomaticAttachmentRequestFfi` returns `newly_queued` and an authoritative transfer
 `status`. `newly_queued=false` is normal for repeated requests. Existing jobs retain
