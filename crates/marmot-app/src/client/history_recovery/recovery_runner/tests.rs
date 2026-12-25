@@ -26,6 +26,7 @@ use storage_sqlite::{
 };
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use transport_nostr_adapter::HeldFrames;
 use transport_nostr_adapter::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
 use transport_nostr_adapter::sweep::{
     ClosedReason, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SecondReply, SliceQuery,
@@ -1304,8 +1305,8 @@ struct TestHost {
     /// The live REQs' counts each debt turn reads.
     counts: Mutex<Vec<LiveCount>>,
     /// Routes of groups with actual buffered live frames held behind
-    /// a fence (simulating `ReplayAdmissionStatus::held_frame_routes`).
-    held_frames: Mutex<BTreeSet<Route>>,
+    /// a fence (simulating `ReplayAdmissionStatus::held_frames`).
+    held_frames: Mutex<BTreeMap<Route, HeldFrames>>,
     admitted: AdmittedLog,
     /// Events the engine keeps no trace of.
     no_trace: Mutex<BTreeSet<Vec<u8>>>,
@@ -1373,6 +1374,15 @@ struct TestHost {
     track_live_fences: AtomicBool,
     live_fence_snapshot: Mutex<Option<(u64, super::admission::LiveFenceSnapshot)>>,
     pushed_fences: Mutex<Vec<LiveFence>>,
+}
+
+/// One held live frame on each of `routes`.
+pub(super) fn one_held_frame(routes: &BTreeSet<Route>) -> BTreeMap<Route, HeldFrames> {
+    let held = HeldFrames {
+        count: 1,
+        oldest_sent_at: 0,
+    };
+    routes.iter().map(|route| (route.clone(), held)).collect()
 }
 
 impl TestHost {
@@ -1494,7 +1504,7 @@ impl TestHost {
     }
 
     fn set_held_frames(&self, held_frames: BTreeSet<Route>) {
-        *self.held_frames.lock().unwrap() = held_frames;
+        *self.held_frames.lock().unwrap() = one_held_frame(&held_frames);
     }
 
     /// Each fenced group's release point, as one debt turn reads it.

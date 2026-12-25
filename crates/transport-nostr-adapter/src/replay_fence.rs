@@ -118,6 +118,27 @@ impl GroupReplay {
         self.events.get(id).is_some_and(|event| self.holds(event))
     }
 
+    /// What a fence holds back of the group, if any frame.
+    fn held_frames(&self) -> Option<HeldFrames> {
+        let from = self.held_from()?;
+        self.events
+            .values()
+            .map(|event| event.delivery.message.timestamp.0)
+            .filter(|sent| *sent >= from)
+            .fold(None, |held: Option<HeldFrames>, sent| {
+                Some(held.map_or(
+                    HeldFrames {
+                        count: 1,
+                        oldest_sent_at: sent,
+                    },
+                    |held| HeldFrames {
+                        count: held.count + 1,
+                        oldest_sent_at: held.oldest_sent_at.min(sent),
+                    },
+                ))
+            })
+    }
+
     /// Take every buffered event a fence lets go, with no claim, live copy or
     /// ready history left on it; the held rest keeps all three. Unfenced, that
     /// is every event.
@@ -160,12 +181,15 @@ impl GroupReplay {
 impl AccountReplayCoverage {
     /// Routes of groups that currently have at least one buffered live frame
     /// held behind a fence (excluding quiet groups that merely share an armed
-    /// batched fence).
-    pub(super) fn held_frame_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
+    /// batched fence), with what the fence holds of the group.
+    pub(super) fn held_frame_routes(&self) -> impl Iterator<Item = (&[u8; 32], HeldFrames)> {
         self.groups
             .values()
-            .filter(|group| group.events.values().any(|event| group.holds(event)))
-            .flat_map(|group| group.routes.values().flatten())
+            .filter_map(|group| Some((group, group.held_frames()?)))
+            .flat_map(|(group, held)| {
+                let routes = group.routes.values().flatten();
+                routes.map(move |route| (route, held))
+            })
     }
 
     /// Buffered events fences hold back: they are not pending admission.
@@ -1969,7 +1993,8 @@ mod tests {
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert_eq!(held_from(&coverage, 1), Some(SINCE));
         let held_routes = |cov: &AccountReplayCoverage| -> Vec<[u8; 32]> {
-            let mut routes: Vec<[u8; 32]> = cov.held_frame_routes().copied().collect();
+            let mut routes: Vec<[u8; 32]> =
+                cov.held_frame_routes().map(|(route, _)| *route).collect();
             routes.sort_unstable();
             routes.dedup();
             routes
@@ -1991,6 +2016,12 @@ mod tests {
             vec![[0u8; 32], [1u8; 32]],
             "group 1 joins held_frame_routes only after a live frame is held for it"
         );
+        stage_live(&mut coverage, delivery(1, 180, 11, &id, 1), &tx);
+        let (_, held) = coverage
+            .held_frame_routes()
+            .find(|(route, _)| **route == [1u8; 32])
+            .unwrap();
+        assert_eq!((held.count, held.oldest_sent_at), (2, 180));
     }
 
     /// Retiring an unfinished repacked batch while its committed replacement

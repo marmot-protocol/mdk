@@ -1771,7 +1771,7 @@ async fn recovery_runner_recheck_honors_welcome_floor_except_founder_and_explici
     // `recheck::owed` must agree with `recheck::survey` on normal turns and
     // bypass `welcome_floor` when `DebtTurn::repair_until.is_some()`.
     let tails = host.tails.read();
-    let empty_held = BTreeSet::new();
+    let empty_held = BTreeMap::new();
     let noop_audit = |_: Option<&[u8]>, _: AuditEventKind| {};
     let periodic_turn = DebtTurn {
         app: &account.app,

@@ -1,7 +1,7 @@
 ---
 title: "Forensic Audit Logging Inventory"
 created: 2026-06-10
-updated: 2026-12-11
+updated: 2026-12-25
 tags: [marmot, architecture, audit, forensics, jsonl, privacy]
 status: current
 ---
@@ -303,7 +303,7 @@ This catalogue is not yet complete. These event kinds have no section here yet â
 owner (#2660 phase 4). The v5-only recovery kinds are written up under
 [Account recovery owner rows](#account-recovery-owner-rows-v5-only), the v5-only refusal row under
 [`subscription_refused`](#subscription_refused-v5-only), the runner's pause row under
-[`recovery_runner_paused`](#recovery_runner_paused-v5-only), its fetch, race and state-change rows under
+[`recovery_runner_paused`](#recovery_runner_paused-v5-only), its fetch, race, hold and state-change rows under
 [Recovery runner rows](#recovery-runner-rows-v5-only), and the pending-commit row under
 [`pending_commit_changed`](#pending_commit_changed-v5-only).
 
@@ -1349,7 +1349,7 @@ before the account's caps. The pause changes no unit; units stay due and run onc
 ### Recovery runner rows (v5 only)
 
 What the recovery runner (`client/history_recovery/recovery_runner/`, mdk#2660 phase 4) did for each group over time: every fetch it
-settled, the begins it abandoned, and each unit or route state change. The runner writes them through its turns' audit
+settled, the begins it abandoned, the live frames it held back, and each unit or route state change. The runner writes them through its turns' audit
 hook (`WorkerTurn::audit`, `DebtTurn::audit`); the account host writes the route-change and retention-prune rows from
 its debt-turn preparation. Producers: [`recovery_runner/audit.rs`](../../crates/marmot-app/src/client/history_recovery/recovery_runner/audit.rs).
 
@@ -1359,8 +1359,9 @@ on it, and so does any `recovery_need_changed` `unproven_history` notice row an 
 `endpoint_ref` is the unit's relay. No group, route or relay id, event id or payload is recorded.
 
 Volume follows real work, not the scheduler: one `recovery_runner_fetched` row per quantum that began, one
-`recovery_runner_changed` row per transition, and abandoned begins coalesced into at most one `recovery_runner_raced`
-row per route per 60 seconds. Surveys (about once a second while busy), idle steps and catching-up flips write none.
+`recovery_runner_changed` row per transition, `recovery_runner_held` rows as a hold starts, changes and ends, and
+abandoned begins coalesced into at most one `recovery_runner_raced` row per route per 60 seconds. Surveys (about once a
+second while busy), idle steps and catching-up flips write none.
 A group whose live edge keeps reopening debt shows as a run of `recovery_runner_fetched` rows, which is the point.
 
 #### `recovery_runner_fetched`
@@ -1403,6 +1404,25 @@ instead, so each race is counted once. A window no later race or fetch closes is
 | `route_kind` / `obligation_ref` | The route, as above. |
 | `raced` | Begins abandoned in the window, at least one. |
 | `window_secs` | Seconds from the window's first race to the race that wrote it. |
+
+#### `recovery_runner_held`
+
+A fence holds back a group's live frames while the group still owes older history, so that they go out in order
+(mdk#4908). One row per relay the held route owes history from, when a survey newly finds it owing and whenever its
+cooldown changes, and one when a survey finds the hold ended. More frames joining a hold write none.
+
+Read absent rows with care. A hold that starts and ends between two surveys, or while the route owes nothing, has no
+row. A hold has no ending row if the app restarts, auditing goes off or the account leaves the route first. A relay that
+answers while the hold goes on for another one gets no row here either; its `recovery_runner_fetched` rows show it.
+A row names a relay the route owes any history from, which is not always the history the fence waits for.
+
+| Field | Meaning |
+| --- | --- |
+| `obligation_ref` | The held route, as above. |
+| `endpoint_ref` | The relay it owes history from. Absent on the row that ends the hold. |
+| `held_frames` | The group's frames held as the row was written, at least one and often just the first. The row that ends the hold has the most any survey found held at once since the hold's first row. Stored events a live request replayed count too. |
+| `oldest_age_secs` | Age of the oldest held frame by its event time, which its sender's clock set. It is not how long the frame was held: compare the rows' times for that. |
+| `cooldown_until_secs` | Unix second until which the runner leaves the relay alone, unless a reconnect or a live event from it earns an earlier attempt. Absent when it is not cooling: the route's `recovery_runner_fetched` and `recovery_runner_changed` rows may then say what it waits on. |
 
 #### `recovery_runner_changed`
 
@@ -1845,6 +1865,7 @@ let server-side tooling collate multiple devices into group-level analytics.
 | Why did the transport cursor move, and did live promotion push arrivals into the spill? | `transport_cursor_advanced`: trigger, before/after cursor, lookback, and spill and queue-loss placement counts. `sync_drain` keeps per-drain cursors. |
 | Did a notification gap or incomplete native replay require recovery? | Current sessions use owner rows with `notification_loss` or `subscription_replay`; limited native admission is not a history certificate or loss acknowledgment. `subscription_eose_repaired` describes historical repair passes only. |
 | Did a relay refuse this account's inbox or group subscriptions, and why? | `subscription_refused`: per relay and route kind, the refusal category, whether the relay client kept or dropped the REQ, and how often. |
+| Why did messages arrive late although the device was online? | `recovery_runner_held`: when a group's live frames were held back, how many, how old, and which relays still owed the group history and how long each was cooling. |
 | Did the recovery runner hit the account's hourly cap? | `recovery_runner_paused`: the cap, the hour's usage, how long the pause lasts, and process totals of pauses and late findings. |
 | Can a dashboard correlate the same member across client files? | `group_state_changed.actor_member_ref` and `subject_member_ref` are stable 16-byte hashes of member identity bytes. A producing engine's optional `source_context.local_member_ref` uses that same member-ref domain so a removal/leave subject can be joined to the producer. Absence is not a removal. This is not a membership interval or a receiver-side classification. |
 

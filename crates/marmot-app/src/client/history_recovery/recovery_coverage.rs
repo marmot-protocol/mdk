@@ -18,8 +18,8 @@ use storage_sqlite::{
 };
 use transport_nostr::MarmotRelayPlaneAccountAdapter;
 use transport_nostr_adapter::{
-    ReplayAdmissionStatus, ReplayFence, ReplayFencePlan, ReplayFenceTicket, ReplayLiveCount,
-    ReplaySourceGeneration,
+    HeldFrames, ReplayAdmissionStatus, ReplayFence, ReplayFencePlan, ReplayFenceTicket,
+    ReplayLiveCount, ReplaySourceGeneration,
 };
 
 use super::recovery_runner::{self, LiveCount, LiveFence};
@@ -484,8 +484,9 @@ pub(crate) struct LiveCountRead {
     pub(crate) held: BTreeSet<TransportReconciliationRoute>,
     /// The routes of groups that currently have at least one buffered live
     /// frame actually held behind a fence in the adapter (excluding quiet
-    /// groups that merely share a batched live REQ's armed fence).
-    pub(crate) held_frames: BTreeSet<TransportReconciliationRoute>,
+    /// groups that merely share a batched live REQ's armed fence), with what
+    /// the fence holds.
+    pub(crate) held_frames: BTreeMap<TransportReconciliationRoute, HeldFrames>,
 }
 
 /// The adapter's plan for `fences`, as of `ticket`. A fence holds only group
@@ -649,8 +650,8 @@ fn live_count_read(
             .map(|route| TransportReconciliationRoute::Group(*route))
             .collect(),
         held_frames: observation
-            .held_frame_routes()
-            .map(|route| TransportReconciliationRoute::Group(*route))
+            .held_frames()
+            .map(|(route, held)| (TransportReconciliationRoute::Group(*route), held))
             .collect(),
     }
 }

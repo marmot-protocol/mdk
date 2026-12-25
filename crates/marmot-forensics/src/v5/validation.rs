@@ -734,6 +734,18 @@ fn validate_operational(kind: &crate::audit::AuditEventKind) -> Result<(), Contr
         AuditEventKind::RecoveryRunnerRaced { raced, .. } => {
             require(*raced > 0, "a raced row counts at least one race")
         }
+        AuditEventKind::RecoveryRunnerHeld {
+            relay_url,
+            held_frames,
+            cooldown_until_secs,
+            ..
+        } => {
+            require(*held_frames > 0, "a hold is of at least one frame")?;
+            require(
+                relay_url.is_some() || cooldown_until_secs.is_none(),
+                "an ended hold waits on no cooldown",
+            )
+        }
         AuditEventKind::RecoveryRunnerChanged {
             change,
             route_kind,

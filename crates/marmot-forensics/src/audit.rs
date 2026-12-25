@@ -1491,6 +1491,27 @@ pub enum AuditEventKind {
         raced: u64,
         window_secs: u64,
     },
+    /// A fence holds back a group's live frames while the group owes older
+    /// history. One row per relay a held route owes history from, as the
+    /// runner first finds it owing and whenever its cooldown changes, and one
+    /// with no relay once the hold ends. Never per survey or per frame.
+    ///
+    /// `held_frames` counts the group's frames held at that moment; the row
+    /// that ends the hold carries the most any survey found held at once.
+    /// `oldest_age_secs` is the age of the oldest by its event time, as the
+    /// sender's clock set it, not how long it was held. `cooldown_until_secs`
+    /// is the Unix second until which the runner leaves the relay alone, unless
+    /// a reconnect or a live event from it earns an earlier attempt; absent
+    /// while the relay is not cooling. v5 only.
+    RecoveryRunnerHeld {
+        obligation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_url: Option<String>,
+        held_frames: u64,
+        oldest_age_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown_until_secs: Option<u64>,
+    },
     /// A recovery-runner unit or route changed state: it broke, a probe
     /// failed, it re-armed, a route was suspended or resumed, a relay's
     /// units retired as gone or reopened, or the retention prune parked or
@@ -1604,6 +1625,7 @@ impl AuditEventKind {
             AuditEventKind::RecoveryRunnerPaused { .. } => "recovery_runner_paused",
             AuditEventKind::RecoveryRunnerFetched { .. } => "recovery_runner_fetched",
             AuditEventKind::RecoveryRunnerRaced { .. } => "recovery_runner_raced",
+            AuditEventKind::RecoveryRunnerHeld { .. } => "recovery_runner_held",
             AuditEventKind::RecoveryRunnerChanged { .. } => "recovery_runner_changed",
             AuditEventKind::PendingCommitChanged { .. } => "pending_commit_changed",
         }

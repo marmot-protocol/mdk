@@ -155,8 +155,8 @@ pub use telemetry::{
 const DELIVERY_BUFFER: usize = 1024;
 
 pub use replay_admission::{
-    RelayConnection, ReplayEndedCount, ReplayEndpointView, ReplayFence, ReplayFencePlan,
-    ReplayFenceTicket, ReplayLiveCount, ReplayRequestView, ReplaySourceGeneration,
+    HeldFrames, RelayConnection, ReplayEndedCount, ReplayEndpointView, ReplayFence,
+    ReplayFencePlan, ReplayFenceTicket, ReplayLiveCount, ReplayRequestView, ReplaySourceGeneration,
 };
 pub use replay_ingress::{ReplayBatch, ReplayBatchTake, ReplayIngress};
 

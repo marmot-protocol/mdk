@@ -369,6 +369,110 @@ async fn recovery_runner_records_a_suspension_found_before_audit_recording_began
     );
 }
 
+/// Each `recovery_runner_held` row: its relay, frames, age and cooldown.
+fn holds(host: &TestHost) -> Vec<(Option<String>, u64, u64, Option<u64>)> {
+    host.take_audited()
+        .into_iter()
+        .filter_map(|(group, kind)| match kind {
+            AuditEventKind::RecoveryRunnerHeld {
+                relay_url,
+                held_frames,
+                oldest_age_secs,
+                cooldown_until_secs,
+                ..
+            } => {
+                assert_eq!(group.as_deref(), Some(GROUP_ID.as_slice()));
+                Some((relay_url, held_frames, oldest_age_secs, cooldown_until_secs))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn hold(host: &TestHost, route: &Route, count: usize, oldest_sent_at: u64) {
+    let held = HeldFrames {
+        count,
+        oldest_sent_at,
+    };
+    *host.held_frames.lock().unwrap() = BTreeMap::from([(route.clone(), held)]);
+}
+
+/// The audit says when live frames wait, how many and since when, and on
+/// which cooldown, once per change (mdk#4908).
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_audits_held_frames_and_the_cooldown_they_wait_on() {
+    let (account, clock, t0, route) = group_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let host = grouped_host(&account, &clock, &route, &relay);
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+    let policy = account.cool_relay(&route, t0);
+    let (_, until) = account.health(RELAY).cooldown.unwrap();
+    let (mut runner, handle) = runner(&host, policy);
+
+    assert!(idle(runner.step().await).is_some());
+    assert_eq!(holds(&host), [], "owed, but no frame waits");
+
+    let relay_url = Some(audit::relay_url(RELAY));
+    let age = || clock.now() - (t0 - 30);
+    hold(&host, &route, 1, t0 - 30);
+    assert!(idle(runner.step().await).is_some());
+    assert_eq!(holds(&host), [(relay_url.clone(), 1, age(), Some(until))]);
+    hold(&host, &route, 3, t0 - 30);
+    assert!(idle(runner.step().await).is_some());
+    assert_eq!(holds(&host), [], "another frame is no transition");
+
+    // The relay reconnects and answers all it owed, and the hold goes on.
+    hold(&host, &route, 2, t0 - 20);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    let _ = run_until_idle(&mut runner, 10).await;
+    assert!(account.debt(&route, RELAY, t0 - 1).is_empty());
+    assert_eq!(holds(&host), [], "no relay owes the hold anything");
+
+    // Its live request lapses, so it owes again, no longer cooling.
+    host.tails.lapse(&route, RELAY);
+    let _ = runner.step().await;
+    let age_now = clock.now() - (t0 - 20);
+    assert_eq!(holds(&host), [(relay_url, 2, age_now, None)]);
+
+    // The end has the most frames of the hold and its oldest.
+    host.held_frames.lock().unwrap().clear();
+    let _ = runner.step().await;
+    assert_eq!(holds(&host), [(None, 3, age(), None)]);
+    let _ = runner.step().await;
+    assert_eq!(holds(&host), []);
+}
+
+/// A fence holds a group's frames on every route of the group, so a route
+/// that carried none of them records the hold too.
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_audits_a_hold_on_each_route_of_the_group() {
+    let (account, clock, t0) = timed_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let routes = [group(1), group(2)];
+    for route in &routes {
+        account.goal(route, t0 - HOUR);
+    }
+    let host = TestHost::new(
+        &account,
+        &clock,
+        routes
+            .iter()
+            .map(|route| grouped(route, &[RELAY]))
+            .collect(),
+        &[&relay],
+    );
+    for route in &routes {
+        host.tails.stand(route, RELAY, t0);
+    }
+    let policy = account.cool_relay(&routes[0], t0);
+    hold(&host, &routes[0], 1, t0 - 30);
+    let (mut runner, _handle) = runner(&host, policy);
+    assert!(idle(runner.step().await).is_some());
+    assert_eq!(holds(&host).len(), 2);
+}
+
 /// Raced begins are counted per route and written at most once per window;
 /// a route's next fetch row takes what its open window holds.
 #[test]
