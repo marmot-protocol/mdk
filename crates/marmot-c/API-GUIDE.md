@@ -37,7 +37,7 @@ per exported function; review the prose against the implementation separately.
 
 ### `marmot_answer_sign_in`
 
-Answer the unrecognized sign-in in `slot_id_hex`. `response` is a `MarmotSignInResponse` discriminant passed as `uint32_t`: `NotNow` keeps it listed with no prompt, `Reject` records it as rejected in the device group's roster (now, or once this device has a quiet device group), and `Dismiss` only ends a prompt another device already answered. An out-of-range `response` is `MARMOT_STATUS_INVALID_ARGUMENT`; refusals such as an unknown or already answered sign-in are device-group errors. Blocks on the account worker; a rejection may commit to the device group.
+Answer the unrecognized sign-in in `slot_id_hex`. `response` is a `MarmotSignInResponse` discriminant passed as `uint32_t`: `NotNow` keeps it listed with no prompt, `Reject` records it as rejected in the device group's roster (now, or once this device has a quiet device group), and `Dismiss` only ends a prompt another device already answered. An out-of-range `response` is `MARMOT_STATUS_INVALID_ARGUMENT`; an unknown or already answered sign-in is `MARMOT_STATUS_REFUSED`. Blocks on the account worker; a rejection may commit to the device group.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotanswer_sign_in)
 
@@ -1003,7 +1003,7 @@ Deep-free a `MarmotExternalTreeInviteAcceptOutcome` returned by `marmot_accept_e
 
 ### `marmot_dismiss_compromise_warning`
 
-Dismiss the compromise warning on this device: everything it gathers now is marked seen here, and it stays closed until a new rejection arrives; blocks on the account worker. Other devices' warnings are unchanged. While device groups are off it is refused with a device-group error.
+Dismiss the compromise warning on this device: everything it gathers now is marked seen here, and it stays closed until a new rejection arrives; blocks on the account worker. Other devices' warnings are unchanged. While device groups are off it fails with `MARMOT_STATUS_REFUSED`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_compromise_warning)
 
@@ -1139,7 +1139,7 @@ Free a snapshot returned by this library, with every nested emoji, string and pr
 
 ### `marmot_device_security_status`
 
-Read what a device-group security screen shows; blocks on the account worker without network I/O. `device_group` is NULL until this device trusts a device group, and always while device groups are off; otherwise it carries the group's `group_id_hex`, `ciphersuite` (`0x0001` or `0x0020`) and `post_quantum`, the `required_app_components`/`required_app_components_len` array of `uint16_t` ids, ascending, and one `MarmotDeviceGroupDeviceKey` per roster device in `devices`/`devices_len`. `account_pq_key_hash_hex` is this device's own account post-quantum key. `key_package_slots`/`key_package_slots_len` holds one `MarmotKeyPackageSlotStatus` per configured ciphersuite, the primary slot first, with `published`, `event_id_hex`, `has_published_at`/`published_at` and `replacement_pending`. Every key is a SHA-256 in lowercase hex, NULL when there is none; nothing secret is returned. Fails with `MARMOT_STATUS_RUNTIME` (`device group refused: roster_unavailable`) when the roster cannot be read. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Free the result with `marmot_device_security_status_free`.
+Read what a device-group security screen shows; blocks on the account worker without network I/O. `device_group` is NULL until this device trusts a device group, and always while device groups are off; otherwise it carries the group's `group_id_hex`, `ciphersuite` (`0x0001` or `0x0020`) and `post_quantum`, the `required_app_components`/`required_app_components_len` array of `uint16_t` ids, ascending, and one `MarmotDeviceGroupDeviceKey` per roster device in `devices`/`devices_len`. `account_pq_key_hash_hex` is this device's own account post-quantum key. `key_package_slots`/`key_package_slots_len` holds one `MarmotKeyPackageSlotStatus` per configured ciphersuite, the primary slot first, with `published`, `event_id_hex`, `has_published_at`/`published_at` and `replacement_pending`. Every key is a SHA-256 in lowercase hex, NULL when there is none; nothing secret is returned. Fails with `MARMOT_STATUS_REFUSED` (`roster_unavailable`) when the roster cannot be read. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Free the result with `marmot_device_security_status_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_security_status)
 
@@ -2311,17 +2311,17 @@ Remove an account and its local state from this device.
 
 ### `marmot_rename_linked_device`
 
-Rename one of this account's devices, this one included, by its `slot_id_hex` from `marmot_linked_devices`: one roster commit in the device group that sets only that device's label (at most 64 bytes of UTF-8; empty clears it). Refused with nothing sent when device groups are unavailable for this client, for a label that is too long, without a device group, for an unknown slot, while its roster cannot be read (`roster_unavailable`), and while an earlier change of this device's is still in flight there (retry later). A rename whose commit loses a fork is made again later, unless another user edit of that device won; show the label `marmot_linked_devices` returns after `MARMOT_EVENT_LINKED_DEVICES_CHANGED`.
+Rename one of this account's devices, this one included, by its `slot_id_hex` from `marmot_linked_devices`: one roster commit in the device group that sets only that device's label (at most 64 bytes of UTF-8; empty clears it). Fails with `MARMOT_STATUS_REFUSED` and nothing sent when device groups are unavailable for this client, for a label that is too long, without a device group, for an unknown slot, while its roster cannot be read (`roster_unavailable`), and while an earlier change of this device's is still in flight there (retry later). A rename whose commit loses a fork is made again later, unless another user edit of that device won; show the label `marmot_linked_devices` returns after `MARMOT_EVENT_LINKED_DEVICES_CHANGED`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrename_linked_device)
 
 ### `marmot_update_linked_device_settings`
 
-Patch a linked device's settings on the account worker. Each `has_`/value pair is `uint8_t`: zero presence leaves that setting unchanged; nonzero presence supplies the value, with zero false and nonzero true. The call has no returned allocation. Refused with nothing sent while device groups are off (`roster_unsupported`), without a trusted device group (`no_device_group`), for an unknown slot (`unknown_device`), or while its roster cannot be read (`roster_unavailable`). Earlier lost label/settings edits recover first; retry `device_group_busy` while one remains unsettled. Refresh `marmot_linked_devices` on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. See the [shared settings contract](../marmot-uniffi/README.md#linked-devices) for history and removal limits.
+Patch a linked device's settings on the account worker. Each `has_`/value pair is `uint8_t`: zero presence leaves that setting unchanged; nonzero presence supplies the value, with zero false and nonzero true. The call has no returned allocation. Fails with `MARMOT_STATUS_REFUSED` and nothing sent while device groups are off (`roster_unsupported`), without a trusted device group (`no_device_group`), for an unknown slot (`unknown_device`), or while its roster cannot be read (`roster_unavailable`). Earlier lost label/settings edits recover first; retry `device_group_busy` while one remains unsettled. Refresh `marmot_linked_devices` on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. See the [shared settings contract](../marmot-uniffi/README.md#linked-devices) for history and removal limits.
 
 ### `marmot_remove_linked_device`
 
-Remove another of this account's devices, by its `slot_id_hex` from `marmot_linked_devices`, from the device group and every chat, and delete its KeyPackage slot. The removal is recorded at once and carried out as the device group allows; the device shows `removal_pending` until the device group takes it. Refused with nothing recorded when device groups are unavailable for this client, without a device group, for an unknown slot, for this device (sign out instead), while its roster cannot be read (`roster_unavailable`), and for a device whose link may still fail. Re-read `marmot_linked_devices` after `MARMOT_EVENT_LINKED_DEVICES_CHANGED`.
+Remove another of this account's devices, by its `slot_id_hex` from `marmot_linked_devices`, from the device group and every chat, and delete its KeyPackage slot. The removal is recorded at once and carried out as the device group allows; the device shows `removal_pending` until the device group takes it. Fails with `MARMOT_STATUS_REFUSED` and nothing recorded when device groups are unavailable for this client, without a device group, for an unknown slot, for this device (sign out instead), while its roster cannot be read (`roster_unavailable`), and for a device whose link may still fail. Re-read `marmot_linked_devices` after `MARMOT_EVENT_LINKED_DEVICES_CHANGED`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotremove_linked_device)
 
@@ -2672,7 +2672,7 @@ Non-destructive sign-out: deactivate the account on this device, keeping local s
 
 ### `marmot_start_fresh`
 
-Start this device without the devices its first sign-in check found ("No, start fresh"): every sign-in from before this device is answered Not now, now and when one is listed later; blocks on the account worker. It rejects nothing and raises no compromise warning. Before the first check, once this device trusts a device group, and while device groups are off, it is refused with a device-group error.
+Start this device without the devices its first sign-in check found ("No, start fresh"): every sign-in from before this device is answered Not now, now and when one is listed later; blocks on the account worker. It rejects nothing and raises no compromise warning. Before the first check, once this device trusts a device group, and while device groups are off, it fails with `MARMOT_STATUS_REFUSED`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotstart_fresh)
 
@@ -3905,7 +3905,7 @@ Forget pending setup words without changing current backups. Clear caller-owned 
 
 ### `marmot_confirm_recovery_words`
 
-Pass the two answers in requested position order as borrowed strings. Keep the array/strings live for the call and clear host buffers afterward. Busy/error keeps the core setup available; read selected settings again after success.
+Pass the two answers in requested position order as borrowed strings. Keep the array/strings live for the call and clear host buffers afterward. A wrong answer is `MARMOT_STATUS_REFUSED` (`recovery_words_mismatch`). Any failure keeps the core setup available; read selected settings again after success.
 
 ### `marmot_recovery_words_free`
 

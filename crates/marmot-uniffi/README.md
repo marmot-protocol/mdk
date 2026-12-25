@@ -243,6 +243,11 @@ fails, and MDK retries neither. Retrying fails the same way while the group's re
 a plain retry. A send that relays refused themselves still fails as `Publish`, and a send waiting for a relay to
 come back is not an error: MDK keeps sending it.
 
+`Refused { code }` reports that MDK declined a request and why, such as `device_group_busy` from the
+[linked-device calls](#linked-devices). Switch on `code`; it carries no message to show. A code keeps its meaning once
+released. The [API guide](API-GUIDE.md) names the codes to act on under each method. Methods can gain codes, so handle
+any other as a plain failure.
+
 ### Screen snapshots, paging and ownership
 
 Prepared list/conversation updates are complete replacements for their bounded window.
@@ -2057,7 +2062,7 @@ changes, a source device's rename or removal included; re-read rows on `LinkedDe
 one roster commit in the device group:
 
 - Only the label changes. It is at most 64 bytes of UTF-8; an empty label clears it.
-- It is refused with nothing sent (`MarmotKitError.Runtime` with details `device group refused: <reason>`) in ordinary
+- It is refused with nothing sent (`MarmotKitError.Refused`) in ordinary
   opens, for a label that is too long, without a device group, for a slot the roster doesn't list, and while the device group has an earlier change of this device's
   in flight (`device_group_busy`). Retry that last one later; a commit then could build on a roster that is about to
   change.

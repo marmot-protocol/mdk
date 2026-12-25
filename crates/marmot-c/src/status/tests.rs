@@ -463,6 +463,13 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
         Some("relay repair proposal is stale; refresh and confirm again")
     );
     assert_eq!(
+        status_from_error(&MarmotKitError::Refused {
+            code: "device_group_busy".into(),
+        }) as i32,
+        145
+    );
+    assert_eq!(take_last_error().as_deref(), Some("device_group_busy"));
+    assert_eq!(
         status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {
             group_id_hex: "aa".into(),
         }) as i32,

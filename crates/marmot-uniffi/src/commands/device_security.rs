@@ -12,7 +12,7 @@ impl Marmot {
     /// account post-quantum key each roster device's leaf carries), this
     /// device's own account post-quantum key, and each of its KeyPackage
     /// slots, primary first. Keys are SHA-256 hashes; nothing secret is
-    /// read. Refused with `DeviceGroupRefused("roster_unavailable")` when the
+    /// read. Fails with `Refused` (`roster_unavailable`) when the
     /// roster cannot be read. Refresh on `LinkedDevicesChanged`.
     pub async fn device_security_status(
         &self,
