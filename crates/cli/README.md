@@ -742,7 +742,7 @@ cargo build -p wn-cli --bins --locked
 ```
 
 Leave `WN_DEV_SETTLEMENT_QUIESCENCE_MS` and other policy-test overrides unset. Against a `wnd` started with `WN_DEVICE_GROUPS=0`,
-`devices link` commands fail with `device group refused: pairing_unsupported` (JSON code `command_failed`) and
+`devices link` commands fail with `device group refused: pairing_unsupported` (JSON code `pairing_unsupported`) and
 `devices list` shows no devices; `wn daemon status --json` reports the daemon's `device_groups`.
 
 Use a dedicated account and home for dogfooding. Sign in to that same account on both devices using the existing
@@ -936,7 +936,8 @@ Terminal 1 should print the typed `message` line in real time.
 ## JSON output
 
 Pass `--json` for machine-readable output. Success responses wrap command data in a stable result envelope. Errors use
-snake_case `error.code` values and include repair fields when the CLI can name the next command. Scripts and the daemon
+snake_case `error.code` values that name what went wrong, and include repair fields when the CLI can name the next
+command. A refused device-group request has its reason as the code, such as `device_group_busy`. Scripts and the daemon
 depend on the JSON shape, so treat response changes as API changes.
 
 ## Packaging

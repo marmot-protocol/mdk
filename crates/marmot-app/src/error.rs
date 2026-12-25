@@ -792,7 +792,9 @@ impl AppError {
         }
     }
 
-    pub(crate) fn privacy_safe_kind(&self) -> &'static str {
+    /// A stable name for this error, without ids or text: for logs, audit
+    /// records and the `code` in `wn`'s JSON.
+    pub fn privacy_safe_kind(&self) -> &'static str {
         if self.as_oversized_event().is_some() {
             return "event_too_large";
         }
