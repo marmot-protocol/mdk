@@ -260,7 +260,7 @@ Re-publish the latest cached KeyPackage when possible, otherwise publish a fresh
 
 **Current.**
 
-Publish a NIP-09 deletion for a KeyPackage event.
+Publish a NIP-09 deletion for a KeyPackage event to each of `relays`, or to the account's KeyPackage relays when `relays` is empty. Waits for every relay and returns how many accepted it; fails when none did.
 
 ### `Marmot::set_account_nip65_relays`
 
