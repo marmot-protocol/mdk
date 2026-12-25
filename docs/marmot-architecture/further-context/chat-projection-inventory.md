@@ -1,7 +1,7 @@
 ---
 title: "Chat and conversation projection inventory"
 created: 2026-09-07
-updated: 2026-12-09
+updated: 2026-12-25
 tags: [marmot, architecture, projections, chat]
 ---
 
@@ -43,7 +43,6 @@ copies of a chat screen. Public directory data also lives outside that database.
 | Pin and mute state | `chat_pin_positions`, `chat_notification_settings` | User ordering and notification preferences | Joined into chat rows. Effective mute is time-dependent. Pin order is normalized for returned rows; subscriptions schedule finite-mute expiry refreshes. |
 | Composer drafts | `message_drafts`, `message_draft_attachments`; full draft and metadata-only summary DTOs | One durable draft per group, reply target and ordered attachment bytes in the encrypted account store | Transactional save and consistent reads already exist. List summaries omit attachment BLOBs but load attachment summaries per draft. Separate from `chat_list_rows`; current save/delete methods do not refresh a chat row or emit a dedicated draft subscription update. |
 | User directory | Per-account `app-cache.sqlite3` plus public directory in `shared.sqlite3` | Cached names, pictures, profile metadata, relay lists, KeyPackages and identity queries | Accepted directory records are written to shared storage and account caches. Read selection reconciles cached/shared records. The bounded identity API is local-only, but internally still resolves each requested ID. |
-| Legacy app projection | `LegacyAccountProjectionDb`, old `app.sqlite3` | Import of existing installations into account storage | Opened by `migrate_legacy_account_projection_if_needed`, gated by an import marker. It is not the normal live chat-screen database. Preserve migration support until a deliberate compatibility decision. |
 
 Sources: [account projection](../../../crates/storage-sqlite/src/app/account_projection.rs),
 [app group types](../../../crates/marmot-app/src/groups.rs),
@@ -52,8 +51,7 @@ Sources: [account projection](../../../crates/storage-sqlite/src/app/account_pro
 [unread migration and triggers](../../../crates/storage-sqlite/src/base/migrations/0059_chat_list_unread_membership.rs),
 [directory methods](../../../crates/nostr-directory/src/methods.rs),
 [draft storage](../../../crates/storage-sqlite/src/app/message_drafts.rs),
-[app query/lifecycle wiring](../../../crates/marmot-app/src/lib.rs),
-[legacy importer source](../../../crates/marmot-app/src/projection.rs).
+[app query/lifecycle wiring](../../../crates/marmot-app/src/lib.rs).
 
 ## 2. Chat-list API and field map
 
@@ -164,13 +162,13 @@ Sources: [timeline storage DTOs](../../../crates/storage-sqlite/src/app/timeline
 | Pin/archive | Durable preference/state changes, subscription full-list replacement | Filter membership and ordering can change together; row-only legacy streams lose necessary semantics. |
 | Mute expiry | Stored deadline plus per-chat-list-subscription timer | Time is an input. Reopen must calculate effective state; persisted booleans alone become stale. |
 | Retention, deletion, convergence invalidation/revalidation | Targeted raw/timeline changes and dependency repair; secure prune also repairs relevant chat state | Projection design must preserve erasure, tombstones and canonical order; rebuild is not permission to revive pruned content. |
-| First open/restart | Account storage migration/import/ensure; chat projection completeness check; optional rebuild | A cache-backed API can still do maintenance on first read. Existing warm/stale sets are process-local; unread dirty/ready/version state is durable. |
+| First open/restart | Account storage migration/ensure; chat projection completeness check; optional rebuild | A cache-backed API can still do maintenance on first read. Existing warm/stale sets are process-local; unread dirty/ready/version state is durable. |
 | Subscriber lag | Timeline refreshes its current window; chat list reloads and reconciles | Good existing recovery primitives. Broadcast updates are process-local, not a durable resumable change stream. |
 | Snapshot plus updates | Broadcast receiver attached before initial reads; typed updates and row fingerprints/window generations | Avoids a simple subscribe-after-read gap, but does not provide one public revision spanning directory, roster, list and timeline. Define that boundary explicitly before composing a screen. |
 
 Sources: [incoming projection](../../../crates/marmot-app/src/client/sync.rs),
 [local projection](../../../crates/marmot-app/src/client/projection.rs),
-[`record_account_app_event_at`, `app_projection_update`, readiness and import](../../../crates/marmot-app/src/lib.rs),
+[`record_account_app_event_at`, `app_projection_update`, readiness](../../../crates/marmot-app/src/lib.rs),
 [runtime event publication](../../../crates/marmot-app/src/runtime/account_worker.rs),
 [event routing](../../../crates/marmot-app/src/runtime/event_routing.rs),
 [subscription recovery](../../../crates/marmot-app/src/runtime/subscriptions.rs).
@@ -188,7 +186,6 @@ described as a cross-database snapshot transaction.
 | Evolve into chat fast path | Existing durable chat rows, timeline window/subscription machinery, group snapshot and action-policy helpers | Much of the hard work already exists. A complete contract should compose/reuse it before introducing parallel screen stores. |
 | Consolidate presentation ownership | Direct/group title/avatar selection; sender/reply/system-actor presentation; shared display fallbacks; presentation invalidation | These are responsibilities for a common MDK presentation layer, not repeated client or binding-specific reconstructions. |
 | Treat as compatibility surface | Row-only `ChatListSubscription::next`; overlapping group/details convenience methods | A flawed event shape is a deprecation candidate; a cheap wrapper over shared implementation is not automatically redundant. Audit consumers before removal. |
-| Keep until migration policy changes | `LegacyAccountProjectionDb` importer and fixtures | Legacy code supports upgrades; its presence does not mean a second live presentation database should be maintained. |
 | Investigate independently | Account/shared directory duplication and selection rules; read-triggered rebuild costs; all-groups work in a single-group query | Possible simplifications/performance work, but none is justified for removal solely by introducing screen projections. |
 | Retain bounded ephemeral optimization | Timeline window and FFI conversion cache | They hold window/render work, not durable user intent. Durability of screen state does not make these unnecessary. |
 

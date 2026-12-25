@@ -2382,12 +2382,11 @@ fn apply_operational_pragmas(
 }
 
 /// SQLCipher hardening for connections opened *outside* the account-storage
-/// aggregate (the app's directory cache, legacy account-projection import, and
-/// key-rotation paths). It mirrors the hardening [`SqliteAccountStorage`]
-/// applies so every SQLCipher database the workspace opens enables
-/// `cipher_memory_security` and `busy_timeout` before keying, pins
-/// `cipher_compatibility` after `PRAGMA key` and before the first page read,
-/// and optionally scrubs deleted rows and keeps temp state in memory.
+/// aggregate (the app's directory cache and key-rotation paths). It mirrors the
+/// hardening [`SqliteAccountStorage`] applies so every SQLCipher database the
+/// workspace opens enables `cipher_memory_security` and `busy_timeout` before
+/// keying, pins `cipher_compatibility` after `PRAGMA key` and before the first
+/// page read, and optionally scrubs deleted rows and keeps temp state in memory.
 ///
 /// The cipher fields default to the same values as [`SqliteStorageOptions`] so
 /// the two hardening paths cannot silently drift apart.

@@ -90,7 +90,7 @@ impl MarmotAppRuntime {
             }
             let account_storage = app.account_storage(&account.label)?;
             let storage = account_storage.app_storage();
-            // Legacy/imported accounts can lack base rows. Repair one bounded
+            // Legacy accounts can lack base rows. Repair one bounded
             // batch here, as the window does; the rest is "not ready".
             crate::chat_presentation::maintenance::prepare_base_rows(
                 &storage,

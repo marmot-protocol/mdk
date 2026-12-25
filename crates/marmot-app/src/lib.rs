@@ -145,7 +145,6 @@ mod notifications;
 #[cfg(test)]
 mod observability_tests;
 mod profile_publication;
-mod projection;
 mod relay_caps;
 mod relay_event_limits;
 mod relay_health;
@@ -577,9 +576,9 @@ use conversions::{
     normalize_relay_telemetry_settings, notification_settings_from_account,
     pending_push_registration_removal_from_account, push_server_kem_config_from_account,
     relay_telemetry_settings_from_storage, relay_telemetry_settings_to_storage,
-    stored_app_event_from_message_record, stored_app_event_from_projection,
-    stored_group_push_token_v2_from_account, stored_push_registration_from_account,
-    stored_push_token_tombstone_v2_from_account, stored_state_from_account_state,
+    stored_app_event_from_projection, stored_group_push_token_v2_from_account,
+    stored_push_registration_from_account, stored_push_token_tombstone_v2_from_account,
+    stored_state_from_account_state,
 };
 use ids::parse_account_id_hex;
 use key_package_records::{
@@ -593,10 +592,7 @@ use key_package_records::{
 };
 use nostr_directory::DirectoryCache;
 use nostr_directory::display_name_for_profile;
-use projection::LegacyAccountProjectionDb;
 
-const LEGACY_ACCOUNT_APP_DB_FILE: &str = "app.sqlite3";
-const LEGACY_ACCOUNT_PROJECTION_IMPORT_MARKER: &str = "legacy-account-projection-v1";
 /// Once-only marker for the open/upgrade backfill that derives
 /// `account_groups.self_membership` from current engine state for rows that
 /// predate migration 0018 (where every row defaulted to `'member'`).
@@ -688,7 +684,7 @@ type AppRuntime = AccountDeviceRuntime<
 >;
 
 #[cfg(test)]
-type LegacyProjectionOpenHook = Arc<dyn Fn() + Send + Sync>;
+type InventorySnapshotHook = Arc<dyn Fn() + Send + Sync>;
 
 /// One account's encrypted media store over its SQLCipher catalog.
 pub(crate) type AccountMediaStore = media_store::MediaStore<storage_sqlite::SqliteMediaCatalog>;
@@ -929,9 +925,7 @@ pub(crate) struct MarmotAppInner {
     #[cfg(test)]
     pub(crate) contended_storage_closes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    pub(crate) legacy_projection_open_hook: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
-    #[cfg(test)]
-    pub(crate) inventory_snapshot_between_reads: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
+    pub(crate) inventory_snapshot_between_reads: Arc<Mutex<Option<InventorySnapshotHook>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_relay_client: Option<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
@@ -2534,8 +2528,6 @@ impl MarmotApp {
                 local_open_gates: local_open_test_gate::LocalOpenGates::default(),
                 #[cfg(test)]
                 contended_storage_closes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                legacy_projection_open_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
                 inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
                 #[cfg(any(test, feature = "test-support"))]
@@ -8591,7 +8583,6 @@ impl MarmotApp {
         // missing JSON slot must fail closed by whether the database records
         // that it was created empty, so earlier reads do not change its answer.
         self.ensure_strict_cutover_replacement_intent_before_session_open(label)?;
-        self.migrate_legacy_account_projection_if_needed(label)?;
         self.account_storage(label)?
             .app_storage()
             .ensure_account_projection_with_identity(label, &account.account_id_hex)?;
@@ -8853,10 +8844,6 @@ impl MarmotApp {
 
     fn account_dir(&self, label: &str) -> PathBuf {
         self.account_home().account_dir(label)
-    }
-
-    fn legacy_account_projection_path(&self, label: &str) -> PathBuf {
-        self.account_dir(label).join(LEGACY_ACCOUNT_APP_DB_FILE)
     }
 
     fn account_storage_path(&self, label: &str) -> PathBuf {
@@ -9921,97 +9908,10 @@ impl MarmotApp {
             .transpose()
     }
 
-    fn migrate_legacy_account_projection_if_needed(&self, label: &str) -> Result<(), AppError> {
-        let path = self.legacy_account_projection_path(label);
-        if !path.exists() {
-            return Ok(());
-        }
-        let storage = self.account_storage(label)?;
-        let app = storage.app_storage();
-        if app.account_import_marker(LEGACY_ACCOUNT_PROJECTION_IMPORT_MARKER)? {
-            return Ok(());
-        }
-
-        // The cached account-storage lookup above releases its open guard before
-        // returning. Take a new lifecycle admission across the raw legacy
-        // connection and the complete import so `close_storage` cannot latch,
-        // release the root lease, and then have this path reopen a database in
-        // the supposedly lock-free root.
-        let _lifecycle = self.begin_storage_open("legacy account projection")?;
-        #[cfg(test)]
-        self.run_legacy_projection_open_hook_for_test();
-        let legacy = self.legacy_account_projection(label)?;
-        let state = legacy.load_state(label)?;
-        app.save_account_projection_state(
-            &stored_state_from_account_state(&state),
-            MAX_SEEN_EVENT_IDS,
-            TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
-        )?;
-        for message in legacy.messages(AppMessageQuery::default())? {
-            if message.message_id_hex.is_empty() {
-                continue;
-            }
-            app.record_app_event(&stored_app_event_from_message_record(&message))?;
-        }
-        if let Some(settings) = legacy.existing_notification_settings(label)? {
-            app.notification_settings(label, &settings.account_id_hex)?;
-            app.set_local_notifications_enabled(
-                label,
-                &settings.account_id_hex,
-                settings.local_notifications_enabled,
-            )?;
-            app.set_native_push_enabled(
-                label,
-                &settings.account_id_hex,
-                settings.native_push_enabled,
-            )?;
-        }
-        if let Some(mut registration) = legacy.push_registration(label)? {
-            if let Ok(salted_fp) = local_push_token_fingerprint(
-                &registration.registration.account_id_hex,
-                registration.registration.platform,
-                &registration.token_bytes,
-            ) {
-                registration.registration.token_fingerprint = salted_fp;
-            }
-            app.upsert_push_registration(
-                account_push_registration_from_app(registration.registration),
-                registration.token_bytes,
-            )?;
-        }
-        for token in legacy.all_group_push_tokens()? {
-            app.upsert_group_push_token(&account_group_push_token_from_app(&token))?;
-        }
-        app.mark_account_import_complete(LEGACY_ACCOUNT_PROJECTION_IMPORT_MARKER)?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn set_legacy_projection_open_hook_for_test(&self, hook: LegacyProjectionOpenHook) {
-        *self
-            .inner
-            .legacy_projection_open_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
-    }
-
-    #[cfg(test)]
-    fn run_legacy_projection_open_hook_for_test(&self) {
-        let hook = self
-            .inner
-            .legacy_projection_open_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn set_inventory_snapshot_between_reads_for_test(
         &self,
-        hook: Option<LegacyProjectionOpenHook>,
+        hook: Option<InventorySnapshotHook>,
     ) {
         *self
             .inner
@@ -10067,33 +9967,6 @@ impl MarmotApp {
             .map(|state| (cgka_traits::DEFAULT_CIPHERSUITE_ID, state))
             .collect();
         self.project_local_account_key_package_inventory(label, owned_key_packages, &lifecycles)
-    }
-
-    fn legacy_account_projection(
-        &self,
-        label: &str,
-    ) -> Result<LegacyAccountProjectionDb, AppError> {
-        let path = self.legacy_account_projection_path(label);
-        let lock = sqlcipher::database_open_lock(&path);
-        let database = lock.lock();
-        let account = self.account_home().account(label)?;
-        let key = if account.local_signing {
-            let keys = self.account_home().load_signing_keys(label)?;
-            self.sqlcipher_key_locked(
-                label,
-                &keys,
-                &database,
-                SqlcipherDatabaseKind::AccountProjection,
-            )?
-        } else {
-            self.external_sqlcipher_key(
-                label,
-                &account.account_id_hex,
-                &database,
-                SqlcipherDatabaseKind::AccountProjection,
-            )?
-        };
-        LegacyAccountProjectionDb::open(path, &key)
     }
 
     fn projection_status(&self, label: &str) -> Result<AppProjectionStatus, AppError> {

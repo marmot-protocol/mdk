@@ -11242,7 +11242,6 @@ async fn relay_app_runtime_reopens_account_state() {
         })
     });
     assert!(plain_open_result.is_err());
-    assert!(!dir.path().join("accounts/bob/app.sqlite3").exists());
     assert!(!dir.path().join("accounts/bob/app-state.json").exists());
 }
 
