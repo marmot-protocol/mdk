@@ -3467,15 +3467,40 @@ fn reconcile_unread_messages_chain_tx(
 
 // Edits affect presentation, while mention eligibility stays on the original message.
 const ORIGINAL_PLAINTEXT_SQL: &str = "COALESCE((SELECT original.plaintext FROM app_events AS original WHERE original.group_id_hex=message_timeline.group_id_hex AND original.message_id_hex=message_timeline.message_id_hex), plaintext)";
-/// A row imported from a sibling's history never counts as unread (mdk#2628
-/// 4.2a). The read marker stays this device's own read, so an import never
-/// moves it.
-const NOT_IMPORTED_SQL: &str = "NOT EXISTS (SELECT 1 FROM app_event_imports AS imported WHERE imported.group_id_hex=message_timeline.group_id_hex AND imported.message_id_hex=message_timeline.message_id_hex)";
 
-/// An agent's own words in a thread under one of its agent items never count as
-/// unread (marmot-agents D-122). `marmot_agent_thread_words` is the Rust rule
-/// that also keeps them silent, so the two cannot drift.
-const NOT_AGENT_THREAD_WORDS_SQL: &str = "NOT marmot_agent_thread_words(kind, tags_json, sender)";
+/// Leaves out the rows of `table` that never count as unread. Counting unread
+/// messages and keeping them from expiring share it, so the two agree:
+///
+/// - a blocked account's rows, and every row of an unanswered invite the user
+///   hid by blocking whoever sent it;
+/// - a row imported from a sibling's history (mdk#2628 4.2a). The read marker
+///   stays this device's own read, so an import never moves it;
+/// - an agent's own words in a thread under one of its agent items
+///   (marmot-agents D-122). `marmot_agent_thread_words` is the Rust rule that
+///   also keeps them silent, so the two cannot drift.
+fn can_be_unread_sql(table: &str) -> String {
+    format!(
+        "{table}.sender NOT IN (SELECT public_key FROM user_blocks)
+         AND {table}.group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
+         AND NOT EXISTS (
+             SELECT 1 FROM app_event_imports AS imported
+             WHERE imported.group_id_hex = {table}.group_id_hex
+               AND imported.message_id_hex = {table}.message_id_hex
+         )
+         AND NOT marmot_agent_thread_words({table}.kind, {table}.tags_json, {table}.sender)"
+    )
+}
+
+/// The `message_timeline` rows that are unread if they are past the read
+/// marker. `?{local_param}` is the local account id.
+fn unread_timeline_row_sql(local_param: usize) -> String {
+    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
+    let can_be_unread = can_be_unread_sql("message_timeline");
+    format!(
+        "{activity_filter} AND deleted = 0 AND invalidation_status IS NULL
+         AND sender != ?{local_param} AND {can_be_unread}"
+    )
+}
 
 fn unread_membership_for_message_in_hop_tx(
     tx: &Connection,
@@ -3492,18 +3517,13 @@ fn unread_membership_for_message_in_hop_tx(
         return Ok(None);
     };
     let hop_offset = i64::from(hop_class_offset(hop_idx));
-    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
+    let unread_row = unread_timeline_row_sql(2);
     let sql = format!(
         "SELECT {ORIGINAL_PLAINTEXT_SQL}, tags_json, kind, timeline_order_class,
                 timeline_order_primary, timeline_order_phase, timeline_order_at
          FROM message_timeline
-         WHERE group_id_hex = ?1
-           AND sender NOT IN (SELECT public_key FROM user_blocks) AND sender != ?2
-           AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
-           AND message_id_hex = ?3
-           AND {activity_filter} AND deleted = 0
-           AND invalidation_status IS NULL AND {NOT_IMPORTED_SQL}
-           AND {NOT_AGENT_THREAD_WORDS_SQL} AND {where_sql}"
+         WHERE group_id_hex = ?1 AND message_id_hex = ?3
+           AND {unread_row} AND {where_sql}"
     );
     let mut query_params = vec![
         rusqlite::types::Value::Text(hop_group_id_hex.to_owned()),
@@ -3559,7 +3579,7 @@ fn rebuild_unread_membership_tx(
               timeline_order_phase ASC,
               timeline_order_at ASC,
               message_id_hex ASC";
-    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
+    let unread_row = unread_timeline_row_sql(2);
     let mut count: u64 = 0;
     let mut mention_count: u64 = 0;
     let mut first_unread: Option<(i64, i64, i64, i64, String)> = None;
@@ -3577,13 +3597,7 @@ fn rebuild_unread_membership_tx(
                     timeline_order_phase, timeline_order_at
              FROM message_timeline
              WHERE group_id_hex = ?1
-               AND {activity_filter}
-               AND deleted = 0
-               AND invalidation_status IS NULL
-               AND sender NOT IN (SELECT public_key FROM user_blocks) AND sender != ?2
-               AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
-               AND {NOT_IMPORTED_SQL}
-               AND {NOT_AGENT_THREAD_WORDS_SQL}
+               AND {unread_row}
                AND {where_sql}
              ORDER BY {order_sql}"
         );
@@ -3738,19 +3752,13 @@ fn unread_protected_app_event_predicate_with_state(
                 return Ok(None);
             };
             params.extend(own_cursor_params);
-            let activity_filter = chat_list_activity_filter_sql("message_timeline.");
+            let unread_row = unread_timeline_row_sql(local_p);
             let own_clause = format!(
                 "EXISTS (
                     SELECT 1 FROM message_timeline
                     WHERE message_timeline.group_id_hex = e.group_id_hex
                       AND message_timeline.message_id_hex = e.message_id_hex
-                      AND {activity_filter}
-                      AND deleted = 0
-                      AND invalidation_status IS NULL
-                      AND sender NOT IN (SELECT public_key FROM user_blocks)
-                      AND sender != ?{local_p}
-                      AND {NOT_IMPORTED_SQL}
-                      AND {NOT_AGENT_THREAD_WORDS_SQL}
+                      AND {unread_row}
                       AND {own_cursor_sql}
                 )"
             );
@@ -3781,13 +3789,7 @@ fn unread_protected_app_event_predicate_with_state(
                               WHERE mme.group_id_hex = e.group_id_hex
                                 AND mme.modifier_message_id_hex = e.message_id_hex
                           )
-                          AND {activity_filter}
-                          AND deleted = 0
-                          AND invalidation_status IS NULL
-                          AND sender NOT IN (SELECT public_key FROM user_blocks)
-                          AND sender != ?{local_p}
-                          AND {NOT_IMPORTED_SQL}
-                          AND {NOT_AGENT_THREAD_WORDS_SQL}
+                          AND {unread_row}
                           AND EXISTS (
                               SELECT 1 FROM app_events AS target
                               WHERE target.group_id_hex = message_timeline.group_id_hex
@@ -3818,15 +3820,10 @@ fn unread_protected_app_event_predicate_with_state(
                 hop_placeholders.push(format!("?{hop_p}"));
             }
             let hop_in = hop_placeholders.join(", ");
+            let own_can_be_unread = can_be_unread_sql("e");
+            let target_can_be_unread = can_be_unread_sql("target");
             let predicate = format!(
-                "((e.direction = 'received'
-                    AND e.sender NOT IN (SELECT public_key FROM user_blocks)
-                    AND NOT marmot_agent_thread_words(e.kind, e.tags_json, e.sender)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM app_event_imports AS imported
-                        WHERE imported.group_id_hex = e.group_id_hex
-                          AND imported.message_id_hex = e.message_id_hex
-                    ))
+                "((e.direction = 'received' AND {own_can_be_unread})
                  OR (e.kind IN (7, 1009, 1018)
                     AND EXISTS (
                         SELECT 1 FROM app_events AS target
@@ -3840,15 +3837,7 @@ fn unread_protected_app_event_predicate_with_state(
                           AND target.direction = 'received'
                           AND target.retention_expires_at IS NOT NULL
                           AND target.retention_expires_at <= ?{cutoff_p}
-                          AND target.sender NOT IN (SELECT public_key FROM user_blocks)
-                          AND NOT marmot_agent_thread_words(
-                              target.kind, target.tags_json, target.sender
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM app_event_imports AS imported
-                              WHERE imported.group_id_hex = target.group_id_hex
-                                AND imported.message_id_hex = target.message_id_hex
-                          )
+                          AND {target_can_be_unread}
                     )))"
             );
             Ok(Some((predicate, params)))
@@ -3906,17 +3895,11 @@ fn retention_expiry_scan_tx(
             if let Some((cursor_sql, cursor_params)) =
                 unread_cursor_clause_for_hop(hop_read_state(Some(read_state), hop_idx), 4)?
             {
-                let activity_filter = chat_list_activity_filter_sql("message_timeline.");
+                let unread_row = unread_timeline_row_sql(2);
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 FROM message_timeline
                       WHERE group_id_hex = ?1
-                        AND {activity_filter}
-                        AND deleted = 0
-                        AND invalidation_status IS NULL
-                        AND sender NOT IN (SELECT public_key FROM user_blocks)
-                        AND sender != ?2
-                        AND {NOT_IMPORTED_SQL}
-                        AND {NOT_AGENT_THREAD_WORDS_SQL}
+                        AND {unread_row}
                         AND EXISTS (SELECT 1 FROM app_events AS expiring
                             WHERE expiring.group_id_hex = message_timeline.group_id_hex
                               AND expiring.message_id_hex = message_timeline.message_id_hex
@@ -3935,11 +3918,8 @@ fn retention_expiry_scan_tx(
             }
         }
         // No read cursor yet: stay conservative, as the replaced page scan
-        // did, and treat every expired received row as unread rather than
-        // guessing what the account has seen. An imported row is never
-        // unread, nor is an agent's own words in its subagent thread, nor a
-        // blocked sender's row, which the projection never counts either, so
-        // all three expire on time (mdk#3986).
+        // did, and treat every expired received row that can be unread as
+        // unread rather than guessing what the account has seen.
         _ => timeline_exists_tx(
             tx,
             &format!(
@@ -3947,11 +3927,8 @@ fn retention_expiry_scan_tx(
                       WHERE group_id_hex = ?1
                         AND direction = 'received'
                         AND retention_expires_at <= ?2
-                        AND sender NOT IN (SELECT public_key FROM user_blocks)
-                        AND {NOT_AGENT_THREAD_WORDS_SQL}
-                        AND NOT EXISTS (SELECT 1 FROM app_event_imports AS imported
-                            WHERE imported.group_id_hex = app_events.group_id_hex
-                              AND imported.message_id_hex = app_events.message_id_hex))"
+                        AND {})",
+                can_be_unread_sql("app_events")
             ),
             &[group.clone(), now],
         )?,
