@@ -10131,22 +10131,50 @@ impl MarmotApp {
     }
 
     fn rollback_unpublished_account_setup(&self, account: &AccountSummary) -> Result<(), AppError> {
-        // Readiness and DB openers can take AccountHome's mutation lock to
-        // load an external signer's secret. Lock them before entering rollback.
-        let mut ready = self.lock_account_state_for_cache_eviction();
         let label = &account.label;
+        let mut ready = self.lock_account_state_for_cache_eviction();
+        self.with_account_opens_blocked(label, || {
+            self.account_home().rollback_account_setup(account, || {
+                self.drop_account_caches_with_ready(label, &mut ready);
+                self.remove_account_key_package_artifacts(label)
+            })
+        })
+    }
 
-        // A cache miss must not reopen either database between eviction and
-        // removal. The per-file guards cover openers that don't go through
-        // ensure_account_state.
+    /// Delete an account: evict everything cached for `label`, then `remove`
+    /// it from the account home.
+    ///
+    /// Nothing can reopen its databases in between. A handle opened there
+    /// would outlive the files and stay cached, and an account added again
+    /// under `label` would save to it and lose the data. An opener waits
+    /// instead, then finds no account.
+    fn evict_and_remove_account<T>(
+        &self,
+        label: &str,
+        remove: impl FnOnce(&AccountHome) -> Result<T, AccountHomeError>,
+    ) -> Result<T, AppError> {
+        let mut ready = self.lock_account_state_for_cache_eviction();
+        self.with_account_opens_blocked(label, || {
+            self.drop_account_caches_with_ready(label, &mut ready);
+            // Every account shares this lock, and deleting files takes time.
+            drop(ready);
+            self.remove_account_key_package_artifacts(label)?;
+            Ok(remove(&self.account_home())?)
+        })
+    }
+
+    /// Run `work` while no caller can open either of `label`'s databases.
+    ///
+    /// Lock order: account readiness, these open locks, then AccountHome's
+    /// mutation lock, which an opener takes to load an external signer's
+    /// secret. `work` must not wait for storage admission: `close_storage`
+    /// may be waiting there for an opener that waits here.
+    fn with_account_opens_blocked<T>(&self, label: &str, work: impl FnOnce() -> T) -> T {
         let storage = sqlcipher::database_open_lock(&self.account_storage_path(label));
         let _storage = storage.lock();
         let directory = sqlcipher::database_open_lock(&self.directory_cache_path(label));
         let _directory = directory.lock();
-        self.account_home().rollback_account_setup(account, || {
-            self.drop_account_caches_with_ready(label, &mut ready);
-            self.remove_account_key_package_artifacts(label)
-        })
+        work()
     }
 
     fn lock_account_state_for_cache_eviction(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -10162,16 +10190,9 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Evict every in-memory handle and warm flag bound to `label`.
-    ///
-    /// Must be called before the account directory is deleted on removal or
-    /// setup-failure rollback. Without this, the cached `SqliteAccountStorage`
-    /// connection in `account_storages` (and the `directory_caches` handle)
-    /// keeps pointing at the now-unlinked inode: after the user re-imports the
-    /// same account, the session DB is rebuilt fresh while projection paths
-    /// keep writing through the stale handle, silently losing data. Clearing
-    /// the warm/stale/ready flags forces the rebuilt account to re-warm its
-    /// projections from the fresh database.
+    /// Evict every in-memory handle and warm flag bound to `label`, for an
+    /// account that stays on disk. To delete the account as well, call
+    /// [`Self::evict_and_remove_account`].
     fn drop_account_caches(&self, label: &str) {
         self.drop_account_caches_with_ready(
             label,

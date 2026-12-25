@@ -8609,11 +8609,6 @@ impl AccountManager {
                 .await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
-            // Evict every in-memory handle and warm flag for this label BEFORE
-            // the account directory is deleted. Otherwise the cached account
-            // storage connection (and directory cache) keeps pointing at the
-            // unlinked inode and a later re-import silently splits writes
-            // across a stale handle.
             {
                 // A committed removal and observation cancellation cannot be
                 // overtaken by an already-owned local admission. No network
@@ -8621,10 +8616,9 @@ impl AccountManager {
                 let gate = self.shared.local_submission_gate(&account.account_id_hex);
                 let _admission = gate.lock().await;
                 self.erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
-                self.app.drop_account_caches(&account.label);
-                self.app
-                    .remove_account_key_package_artifacts(&account.label)?;
-                let removed = self.app.account_home().remove_account(&account.label);
+                let removed = self.app.evict_and_remove_account(&account.label, |home| {
+                    home.remove_account(&account.label)
+                });
                 if removed.is_ok()
                     || matches!(
                         self.app.account_home().account(&account.label),
@@ -8778,13 +8772,9 @@ impl AccountManager {
             {
                 let gate = self.shared.local_submission_gate(&account.account_id_hex);
                 let _admission = gate.lock().await;
-                self.app.drop_account_caches(&account.label);
-                self.app
-                    .remove_account_key_package_artifacts(&account.label)?;
-                let removed = self
-                    .app
-                    .account_home()
-                    .reset_incomplete_setup_preserving_credential(&account.label);
+                let removed = self.app.evict_and_remove_account(&account.label, |home| {
+                    home.reset_incomplete_setup_preserving_credential(&account.label)
+                });
                 #[cfg(any(test, feature = "app-performance-telemetry"))]
                 if removed.is_ok()
                     || matches!(
@@ -8798,7 +8788,7 @@ impl AccountManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .cancel_account(&account.account_id_hex);
                 }
-                Ok(removed?)
+                removed
             }
         }
         .await
@@ -11099,7 +11089,9 @@ impl AccountManager {
                     AccountSetupKind::PublicIdentity,
                     AccountSetupPhase::LocalStateCreated,
                 ) {
-                    let _ = account_home.remove_account(&account.label);
+                    let _ = self.app.evict_and_remove_account(&account.label, |home| {
+                        home.remove_account(&account.label)
+                    });
                     return Err(error.into());
                 }
                 Ok(account)
@@ -11169,18 +11161,11 @@ impl AccountManager {
         account: &str,
         source: AppError,
     ) -> Result<T, AppError> {
-        // Setup probes (e.g. `status()`) may have already cached this account's
-        // storage/directory handles. Evict them before the directory is deleted
-        // so a later re-import does not reuse a handle bound to the now-unlinked
-        // inode. See `drop_account_caches` and mdk#220.
         self.erase_nip46_session(account, Nip46Removal::Recorded)?;
-        self.app.drop_account_caches(account);
-        if let Err(rollback) = self.app.remove_account_key_package_artifacts(account) {
-            return Err(AppError::RelayDirectory(format!(
-                "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
-            )));
-        }
-        match self.app.account_home().remove_account(account) {
+        let removed = self
+            .app
+            .evict_and_remove_account(account, |home| home.remove_account(account));
+        match removed {
             Ok(()) => Err(source),
             Err(rollback) => Err(AppError::RelayDirectory(format!(
                 "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
