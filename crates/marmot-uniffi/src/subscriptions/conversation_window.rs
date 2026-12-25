@@ -1432,13 +1432,20 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 // Park a command that has reached the actor but whose reply the
-                // caller has not read. Retry if the actor answers within this
-                // first poll, which would leave nothing in flight.
+                // caller has not read. Poll unconstrained so Tokio's coop
+                // budget cannot pause `mpsc::Sender::send` before the command
+                // is queued, and yield before retrying if the actor answers
+                // within this first poll.
                 let mut parked = loop {
                     let mut command = Box::pin(race_window.return_to_latest(stale.clone(), 30_000));
-                    if futures::poll!(&mut command).is_pending() {
+                    if futures::poll!(std::pin::pin!(tokio::task::coop::unconstrained(
+                        &mut command
+                    )))
+                    .is_pending()
+                    {
                         break command;
                     }
+                    tokio::task::yield_now().await;
                 };
                 // The actor answers commands in order, so this reply proves the
                 // parked command was answered before the group is deleted.
