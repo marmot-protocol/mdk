@@ -131,8 +131,9 @@ EOF
     ;;
 
   opencode)
-    # Free Numes models, in order: each later one runs only when the one
-    # before it exits nonzero or ends without a VERDICT line (usage limits).
+    # The free Numes models, whichever there are now: they come and go. Each
+    # later one runs only when the one before it exits nonzero or ends without
+    # a VERDICT line (usage limits).
     config_dir="$review_dir/opencode-config"
     mkdir -p "$config_dir"
     cat > "$config_dir/opencode.json" <<EOF
@@ -152,16 +153,20 @@ EOF
   }
 }
 EOF
-    : > "$out_dir/opencode.log"
-    # The reasoning level is the #variant (checked 2026-11-20): GLM 5.3 Flash
-    # has only low and high, and DeepSeek V4.1 Flash hung on medium while high
-    # answered.
-    for model in moonshotai/kimi-k3.1-pro:free#medium z-ai/glm-5.3-flash:free#high \
-      deepseek/deepseek-v4.1-flash:free#high nvidia/nemotron-3-ultra-550b-a55b:free#high; do
+    export OPENCODE_CONFIG_DIR="$config_dir" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1
+    models="$(numes run opencode models 2> "$out_dir/opencode.log" | sed -n 's|^numes/\(.*:free\)$|\1|p')"
+    if [[ -z "$models" ]]; then
+      echo "no numes/*:free model from numes run opencode models" >&2
+      exit 1
+    fi
+    while IFS= read -r candidate; do
+      # The reasoning level is the #variant (checked 2026-11-20): GLM 5.3 Flash
+      # has only low and high, and DeepSeek V4.1 Flash hung on medium while high
+      # answered.
+      model="$candidate#high"
       echo "=== $model" >> "$out_dir/opencode.log"
       rc=0
-      (cd "$checkout" && OPENCODE_CONFIG_DIR="$config_dir" OPENCODE_DISABLE_PROJECT_CONFIG=1 \
-        OPENCODE_DISABLE_CLAUDE_CODE=1 numes run opencode run --standalone --agent review \
+      (cd "$checkout" && numes run opencode run --standalone --agent review \
         -m "numes/$model" "$(cat "$input/prompt.md")") \
         < /dev/null > "$out_dir/opencode.md" 2>> "$out_dir/opencode.log" || rc=$?
       if [[ $rc -eq 0 ]] && grep -v '^[[:space:]]*$' "$out_dir/opencode.md" | tail -1 |
@@ -169,7 +174,7 @@ EOF
         break
       fi
       echo "=== $model failed (exit $rc or no VERDICT line)" >> "$out_dir/opencode.log"
-    done
+    done <<< "$models"
     ;;
 
   *)
