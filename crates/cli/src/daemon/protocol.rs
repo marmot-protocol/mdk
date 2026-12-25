@@ -6,50 +6,6 @@ use zeroize::Zeroizing;
 pub(crate) const DAEMON_SERVER_BUSY_CODE: &str = "server_busy";
 pub(crate) const DAEMON_SERVER_BUSY_MESSAGE: &str = "daemon connection capacity is busy";
 
-#[derive(Debug)]
-pub(crate) struct BoundedMessageSubscriptionIds {
-    pub(crate) ids: HashSet<String>,
-    pub(crate) order: VecDeque<String>,
-    pub(crate) limit: usize,
-}
-
-impl BoundedMessageSubscriptionIds {
-    pub(crate) fn with_limit(limit: usize) -> Self {
-        Self {
-            ids: HashSet::new(),
-            order: VecDeque::new(),
-            limit,
-        }
-    }
-
-    pub(crate) fn insert(&mut self, id: String) -> bool {
-        if id.is_empty() {
-            return true;
-        }
-        if !self.ids.insert(id.clone()) {
-            return false;
-        }
-        self.order.push_back(id);
-        while self.ids.len() > self.limit {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.ids.remove(&oldest);
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.ids.contains(id)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonClientError {
     #[error("daemon not running at {socket}: {source}")]
@@ -202,43 +158,6 @@ impl DaemonStreamResponse {
             }),
             stream_end: false,
         }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct DaemonEventHub {
-    pub(crate) messages: broadcast::Sender<DaemonStreamResponse>,
-    pub(crate) recent_messages: Arc<Mutex<VecDeque<DaemonStreamResponse>>>,
-}
-
-impl DaemonEventHub {
-    pub(crate) fn new() -> Self {
-        let (messages, _) = broadcast::channel(1024);
-        Self {
-            messages,
-            recent_messages: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-
-    pub(crate) fn subscribe_messages(&self) -> broadcast::Receiver<DaemonStreamResponse> {
-        self.messages.subscribe()
-    }
-
-    pub(crate) fn publish_message(&self, response: DaemonStreamResponse) {
-        if let Ok(mut recent) = self.recent_messages.lock() {
-            recent.push_back(response.clone());
-            while recent.len() > DAEMON_EVENT_REPLAY_LIMIT {
-                recent.pop_front();
-            }
-        }
-        let _ = self.messages.send(response);
-    }
-
-    pub(crate) fn recent_messages(&self) -> Vec<DaemonStreamResponse> {
-        self.recent_messages
-            .lock()
-            .map(|recent| recent.iter().cloned().collect())
-            .unwrap_or_default()
     }
 }
 

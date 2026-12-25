@@ -6,6 +6,7 @@
     deprecated,
     reason = "reads stored relay events with nostr-sdk's deprecated `fetch_events`"
 )]
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt;
@@ -1112,6 +1113,22 @@ fn publish_follow_list(home: &Path, account_id: &str, relay: &str, follows: &[&s
         .expect("publish follow list");
 }
 
+/// `wn` has no block command: the block list comes from the account's other
+/// apps.
+fn block_user(home: &Path, account_id: &str, relay: &str, blocked: &str) {
+    let app = MarmotApp::with_relay(home, relay.to_owned());
+    tokio::runtime::Runtime::new()
+        .expect("test runtime")
+        .block_on(async {
+            let runtime = app.runtime();
+            runtime
+                .block_user(account_id, blocked)
+                .await
+                .expect("block user");
+            runtime.shutdown().await;
+        });
+}
+
 fn fetch_remote_follow_list(home: &Path, account_id: &str, relay: &str) -> Vec<String> {
     let app = MarmotApp::with_relay(home, relay.to_owned());
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
@@ -2071,6 +2088,18 @@ impl JsonLineSubscription {
             last.map(|value| value.to_string())
                 .unwrap_or_else(|| "<none>".to_owned())
         );
+    }
+
+    /// The texts of the messages shown up to and including `last`.
+    #[track_caller]
+    fn message_texts_through(&self, last: &str) -> Vec<String> {
+        let texts = RefCell::new(Vec::new());
+        self.wait_for(Duration::from_secs(20), |line| {
+            let text = line["result"]["message"]["plaintext"].as_str();
+            texts.borrow_mut().extend(text.map(str::to_owned));
+            text == Some(last)
+        });
+        texts.into_inner()
     }
 
     #[track_caller]
@@ -4600,6 +4629,69 @@ fn messages_subscribe_streams_initial_messages_from_daemon() {
     assert_eq!(initial["result"]["message"]["group_id"], group_id);
 
     drop(subscription);
+    daemon.stop();
+}
+
+/// `messages subscribe` shows what the app's own feed shows: nothing from
+/// somebody the account blocked, neither live nor when it is opened again, and
+/// no more history than `--limit` asks for.
+#[test]
+fn messages_subscribe_leaves_out_blocked_people_and_history_past_its_limit() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let (alice, bob, carol) = create_three_accounts(home.path());
+    // Carol invites them: an invitation from somebody blocked hides the group.
+    let created_group = cli(home.path())
+        .account(&carol)
+        .run(&["groups", "create", "general", &alice, &bob]);
+    let group_id = created_group["group_id"].as_str().expect("group id");
+    for member in [&alice, &bob] {
+        sync_until_joined(home.path(), test_relay_url(), member, group_id);
+    }
+    block_user(home.path(), &bob, test_relay_url(), &alice);
+
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
+    let subscribe = || {
+        let subscription = spawn_json_subscription(
+            home.path(),
+            &[
+                "--account",
+                &bob,
+                "messages",
+                "subscribe",
+                group_id,
+                "--limit",
+                "1",
+            ],
+        );
+        subscription.wait_for(Duration::from_secs(20), |line| {
+            line["result"]["trigger"] == "SubscriptionReady"
+        });
+        subscription
+    };
+    let send = |sender: &str, text: &str| {
+        cli(home.path())
+            .account(sender)
+            .run(&["messages", "send", group_id, text]);
+    };
+
+    // Bob gets the three messages in this order, so whatever the feed shows of
+    // Alice's comes before Carol's last one.
+    let first = subscribe();
+    send(&alice, "from-alice");
+    send(&carol, "one");
+    send(&carol, "two");
+    assert_eq!(first.message_texts_through("two"), ["one", "two"]);
+
+    // One message of history, then the new one. "one" and "two" can share a
+    // second, and then either is the newest.
+    let reopened = subscribe();
+    send(&carol, "three");
+    let shown = reopened.message_texts_through("three");
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_ne!(shown[0], "from-alice");
+
+    drop((first, reopened));
     daemon.stop();
 }
 

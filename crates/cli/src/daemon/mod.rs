@@ -1,6 +1,6 @@
 //! `wnd` background runtime daemon: accept loop, request dispatch, and module wiring.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -47,8 +47,6 @@ pub(crate) use responses::*;
 pub(crate) use runtime_host::*;
 pub(crate) use subscriptions::*;
 
-const DAEMON_EVENT_REPLAY_LIMIT: usize = 256;
-const MESSAGE_SUBSCRIPTION_DEDUP_LIMIT: usize = DAEMON_EVENT_REPLAY_LIMIT;
 const MAX_DAEMON_REQUEST_BYTES: usize = 1024 * 1024;
 /// Upper bound on how long the single accept loop will wait for an authorized
 /// client to send its newline-terminated request frame. A same-UID client that
@@ -192,14 +190,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         starting: true,
         last_runtime_activity: None,
     }));
-    serve_daemon(
-        listener,
-        defaults,
-        state,
-        DaemonEventHub::new(),
-        SharedDaemonWorkers::default(),
-    )
-    .await
+    serve_daemon(listener, defaults, state, SharedDaemonWorkers::default()).await
 }
 
 /// Serve `listener` until a client asks the daemon to stop, then shut down and
@@ -215,13 +206,11 @@ async fn serve_daemon(
     listener: UnixListener,
     defaults: DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: SharedDaemonWorkers,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut startup = tokio::spawn(start_app_runtime(
         defaults.clone(),
         state.clone(),
-        events.clone(),
         workers.clone(),
     ));
     let mut worker_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -268,7 +257,6 @@ async fn serve_daemon(
                 };
                 let defaults = defaults.clone();
                 let state = state.clone();
-                let events = events.clone();
                 let workers = workers.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 let subscription_limiter = subscription_limiter.clone();
@@ -283,7 +271,6 @@ async fn serve_daemon(
                         stream,
                         defaults,
                         state,
-                        events,
                         workers,
                         shutdown_tx,
                         subscription_limiter,
@@ -317,12 +304,11 @@ async fn serve_daemon(
 async fn start_app_runtime(
     defaults: DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: SharedDaemonWorkers,
 ) {
     {
         let mut workers_guard = workers.lock().await;
-        reconcile_app_runtime(&defaults, state.clone(), events, &mut workers_guard.runtime).await;
+        reconcile_app_runtime(&defaults, state.clone(), &mut workers_guard.runtime).await;
     }
     if let Ok(mut state) = state.lock() {
         state.starting = false;
@@ -341,7 +327,6 @@ async fn handle_daemon_connection(
     mut stream: UnixStream,
     defaults: DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: SharedDaemonWorkers,
     shutdown_tx: mpsc::UnboundedSender<()>,
     subscription_limiter: Arc<tokio::sync::Semaphore>,
@@ -409,39 +394,28 @@ async fn handle_daemon_connection(
         }
         DaemonRequest::MessagesSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime =
-                reconcile_and_clone_runtime(&defaults, state.clone(), events.clone(), &workers)
-                    .await;
-            let _ =
-                handle_messages_subscription(&mut stream, &defaults, state, events, runtime, *cli)
-                    .await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
+            let _ = handle_messages_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::ChatsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime =
-                reconcile_and_clone_runtime(&defaults, state.clone(), events.clone(), &workers)
-                    .await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
             let _ = handle_chats_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::GroupStateSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime =
-                reconcile_and_clone_runtime(&defaults, state.clone(), events.clone(), &workers)
-                    .await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
             let _ = handle_group_state_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::NotificationsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime =
-                reconcile_and_clone_runtime(&defaults, state.clone(), events.clone(), &workers)
-                    .await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
             let _ = handle_notifications_subscription(&mut stream, runtime, *cli).await;
         }
         DaemonRequest::Nip46Pair { mut cli } => {
             apply_defaults(&mut cli, &defaults);
             let _ =
-                handle_nip46_pair_connection(cli, &mut stream, &defaults, state, events, &workers)
-                    .await;
+                handle_nip46_pair_connection(cli, &mut stream, &defaults, state, &workers).await;
         }
         DaemonRequest::Execute {
             cli,
@@ -455,7 +429,6 @@ async fn handle_daemon_connection(
                 &mut stream,
                 &defaults,
                 state,
-                events,
                 &workers,
             )
             .await;
@@ -525,10 +498,6 @@ async fn daemon_status_output(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per piece of daemon state the connection handler needs"
-)]
 async fn handle_execute_connection(
     mut cli: Box<Cli>,
     mut import_nsec: Option<crate::ImportNsec>,
@@ -536,7 +505,6 @@ async fn handle_execute_connection(
     stream: &mut UnixStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     apply_defaults(&mut cli, defaults);
@@ -545,15 +513,9 @@ async fn handle_execute_connection(
         return Ok(());
     }
     let refresh = app_runtime_refresh_after_execute(&cli);
-    if let Some(output) = handle_app_runtime_nip46_request(
-        &cli,
-        &mut import_bunker,
-        defaults,
-        state.clone(),
-        events.clone(),
-        workers,
-    )
-    .await
+    if let Some(output) =
+        handle_app_runtime_nip46_request(&cli, &mut import_bunker, defaults, state.clone(), workers)
+            .await
     {
         write_daemon_output(stream, &output).await;
         return Ok(());
@@ -563,7 +525,6 @@ async fn handle_execute_connection(
         &mut import_nsec,
         defaults,
         state.clone(),
-        events.clone(),
         workers,
     )
     .await
@@ -572,8 +533,7 @@ async fn handle_execute_connection(
         return Ok(());
     }
     if let Some(output) =
-        handle_app_runtime_command_request(&cli, defaults, state.clone(), events.clone(), workers)
-            .await
+        handle_app_runtime_command_request(&cli, defaults, state.clone(), workers).await
     {
         write_daemon_output(stream, &output).await;
         return Ok(());
@@ -582,7 +542,7 @@ async fn handle_execute_connection(
     // entirely off the workers lock — the core head-of-line fix (#633).
     let output = crate::run_cli_local(*cli, Some(&defaults.root), import_nsec, import_bunker).await;
     if output.code == 0 {
-        refresh_app_runtime(defaults, state.clone(), events.clone(), workers, refresh).await;
+        refresh_app_runtime(defaults, state.clone(), workers, refresh).await;
     }
 
     write_daemon_output(stream, &output).await;

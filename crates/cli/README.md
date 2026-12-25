@@ -583,7 +583,8 @@ it. A row with `invalidation_status` set is not delivered, even when it keeps it
 `groups subscribe-state`, and `notifications subscribe` require `wnd`. With `--json` they print newline-delimited
 responses with a typed `result.type`. `messages timeline subscribe`, `chats subscribe-archived`,
 `groups subscribe-state`, and `notifications subscribe` are deprecated: they served the removed terminal UI and will be
-removed in a future release.
+removed in a future release. `messages subscribe` prints up to `--limit` recent messages and then each new one, without
+those from people the account blocked.
 
 | `result.type` | Meaning |
 | --- | --- |

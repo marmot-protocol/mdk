@@ -1,4 +1,4 @@
-//! Daemon stream-response construction and subscription matching helpers.
+//! Daemon stream-response construction.
 
 use super::*;
 
@@ -203,56 +203,6 @@ pub(crate) fn message_stream_type(message: &serde_json::Value) -> &'static str {
         Some(MARMOT_APP_EVENT_KIND_DELETE) => "message_delete",
         Some(MARMOT_APP_EVENT_KIND_CHAT) if has_imeta => "media",
         _ => "message",
-    }
-}
-
-pub(crate) fn stream_response_matches_subscription(
-    response: &DaemonStreamResponse,
-    group_id: Option<&str>,
-    account_id: &str,
-) -> bool {
-    let Some(result) = &response.result else {
-        return true;
-    };
-    match result.get("type").and_then(serde_json::Value::as_str) {
-        Some("message") | Some("reaction") | Some("message_delete") | Some("media") => {
-            let Some(message) = result.get("message") else {
-                return false;
-            };
-            value_matches_group_and_account(message, group_id, account_id)
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn value_matches_group_and_account(
-    value: &serde_json::Value,
-    group_id: Option<&str>,
-    account_id: &str,
-) -> bool {
-    group_id.is_none_or(|group_id| {
-        value.get("group_id").and_then(serde_json::Value::as_str) == Some(group_id)
-    }) && value
-        .get("account")
-        .or_else(|| value.get("account_id"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|event_account| event_account == account_id)
-}
-
-pub(crate) fn mark_stream_response_seen(
-    response: &DaemonStreamResponse,
-    seen_messages: &mut BoundedMessageSubscriptionIds,
-) -> bool {
-    let Some(result) = &response.result else {
-        return true;
-    };
-    match result.get("type").and_then(serde_json::Value::as_str) {
-        Some("message") | Some("reaction") | Some("message_delete") | Some("media") => result
-            .get("message")
-            .and_then(|message| message.get("message_id"))
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|message_id| seen_messages.insert(message_id.to_owned())),
-        _ => true,
     }
 }
 

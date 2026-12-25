@@ -40,8 +40,6 @@ async fn subscription_context<T>(
 pub(crate) async fn handle_messages_subscription(
     stream: &mut UnixStream,
     defaults: &DaemonDefaults,
-    _state: Arc<Mutex<DaemonState>>,
-    events: DaemonEventHub,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -64,7 +62,7 @@ pub(crate) async fn handle_messages_subscription(
             &account.label,
             marmot_app::AppMessageQuery {
                 group_id_hex: group_id.clone(),
-                kinds: kinds.clone(),
+                kinds,
                 limit,
             },
         )
@@ -74,9 +72,6 @@ pub(crate) async fn handle_messages_subscription(
     else {
         return Ok(());
     };
-    let mut seen_messages =
-        BoundedMessageSubscriptionIds::with_limit(MESSAGE_SUBSCRIPTION_DEDUP_LIMIT);
-    let mut event_rx = events.subscribe_messages();
     if !write_stream_response(
         stream,
         &DaemonStreamResponse::ok(serde_json::json!({
@@ -92,9 +87,6 @@ pub(crate) async fn handle_messages_subscription(
 
     let mut display_names_by_sender: HashMap<String, Option<String>> = HashMap::new();
     for message in runtime_subscription.snapshot.drain(..) {
-        if !message.message_id_hex.is_empty() {
-            seen_messages.insert(message.message_id_hex.clone());
-        }
         let display_name = display_names_by_sender
             .entry(message.sender.clone())
             .or_insert_with(|| runtime.display_name_for_account_id(&message.sender))
@@ -108,54 +100,12 @@ pub(crate) async fn handle_messages_subscription(
         }
     }
 
-    for response in events.recent_messages() {
-        if !write_message_subscription_event(
-            stream,
-            response,
-            group_id.as_deref(),
-            kinds.as_deref(),
-            &account.account_id_hex,
-            &mut seen_messages,
-        )
-        .await
-        {
+    while let Some(update) = runtime_subscription.recv().await {
+        if !write_stream_response(stream, &runtime_message_update_stream_response(update)).await {
             return Ok(());
         }
     }
-
-    loop {
-        let response = tokio::select! {
-            update = runtime_subscription.recv() => {
-                let Some(update) = update else { return Ok(()) };
-                runtime_message_update_stream_response(update)
-            }
-            event = event_rx.recv() => match event {
-                Ok(response) => response,
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    let response = DaemonStreamResponse::err(format!(
-                        "message stream lagged: {count} updates dropped"
-                    ));
-                    if !write_stream_response(stream, &response).await {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            }
-        };
-        if !write_message_subscription_event(
-            stream,
-            response,
-            group_id.as_deref(),
-            kinds.as_deref(),
-            &account.account_id_hex,
-            &mut seen_messages,
-        )
-        .await
-        {
-            return Ok(());
-        }
-    }
+    Ok(())
 }
 
 pub(crate) async fn handle_timeline_messages_subscription(
@@ -254,52 +204,6 @@ pub(crate) fn daemon_account(
         ));
     }
     Ok(account)
-}
-
-pub(crate) async fn write_message_subscription_event(
-    stream: &mut UnixStream,
-    response: DaemonStreamResponse,
-    group_id: Option<&str>,
-    kinds: Option<&[u64]>,
-    account_id: &str,
-    seen_messages: &mut BoundedMessageSubscriptionIds,
-) -> bool {
-    if !stream_response_matches_subscription(&response, group_id, account_id) {
-        return true;
-    }
-    if !stream_response_matches_kinds(&response, kinds) {
-        return true;
-    }
-    if mark_stream_response_seen(&response, seen_messages) {
-        write_stream_response(stream, &response).await
-    } else {
-        true
-    }
-}
-
-/// The daemon merges the kind-filtered runtime subscription with the shared
-/// broadcast hub; apply the subscriber's kind filter to the hub side too, so
-/// `messages subscribe --kind …` never surfaces other kinds. Payloads that
-/// carry no app-event kind (control rows) pass through — only `message`
-/// payloads with a parseable kind are constrained.
-pub(crate) fn stream_response_matches_kinds(
-    response: &DaemonStreamResponse,
-    kinds: Option<&[u64]>,
-) -> bool {
-    let Some(kinds) = kinds else {
-        return true;
-    };
-    let Some(result) = &response.result else {
-        return true;
-    };
-    match result
-        .get("message")
-        .and_then(|message| message.get("kind"))
-        .and_then(serde_json::Value::as_u64)
-    {
-        Some(kind) => kinds.contains(&kind),
-        None => true,
-    }
 }
 
 pub(crate) async fn handle_chats_subscription(

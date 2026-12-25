@@ -828,7 +828,6 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
         starting: false,
         last_runtime_activity: None,
     }));
-    let events = DaemonEventHub::new();
     let workers = SharedDaemonWorkers::default();
 
     // Hold the workers lock for the whole Execute.
@@ -839,16 +838,7 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        handle_execute_connection(
-            cli,
-            None,
-            None,
-            &mut server,
-            &defaults,
-            state,
-            events,
-            &workers,
-        ),
+        handle_execute_connection(cli, None, None, &mut server, &defaults, state, &workers),
     )
     .await
     .expect("a relay-less Execute must not block on the held workers lock");
@@ -915,7 +905,6 @@ async fn disabled_app_runtime_skips_relay_validation_and_preserves_nsec_sidecar(
         &mut import_nsec,
         &defaults,
         test_state(1, 0, false),
-        DaemonEventHub::new(),
         &SharedDaemonWorkers::default(),
     )
     .await;
@@ -1188,60 +1177,6 @@ fn account_error_activity_message_excludes_account_identity() {
 }
 
 #[test]
-fn message_subscription_filters_group_events_by_account() {
-    let response = DaemonStreamResponse::ok(serde_json::json!({
-        "type": "message",
-        "message": {
-            "account_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "group_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "message_id": "01",
-            "plaintext": "wrong account copy"
-        }
-    }));
-
-    assert!(!stream_response_matches_subscription(
-        &response,
-        Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    ));
-    assert!(stream_response_matches_subscription(
-        &response,
-        Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    ));
-    assert!(stream_response_matches_subscription(
-        &response,
-        None,
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    ));
-}
-
-#[test]
-fn message_subscription_seen_message_ids_are_bounded_to_recent_ids() {
-    let mut seen_messages = BoundedMessageSubscriptionIds::with_limit(3);
-
-    for index in 0..5 {
-        let response = DaemonStreamResponse::ok(serde_json::json!({
-            "type": "message",
-            "message": { "message_id": format!("message-{index}") }
-        }));
-        assert!(mark_stream_response_seen(&response, &mut seen_messages));
-    }
-
-    assert_eq!(seen_messages.len(), 3);
-    assert!(!seen_messages.contains("message-0"));
-    assert!(!seen_messages.contains("message-1"));
-    assert!(seen_messages.contains("message-2"));
-    assert!(seen_messages.contains("message-4"));
-
-    let duplicate = DaemonStreamResponse::ok(serde_json::json!({
-        "type": "message",
-        "message": { "message_id": "message-2" }
-    }));
-    assert!(!mark_stream_response_seen(&duplicate, &mut seen_messages));
-}
-
-#[test]
 fn messages_subscribe_args_allow_all_groups() {
     let cli = daemon_test_cli(crate::Command::Messages {
         command: crate::MessageCommand::Subscribe {
@@ -1270,31 +1205,6 @@ fn messages_subscribe_args_passes_kind_filters_through() {
     );
 }
 
-#[test]
-fn message_subscription_kind_filter_applies_to_hub_broadcasts() {
-    let custom = DaemonStreamResponse::ok(serde_json::json!({
-        "trigger": "MessageReceived",
-        "type": "message",
-        "message": { "message_id": "01", "kind": 30078 }
-    }));
-    let chat = DaemonStreamResponse::ok(serde_json::json!({
-        "trigger": "MessageReceived",
-        "type": "message",
-        "message": { "message_id": "02", "kind": 9 }
-    }));
-    let kinds = [30078u64];
-    assert!(stream_response_matches_kinds(&custom, Some(&kinds)));
-    assert!(!stream_response_matches_kinds(&chat, Some(&kinds)));
-    assert!(stream_response_matches_kinds(&chat, None));
-    // Payloads with no app-event kind (control rows) pass.
-    let ready = DaemonStreamResponse::ok(serde_json::json!({
-        "trigger": "SubscriptionReady",
-        "type": "subscription_ready",
-        "group_id": null
-    }));
-    assert!(stream_response_matches_kinds(&ready, Some(&kinds)));
-}
-
 async fn read_subscription_frames(mut client: UnixStream) -> Vec<serde_json::Value> {
     let mut bytes = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut bytes))
@@ -1307,108 +1217,6 @@ async fn read_subscription_frames(mut client: UnixStream) -> Vec<serde_json::Val
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).expect("valid stream frame"))
         .collect()
-}
-
-#[tokio::test]
-async fn message_subscription_writer_filters_before_dedup_and_emits_exact_frames() {
-    const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const OTHER_ACCOUNT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    fn message(account: &str, group: &str, id: &str, kind: u64) -> DaemonStreamResponse {
-        let message = marmot_app::ReceivedMessage {
-            authority: None,
-            message_id_hex: id.to_owned(),
-            source_message_id_hex: "ff".to_owned(),
-            sender: OTHER_ACCOUNT.to_owned(),
-            sender_display_name: Some("Bob".to_owned()),
-            group_id: GroupId::new(hex::decode(group).unwrap()),
-            source_epoch: 0,
-            retention: None,
-            plaintext: "hello".to_owned(),
-            kind,
-            tags: Vec::new(),
-            recorded_at: 1,
-            received_at: 2,
-        };
-        message_stream_response(
-            runtime_message_json(&message, account, "Alice"),
-            "MessageReceived",
-        )
-    }
-
-    let matching = message(ACCOUNT, "aa", "01", 9);
-    let wrong_account = message(OTHER_ACCOUNT, "aa", "01", 9);
-    let wrong_group = message(ACCOUNT, "bb", "01", 9);
-    let wrong_kind = message(ACCOUNT, "aa", "01", 30078);
-    for (name, group, kinds, inputs, expected) in [
-        (
-            "account",
-            Some("aa"),
-            Some(vec![9]),
-            vec![wrong_account, matching.clone()],
-            vec![matching.clone()],
-        ),
-        (
-            "group",
-            Some("aa"),
-            Some(vec![9]),
-            vec![wrong_group.clone(), matching.clone()],
-            vec![matching.clone()],
-        ),
-        (
-            "all groups",
-            None,
-            Some(vec![9]),
-            vec![wrong_group.clone()],
-            vec![wrong_group],
-        ),
-        (
-            "kind",
-            Some("aa"),
-            Some(vec![9]),
-            vec![wrong_kind.clone(), matching.clone()],
-            vec![matching.clone()],
-        ),
-        (
-            "all kinds",
-            Some("aa"),
-            None,
-            vec![wrong_kind.clone()],
-            vec![wrong_kind],
-        ),
-        (
-            "dedup",
-            Some("aa"),
-            Some(vec![9]),
-            vec![matching.clone(), matching.clone()],
-            vec![matching],
-        ),
-    ] {
-        let (mut server, client) = UnixStream::pair().expect("unix stream pair");
-        let mut seen_messages = BoundedMessageSubscriptionIds::with_limit(3);
-        let marker = message(ACCOUNT, "aa", "02", 9);
-        for response in inputs.into_iter().chain([marker.clone()]) {
-            assert!(
-                write_message_subscription_event(
-                    &mut server,
-                    response,
-                    group,
-                    kinds.as_deref(),
-                    ACCOUNT,
-                    &mut seen_messages,
-                )
-                .await,
-                "{name}: filtering must keep the connection usable"
-            );
-        }
-        drop(server);
-        let expected = expected
-            .into_iter()
-            .chain([marker])
-            .map(|response| serde_json::to_value(response).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(read_subscription_frames(client).await, expected, "{name}");
-    }
 }
 
 #[tokio::test]
@@ -1446,7 +1254,6 @@ async fn daemon_subscription_guard_errors_are_followed_by_stream_end() {
     );
     let workers = SharedDaemonWorkers::default();
     let state = test_state(1, 0, false);
-    let events = DaemonEventHub::new();
     // The public account is a supported login mode. Runtime reconciliation
     // opens no signing worker for it; the subscription must refuse it itself.
     // Malformed wire requests are accepted by the deserializer and must reach
@@ -1528,7 +1335,6 @@ async fn daemon_subscription_guard_errors_are_followed_by_stream_end() {
                 server,
                 defaults.clone(),
                 state.clone(),
-                events.clone(),
                 workers.clone(),
                 shutdown,
                 Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1810,7 +1616,6 @@ async fn serve_gated_daemon(
         listener,
         defaults.clone(),
         state,
-        DaemonEventHub::new(),
         workers.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(10), gate.entered.acquire())
@@ -1916,7 +1721,6 @@ async fn abort_all_shuts_down_a_runtime_whose_start_was_cancelled() {
     let start = tokio::spawn(start_app_runtime(
         defaults.clone(),
         state.clone(),
-        DaemonEventHub::new(),
         workers.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(10), gate.entered.acquire())
@@ -2916,7 +2720,6 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
         starting: false,
         last_runtime_activity: None,
     }));
-    let events = DaemonEventHub::new();
 
     let cli = crate::Cli::try_parse_from([
         "wn",
@@ -2930,7 +2733,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
     ])
     .expect("parse relays repair preview cli");
 
-    let output = handle_app_runtime_command_request(&cli, &defaults, state, events, &workers)
+    let output = handle_app_runtime_command_request(&cli, &defaults, state, &workers)
         .await
         .expect("hosted daemon dispatch should handle relays repair preview");
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);

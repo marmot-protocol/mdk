@@ -2654,6 +2654,52 @@ fn message_kind_filter_treats_none_and_empty_as_unrestricted() {
     assert!(!message_kind_filter_allows(Some(&[30100]), 9));
 }
 
+/// Two hosted accounts in one group each report a message under the same id,
+/// so a feed that took the other account's copy would drop its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_subscription_shows_its_own_accounts_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let mut subscription = runtime
+        .subscribe_messages("alice", AppMessageQuery::default())
+        .await
+        .unwrap();
+
+    for account_id_hex in ["bb".repeat(32), account.account_id_hex.clone()] {
+        let received = RuntimeMessageReceived {
+            account_id_hex,
+            account_label: String::new(),
+            message: ReceivedMessage {
+                authority: None,
+                message_id_hex: "01".repeat(32),
+                source_message_id_hex: "02".repeat(32),
+                sender: "cc".repeat(32),
+                sender_display_name: None,
+                group_id: GroupId::new(vec![0xEE; 16]),
+                source_epoch: 1,
+                retention: None,
+                plaintext: "hello".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: Vec::new(),
+                recorded_at: 1,
+                received_at: 1,
+            },
+        };
+        runtime
+            .events
+            .send(MarmotAppEvent::MessageReceived(received))
+            .unwrap();
+    }
+
+    let shown = timeout(Duration::from_secs(5), subscription.recv())
+        .await
+        .expect("a message must arrive")
+        .expect("subscription must remain open");
+    assert_eq!(shown.account_id_hex(), account.account_id_hex);
+    runtime.shutdown().await;
+}
+
 #[test]
 fn stamp_published_profile_created_at_replaces_zero_with_now() {
     // FFI-published profiles arrive with created_at == 0; they must be
