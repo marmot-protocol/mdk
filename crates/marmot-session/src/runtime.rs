@@ -4292,6 +4292,28 @@ where
         *self.maintenance_paused_watch.borrow()
     }
 
+    /// Whether a pause keeps maintenance from driving `obligation`: while
+    /// paused it only finishes a self-update that is already in flight.
+    fn pause_holds(&self, obligation: &MaintenanceObligation) -> AccountResult<bool> {
+        if !self.maintenance_is_paused() {
+            return Ok(false);
+        }
+        let evolutions = skips_group_this_tick(
+            self.session
+                .group_evolutions_for_group(&obligation.group_id),
+        )?;
+        Ok(evolutions.is_none_or(|evolutions| {
+            !obligation_owns_in_flight_self_update(&evolutions, &obligation.id)
+        }))
+    }
+
+    /// Whether this device is leaving `group_id` or disbanding it. The group
+    /// then refuses every send but the departure's own.
+    fn departure_pending(&self, group_id: &GroupId) -> AccountResult<bool> {
+        Ok(self.session.leave_in_progress(group_id)?
+            || self.session.disbanding_in_progress(group_id)?)
+    }
+
     /// Read-only live subscription to [`Self::maintenance_is_paused`] so the
     /// recovery runner and background housekeeping tasks observe pause/resume
     /// transitions immediately when [`Self::pause_maintenance`] or
@@ -4868,13 +4890,10 @@ where
                 self.rearmed_stale_jitter.remove(&obligation.id);
                 continue;
             }
-            // A pending departure refuses every send but its own. It waits
-            // rather than fails: the removal landing ends it through the
-            // terminal verdict above, and a reorg that restores the membership
-            // must find its rotation still owed.
-            if self.session.leave_in_progress(&obligation.group_id)?
-                || self.session.disbanding_in_progress(&obligation.group_id)?
-            {
+            // A pending departure makes it wait rather than fail: the removal
+            // landing ends it through the terminal verdict above, and a reorg
+            // that restores the membership must find its rotation still owed.
+            if self.departure_pending(&obligation.group_id)? {
                 continue;
             }
             if let Some(baseline) = &obligation.own_leaf_baseline_hash
@@ -4897,18 +4916,9 @@ where
                 obligation.overdue = true;
             }
 
-            if self.maintenance_is_paused() {
-                let Some(evolutions) = skips_group_this_tick(
-                    self.session
-                        .group_evolutions_for_group(&obligation.group_id),
-                )?
-                else {
-                    continue;
-                };
-                if !obligation_owns_in_flight_self_update(&evolutions, &obligation.id) {
-                    self.persist_if_changed(&original, &obligation)?;
-                    continue;
-                }
+            if self.pause_holds(&obligation)? {
+                self.persist_if_changed(&original, &obligation)?;
+                continue;
             }
 
             match obligation.phase {

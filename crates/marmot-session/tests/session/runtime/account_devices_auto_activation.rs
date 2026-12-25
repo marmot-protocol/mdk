@@ -209,6 +209,30 @@ async fn an_admin_device_activates_account_devices_after_its_delay_once_every_le
     assert!(fixture.requires(record));
 }
 
+/// A group being disbanded takes no activation, so one that is due there must
+/// not wake maintenance until the disband ends.
+#[tokio::test]
+async fn a_due_activation_does_not_wake_maintenance_while_its_group_is_disbanding() {
+    let mut fixture = ActivationFixture::eligible().await;
+    fixture.runtime.set_account_devices_auto_activation(true);
+    let noticed = ACTIVATION_START + 2 * ACTIVATION_DELAY_SECS;
+    fixture.recheck_at(noticed).await;
+    fixture
+        .runtime
+        .session_mut()
+        .send(SendIntent::Disband {
+            group_id: fixture.group_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let due_at = noticed + ACTIVATION_DELAY_SECS;
+    fixture.run_at(due_at).await;
+    let due = fixture.runtime.maintenance_due(&[]).unwrap();
+    assert!(!due.retry_while_owed, "{due:?}");
+    assert!(due.at.is_none_or(|at| at.0 > due_at), "{due:?}");
+}
+
 /// An activation that stays pending past a component recheck and is then
 /// given up is not sent again at once: the group, eligible and free again,
 /// waits a full new delay first.

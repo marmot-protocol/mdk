@@ -92,10 +92,11 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     unrecoverable copy, so the step drops those first. An eligible group that can take a commit from this device now
     (`device_group_takes_commit`, so never while its own activation is pending) gets an in-memory wall-clock due time
     up to `MaintenanceTiming::account_devices_activation_delay_max` away, reported by `maintenance_due` (a held
-    group's at its hold's end). A group with a due time is read every pass and loses it once refused. The pass's last
-    step sends one due activation per pass as an automatic `SendIntent::EnableAccountDevices` behind the same gate
-    and no pending departure. A sent, failed, given-up or lost activation keeps no due time, so the group draws a new
-    delay when a recheck finds it eligible and free again; a restart draws one too.
+    group's at its hold's end, a departing group's only after the departure). A group with a due time is read every
+    pass and loses it once refused. The pass's last step sends one due activation per pass as an automatic
+    `SendIntent::EnableAccountDevices` behind the same gate and no pending departure. A sent, failed, given-up or lost
+    activation keeps no due time, so the group draws a new delay when a recheck finds it eligible and free again; a
+    restart draws one too.
   - `runtime/reinit_auto_upgrade.rs` — automatic `ReInit` ciphersuite upgrade (mdk#3976, marmot#546), on only for
     the tiers the host turns on (`set_reinit_auto_upgrade_tiers`: chats of one or two accounts, i.e. notes to self and
     1:1 DMs; multi-member groups). The target is the strongest configured suite the group may upgrade to, so the
@@ -363,7 +364,8 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
   the device has left, once per tick, uncounted by `MaintenanceRunSummary.failures`. `Complete` is deliberately not
   guarded — a withdrawn commit un-completing the obligation it satisfied is the PCS re-arm this layer owes. A pending
   leave or disband is not a terminal verdict: `run_due_maintenance` leaves the group's obligation untouched while
-  either is in progress, since both can resolve with the device still a member.
+  either is in progress, and `maintenance_due` does not report it, since both can resolve with the device still a
+  member.
 - The same two reconcilers also hand a withdrawn own commit's intent back to the engine
   (`reissue_superseded_own_commit` on the event path, `reissue_superseded_own_commits_from_state` in
   `run_due_maintenance`) and return the engine's `SupersededIntentReport`s in `AccountDeviceEffects::superseded_intents`.

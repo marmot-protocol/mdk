@@ -7,6 +7,10 @@
 //! such work as due "now" would read as new work on every re-read and run
 //! maintenance back to back. The one time computed from the current time, the
 //! 10-minute component recheck, follows the same rule once it is overdue.
+//!
+//! Work the run would skip for now, because maintenance is paused or this
+//! device is leaving or disbanding the group, is not reported at all. The
+//! worker reads the due times again after whatever ends that wait.
 use super::*;
 use crate::session::OutboundWelcomeStatus;
 
@@ -177,6 +181,16 @@ where
         // A terminal group's obligation is failed on the next run.
         if group.is_terminal() {
             due.owed();
+            return Ok(());
+        }
+        if self.departure_pending(&obligation.group_id)? {
+            return Ok(());
+        }
+        if self.pause_holds(obligation)? {
+            // The run still marks it overdue once its target passes.
+            if !obligation.overdue {
+                due.at_opt(obligation.operational_target_at);
+            }
             return Ok(());
         }
         match obligation.phase {

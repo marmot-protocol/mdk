@@ -248,8 +248,7 @@ where
             .iter()
             .any(|admin| admin.as_slice() == self_id.as_slice());
         if !admin
-            || self.session.leave_in_progress(group_id)?
-            || self.session.disbanding_in_progress(group_id)?
+            || self.departure_pending(group_id)?
             || self.session.engine.reinitializing_in_progress(group_id)?
         {
             return Ok(Ok(None));
