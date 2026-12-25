@@ -499,11 +499,24 @@ fn convergence_privileged_remove_beats_grinding_ordinary_self_update() {
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(1));
 
-    let (remove_commit, remove_pending) =
-        stage(&mut alice, remove_member(&group_id, bob_id.clone()));
-    let remove_key = privileged_root_key(alice.self_id(), &remove_commit);
+    // Stage a Remove whose SHA-256 digest lies in the upper half (`>= 0x80..`),
+    // so Bob's grinding loop succeeds with probability >= 1/2 per draw (failure
+    // chance <= 2^-128 instead of 1/4097 when a single Remove draws a tiny
+    // digest) and never burns thousands of commits on a `0x00..` Remove digest.
+    let (remove_pending, remove_key) = (0..128)
+        .find_map(|_| {
+            let (commit, pending) = stage(&mut alice, remove_member(&group_id, bob_id.clone()));
+            let key = privileged_root_key(alice.self_id(), &commit);
+            if key.commit_digest[0] >= 0x80 {
+                Some((pending, key))
+            } else {
+                alice.publish_failed(pending).unwrap();
+                None
+            }
+        })
+        .expect("staging an upper-half privileged remove digest");
 
-    let (self_update, self_update_key) = (0..4096)
+    let (self_update, self_update_key) = (0..128)
         .map(|_| {
             let msg = raw_self_update_commit(&bob_storage, &bob_id, &group_id);
             let key = CommitOrderingKey::from_commit_bytes(
