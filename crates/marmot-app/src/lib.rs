@@ -7812,6 +7812,10 @@ impl MarmotApp {
         Ok(account_key_package_relay_events_from_records(packages))
     }
 
+    /// Ask each of `source_relays`, or the account's KeyPackage relays when
+    /// none is given, to delete a KeyPackage event, and wait for all of them.
+    /// Returns how many accepted. Fails when none did, and also when the local
+    /// record of a deleted event cannot be removed.
     pub async fn delete_key_package_event(
         &self,
         label: &str,
@@ -7846,13 +7850,37 @@ impl MarmotApp {
             &event_id_hex,
             self.wall_now_seconds(),
         );
-        let outcome = self
-            .relay_client_for_account_id(&account_id_hex, signer.as_nostr_signer())
-            .publish_event_for_account(&account_id, &endpoints, &event, 1)
-            .await?;
-        if outcome.accepted.is_empty() {
-            return Err(AppError::Publish(
-                "relay acknowledged zero key package deletions".to_owned(),
+        // Each relay gets a request of its own: the first acknowledgement ends
+        // a request and cancels its other sends. They share one signature, so
+        // a remote signer is asked once.
+        let signer = signer.as_nostr_signer();
+        let event =
+            transport_nostr_adapter::sign_transport_event_for_publish(signer.clone(), &event)
+                .await?;
+        let requests = endpoints
+            .into_iter()
+            .map(|endpoint| NostrEventPublishRequest {
+                endpoints: vec![endpoint],
+                event: event.clone(),
+                required_acks: 1,
+            })
+            .collect::<Vec<_>>();
+        let outcomes = self
+            .relay_client_for_account_id(&account_id_hex, signer)
+            .publish_events_for_account(&account_id, &requests)
+            .await;
+        let mut accepted = 0;
+        let mut first_error = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(outcome) => accepted += outcome.accepted.len(),
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
+        }
+        if accepted == 0 {
+            return Err(first_error.map_or_else(
+                || AppError::Publish("relay acknowledged zero key package deletions".to_owned()),
+                AppError::from,
             ));
         }
         let path = self.key_package_record_path(label);
@@ -7865,7 +7893,7 @@ impl MarmotApp {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(outcome.accepted.len())
+        Ok(accepted)
     }
 
     fn key_package_record_path(&self, label: &str) -> PathBuf {

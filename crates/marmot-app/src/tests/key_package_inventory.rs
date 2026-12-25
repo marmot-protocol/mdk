@@ -545,6 +545,34 @@ async fn listing_does_not_publish_and_deletion_uses_explicit_targets() {
     assert_eq!(kind5_targets(&relay), [older.id]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_deletion_reaches_every_relay_on_its_own() {
+    let directory = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    // One relay's acknowledgement cancels the rest of a shared request.
+    relay.accept_first_endpoint_only();
+    relay.make_endpoints_unavailable(&["wss://down.example"]);
+    let app =
+        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
+    let account = app.account_home().create_account("alice").unwrap();
+    let relays = ["wss://a.example", "wss://down.example", "wss://b.example"].map(endpoint);
+
+    let accepted = app
+        .delete_key_package_event(&account.label, &"66".repeat(32), relays.to_vec())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        relay.attempted_routes(),
+        relays.map(|endpoint| (5, vec![endpoint]))
+    );
+    assert_eq!(accepted, 2);
+    // The account's signer, which may be remote, is asked once.
+    let sent = relay.attempted_events();
+    assert!(sent[0].sig.is_some());
+    assert!(sent.iter().all(|event| *event == sent[0]));
+}
+
 fn runtime_inventory_fixture() -> impl Future<
     Output = (
         tempfile::TempDir,
