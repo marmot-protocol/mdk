@@ -80,16 +80,22 @@ vars == <<spellSince, cooldownActive, reachable, secondSpellUsed,
 InFlight(r) == laneCount[r] > 0
 TotalInFlight == laneCount[1] + laneCount[2]
 
-(* Mirrors `Memory::probe_since` (`select.rs:273-283`):
+(* Mirrors the armed-probe case of `Memory::probe_since` (`select.rs`):
    returns `spellSince[r]` iff relay `r` has an active durable cooldown AND
-   `reconnect_probes[r]` holds an armed probe matching that exact spell. *)
+   `reconnect_probes[r]` holds an armed probe matching that exact spell.
+   Production also returns the spell for a relay heard from again
+   (`Memory::heard_retries`, mdk#4908). That retry never arms or spends a
+   probe, so it starts like an ordinary lane after `CooldownExpires(r)`.
+   README.md says how each end matches. *)
 ProbeSince(r) ==
     IF cooldownActive[r] /\ probeArmed[r] /\ probeSpell[r] = spellSince[r]
     THEN spellSince[r]
     ELSE 0
 
-(* Mirrors `Memory::cooldown_due` (`select.rs:287-293`):
-   an active cooldown blocks selection unless bypassed by an armed probe. *)
+(* Mirrors `Memory::cooldown_due` (`select.rs`):
+   an active cooldown blocks selection unless bypassed by an armed probe. A
+   heard relay's earlier due second is an early `CooldownExpires(r)`, which is
+   untimed here. *)
 CooldownBlocks(r) == cooldownActive[r] /\ ProbeSince(r) = 0
 
 (* True when `plan_background_lanes` has no non-in-flight queued reconnect left

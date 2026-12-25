@@ -199,7 +199,7 @@ pub(super) fn survey(
             };
             (due, to_check)
         };
-        let health = relay_health(app, relay_healths, &key.relay, now)?;
+        let health = relay_health(app, relay_healths, &key.relay, &policy.unit, now)?;
         let held_back =
             stalled.holds(route) || admission.backpressured(&key, &policy.staging, false)?;
         let (route_demoted, route_due_at) = route_pacing_for(
@@ -378,7 +378,7 @@ pub(super) fn begin(
     if app
         .recovery_account_paused_until(&policy.unit, now)?
         .is_some_and(|until| until > now)
-        || relay_health(app, &mut BTreeMap::new(), &key.relay, now)?
+        || relay_health(app, &mut BTreeMap::new(), &key.relay, &policy.unit, now)?
             .blocks_attempt(allow_cooldown_probe_since)
     {
         return Ok(None);

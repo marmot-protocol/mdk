@@ -499,6 +499,10 @@ fn unreachable_waits_and_cools_the_relay_after_three() {
         cooldown_state(&doubled),
         (5, 3, Some((NOW, NOW + 65 + 240)))
     );
+    // The spell keeps its start, so the last failure is told apart from it.
+    let cooled_at = |health: &RecoveryRelayHealth| health.cooled_at(&POLICY);
+    assert_eq!(cooled_at(&reconnected), Some(NOW + 60));
+    assert_eq!(cooled_at(&doubled), Some(NOW + 65));
     // Once a probe actually answers, the streak, step, and cooldown all reset.
     settle(&app, &route, RELAY, Outcome::Advanced, NOW + 70);
     let answered = health(&app, RELAY);

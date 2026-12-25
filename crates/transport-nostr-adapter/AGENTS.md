@@ -149,6 +149,9 @@ for reconnect/backoff and relay status mechanics.
 - `NostrSdkRelayClient::relay_connections` publishes each monitored relay's latest connection generation from the
   same `Connected` branch that opens its replay boundary, so it never moves on AUTH alone. It is a wake signal for
   the recovery runner, which diffs generations; it carries no replay boundary, and nothing may order payloads by it.
+- `NostrSdkRelayClient::relays_heard` publishes when each monitored relay last sent an event or EOSE on a tracked live
+  REQ, at most once a second. It says only that the relay serves live requests: it is no evidence
+  of history, coverage or completeness, and CLOSED, NOTICE and one-shot fetches never move it.
 - Bound pending replay by `REPLAY_BUFFER_MAX_ITEMS` and `REPLAY_BUFFER_MAX_BYTES`, with one additional
   draining batch; include inbox and ready-delivery backpressure. A per-account supervisor owns draining tasks;
   atomically install ready-channel placements under the admission lock, without a cancellation gap.

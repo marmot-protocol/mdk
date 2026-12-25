@@ -72,6 +72,11 @@ pub(crate) const RUNNER_COOLDOWN_AFTER_UNREACHABLE: u32 = 3;
 /// at most one bounded probe per outage spell; an actual answer ends it.
 pub(crate) const RUNNER_COOLDOWN_BASE_SECS: u64 = 60;
 pub(crate) const RUNNER_COOLDOWN_CAP_SECS: u64 = 60 * 60;
+/// How long after its last failed attempt an unreachable, cooling relay is
+/// tried again once it has served a live REQ since (mdk#4908). Never cuts a
+/// rate limit's cooldown. Long enough that a relay that
+/// serves live events but never history costs at most 30 attempts an hour.
+pub(crate) const RUNNER_HEARD_RETRY_SECS: u64 = 2 * 60;
 /// Upper bound on an idle sleep in [`super::RecoveryRunner::run`] when a
 /// future deadline (`next_due`) exists. Mobile suspend/resume pauses monotonic
 /// timers while wall-clock time advances, so capping the sleep guarantees
@@ -159,6 +164,9 @@ pub(crate) enum WakeScope {
 pub(crate) struct RecoveryRunnerPolicy {
     /// The outcome table's budgets and the account caps, as storage applies them.
     pub(crate) unit: RecoveryUnitPolicy,
+    /// How long after its last attempt an unreachable, cooling relay heard from
+    /// since may be tried again.
+    pub(crate) heard_retry_seconds: u64,
     pub(crate) quantum: Duration,
     pub(crate) request_timeout: Duration,
     pub(crate) local_failure_backoff_base_seconds: u64,
@@ -206,6 +214,7 @@ impl Default for RecoveryRunnerPolicy {
                 max_route_attempts_per_hour: RUNNER_ROUTE_MAX_QUANTA_PER_HOUR,
                 max_route_event_bytes_per_hour: RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR,
             },
+            heard_retry_seconds: RUNNER_HEARD_RETRY_SECS,
             quantum: RUNNER_QUANTUM,
             request_timeout: RUNNER_REQUEST_TIMEOUT,
             local_failure_backoff_base_seconds: RUNNER_LOCAL_FAILURE_BACKOFF_BASE_SECS,

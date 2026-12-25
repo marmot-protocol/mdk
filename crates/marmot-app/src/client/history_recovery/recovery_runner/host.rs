@@ -874,6 +874,12 @@ impl RunnerHost for AccountRunnerHost {
             .map(NostrSdkRelayClient::relay_connections)
     }
 
+    fn relays_heard(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
+        self.relay_client()
+            .as_ref()
+            .map(NostrSdkRelayClient::relays_heard)
+    }
+
     fn transport_stopping(&self) -> bool {
         self.relay_plane.is_shutting_down()
     }
