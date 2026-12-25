@@ -49,7 +49,7 @@ pub struct HostAnswers {
 const SIGNER_REJECTED: HostAnswers = HostAnswers {
     marmotkit: "ExternalSignerRejected",
     c_status: "ExternalSignerRejected",
-    cli_code: "command_failed",
+    cli_code: "external_signer_rejected",
     sync_class: SyncErrorClass::Cancelled,
     privacy_kind: "external_signer_rejected",
     wipe_reason: "operation failed",

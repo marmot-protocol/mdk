@@ -8865,7 +8865,7 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             let reset = wait("busy device-group reset", || {
                 match try_invoke(homes[1].path(), &sockets[1], &reset_args) {
                     Ok(reset) => Some(reset),
-                    Err(error) if error["message"] == "device group refused: device_group_busy" => {
+                    Err(error) if error["code"] == "device_group_busy" => {
                         assert_eq!(
                             selected(1, &["list"])["devices"].as_array().unwrap().len(),
                             2,
@@ -9596,7 +9596,7 @@ fn nip46_offline_signer_and_rejection_handle_gracefully() {
         MockNip46Signer::start_with_keys(relay.url(), user_keys, remote_keys, true);
     let rotate_err = daemon_cli.account(&bob_id).error(&["keys", "rotate"]);
     assert_eq!(
-        rotate_err["code"], "command_failed",
+        rotate_err["code"], "external_signer_rejected",
         "unexpected rejection error shape: {rotate_err}"
     );
     assert!(

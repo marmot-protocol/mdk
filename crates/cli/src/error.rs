@@ -640,9 +640,7 @@ fn app_error_json(err: &AppError) -> Value {
         AppError::UnknownGroup(group_id) => {
             error_with_field("unknown_group", err, "group_id", group_id)
         }
-        // Terminal for outbound work and not an engine bug: without this arm
-        // a removed sender's refusal renders as the catch-all `command_failed`,
-        // which scripts cannot distinguish from a transient fault.
+        // Terminal for outbound work and not an engine bug.
         AppError::GroupRemoved(group_id) => {
             error_with_field("group_removed", err, "group_id", group_id)
         }
@@ -683,8 +681,6 @@ fn app_error_json(err: &AppError) -> Value {
                 "status": "wn groups pending-commit <group-hex>",
             },
         }),
-        AppError::GroupInviteNotPending => coded_error("group_invite_not_pending", err),
-        AppError::PeerPqKeyUnconfirmed => coded_error("peer_pq_key_unconfirmed", err),
         AppError::InvalidEncryptedMedia(reason) => {
             error_with_field("invalid_encrypted_media", err, "reason", reason)
         }
@@ -727,13 +723,6 @@ fn app_error_json(err: &AppError) -> Value {
             "artifact": artifact.as_str(),
             "size_class": size_class.as_str(),
         }),
-        // Every group relay is one MDK refuses to send to, such as a
-        // private-network address; nothing was sent, and a retry fails the same
-        // way while the group's relays stay the same (mdk#3305).
-        AppError::NoUsableRelay => coded_error("no_usable_relay", err),
-        AppError::RatchetTreeBlobUploadFailed => {
-            coded_error("ratchet_tree_blob_upload_failed", err)
-        }
         AppError::MissingDefaultRelays => json!({
             "code": "missing_default_relays",
             "message": err.to_string(),
@@ -746,15 +735,9 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "missing": missing.iter().map(|k| k.token()).collect::<Vec<_>>(),
         }),
-        // Terminal for this list: it holds more follows than MDK reads from
-        // one kind-3 event, so an edit could drop some. Nothing was published.
-        AppError::FollowListTooLarge => coded_error("follow_list_too_large", err),
         AppError::RelayDirectory(reason) => {
             error_with_field("relay_directory_failed", err, "reason", reason)
         }
-        AppError::InvalidPublicKey => coded_error("invalid_public_key", err),
-        AppError::UnexpectedPrivateKey => coded_error("unexpected_private_key", err),
-        AppError::IdentityKeyMismatch => coded_error("identity_key_mismatch", err),
         AppError::InvalidKeyPackageEvent(reason) => {
             error_with_field("invalid_key_package_event", err, "reason", reason)
         }
@@ -773,7 +756,9 @@ fn app_error_json(err: &AppError) -> Value {
             error_with_field("invalid_group_avatar_url", err, "reason", reason)
         }
         AppError::Hex(err) => coded_error("invalid_hex", err),
-        AppError::AccountCatchUp(_) => coded_error("account_catch_up", err),
+        AppError::Io(_) => coded_error("io_error", err),
+        AppError::Json(_) => coded_error("json_error", err),
+        AppError::DeviceGroupRefused(reason) => coded_error(reason, err),
         AppError::AccountWorkerBusy => json!({
             "code": "account_worker_busy",
             "message": err.to_string(),
@@ -819,9 +804,6 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "repair": { "action": "retry the original account setup operation" },
         }),
-        AppError::AccountSetupResetNotApplicable => {
-            coded_error("account_setup_reset_not_applicable", err)
-        }
         AppError::AccountSetupKeyPackageRecoveryAvailable => json!({
             "code": "account_setup_key_package_recovery_available",
             "message": err.to_string(),
@@ -850,9 +832,8 @@ fn app_error_json(err: &AppError) -> Value {
                 "register": "wn accounts nip46 register --bunker-stdin --approve-permissions",
             },
         }),
-        AppError::ExternalSignerMismatch => coded_error("external_signer_mismatch", err),
         AppError::Nip46(nip46_err) => nip46_error_json(nip46_err),
-        other => coded_error("command_failed", other),
+        other => coded_error(other.privacy_safe_kind(), other),
     }
 }
 
@@ -1269,6 +1250,25 @@ mod tests {
             )))["code"],
             "external_signer_unanswered"
         );
+    }
+
+    /// Scripts act on the code, so an app error without its own arm says what
+    /// it is: a refused device-group request its reason, a file or JSON failure
+    /// the word `wn` has for its own.
+    #[test]
+    fn an_app_error_without_its_own_arm_is_named_by_its_code() {
+        let json = serde_json::from_str::<Value>("{").unwrap_err();
+        for (error, code) in [
+            (
+                AppError::DeviceGroupRefused("device_group_busy"),
+                "device_group_busy",
+            ),
+            (AppError::Io(std::io::Error::other("disk")), "io_error"),
+            (AppError::Json(json), "json_error"),
+            (AppError::UserBlocked, "user_blocked"),
+        ] {
+            assert_eq!(app_error_json(&error)["code"], code, "{error}");
+        }
     }
 
     /// The CLI column of `marmot-app`'s lower-stack error table: the code

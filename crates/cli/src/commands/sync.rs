@@ -243,7 +243,7 @@ mod tests {
 
         let npub = rendered["partial"]["npub"].as_str().unwrap();
         assert_eq!(PublicKey::from_bech32(npub).unwrap().to_hex(), account_id);
-        assert_eq!(rendered["code"], "command_failed");
+        assert_eq!(rendered["code"], "blocking_task");
         assert!(rendered.get("cause").is_none());
         assert_eq!(
             rendered["partial"]["messages"][0]["plaintext"],
