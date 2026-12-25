@@ -238,7 +238,9 @@ pub enum ChatNotificationMode {
     #[default]
     All,
     /// Only messages that mention this account directly may notify; plain
-    /// messages, reactions, agent alerts and group-state notices do not.
+    /// messages, reactions, agent alerts and other group-state notices do
+    /// not. A `RemovedFromGroup` notice still notifies (with
+    /// `is_mention = false`), so losing access reaches the user.
     DirectMentionsOnly,
 }
 

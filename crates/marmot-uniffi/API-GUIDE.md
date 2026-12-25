@@ -684,7 +684,7 @@ Clear either a finite or indefinite MDK chat mute.
 **Current.**
 
 Choose `All` (the default) or `DirectMentionsOnly` for this chat on this device. Changing the mode preserves any active mute and its `updated_at_ms`. The mode follows the chat across a ReInit. Choosing `All` explicitly prevents a later ReInit from restoring an older preference.
-MDK applies the mode on the live stream and in background wake collection. In an unmuted `DirectMentionsOnly` chat, only messages that mention this account directly produce an update (`NotificationUpdateFfi.is_mention = true`). The mode applies to notifications only. Unread counts and pending invites follow their usual rules.
+MDK applies the mode on the live stream and in background wake collection. In an unmuted `DirectMentionsOnly` chat, only messages that mention this account directly produce an update (`NotificationUpdateFfi.is_mention = true`) — plus a `RemovedFromGroup` notice when this account is removed from the group, which arrives with `is_mention = false` so hosts must not filter it out by that flag alone; a mute still silences it. The mode applies to notifications only. Unread counts and pending invites follow their usual rules.
 
 </details>
 
