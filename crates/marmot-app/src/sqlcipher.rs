@@ -43,11 +43,11 @@ const SQLCIPHER_SALT_LEN: usize = 32;
 const SQLCIPHER_SALT_MAX_FILE_BYTES: usize = 128;
 const SQLCIPHER_KEY_LEN: usize = 32;
 
-/// Bound on the in-process v2-open verdict cache. Three databases per account
-/// (session, account projection, directory cache), so this covers ~85 accounts
-/// per process; overflow evicts oldest-first and an evicted entry simply pays
-/// one recovery probe on its next open. Tracked per the long-lived-state
-/// discipline in `docs/marmot-architecture/runtime-state-bounds.md`.
+/// Bound on the in-process v2-open verdict cache. Two databases per account
+/// (session, directory cache), so this covers 128 accounts per process;
+/// overflow evicts oldest-first and an evicted entry simply pays one recovery
+/// probe on its next open. Tracked per the long-lived-state discipline in
+/// `docs/marmot-architecture/runtime-state-bounds.md`.
 const SQLCIPHER_V2_VERDICT_CACHE_CAPACITY: usize = 256;
 
 /// Aggregate, privacy-safe counters for the opt-in app-performance export:
@@ -191,7 +191,6 @@ fn probe_attempts_for_test(db_path: &Path) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SqlcipherDatabaseKind {
     Session,
-    AccountProjection,
     DirectoryCache,
 }
 
@@ -199,14 +198,13 @@ impl SqlcipherDatabaseKind {
     fn hkdf_info_label(self) -> &'static [u8] {
         match self {
             Self::Session => b"marmot-app/session-sqlcipher-key/v2",
-            Self::AccountProjection => b"marmot-app/account-projection-sqlcipher-key/v2",
             Self::DirectoryCache => b"marmot-app/directory-cache-sqlcipher-key/v2",
         }
     }
 
     fn legacy_hash_label(self) -> &'static [u8] {
         match self {
-            Self::Session | Self::AccountProjection => b"marmot-app-sqlcipher-key-v1",
+            Self::Session => b"marmot-app-sqlcipher-key-v1",
             Self::DirectoryCache => b"marmot-app-directory-cache-sqlcipher-key-v1",
         }
     }
@@ -236,7 +234,6 @@ impl MarmotApp {
     ) -> Result<SqlCipherKey, AppError> {
         let db_path = database.path;
         let allow_create = !self.account_storage_path(label).try_exists()?
-            && !self.legacy_account_projection_path(label).try_exists()?
             && !self.directory_cache_path(label).try_exists()?;
         let mode = if allow_create {
             marmot_account::ExternalSecretMode::Create
@@ -765,7 +762,7 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
         let session_path = app.account_dir("alice").join(SESSION_DB_FILE);
-        let projection_path = app.legacy_account_projection_path("alice");
+        let cache_path = app.directory_cache_path("alice");
 
         let session_key = app
             .sqlcipher_key(
@@ -783,12 +780,12 @@ mod tests {
                 SqlcipherDatabaseKind::Session,
             )
             .unwrap();
-        let projection_key = app
+        let cache_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &cache_path,
+                SqlcipherDatabaseKind::DirectoryCache,
             )
             .unwrap();
 
@@ -796,9 +793,9 @@ mod tests {
             session_key.as_secret_str(),
             repeated_session_key.as_secret_str()
         );
-        assert_ne!(session_key.as_secret_str(), projection_key.as_secret_str());
+        assert_ne!(session_key.as_secret_str(), cache_key.as_secret_str());
         assert!(sqlcipher_salt_path(&session_path).exists());
-        assert!(sqlcipher_salt_path(&projection_path).exists());
+        assert!(sqlcipher_salt_path(&cache_path).exists());
     }
 
     #[test]
@@ -846,18 +843,18 @@ mod tests {
         );
     }
 
-    fn create_legacy_projection(
+    fn create_legacy_database(
         keys: &nostr::prelude::Keys,
-        projection_path: &Path,
+        session_path: &Path,
         value: &str,
     ) -> SqlCipherKey {
         let legacy_key = SqlCipherKey::new(legacy_sqlcipher_key_material(
             "alice",
             keys,
-            SqlcipherDatabaseKind::AccountProjection,
+            SqlcipherDatabaseKind::Session,
         ))
         .unwrap();
-        let conn = Connection::open(projection_path).unwrap();
+        let conn = Connection::open(session_path).unwrap();
         conn.pragma_update(None, "key", legacy_key.as_secret_str())
             .unwrap();
         conn.execute_batch("CREATE TABLE marker (value TEXT NOT NULL);")
@@ -874,21 +871,21 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
-        let legacy_key = create_legacy_projection(&keys, &projection_path, "kept");
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let legacy_key = create_legacy_database(&keys, &session_path, "kept");
 
         let salted_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
 
-        assert!(sqlcipher_salt_path(&projection_path).exists());
-        let conn = Connection::open(&projection_path).unwrap();
+        assert!(sqlcipher_salt_path(&session_path).exists());
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", salted_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -896,7 +893,7 @@ mod tests {
             .unwrap();
         assert_eq!(value, "kept");
 
-        let conn = Connection::open(&projection_path).unwrap();
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", legacy_key.as_secret_str())
             .unwrap();
         assert!(
@@ -927,32 +924,31 @@ mod tests {
             configured
         };
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
 
-        let _legacy_key = create_legacy_projection(&keys, &projection_path, "kept");
+        let _legacy_key = create_legacy_database(&keys, &session_path, "kept");
 
         // Persist the v2 salt and drop the migration marker, mimicking the
         // crash window between salt-write and rekey-commit.
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
         OsRng.fill_bytes(&mut salt);
-        write_sqlcipher_salt(&sqlcipher_salt_path(&projection_path), &salt).unwrap();
-        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&projection_path))
-            .unwrap();
-        assert!(sqlcipher_migration_marker_path(&projection_path).exists());
+        write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
+        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&session_path)).unwrap();
+        assert!(sqlcipher_migration_marker_path(&session_path).exists());
 
         let recovered_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
 
         // Marker cleared, data preserved, DB opens under the recovered v2 key.
-        assert!(!sqlcipher_migration_marker_path(&projection_path).exists());
-        let conn = Connection::open(&projection_path).unwrap();
+        assert!(!sqlcipher_migration_marker_path(&session_path).exists());
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", recovered_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -983,37 +979,36 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
 
         // Create a legacy DB and run a normal migration to a v2 key.
-        let _legacy_key = create_legacy_projection(&keys, &projection_path, "kept");
+        let _legacy_key = create_legacy_database(&keys, &session_path, "kept");
         let v2_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
 
         // The DB is now v2-keyed. Re-introduce a stale marker as if the process
         // had died after committing the rekey but before removing it.
-        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&projection_path))
-            .unwrap();
+        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&session_path)).unwrap();
 
         let recovered_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
 
         assert_eq!(recovered_key.as_secret_str(), v2_key.as_secret_str());
-        assert!(!sqlcipher_migration_marker_path(&projection_path).exists());
-        let conn = Connection::open(&projection_path).unwrap();
+        assert!(!sqlcipher_migration_marker_path(&session_path).exists());
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", recovered_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -1036,31 +1031,31 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
 
-        let legacy_key = create_legacy_projection(&keys, &projection_path, "kept");
+        let legacy_key = create_legacy_database(&keys, &session_path, "kept");
 
         // Persist the v2 salt but write NO migration marker, exactly as the
         // pre-fix vulnerable code did before crashing mid-rekey.
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
         OsRng.fill_bytes(&mut salt);
-        write_sqlcipher_salt(&sqlcipher_salt_path(&projection_path), &salt).unwrap();
-        assert!(sqlcipher_salt_path(&projection_path).exists());
-        assert!(!sqlcipher_migration_marker_path(&projection_path).exists());
+        write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
+        assert!(sqlcipher_salt_path(&session_path).exists());
+        assert!(!sqlcipher_migration_marker_path(&session_path).exists());
 
         let recovered_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
 
         // The existing salt is kept as the v2 salt and the DB is rekeyed to it,
         // so data is preserved and the DB opens under the recovered v2 key.
-        let conn = Connection::open(&projection_path).unwrap();
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", recovered_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -1069,7 +1064,7 @@ mod tests {
         assert_eq!(value, "kept");
 
         // And the legacy key no longer opens it (the rekey really happened).
-        let conn = Connection::open(&projection_path).unwrap();
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", legacy_key.as_secret_str())
             .unwrap();
         assert!(
@@ -1162,25 +1157,25 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
         create_healthy_v2_database(
             "alice",
             &keys,
-            &projection_path,
-            SqlcipherDatabaseKind::AccountProjection,
+            &session_path,
+            SqlcipherDatabaseKind::Session,
         );
 
         let first_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             1,
             "the first open of a database with no cached verdict must probe"
         );
@@ -1190,44 +1185,44 @@ mod tests {
                 .sqlcipher_key(
                     "alice",
                     &keys,
-                    &projection_path,
-                    SqlcipherDatabaseKind::AccountProjection,
+                    &session_path,
+                    SqlcipherDatabaseKind::Session,
                 )
                 .unwrap();
             assert_eq!(key.as_secret_str(), first_key.as_secret_str());
         }
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             1,
             "steady-state reopens of the same database must skip the probe"
         );
     }
 
-    fn probed_projection() -> (tempfile::TempDir, MarmotApp, nostr::prelude::Keys, PathBuf) {
+    fn probed_database() -> (tempfile::TempDir, MarmotApp, nostr::prelude::Keys, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
         create_healthy_v2_database(
             "alice",
             &keys,
-            &projection_path,
-            SqlcipherDatabaseKind::AccountProjection,
+            &session_path,
+            SqlcipherDatabaseKind::Session,
         );
 
         let _ = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
-        assert_eq!(probe_attempts_for_test(&projection_path), 1);
-        (dir, app, keys, projection_path)
+        assert_eq!(probe_attempts_for_test(&session_path), 1);
+        (dir, app, keys, session_path)
     }
 
     #[test]
@@ -1236,37 +1231,36 @@ mod tests {
         // recovery probe, even when a verdict for this database+salt is already
         // cached — the marker means a migration may have been interrupted, and
         // those crash windows keep the mdk#568 self-heal.
-        let (_dir, app, keys, projection_path) = probed_projection();
+        let (_dir, app, keys, session_path) = probed_database();
 
         // Stale marker: the rekey committed but the process died before the
         // marker was cleared. The cached verdict must not suppress the probe.
-        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&projection_path))
-            .unwrap();
+        write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&session_path)).unwrap();
         let _ = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             2,
             "a marker-present open must re-run the recovery probe even with a cached verdict"
         );
-        assert!(!sqlcipher_migration_marker_path(&projection_path).exists());
+        assert!(!sqlcipher_migration_marker_path(&session_path).exists());
 
         // Marker cleared: the steady-state skip applies again.
         let _ = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
-        assert_eq!(probe_attempts_for_test(&projection_path), 2);
+        assert_eq!(probe_attempts_for_test(&session_path), 2);
     }
 
     #[test]
@@ -1276,29 +1270,29 @@ mod tests {
         // invalidates the verdict, so when a legacy-keyed database later
         // appears at the same path (with the salt still durable), the probe
         // runs again and self-heals it.
-        let (_dir, app, keys, projection_path) = probed_projection();
+        let (_dir, app, keys, session_path) = probed_database();
 
         // The database goes away (account/cache reset); the salt survives.
-        remove_sqlite_file_set(&projection_path).unwrap();
-        assert!(!projection_path.exists());
+        remove_sqlite_file_set(&session_path).unwrap();
+        assert!(!session_path.exists());
 
         // A legacy-keyed database appears at the same path.
-        let _legacy_key = create_legacy_projection(&keys, &projection_path, "restored");
+        let _legacy_key = create_legacy_database(&keys, &session_path, "restored");
 
         let recovered_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             2,
             "an invalidated verdict must force the probe again"
         );
-        let conn = Connection::open(&projection_path).unwrap();
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", recovered_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -1318,42 +1312,42 @@ mod tests {
         home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let projection_path = app.legacy_account_projection_path("alice");
-        fs::create_dir_all(projection_path.parent().unwrap()).unwrap();
+        let session_path = app.account_storage_path("alice");
+        fs::create_dir_all(session_path.parent().unwrap()).unwrap();
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
         OsRng.fill_bytes(&mut salt);
-        write_sqlcipher_salt(&sqlcipher_salt_path(&projection_path), &salt).unwrap();
+        write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
 
         let _ = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             0,
             "no database file means no probe and no verdict"
         );
 
-        let _legacy_key = create_legacy_projection(&keys, &projection_path, "appeared");
+        let _legacy_key = create_legacy_database(&keys, &session_path, "appeared");
 
         let recovered_key = app
             .sqlcipher_key(
                 "alice",
                 &keys,
-                &projection_path,
-                SqlcipherDatabaseKind::AccountProjection,
+                &session_path,
+                SqlcipherDatabaseKind::Session,
             )
             .unwrap();
         assert_eq!(
-            probe_attempts_for_test(&projection_path),
+            probe_attempts_for_test(&session_path),
             1,
             "a database never observed under the v2 key must be probed"
         );
-        let conn = Connection::open(&projection_path).unwrap();
+        let conn = Connection::open(&session_path).unwrap();
         conn.pragma_update(None, "key", recovered_key.as_secret_str())
             .unwrap();
         let value: String = conn
@@ -1388,7 +1382,6 @@ mod tests {
         // No marker, intent durable, and rekey committed before process death.
         for kind in [
             SqlcipherDatabaseKind::Session,
-            SqlcipherDatabaseKind::AccountProjection,
             SqlcipherDatabaseKind::DirectoryCache,
         ] {
             for crash_window in 0..3 {

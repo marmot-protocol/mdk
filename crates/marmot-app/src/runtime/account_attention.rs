@@ -150,7 +150,7 @@ async fn read_accounts(
                 }
                 app.ensure_account_state(&current.label)?;
                 let storage = app.account_storage(&current.label)?;
-                // One bounded upgrade/import batch. No selected presentation,
+                // One bounded upgrade batch. No selected presentation,
                 // full-list warm, timeline DTOs, MLS session or network needed.
                 progressed = crate::chat_presentation::maintenance::prepare_base_rows(
                     &storage.app_storage(),

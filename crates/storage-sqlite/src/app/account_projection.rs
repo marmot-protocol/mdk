@@ -3627,8 +3627,8 @@ impl SqliteAppStorage {
     }
 
     /// Unconditional upsert keyed on `(group, member, leaf, platform, server)`.
-    /// Used for the local account's own self-update (always its newest token) and
-    /// legacy import. Inbound gossip from other members goes through
+    /// Used for the local account's own self-update (always its newest token).
+    /// Inbound gossip from other members goes through
     /// [`Self::apply_group_push_token`], which enforces the ordering primitive and
     /// tombstones.
     pub fn upsert_group_push_token(&self, token: &AccountGroupPushToken) -> StorageResult<()> {
@@ -5286,12 +5286,8 @@ pub fn clamp_to_max_future_skew(timestamp: u64, now: u64, max_future_skew_secs: 
 ///
 /// - `(None, None)` — nothing to persist; stays `None`.
 /// - `(None, Some(snapshot))` — a fresh store adopts the snapshot cursor,
-///   clamped to `now + max_future_skew_secs`. The clamp is load-bearing here:
-///   the legacy-import migration (marmot-app's
-///   `migrate_legacy_account_projection_if_needed`) writes a legacy-loaded
-///   state into a brand-new store through this arm, and a pre-clamp-era legacy
-///   projection can carry a cursor poisoned above the ceiling (mdk#182).
-///   Adopting it raw would persist that poison.
+///   clamped to `now + max_future_skew_secs`, so a cursor poisoned above the
+///   ceiling (mdk#182) is never persisted.
 /// - `(Some(stored), None)` — a save that never learned a cursor is
 ///   cursor-neutral: the stored value passes through unchanged, never clamped
 ///   or otherwise moved. Healing a poisoned stored value is the job of a save

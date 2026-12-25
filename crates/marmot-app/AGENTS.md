@@ -1632,8 +1632,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   so neither liveness nor a confirming check moves it; it starts one check per client, local key only), `profile_pseudonyms.rs` (cosmetic display names; not a
   security primitive), `root_runtime_lease.rs` (cross-process exclusive root lease), `usage_diagnostics.rs`
   (`MarmotApp`'s usage-diagnostics consent persistence and the headless-host analytics configuration; it reaches the
-  product collector only through `marmot_observability::wiring`, consent lock before state lock), `projection.rs` (legacy account
-  projection import), `messages/` (`AppMessageIntent` and custom-event intents), `local_open_test_gate.rs` and
+  product collector only through `marmot_observability::wiring`, consent lock before state lock), `messages/`
+  (`AppMessageIntent` and custom-event intents), `local_open_test_gate.rs` and
   `test_support.rs` (test-only gates/helpers, including `ManualSessionClock` / `MarmotApp::with_session_clock_for_test`
   which thread a manual wall and convergence clock into opened `AccountDeviceRuntime`s and `MarmotApp` internal wall-clock reads under `test`/`test-support`), `worker_fences.rs` (named account-worker fences for tests, under
   `test-support`).

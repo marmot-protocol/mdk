@@ -372,7 +372,7 @@ impl Reader {
             {
                 return Err(AppError::RuntimeStopping);
             }
-            // Legacy/imported accounts can lack navigation rows entirely. Repair
+            // Legacy accounts can lack navigation rows entirely. Repair
             // one bounded batch even without an active account worker; selected
             // preparation below remains limited to the requested window.
             crate::chat_presentation::maintenance::prepare_base_rows(

@@ -1039,7 +1039,7 @@ mod live_notifications {
         // keeps the notification task parked, so both the message and the
         // CatchUpCompleted marker are dropped by lag and only storage
         // recovery can surface the candidate.
-        let now_secs = crate::notifications::unix_now_seconds();
+        let now_secs = crate::unix_now_seconds();
         app.notification_settings("alice").unwrap();
         app.record_account_app_event_at(
             "alice",
@@ -1148,7 +1148,7 @@ mod live_notifications {
             });
         }
 
-        let now_secs = crate::notifications::unix_now_seconds();
+        let now_secs = crate::unix_now_seconds();
         let total_messages: u64 = 70;
         let expected_ids: std::collections::HashSet<String> = (1..=total_messages)
             .map(|id| format!("{id:064x}"))
@@ -1276,7 +1276,7 @@ mod live_notifications {
         // message so we can fence deterministically on lag recovery, and
         // publish a GroupJoined that storage recovery cannot rebuild.
         let in_flight_start = runtime.accounts.begin_catch_up_pass_for_test();
-        let now_secs = crate::notifications::unix_now_seconds();
+        let now_secs = crate::unix_now_seconds();
         app.notification_settings("alice").unwrap();
         app.record_account_app_event_at(
             "alice",
@@ -8121,36 +8121,13 @@ async fn a_startup_that_keeps_progressing_outlives_the_ready_wait() {
     // Another caller runs that open, as the directory's block-list reconcile
     // does while a second device's worker waits on the database's open lock.
     // Each hold is shorter than the wait, and progress comes between them: the
-    // migrations, then the session step. The legacy projection import that
-    // follows the open is where the stage is held after them.
+    // migrations, then the session step.
     let hold = APP_RUNTIME_ACCOUNT_READY_WAIT * 2 / 3;
     let dir = tempfile::tempdir().expect("tempdir");
     let app = MarmotApp::with_relays(dir.path(), vec![]);
     app.account_home()
         .create_account("alice")
         .expect("create alice");
-    let keys = app
-        .account_home()
-        .load_signing_keys("alice")
-        .expect("alice keys");
-    let legacy_path = app.legacy_account_projection_path("alice");
-    let legacy_key = app
-        .sqlcipher_key(
-            "alice",
-            &keys,
-            &legacy_path,
-            crate::SqlcipherDatabaseKind::AccountProjection,
-        )
-        .expect("legacy projection key");
-    crate::LegacyAccountProjectionDb::open(legacy_path, &legacy_key).expect("legacy projection");
-    let (import_reached_tx, import_reached) = std::sync::mpsc::channel();
-    let (import_proceed, import_proceed_rx) = std::sync::mpsc::channel::<()>();
-    let import_gate = StdMutex::new((import_reached_tx, import_proceed_rx));
-    app.set_legacy_projection_open_hook_for_test(Arc::new(move || {
-        let (reached, proceed) = &*import_gate.lock().expect("import gate");
-        let _ = reached.send(());
-        let _ = proceed.recv();
-    }));
     let runtime = MarmotAppRuntime::new(app.clone());
     let (state_reached, state_proceed) =
         install_local_open_gate_at(&app, "alice", AccountStartupStage::AccountState);
@@ -8168,10 +8145,8 @@ async fn a_startup_that_keeps_progressing_outlives_the_ready_wait() {
     .await
     .expect("open task")
     .expect("another caller opens alice's database");
-    state_proceed.send(()).expect("release the worker's open");
-    wait_for_test_signal(import_reached, "alice legacy import").await;
     tokio::time::advance(hold).await;
-    import_proceed.send(()).expect("release the import");
+    state_proceed.send(()).expect("release the worker's open");
     wait_for_test_signal(session_reached, "alice session open").await;
     tokio::time::advance(hold).await;
     session_proceed.send(()).expect("release the session open");

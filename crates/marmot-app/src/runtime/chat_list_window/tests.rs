@@ -872,7 +872,7 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
     let f = Fixture::new(20);
     let sender = nostr::prelude::Keys::generate().public_key().to_hex();
     // Newer than the fixture's empty chats, so the row stays in the window.
-    let now = crate::notifications::unix_now_seconds();
+    let now = crate::unix_now_seconds();
     f.store
         .app_storage()
         .record_app_event(&storage_sqlite::StoredAppEvent {

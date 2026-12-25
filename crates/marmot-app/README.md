@@ -181,9 +181,9 @@ The runtime owns these local SQLite stores:
 
 - **Per-account session database** (`accounts/<label>/session.sqlite`, SQLCipher): authoritative protocol and recovery
   state plus app projections: joined groups, app-component profile/image/admin/Nostr-routing projections, pending invite
-  confirmation state, seen relay events, and sent/received message projections. It has a numbered migration history.
-  The older `accounts/<label>/app.sqlite3` legacy projection database is imported once (tracked by the
-  `legacy-account-projection-v1` marker) and then superseded.
+  confirmation state, seen relay events, and sent/received message projections. It has a numbered migration history;
+  [the storage policy](../../docs/marmot-architecture/storage-format-v2.md#operational-policy) names the oldest version
+  it upgrades from directly.
 - **Per-account directory cache** (`accounts/<label>/app-cache.sqlite3`, SQLCipher): the Nostr user directory —
   local-account links, profile metadata, follow-list caches, bounded search-graph edges, discovered user relay lists,
   and KeyPackages. A root-level `app-cache.sqlite3` is a legacy location that is migrated and then removed.

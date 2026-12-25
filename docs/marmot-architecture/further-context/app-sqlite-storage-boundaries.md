@@ -1,7 +1,7 @@
 ---
 title: "App SQLite Storage Boundaries"
 created: 2026-09-04
-updated: 2026-09-06
+updated: 2026-12-25
 tags: [marmot, app-core, sqlite, storage, migrations]
 status: current-implementation
 ---
@@ -36,9 +36,11 @@ assuming the two SQLite commits are atomic.
 
 ## Legacy Imports
 
-The root-level `app-cache.sqlite3` is a legacy plaintext directory location that is imported and removed. Likewise,
-`accounts/<label>/app.sqlite3` is a legacy projection database imported once into `session.sqlite`. Neither is a fourth
-current store.
+The root-level `app-cache.sqlite3` is a legacy plaintext directory location that is imported and removed. It is not a
+fourth current store.
+
+`accounts/<label>/app.sqlite3` belonged to development builds from before 0.9.0, and no release wrote it. MDK no longer
+reads it. Any copy still on disk is deleted with the account.
 
 ## Migration Domains
 
@@ -84,7 +86,7 @@ rows remain untouched; new databases do not create them.
 
 The shared store retains the unencrypted, owner-only operational posture documented in
 [storage-sqlite migrations](../../../crates/storage-sqlite/README.md#migrations). Directory mirroring/reconciliation,
-session storage, app-cache migrations, and the retired app-projection import are unchanged.
+session storage, and app-cache migrations are unchanged.
 
 Each store needs an independent schema identity because its release cadence, rollback behavior, and durability
 contract can diverge. A session migration version must never be treated as the version of either cache.

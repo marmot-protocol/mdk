@@ -2989,13 +2989,6 @@ pub(crate) fn unix_now_ms() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-pub(crate) fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 #[cfg(test)]
 pub(crate) fn decrypt_push_token_for_test(
     blob: &[u8],

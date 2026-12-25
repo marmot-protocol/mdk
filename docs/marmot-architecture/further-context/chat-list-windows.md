@@ -1,7 +1,7 @@
 ---
 title: "Bounded live chat-list windows"
 created: 2026-09-14
-updated: 2026-11-06
+updated: 2026-12-25
 status: implementation
 ---
 
@@ -82,7 +82,7 @@ chat rows are still missing, their ordering is not yet known. Each read initiali
 one bounded base-row batch locally, even without an account worker. Initial open
 retries preparation after yielding until those rows are ready, or the caller cancels,
 the account resets, or the runtime shuts down. Other initial read errors are returned.
-This one-time base initialization can scale with an imported account and its retained
+This one-time base initialization can scale with an account's retained
 history; it never presents a misleading partial/empty list. Subsequent read failures
 remain explicit and retry inside the actor. This is distinct from unrelated
 selected-presentation work, which does not block an otherwise ready window.

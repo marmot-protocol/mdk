@@ -1,7 +1,7 @@
 ---
 title: "Storage Format v2"
 created: 2026-08-13
-updated: 2026-11-04
+updated: 2026-12-25
 tags: [marmot, storage, sqlite, migration, encoding]
 status: current
 ---
@@ -398,7 +398,9 @@ the obsolete pre-#1406 claim that retained anchors still contain messages.
 
 ## Operational policy
 
-- Upgrade is automatic through numbered transactional migrations.
+- Upgrade is automatic through numbered transactional migrations. 0.9.12 is
+  the oldest version that must upgrade directly; the compatibility fixture
+  below pins its database.
 - Downgrade across migration 47 is unsupported: an older binary refuses the
   newer migration before reading account data. Current callers receive the
   typed `StorageError::UnsupportedSchemaVersion { found, latest_supported }`;

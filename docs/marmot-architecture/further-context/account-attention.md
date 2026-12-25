@@ -1,7 +1,7 @@
 ---
 title: "Independent account attention"
 created: 2026-09-14
-updated: 2026-09-15
+updated: 2026-12-25
 status: implementation
 ---
 
@@ -63,10 +63,10 @@ only when there are no unread messages. Acceptance replaces invitation attention
 retained eligible counts without marking history read. Source-state changes update
 the invitation key transactionally, even before a display-row refresh.
 
-Cold account-state import remains a one-time prerequisite. Missing base rows use
+Opening a cold account's database remains a one-time prerequisite. Missing base rows use
 one existing bounded preparation batch per attempt, then report `Preparing` until
 complete. No selected-presentation preparation or legacy full-list warm is needed.
-The ready aggregate's bounded work does not imply a constant-time cold import.
+The ready aggregate's bounded work does not imply a constant-time cold open.
 
 ## Invalidation and recovery
 
