@@ -127,8 +127,8 @@ current handle's snapshot.
 Report the actually visible message using `set_visible_anchor` before paging
 beyond the retained 200-row context. Paging preserves that anchor, so a saturated
 page can return unchanged rows while stored-history flags remain true. Keep pixel
-offsets on the client. `return_to_latest` resumes following arrivals and retains
-the current row budget. Explicit jumps to missing targets return
+offsets on the client. `return_to_latest` resumes following arrivals with the
+window's `initial_rows`; paging grows it again on demand. Explicit jumps to missing targets return
 `ConversationWindowMessageNotRetained` (C status `MARMOT_STATUS_CONVERSATION_WINDOW_MESSAGE_NOT_RETAINED`).
 Keep the existing window and viewport on this error; further commands and updates
 remain available. Other `ConversationWindowQuery` errors are terminal and require

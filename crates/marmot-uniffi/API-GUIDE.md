@@ -3029,7 +3029,7 @@ Report a row in the installed replacement, not a pixel offset. No read acknowled
 
 **Current.**
 
-Resume following new arrivals. Retains the current row budget (up to 200).
+Resume following new arrivals, with as many rows as the window opened with.
 
 ### `ConversationWindowSubscription::jump_to_message`
 

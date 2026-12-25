@@ -371,7 +371,7 @@ impl ConversationWindowSubscription {
         self.command(timeout_ms, self.commands.set_visible_anchor(&revision, &id))
             .await
     }
-    /// Resume following new arrivals. Retains the current row budget (up to 200).
+    /// Resume following new arrivals, with as many rows as the window opened with.
     pub async fn return_to_latest(
         &self,
         revision: ConversationWindowRevisionFfi,

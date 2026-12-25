@@ -492,6 +492,16 @@ async fn return_to_latest_from_history_uses_send_checkpoint_before_relay_release
     })
     .await
     .unwrap();
+    // The checkpoint must match the tail's own size, not the paged window's.
+    window.snapshot = window
+        .window_handle()
+        .page(
+            &window.snapshot.revision,
+            crate::runtime::ConversationPageDirection::Newer,
+            10,
+        )
+        .await
+        .unwrap();
     h.relay.block_next_publish();
     let sender = runtime.clone();
     let group = h.group.clone();
@@ -548,5 +558,6 @@ async fn return_to_latest_from_history_uses_send_checkpoint_before_relay_release
             .any(|row| row.plaintext == "latest checkpoint message"
                 && row.source_message_id_hex.is_none())
     );
+    assert_eq!(snapshot.anchors.len(), 10);
     runtime.shutdown_and_close().await.unwrap();
 }
