@@ -1937,18 +1937,6 @@ pub struct AccountKeyPackageRelayEvent {
     pub is_current: bool,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct KeyPackageDeletionTarget {
-    pub event_id_hex: String,
-    pub source_relays: Vec<TransportEndpoint>,
-}
-
-#[derive(Debug)]
-pub(crate) struct KeyPackageDeletionResult {
-    pub event_id_hex: String,
-    pub result: Result<usize, AppError>,
-}
-
 /// Per-account unread aggregate, suitable for an account-switcher and
 /// application badge (mdk#461, mdk#1460). Computed from each account's
 /// materialized chat-list projection without loading a full session/timeline,
@@ -7830,134 +7818,54 @@ impl MarmotApp {
         event_id_hex: &str,
         source_relays: Vec<TransportEndpoint>,
     ) -> Result<usize, AppError> {
-        let mut outcomes = self
-            .delete_key_package_events(
-                label,
-                vec![KeyPackageDeletionTarget {
-                    event_id_hex: event_id_hex.to_owned(),
-                    source_relays,
-                }],
-            )
-            .await?;
-        outcomes
-            .pop()
-            .expect("single-event deletion batch returns one outcome")
-            .result
-    }
-
-    pub(crate) async fn delete_key_package_events(
-        &self,
-        label: &str,
-        targets: Vec<KeyPackageDeletionTarget>,
-    ) -> Result<Vec<KeyPackageDeletionResult>, AppError> {
         let account = self.account_home().account(label)?;
         let signer = self.account_signer_for_summary(&account)?;
         let account_id_hex = account.account_id_hex;
         let account_id = MemberId::new(hex::decode(&account_id_hex)?);
-        let mut results = targets
-            .iter()
-            .map(|target| KeyPackageDeletionResult {
-                event_id_hex: target.event_id_hex.clone(),
-                result: Err(AppError::Publish("deletion was not attempted".to_owned())),
-            })
-            .collect::<Vec<_>>();
-        let mut requests = Vec::new();
-        let mut request_indices = Vec::new();
-
-        for (index, target) in targets.into_iter().enumerate() {
-            let event_id_hex = match parse_key_package_event_id_hex(&target.event_id_hex) {
-                Ok(event_id_hex) => event_id_hex,
-                Err(error) => {
-                    results[index].result = Err(error);
-                    continue;
-                }
-            };
-            let endpoints = if target.source_relays.is_empty() {
-                match self
-                    .directory()
-                    .account_relay_list_status_for_account_id(&account_id_hex)
-                    .map_err(AppError::from)
-                    .and_then(|relay_lists| self.key_package_endpoints(label, &relay_lists))
-                {
-                    Ok(endpoints) => endpoints,
-                    Err(error) => {
-                        results[index].result = Err(error);
-                        continue;
-                    }
-                }
-            } else {
-                target.source_relays
-            };
-            if endpoints.is_empty() {
-                results[index].result = Err(AppError::MissingRelayLists(vec![
-                    MissingRelayListKind::Nip65,
-                ]));
-                continue;
-            }
-            let endpoints = match self
-                .inner
-                .relay_plane
-                .sanitize_relay_endpoints(endpoints, "key package deletion publish")
-            {
-                Ok(endpoints) => endpoints,
-                Err(error) => {
-                    results[index].result = Err(AppError::Transport(
-                        cgka_traits::TransportAdapterError::Publish(error),
-                    ));
-                    continue;
-                }
-            };
-            requests.push(NostrEventPublishRequest {
-                endpoints,
-                event: NostrTransportEvent::new_unsigned_at(
-                    account_id_hex.clone(),
-                    5,
-                    vec![
-                        vec!["e".into(), event_id_hex],
-                        vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-                    ],
-                    String::new(),
-                    self.wall_now_seconds(),
-                ),
-                required_acks: 1,
-            });
-            request_indices.push(index);
+        let event_id_hex = parse_key_package_event_id_hex(event_id_hex)?;
+        let endpoints = if source_relays.is_empty() {
+            let relay_lists = self
+                .directory()
+                .account_relay_list_status_for_account_id(&account_id_hex)?;
+            self.key_package_endpoints(label, &relay_lists)?
+        } else {
+            source_relays
+        };
+        if endpoints.is_empty() {
+            return Err(AppError::MissingRelayLists(vec![
+                MissingRelayListKind::Nip65,
+            ]));
         }
-
-        if !requests.is_empty() {
-            let relay_client =
-                self.relay_client_for_account_id(&account_id_hex, signer.as_nostr_signer());
-            let outcomes = relay_client
-                .publish_events_for_account(&account_id, &requests)
-                .await;
-            for (index, outcome) in request_indices.into_iter().zip(outcomes) {
-                results[index].result = match outcome {
-                    Ok(outcome) if !outcome.accepted.is_empty() => Ok(outcome.accepted.len()),
-                    Ok(_) => Err(AppError::Publish(
-                        "relay acknowledged zero key package deletions".to_owned(),
-                    )),
-                    Err(error) => Err(error.into()),
-                };
-            }
+        let endpoints = self
+            .inner
+            .relay_plane
+            .sanitize_relay_endpoints(endpoints, "key package deletion publish")
+            .map_err(cgka_traits::TransportAdapterError::Publish)?;
+        let event = transport_nostr_adapter::key_package_event_deletion_event(
+            &account_id,
+            &event_id_hex,
+            self.wall_now_seconds(),
+        );
+        let outcome = self
+            .relay_client_for_account_id(&account_id_hex, signer.as_nostr_signer())
+            .publish_event_for_account(&account_id, &endpoints, &event, 1)
+            .await?;
+        if outcome.accepted.is_empty() {
+            return Err(AppError::Publish(
+                "relay acknowledged zero key package deletions".to_owned(),
+            ));
         }
-
         let path = self.key_package_record_path(label);
-        for result in &mut results {
-            if result.result.is_err() {
-                continue;
-            }
-            if let Ok(record) = read_json::<KeyPackageRecord>(&path)
-                && record.key_package_event_id == result.event_id_hex
-            {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => result.result = Err(err.into()),
-                }
+        if let Ok(record) = read_json::<KeyPackageRecord>(&path)
+            && record.key_package_event_id == event_id_hex
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
         }
-
-        Ok(results)
+        Ok(outcome.accepted.len())
     }
 
     fn key_package_record_path(&self, label: &str) -> PathBuf {

@@ -19,8 +19,7 @@ use crate::AccountKeyPackageInventoryEntry;
 use crate::client::boxed;
 use crate::runtime::{AccountSetupReadiness, AccountSetupRequest, SignOutOptions};
 use crate::{
-    AccountKeyPackageLocalState, KeyPackageDeletionTarget, MarmotApp, MarmotAppConfig,
-    MarmotAppRuntime, MarmotRelayPlane,
+    AccountKeyPackageLocalState, MarmotApp, MarmotAppConfig, MarmotAppRuntime, MarmotRelayPlane,
 };
 
 const DIRECTORY: &str = "wss://directory.example";
@@ -494,7 +493,7 @@ async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targets() {
+async fn listing_does_not_publish_and_deletion_uses_explicit_targets() {
     let (_dir, app, account, fetcher, relay) = inventory_fixture();
     let [older, newer, _other] = same_slot_events(&app, &account).await;
     seed_fetcher(
@@ -511,31 +510,31 @@ async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targe
     assert!(relay.attempted_events().is_empty());
     assert!(relay.published_events.lock().unwrap().is_empty());
 
-    let results = app
-        .delete_key_package_events(
-            &account.label,
-            vec![
-                KeyPackageDeletionTarget {
-                    event_id_hex: older.id.clone(),
-                    source_relays: vec![endpoint(DIRECTORY)],
-                },
-                KeyPackageDeletionTarget {
-                    event_id_hex: newer.id.clone(),
-                    source_relays: vec![endpoint("wss://second.example")],
-                },
-            ],
-        )
+    let accepted = app
+        .delete_key_package_event(&account.label, &older.id, vec![endpoint(DIRECTORY)])
         .await
         .unwrap();
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].event_id_hex, older.id);
-    assert_eq!(results[1].event_id_hex, newer.id);
+    assert_eq!(accepted, 1);
+    let error = app
+        .delete_key_package_event(
+            &account.label,
+            &newer.id,
+            vec![endpoint("wss://second.example")],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            crate::AppError::Transport(cgka_traits::TransportAdapterError::Publish(reason))
+                if reason == "injected publish failure"
+        ),
+        "{error:?}"
+    );
     let attempts = relay.attempted_events();
     assert_eq!(attempts.len(), 2);
-    for (event, outcome) in attempts.iter().zip(&results) {
-        assert_eq!(event.kind, 5);
-        assert_eq!(event.tag_value("e"), Some(outcome.event_id_hex.as_str()));
-    }
+    assert_eq!(attempts[0].tag_value("e"), Some(older.id.as_str()));
+    assert_eq!(attempts[1].tag_value("e"), Some(newer.id.as_str()));
     assert_eq!(
         relay.attempted_routes(),
         [
@@ -544,12 +543,6 @@ async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targe
         ]
     );
     assert_eq!(kind5_targets(&relay), [older.id]);
-    assert!(matches!(results[0].result, Ok(1)));
-    assert!(matches!(
-        &results[1].result,
-        Err(crate::AppError::Transport(cgka_traits::TransportAdapterError::Publish(reason)))
-            if reason == "injected publish failure"
-    ));
 }
 
 fn runtime_inventory_fixture() -> impl Future<

@@ -8449,67 +8449,7 @@ async fn key_package_cutover_replacement_intent_survives_cache_retirement_and_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn key_package_deletion_batch_preserves_partial_results_and_cache_ownership() {
-    let directory = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(directory.path())
-        .create_account("delete-batch")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    relay.script([true, false]);
-    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let first_event_id = "11".repeat(32);
-    let retained_event_id = "22".repeat(32);
-    write_json(
-        app.key_package_record_path(&account.label),
-        &KeyPackageRecord {
-            account_label: account.label.clone(),
-            account_id_hex: account.account_id_hex,
-            key_package_id: "current-slot".into(),
-            key_package_ref_hex: "33".repeat(32),
-            key_package_event_id: retained_event_id.clone(),
-            published_at: 1,
-            key_package_hex: "00".into(),
-        },
-    )
-    .unwrap();
-
-    let results = app
-        .delete_key_package_events(
-            &account.label,
-            vec![
-                KeyPackageDeletionTarget {
-                    event_id_hex: first_event_id,
-                    source_relays: vec![
-                        TransportEndpoint("wss://relay.example".into()),
-                        TransportEndpoint("wss://relay.example".into()),
-                    ],
-                },
-                KeyPackageDeletionTarget {
-                    event_id_hex: retained_event_id,
-                    source_relays: vec![TransportEndpoint("wss://second.example".into())],
-                },
-            ],
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(results.len(), 2);
-    assert!(results[0].result.is_ok());
-    assert!(results[1].result.is_err());
-    assert_eq!(
-        relay.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "all deletion events must use one batch publisher"
-    );
-    assert!(
-        app.key_package_record_path(&account.label).exists(),
-        "one acknowledged event must not clear another event's retained cache"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_key_package_deletion_uses_batch_and_requires_ack_before_cache_removal() {
+async fn manual_key_package_deletion_requires_ack_before_cache_removal() {
     let directory = tempfile::tempdir().unwrap();
     let account = AccountHome::open(directory.path())
         .create_account("manual-delete")
@@ -8552,11 +8492,6 @@ async fn manual_key_package_deletion_uses_batch_and_requires_ack_before_cache_re
     .await
     .unwrap();
     assert!(!app.key_package_record_path(&account.label).exists());
-    assert_eq!(
-        relay.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "manual deletion must route through the one-item batch"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8574,23 +8509,14 @@ async fn key_package_deletion_routes_endpoints_through_relay_safety_policy() {
     .unwrap()
     .with_test_relay_client(relay.clone());
 
-    let result = app
-        .delete_key_package_events(
-            &account.label,
-            vec![KeyPackageDeletionTarget {
-                event_id_hex: "66".repeat(32),
-                source_relays: vec![TransportEndpoint("ws://127.0.0.1:7777".into())],
-            }],
-        )
-        .await
-        .unwrap()
-        .remove(0);
-    assert!(result.result.is_err());
-    assert_eq!(
-        relay.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "unsafe endpoint must be rejected before publisher invocation"
-    );
+    app.delete_key_package_event(
+        &account.label,
+        &"66".repeat(32),
+        vec![TransportEndpoint("ws://127.0.0.1:7777".into())],
+    )
+    .await
+    .expect_err("an unsafe endpoint is refused");
+    assert!(relay.attempted_events().is_empty());
 
     let dev_directory = tempfile::tempdir().unwrap();
     let dev_account = AccountHome::open(dev_directory.path())
@@ -8603,24 +8529,15 @@ async fn key_package_deletion_routes_endpoints_through_relay_safety_policy() {
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     )
     .with_test_relay_client(dev_relay.clone());
-    let result = dev_app
-        .delete_key_package_events(
+    dev_app
+        .delete_key_package_event(
             &dev_account.label,
-            vec![KeyPackageDeletionTarget {
-                event_id_hex: "77".repeat(32),
-                source_relays: vec![TransportEndpoint("ws://127.0.0.1:7777".into())],
-            }],
+            &"77".repeat(32),
+            vec![TransportEndpoint("ws://127.0.0.1:7777".into())],
         )
         .await
-        .unwrap()
-        .remove(0);
-    assert!(result.result.is_ok());
-    assert_eq!(
-        dev_relay
-            .batch_calls
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+        .unwrap();
+    assert_eq!(dev_relay.attempted_events().len(), 1);
 }
 
 #[test]
