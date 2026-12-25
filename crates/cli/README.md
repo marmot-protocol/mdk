@@ -379,8 +379,9 @@ original `requested_initial_admins`. An unavailable invitee receives no admin ri
 `groups management` mirrors the MarmotKit management state (`is_self_admin`, `can_invite`, `can_leave`,
 `requires_self_demote_before_leave`, `leave_blocked`, `can_enable_disbanding`, `can_disband`,
 `has_disbanding_blockers`, `own_account_blocks_disbanding`, `disbanding_blockers` (filled only for an active admin),
-per-member `member_actions`). Leave hints use the shared core capability selector and remain advisory; the command
-rechecks current authority. `can_leave` is false for unaccepted invitations and unrecoverable groups.
+per-member `member_actions`). Every hint uses the shared core capability selector and remains advisory; the command
+rechecks current authority. An unaccepted invitation, a pending leave and an unrecoverable group allow none of the
+`can_` actions.
 Leave demotes an eligible nonlast admin account itself before its ordinary departure, so
 `requires_self_demote_before_leave` is false: the last active admin account is refused before a new shared invitation
 choice or departure publication, and a committed demotion remains if a later departure fails. With
