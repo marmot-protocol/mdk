@@ -283,8 +283,7 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<storage_sqlite::SqliteAccountStorage, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         self.account_storage(&account.label)
     }
     pub(crate) fn draft_commit_observer(
@@ -540,8 +539,7 @@ impl MarmotApp {
         reply_to_message_id_hex: Option<&str>,
         mut media_attachments: Vec<MessageDraftAttachment>,
     ) -> Result<MessageDraft, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         validate_message_draft_attachments(&media_attachments)?;
         for attachment in &mut media_attachments {
             sanitize_draft_inline_attachment(&mut attachment.plaintext);
@@ -567,8 +565,7 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let storage = self.account_storage(&account.label)?;
         let head = self.releasing_draft_files(&account.label, &storage, group_id_hex, || {
             Ok(storage
