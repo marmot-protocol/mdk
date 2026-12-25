@@ -2055,6 +2055,7 @@ fn register_connection_functions(connection: &rusqlite::Connection) -> StorageRe
     rusqlite::vtab::array::load_module(connection).storage()?;
     crate::base::text_search::register_search_functions(connection).storage()?;
     crate::base::agent_threads::register_agent_thread_functions(connection).storage()?;
+    crate::base::event_version::register_event_version_function(connection).storage()?;
     crate::base::polls::register_poll_functions(connection).storage()
 }
 

@@ -22,7 +22,7 @@ storage. Keep those in adapters or the app layer above this crate.
 | Path | Owns |
 | --- | --- |
 | `src/lib.rs` | Public exports and Nostr/Marmot constants. |
-| `src/event.rs` | `NostrTransportEvent` DTO and `TransportMessage` conversion. |
+| `src/event.rs` | `NostrTransportEvent` DTO and `TransportMessage` conversion, and `EventVersion`, the one order of a replaceable event's versions. |
 | `src/peeler.rs` | `TransportPeeler` implementation for Nostr/MLS group messages (`NostrMlsPeeler`). |
 | `src/inbox_sealer.rs` | `InboxSealer` implementation for the account inbox (`NostrInboxSealer`), and `sealed_welcome_event_len`, the exact length of a sealed Welcome event. |
 | `src/nip59.rs` | `gift_wrap_rumor`, `gift_wrap_rumor_with_pow`, and `fuzzed_rumor_timestamp`: the one NIP-59 wrap construction (with bounded NIP-13 PoW and two-day rumor timestamp randomization) shared by Welcomes, recovery controls, and moderation reports. |

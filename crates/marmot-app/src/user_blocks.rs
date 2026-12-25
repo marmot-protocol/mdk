@@ -8,7 +8,7 @@ use nostr_directory::error::{DirectoryError, blocking_directory_task};
 use std::sync::Arc;
 use storage_sqlite::{PendingBlockPublication, StoredBlockList};
 use transport_nostr::DirectoryEventQuery;
-use transport_nostr_peeler::{NostrTransportEvent, SdkSigner};
+use transport_nostr_peeler::{EventVersion, NostrTransportEvent, SdkSigner};
 
 use nostr_directory::MUTE_LIST_KIND;
 pub use storage_sqlite::{BlockListSnapshot, BlockedUser};
@@ -231,15 +231,14 @@ impl MarmotApp {
         if !outcome.complete {
             return Err(AppError::BlockListUnavailable);
         }
-        let mut events = outcome
+        let newest = outcome
             .records
             .into_iter()
             .map(|r| r.event)
             .filter(|e| e.kind == MUTE_LIST_KIND && e.pubkey == account.account_id_hex)
-            .collect::<Vec<_>>();
-        events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-        if let Some(event) = events.first() {
-            self.adopt_block_event(label, event).await?;
+            .max_by(|a, b| a.version().cmp(&b.version()));
+        if let Some(event) = newest {
+            self.adopt_block_event(label, &event).await?;
         }
         if self
             .account_storage(label)?
@@ -382,8 +381,7 @@ impl MarmotApp {
 
 fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
     current.event_id.is_empty()
-        || event.created_at > current.event_created_at
-        || (event.created_at == current.event_created_at && event.id < current.event_id)
+        || event.version() > EventVersion::new(current.event_created_at, &current.event_id)
 }
 fn block_entries(list: &StoredBlockList, own: &str) -> Vec<(String, bool)> {
     list.public_tags

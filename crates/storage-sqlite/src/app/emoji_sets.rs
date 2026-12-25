@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::base::event_version::{require_canonical_event_id, supersedes};
 use crate::{SqliteAppStorage, SqliteResultExt, u64_to_i64, usize_to_i64};
 
 /// Discovered sets returned by one listing.
@@ -109,11 +110,10 @@ pub enum EmojiSetInstallOutcome {
 }
 
 impl SqliteAppStorage {
-    /// Replace one discovered set when the incoming version wins NIP-01
-    /// replacement (newer `created_at`, then the lowest event id). The set
-    /// row and its entries change in one transaction.
+    /// Replace one discovered set when the incoming version supersedes the
+    /// stored one. The set row and its entries change in one transaction.
     pub fn replace_emoji_set_if_newer(&self, set: &StoredEmojiSet) -> StorageResult<bool> {
-        require_canonical_event_id(&set.version)?;
+        require_canonical_event_id(&set.version.event_id_hex)?;
         let skipped_json = serde_json::to_string(&set.skipped)
             .map_err(|err| StorageError::Serialization(err.to_string()))?;
         self.connection.with_transaction(|| {
@@ -324,7 +324,7 @@ impl SqliteAppStorage {
         emoji: &[(StoredInstalledEmoji, Vec<u8>)],
         limits: EmojiSetInstallLimits,
     ) -> StorageResult<EmojiSetInstallOutcome> {
-        require_canonical_event_id(&set.version)?;
+        require_canonical_event_id(&set.version.event_id_hex)?;
         if emoji.is_empty() {
             return Err(StorageError::Backend(
                 "an installed emoji set needs at least one emoji".to_owned(),
@@ -519,34 +519,16 @@ impl SqliteAppStorage {
     }
 }
 
-/// An empty or non-canonical id would read as "no stored version" or win
-/// every tie; reject it before writing.
-fn require_canonical_event_id(version: &StoredEmojiSetVersion) -> StorageResult<()> {
-    let id = version.event_id_hex.as_bytes();
-    if id.len() == 64
-        && id
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(StorageError::Backend(
-            "emoji set event id must be 64 lowercase hex characters".to_owned(),
-        ))
-    }
-}
-
 fn replacement_wins(
     existing: Option<&StoredEmojiSetVersion>,
     incoming: &StoredEmojiSetVersion,
 ) -> bool {
-    match existing {
-        None => true,
-        Some(existing) if incoming.created_at != existing.created_at => {
-            incoming.created_at > existing.created_at
-        }
-        Some(existing) => incoming.event_id_hex < existing.event_id_hex,
-    }
+    existing.is_none_or(|existing| {
+        supersedes(
+            (incoming.created_at, &incoming.event_id_hex),
+            (existing.created_at, &existing.event_id_hex),
+        )
+    })
 }
 
 fn emoji_set_version_tx(

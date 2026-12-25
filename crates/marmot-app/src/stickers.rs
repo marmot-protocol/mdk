@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::image_inspect::{self, InspectedImage};
 use crate::media::fetch_blossom_blob_limited;
 use crate::{AppError, MarmotApp, ReceivedMessage, unix_now_seconds};
-use transport_nostr_peeler::NostrTransportEvent;
+use transport_nostr_peeler::{EventVersion, NostrTransportEvent};
 
 const STICKER_PACK_KIND: u16 = 30031;
 const USER_STICKER_PACKS_KIND: u16 = 10031;
@@ -968,7 +968,7 @@ async fn refresh_installed_base(
             "installed sticker list read did not complete".into(),
         ));
     }
-    let mut candidates = fetched
+    let newest = fetched
         .events
         .into_iter()
         .filter(|event| {
@@ -982,14 +982,8 @@ async fn refresh_installed_base(
             let list = installed_pack_list(&event.tags);
             (list.len() <= MAX_INSTALLED_PACKS).then_some((event, list))
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|(left, _), (right, _)| {
-        right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    if let Some((event, list)) = candidates.into_iter().next() {
+        .max_by_key(|(event, _)| EventVersion::from(event));
+    if let Some((event, list)) = newest {
         let version = StoredStickerPackVersion {
             event_id_hex: event.id.to_hex(),
             created_at: event.created_at.as_secs(),

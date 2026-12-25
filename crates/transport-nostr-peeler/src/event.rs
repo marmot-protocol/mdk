@@ -5,9 +5,10 @@ use crate::{
 use cgka_traits::WallClock;
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{MemberId, MessageId};
-use nostr::prelude::Event;
+use nostr::prelude::{Event, EventId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::io::Write as _;
 
 /// Nostr event shape consumed and produced at the peeler boundary.
@@ -27,7 +28,32 @@ pub struct NostrTransportEvent {
     pub sig: Option<String>,
 }
 
+/// One version of a replaceable event. Of several, the greatest is the one
+/// relays keep (NIP-01): the latest and, among equally late ones, the one with
+/// the lowest id.
+///
+/// `Id` is an [`EventId`] or its lowercase hex, which sort alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EventVersion<Id>(u64, Reverse<Id>);
+
+impl<Id> EventVersion<Id> {
+    pub fn new(created_at: u64, id: Id) -> Self {
+        Self(created_at, Reverse(id))
+    }
+}
+
+impl From<&Event> for EventVersion<EventId> {
+    fn from(event: &Event) -> Self {
+        Self::new(event.created_at.as_secs(), event.id)
+    }
+}
+
 impl NostrTransportEvent {
+    /// Where this event stands among the versions of a replaceable event.
+    pub fn version(&self) -> EventVersion<&str> {
+        EventVersion::new(self.created_at, &self.id)
+    }
+
     /// Convert a Nostr event into the raw transport message the engine ingests.
     ///
     /// This checks the event hash and routing shape, not the signature. Inbound
@@ -382,6 +408,26 @@ mod tests {
             .finalize_unsigned(pubkey);
         assert_eq!(event.created_at, 1_700_001_234);
         assert_eq!(event.id, expected.compute_id().to_hex());
+    }
+
+    #[test]
+    fn the_greatest_event_version_is_the_one_relays_keep() {
+        let keys = Keys::generate();
+        let event = |created_at, content| {
+            EventBuilder::new(Kind::Metadata, content)
+                .custom_created_at(NostrTimestamp::from_secs(created_at))
+                .finalize(&keys)
+                .unwrap()
+        };
+        let mut tied = [event(2, "a"), event(2, "b")];
+        tied.sort_by_key(|event| event.id.to_hex());
+        let [kept, higher_id] = tied;
+        for replaced in [higher_id, event(1, "earlier")] {
+            assert!(EventVersion::from(&kept) > EventVersion::from(&replaced));
+            let [kept, replaced] = [&kept, &replaced]
+                .map(|event| NostrTransportEvent::from_nostr_event(event).unwrap());
+            assert!(kept.version() > replaced.version());
+        }
     }
 
     fn group_event(created_at: u64, tags: Vec<Vec<String>>) -> NostrTransportEvent {

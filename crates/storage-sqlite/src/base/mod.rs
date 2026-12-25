@@ -5,6 +5,7 @@ pub(crate) mod agent_threads;
 mod boundary_tests;
 pub(crate) mod codec;
 pub(crate) mod connection;
+pub(crate) mod event_version;
 pub(crate) mod migrations;
 pub(crate) mod open_progress;
 pub(crate) mod polls;

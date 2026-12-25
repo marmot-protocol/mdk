@@ -4,6 +4,7 @@ use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::base::event_version::{require_canonical_event_id, supersedes};
 use crate::{SqliteAppStorage, SqliteResultExt, bool_i64, u64_to_i64, usize_to_i64};
 
 /// Historical exact-hash rows retained per pack, including the current version.
@@ -65,16 +66,15 @@ pub struct StoredStickerOutboxEvent {
 }
 
 impl SqliteAppStorage {
-    /// Atomically replace one addressable pack only when the incoming NIP-01
-    /// replacement wins. Newer `created_at` wins; equal timestamps choose the
-    /// lowest event id. Pack metadata and items change in one transaction so a
-    /// reader never observes a half-replaced pack.
+    /// Atomically replace one addressable pack when the incoming version
+    /// supersedes the stored one. Pack metadata and items change in one
+    /// transaction so a reader never observes a half-replaced pack.
     pub fn replace_sticker_pack_if_newer(&self, pack: &StoredStickerPack) -> StorageResult<bool> {
-        require_canonical_event_id(&pack.version)?;
+        require_canonical_event_id(&pack.version.event_id_hex)?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             // Immutable message refs are (coordinate, shortcode, hash). Record
-            // them even when this event loses NIP-01 replacement, so an older
+            // them even when this version is not the current one, so an older
             // version that arrives after the current pack can still render.
             let existing = sticker_pack_version_tx(&conn, &pack.coordinate)?;
             let wins = replacement_wins(existing.as_ref(), &pack.version);
@@ -798,36 +798,16 @@ fn protected_sticker_coordinates_tx(conn: &Connection) -> StorageResult<HashSet<
     Ok(protected)
 }
 
-/// Replacement ordering needs a real NIP-01 event id. The empty id marks a
-/// placeholder parent row and reads as "no stored version", so a version
-/// carrying it could win a tie and then disable ordering for every later
-/// event. Reject it, and any non-canonical id, before writing.
-fn require_canonical_event_id(version: &StoredStickerPackVersion) -> StorageResult<()> {
-    let id = version.event_id_hex.as_bytes();
-    if id.len() == 64
-        && id
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(StorageError::Backend(
-            "sticker event id must be 64 lowercase hex characters".to_owned(),
-        ))
-    }
-}
-
 fn replacement_wins(
     existing: Option<&StoredStickerPackVersion>,
     incoming: &StoredStickerPackVersion,
 ) -> bool {
-    match existing {
-        None => true,
-        Some(existing) if incoming.created_at != existing.created_at => {
-            incoming.created_at > existing.created_at
-        }
-        Some(existing) => incoming.event_id_hex < existing.event_id_hex,
-    }
+    existing.is_none_or(|existing| {
+        supersedes(
+            (incoming.created_at, &incoming.event_id_hex),
+            (existing.created_at, &existing.event_id_hex),
+        )
+    })
 }
 
 fn sticker_pack_version_tx(
@@ -979,7 +959,7 @@ fn replace_installed_sticker_packs_tx(
     version: &StoredStickerPackVersion,
     packs: &[String],
 ) -> StorageResult<bool> {
-    require_canonical_event_id(version)?;
+    require_canonical_event_id(&version.event_id_hex)?;
     let existing = installed_sticker_state_tx(conn)?.version;
     if !replacement_wins(existing.as_ref(), version) {
         return Ok(false);
@@ -1281,7 +1261,7 @@ mod tests {
         assert!(store.replace_sticker_pack_if_newer(&current).unwrap());
         let refused = |result: StorageResult<bool>| {
             matches!(result, Err(StorageError::Backend(message))
-                if message == "sticker event id must be 64 lowercase hex characters")
+                if message == "event id must be 64 lowercase hex characters")
         };
         for bad in ["", "CC", &"CC".repeat(32), &"zz".repeat(32)] {
             assert!(

@@ -157,8 +157,8 @@ impl SqliteAppStorage {
         })
     }
 
-    /// NIP-01: newest timestamp wins; lowest event id breaks equal-time ties.
-    /// Entries and accepted version become visible in one transaction.
+    /// Accept `list` when its event supersedes the accepted one. Entries and
+    /// accepted version become visible in one transaction.
     ///
     /// The transaction reads the accepted version and then writes, so it takes
     /// the write lock up front. A deferred read-then-write transaction fails
@@ -176,18 +176,15 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
             let tx = conn.savepoint().storage()?;
-            let (id, at): (String, i64) = tx
+            let supersedes: bool = tx
                 .query_row(
-                    "SELECT event_id,event_created_at FROM user_block_list",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "SELECT event_id='' OR marmot_event_supersedes(?1,?2,event_created_at,event_id)
+                     FROM user_block_list",
+                    params![crate::u64_to_i64(list.event_created_at)?, list.event_id],
+                    |row| row.get(0),
                 )
                 .storage()?;
-            let at = crate::i64_to_u64(at)?;
-            if !id.is_empty()
-                && (list.event_created_at < at
-                    || (list.event_created_at == at && list.event_id >= id))
-            {
+            if !supersedes {
                 return Ok(false);
             }
             tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS incoming_user_blocks(public_key TEXT PRIMARY KEY, is_private INTEGER NOT NULL); DELETE FROM incoming_user_blocks;").storage()?;
@@ -216,12 +213,30 @@ impl SqliteAppStorage {
         event_id: &str,
         created_at: u64,
     ) -> StorageResult<()> {
-        self.lock()?.execute("UPDATE user_block_list SET unreadable_event_id=?1,unreadable_event_created_at=?2 WHERE unreadable_event_id='' OR unreadable_event_created_at < ?2 OR (unreadable_event_created_at=?2 AND unreadable_event_id > ?1)",params![event_id,crate::u64_to_i64(created_at)?]).storage()?;
+        self.lock()?
+            .execute(
+                "UPDATE user_block_list
+                 SET unreadable_event_id=?1,unreadable_event_created_at=?2
+                 WHERE unreadable_event_id=''
+                    OR marmot_event_supersedes(?2,?1,unreadable_event_created_at,unreadable_event_id)",
+                params![event_id, crate::u64_to_i64(created_at)?],
+            )
+            .storage()?;
         Ok(())
     }
 
     pub fn block_list_has_unreadable_replacement(&self) -> StorageResult<bool> {
-        self.lock()?.query_row("SELECT unreadable_event_id!='' AND (event_id='' OR unreadable_event_created_at > event_created_at OR (unreadable_event_created_at=event_created_at AND unreadable_event_id < event_id)) FROM user_block_list",[],|r|r.get(0)).storage()
+        self.lock()?
+            .query_row(
+                "SELECT unreadable_event_id!=''
+                     AND (event_id=''
+                          OR marmot_event_supersedes(unreadable_event_created_at,unreadable_event_id,
+                                                     event_created_at,event_id))
+                 FROM user_block_list",
+                [],
+                |row| row.get(0),
+            )
+            .storage()
     }
 
     pub fn pending_block_publication(&self) -> StorageResult<Option<PendingBlockPublication>> {
