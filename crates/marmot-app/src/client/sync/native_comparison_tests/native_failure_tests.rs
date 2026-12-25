@@ -595,6 +595,54 @@ async fn cancelling_native_ack_retries_the_durable_front_before_its_suffix() {
     }
 }
 
+/// A catch-up cut off by its time limit hands over the native messages it had
+/// already saved, so they are announced at once and never after the user has
+/// deleted their chat.
+// Pauses the clock, which needs the current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn a_catch_up_cut_off_by_its_limit_hands_over_saved_native_messages() {
+    let mut fixture = crypto_fixture().await;
+    let (events, expected) = encrypted_text_prefix(&mut fixture.sender, &fixture.group, 3).await;
+    lease_native(&mut fixture.receiver, &fixture.group, events).await;
+    tokio::time::pause();
+
+    let cut_off = fixture
+        .receiver
+        .sync_automatically_within(Duration::from_millis(50))
+        .await;
+    assert!(
+        cut_off.is_err(),
+        "the catch-up is still waiting for the relay"
+    );
+    assert_eq!(
+        visible_messages(&fixture.receiver.app, &fixture.group).len(),
+        expected.len(),
+        "the native messages are saved"
+    );
+    let mut handed_over = fixture
+        .receiver
+        .take_pending_applied_sync_summary()
+        .messages
+        .into_iter()
+        .map(|message| (message.message_id_hex, message.plaintext))
+        .collect::<Vec<_>>();
+    handed_over.sort();
+
+    assert!(
+        fixture
+            .receiver
+            .delete_group_local(&fixture.group)
+            .await
+            .unwrap()
+    );
+    let later = fixture.receiver.sync().await.unwrap();
+    assert_eq!(
+        (handed_over, later.messages),
+        (Vec::from_iter(expected), Vec::new()),
+        "saved messages go out with the cut-off, not after the deletion"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_error_stays_visible() {
     let mut fixture = crypto_fixture().await;

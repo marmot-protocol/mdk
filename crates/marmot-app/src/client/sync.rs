@@ -1695,7 +1695,6 @@ impl AppClient {
             || self.delivery_spill.loss_recorded()
             || self.pending_applied_sync_summary != SyncSummary::default()
             || self.pending_failed_sync_summary != SyncSummary::default()
-            || self.pending_native_sync_summary != SyncSummary::default()
     }
 
     /// Reconcile routes and record a pending group-subscription refresh when
@@ -1919,6 +1918,23 @@ impl AppClient {
         }
         .await
         .map_err(|failure| self.finish_sync_failure(failure))
+    }
+
+    /// [`Self::sync_automatically_with_partial_progress`], cut off after `cap`.
+    ///
+    /// A drain that is cut off cannot return the native output it has saved.
+    /// It joins the output waiting to be announced here: left for a later
+    /// drain, it could be announced after the user has deleted its chat.
+    pub(crate) async fn sync_automatically_within(
+        &mut self,
+        cap: Duration,
+    ) -> Result<Result<SyncSummary, ClassifiedSyncFailure>, tokio::time::error::Elapsed> {
+        let result = timeout(cap, self.sync_automatically_with_partial_progress()).await;
+        if result.is_err() {
+            let waiting = self.take_pending_applied_sync_summary();
+            self.pending_applied_sync_summary = self.take_native_sync_prefix(waiting);
+        }
+        result
     }
 
     /// Run one bounded live-queue drain slice for a managed worker catch-up
@@ -10004,15 +10020,13 @@ mod tests {
         queue_and_wait(&app, &deliveries, 20, "20 deliveries queued").await;
         tokio::time::pause();
 
-        // Cancel the one-shot drain that `run_key_package_catch_up` wraps in
-        // a 15 s timeout during the post-delivery quiet wait after more than
+        // Cut off the one-shot drain, as `run_key_package_catch_up` does after
+        // 15 s, during the post-delivery quiet wait after more than
         // `ORDINARY_DRAIN_MAX_ITEMS` deliveries have been ingested. Every
         // ingested delivery must remain parked on the client for publication.
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(50),
-            alice.sync_automatically_with_partial_progress(),
-        )
-        .await;
+        let cancelled = alice
+            .sync_automatically_within(Duration::from_millis(50))
+            .await;
         assert!(
             cancelled.is_err(),
             "drain should still be in its quiet wait when cancelled"
