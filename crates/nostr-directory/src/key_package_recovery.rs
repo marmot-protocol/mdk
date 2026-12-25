@@ -449,7 +449,7 @@ impl<R: DirectoryResources> Directory<R> {
 
     /// The safe routes among `searched`, and the supplementary routes
     /// recovery reads from `discovery` when those find no usable package.
-    pub(super) fn key_package_recovery_routes(
+    fn key_package_recovery_routes(
         &self,
         searched: &[TransportEndpoint],
         discovery: &[TransportEndpoint],

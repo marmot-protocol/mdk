@@ -552,7 +552,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut records = self
             .recover_key_package_records(super::key_package_recovery::KeyPackageRecoveryRequest {
                 account: account_id_hex,
-                searched: &source_relays,
+                searched: super::member_key_packages::listed_relays_to_read(&source_relays),
                 observed: outcome.records,
                 hints: Vec::new(),
                 primary_complete: outcome.complete,

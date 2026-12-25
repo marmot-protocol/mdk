@@ -1184,6 +1184,10 @@ pub struct ResolvedFoundingMemberKeyPackages {
     pub member_outcomes: Vec<MemberResolutionOutcome>,
 }
 
+pub(super) fn listed_relays_to_read(endpoints: &[TransportEndpoint]) -> &[TransportEndpoint] {
+    &endpoints[..endpoints.len().min(LISTED_RELAY_LIMIT)]
+}
+
 impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// Resolve fresh packages against the operation's admission requirements.
     /// Partial resolution keeps eligible accounts and reports recipient-local
@@ -1868,7 +1872,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if endpoints.len() <= MAX_RELAY_ENDPOINTS_PER_ROUTE {
             return self.fetch_listed_route(read, endpoints, queries).await;
         }
-        let asked = &endpoints[..endpoints.len().min(LISTED_RELAY_LIMIT)];
+        let asked = listed_relays_to_read(&endpoints);
         let routes = asked
             .chunks(MAX_RELAY_ENDPOINTS_PER_ROUTE)
             .map(|route| self.fetch_listed_route(read, route.to_vec(), queries.clone()));
@@ -2296,7 +2300,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         .fetch_listed_relays(ListedRelayRead::Settling, endpoints.clone(), queries)
                         .await
                         .map(|outcome| {
-                            let coverage = MemberKeyPackageReadCoverage::of_read(&asked, &outcome);
+                            let coverage = MemberKeyPackageReadCoverage::of_read(
+                                listed_relays_to_read(&asked),
+                                &outcome,
+                            );
                             (outcome.records, coverage)
                         })
                         .map_err(DirectoryError::RelayDirectory);
@@ -2430,8 +2437,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 )
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
-                            let coverage =
-                                MemberKeyPackageReadCoverage::of_read(&endpoints, &fetched);
+                            let asked = listed_relays_to_read(&endpoints);
+                            let coverage = MemberKeyPackageReadCoverage::of_read(asked, &fetched);
                             // The batch already journaled what it observed.
                             let fence = directory
                                 .key_package_journal_fence(&account, &fetched.records)
@@ -2440,7 +2447,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 .recover_key_package_records(
                                     super::key_package_recovery::KeyPackageRecoveryRequest {
                                         account: &account,
-                                        searched: &endpoints,
+                                        searched: asked,
                                         observed: fetched.records,
                                         // This lookup must not discard a valid
                                         // package the batch observed. Never
