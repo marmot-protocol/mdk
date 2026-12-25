@@ -1174,7 +1174,8 @@ async fn upload_encrypted_media_attachment(
         .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
         .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
     let encrypted_size_bytes = encrypted.len() as u64;
-    let ciphertext_sha256 = hex::encode(Sha256::digest(&encrypted));
+    let ciphertext_digest: [u8; 32] = Sha256::digest(&encrypted).into();
+    let ciphertext_sha256 = hex::encode(ciphertext_digest);
     let encrypted_bytes = Bytes::from(encrypted);
     // One identity for this ciphertext across primary failover and deployment mirroring.
     let upload_keys = nostr::prelude::Keys::generate();
@@ -1188,10 +1189,10 @@ async fn upload_encrypted_media_attachment(
         {
             tried_keys.insert(key);
         }
-        let outcome = match upload_blossom_blob(
+        let outcome = match blossom::upload_blossom_attachment(
             server,
             encrypted_bytes.clone(),
-            &ciphertext_sha256,
+            ciphertext_digest,
             &upload_keys,
             transport,
         )

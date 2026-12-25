@@ -84,16 +84,28 @@ pub(super) fn ratchet_tree_upload_timeout(body_len: u64) -> Duration {
     ))
 }
 
-pub(super) async fn file_upload_idle_timeout(
-    mut progress: tokio::sync::watch::Receiver<()>,
-) -> AppError {
+/// The default limit to which Linux grows the send buffer of a connection.
+const UPLOAD_SEND_BUFFER_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How long an upload that handed over `sent` bytes may wait for the next
+/// chunk to leave or for the answer. A chunk handed over is not sent yet: the
+/// last ones wait in the send buffer, so a slow uplink gets the time to drain
+/// it at the rate a ratchet-tree upload is allowed.
+fn upload_idle_timeout(sent: u64) -> Duration {
+    ratchet_tree_upload_timeout(sent.min(UPLOAD_SEND_BUFFER_MAX_BYTES))
+}
+
+/// Resolves once the body stops moving. `progress` carries the bytes handed
+/// over so far.
+pub(super) async fn upload_stalled(mut progress: tokio::sync::watch::Receiver<u64>) -> AppError {
     // Connection/setup remains bounded by the request deadline. Start the
     // body-idle clock only after the first non-empty chunk is consumed.
     if progress.changed().await.is_err() {
         return AppError::MediaUploadTimedOut;
     }
     loop {
-        match tokio::time::timeout(BODY_IDLE_TIMEOUT, progress.changed()).await {
+        let idle = upload_idle_timeout(*progress.borrow_and_update());
+        match tokio::time::timeout(idle, progress.changed()).await {
             Ok(Ok(())) => {}
             _ => return AppError::MediaUploadTimedOut,
         }
@@ -859,6 +871,41 @@ struct BlossomBlobDescriptor {
     size: Option<u64>,
 }
 
+/// One attempt to upload an in-memory attachment. It streams the body in
+/// chunks, so a server that stops taking it fails over like a staged upload's.
+pub(super) async fn upload_blossom_attachment(
+    server: &str,
+    blob: Bytes,
+    digest: [u8; 32],
+    signer: &dyn MarmotNostrSigner,
+    transport: &BlossomHttpTransport,
+) -> Result<String, AppError> {
+    use futures::StreamExt;
+    let body = FileUploadBody {
+        len: blob.len() as u64,
+        digest,
+        open: Box::new(move || {
+            let mut rest = blob.clone();
+            let chunks = std::iter::from_fn(move || {
+                let len = rest
+                    .len()
+                    .min(super::file_transfer::FILE_TRANSFER_BUFFER_BYTES);
+                (len > 0).then(|| Ok(rest.split_to(len).to_vec()))
+            });
+            Ok(futures::stream::iter(chunks).boxed())
+        }),
+    };
+    upload_blossom_file(
+        server,
+        &body,
+        signer,
+        transport,
+        std::sync::Arc::default(),
+        UploadRules::Bytes,
+    )
+    .await
+}
+
 pub(crate) async fn upload_blossom_blob(
     server: &str,
     blob: Bytes,
@@ -960,8 +1007,8 @@ pub(crate) enum UploadRules {
     /// File-backed: the descriptor must carry `sha256` and `size`, the
     /// deadline grows with the body, and a body that stops moving fails.
     File,
-    /// Host bytes, as [`upload_blossom_blob`] sends them: a descriptor may omit
-    /// `sha256` and `size`, under the fixed transfer deadline alone.
+    /// Host bytes: a descriptor may omit `sha256` and `size`, under the fixed
+    /// transfer deadline. A body that stops moving fails here too.
     Bytes,
 }
 
@@ -1054,7 +1101,7 @@ async fn upload_blossom_file_inner(
     let total = file.len;
     let progress = control.clone();
     let report_progress = options.report_progress;
-    let (upload_progress, upload_observer) = tokio::sync::watch::channel(());
+    let (upload_progress, upload_observer) = tokio::sync::watch::channel(0u64);
     let stream_progress = upload_progress.clone();
     let stream = (file.open)()?.and_then(move |chunk| {
         sent = sent.saturating_add(chunk.len() as u64);
@@ -1068,7 +1115,7 @@ async fn upload_blossom_file_inner(
                 progress.advance(total.saturating_mul(2).saturating_add(sent));
             }
             if !chunk.is_empty() {
-                stream_progress.send_replace(());
+                stream_progress.send_replace(sent);
             }
             Ok(chunk)
         };
@@ -1078,7 +1125,7 @@ async fn upload_blossom_file_inner(
     let hash = hex::encode(file.digest);
     let file_rules = options.rules == UploadRules::File;
     let result = tokio::select! {
-        error = file_upload_idle_timeout(upload_observer), if file_rules => Err(error),
+        error = upload_stalled(upload_observer) => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
             BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, options.deadline,
             ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN) => result,
