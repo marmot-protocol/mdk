@@ -340,8 +340,7 @@ impl MarmotApp {
             self.block_list_endpoints(&account.account_id_hex),
         );
         let result = self
-            .relay_client_for_account_id(&account.account_id_hex, signer)
-            .publish_event(&endpoints, &event, 1)
+            .publish_replaceable_event(&account.account_id_hex, signer, &endpoints, &event)
             .await;
         match result {
             Ok(outcome) if !outcome.accepted.is_empty() => {

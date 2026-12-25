@@ -1091,12 +1091,14 @@ impl PublicIndexerCopy {
     }
 }
 
-/// Background completion for replaceable identity records (kind 0, kind 3,
-/// relay lists) saved with a one-acknowledgement quorum. Reaching the quorum
-/// aborts sends still in flight, and a relay left unsent keeps serving the
-/// previous version to every reader that queries it (mdk#2216). Each
-/// cancelled relay gets one bounded send of the identical signed event after
-/// the save has already returned.
+/// Background completion for an account's own replaceable records saved with a
+/// one-acknowledgement quorum. Reaching the quorum aborts sends still in
+/// flight, and a relay left unsent keeps serving the previous version to every
+/// reader that queries it (mdk#2216). Each cancelled relay gets one bounded
+/// send of the identical signed event after the save has already returned.
+///
+/// [`MarmotApp::publish_replaceable_event`] does this for a single record;
+/// only a batch builds one itself.
 pub(crate) struct QuorumCancelledDelivery {
     relay_client: Arc<dyn NostrRelayClient>,
     account_id: MemberId,
@@ -4533,6 +4535,31 @@ impl MarmotApp {
             .advance_replaceable_record_floor(account_ref, key.1, created_at)?;
         latest.insert(key, created_at);
         Ok(Ok(created_at))
+    }
+
+    /// Publish one of the account's own signed replaceable records. Returns
+    /// once a relay accepts it; the relays that cuts off get the same event in
+    /// the background.
+    pub(crate) async fn publish_replaceable_event(
+        &self,
+        account_id_hex: &str,
+        signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+        endpoints: &[TransportEndpoint],
+        event: &NostrTransportEvent,
+    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
+    {
+        let account_id = MemberId::new(hex::decode(account_id_hex).map_err(|_| {
+            cgka_traits::TransportAdapterError::Other("invalid account identity".to_owned())
+        })?);
+        let relay_client = self.relay_client_for_account_id(account_id_hex, signer);
+        let outcome = relay_client.publish_event(endpoints, event, 1).await?;
+        // A caller reports a record no relay accepted as unsaved.
+        if !outcome.accepted.is_empty() {
+            let mut completion = QuorumCancelledDelivery::new(relay_client, account_id);
+            completion.add(event, endpoints, &outcome);
+            self.spawn_quorum_cancelled_delivery(completion);
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn spawn_quorum_cancelled_delivery(&self, delivery: QuorumCancelledDelivery) {

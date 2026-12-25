@@ -147,6 +147,9 @@ struct Network {
     inbox_route_checking: Notify,
     publish_failures: FixtureMutex<HashMap<String, cgka_traits::TransportEndpointFailure>>,
     zero_acks: AtomicBool,
+    /// Only the first relay of each publish accepts it; the others are cut
+    /// off, neither accepting nor failing.
+    accept_first_only: AtomicBool,
     block_publish: AtomicBool,
     publishing: Notify,
     release_publish: Notify,
@@ -1599,7 +1602,14 @@ impl NostrRelayClient for Network {
             return Ok(NostrPublishOutcome::default());
         }
         self.events.lock().push(event.clone());
-        Ok(NostrPublishOutcome::accepted(endpoints.iter().cloned()))
+        let accepting = if self.accept_first_only.load(Ordering::SeqCst) {
+            1
+        } else {
+            endpoints.len()
+        };
+        Ok(NostrPublishOutcome::accepted(
+            endpoints.iter().take(accepting).cloned(),
+        ))
     }
 
     async fn publish_event_for_account(
@@ -11044,6 +11054,50 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
     let _ = updated;
     let reloaded = setup.persisted_checkpoint(&id);
     assert!(reloaded.options.pass_device_notice_when_none_found);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Setup goes on once one relay accepts a list it publishes. The relays that
+/// acceptance cut off are still sent the same signed event (mdk#2216).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_setup_publishes_reaches_the_relays_the_first_acceptance_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    network.accept_first_only.store(true, Ordering::SeqCst);
+    let runtime = self::runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+    runtime
+        .account_setup()
+        .begin_with_keys(&keys, auto_inbox_with_device_pass())
+        .await
+        .unwrap();
+
+    let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
+
+    assert!(snapshot.ready);
+    let sends = || {
+        let events = network.attempts.lock().clone();
+        let targets = network.published_endpoints.lock().clone();
+        events
+            .into_iter()
+            .zip(targets)
+            .filter(|(event, _)| event.kind == 10050)
+            .collect::<Vec<_>>()
+    };
+    let (event, targets) = sends().remove(0);
+    assert!(targets.len() > 1, "{targets:?}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !targets[1..]
+            .iter()
+            .all(|target| sends().contains(&(event.clone(), vec![target.clone()])))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("some of {targets:?} never got the list: {:?}", sends()));
     runtime.shutdown_and_close().await.unwrap();
 }
 
