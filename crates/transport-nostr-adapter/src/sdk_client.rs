@@ -2409,10 +2409,6 @@ impl NostrSdkRelayClient {
         }))
     }
 
-    pub fn is_multi_account(&self) -> bool {
-        self.require_account_context
-    }
-
     pub fn notification_receiver_replaced(&self) {
         self.frontier.cutover(0);
     }
