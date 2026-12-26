@@ -32,7 +32,8 @@ use transport_nostr_adapter::{
 use transport_nostr_peeler::NostrTransportEvent;
 
 use crate::relay_health::{
-    CheckSnapshot, ProbeKind, RELAY_EVENT_LIMIT_NOTICE_BYTES, RELAY_EVENT_LIMIT_WARNING_BYTES,
+    CheckSnapshot, ProbeKind, RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES,
+    RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES, RELAY_NIP65_EVENT_LIMIT_WARNING_EVENT_BYTES,
     RELAY_POW_NOTICE_MIN_BITS, RELAY_POW_WARNING_MAX_BITS, RelayCapabilitiesSummary,
     is_persistently_unreachable, observation_is_persistently_unreachable,
 };
@@ -544,7 +545,7 @@ impl From<RelayTagDisposition> for RelayRepairTagDisposition {
 /// 1. Policy-refused (`Retired`, `Invalid`, `Unsafe`)
 /// 2. Check-confirmed `Failing` (inbox only)
 /// 3. `PersistentlyUnreachable` (>= 12h, >= 2 corroborated checks)
-/// 4. `EventLimitTooSmall` (< 128 KiB)
+/// 4. `EventLimitTooSmall` (< 128 KiB on inbox; < 64 KiB on NIP-65, framing-adjusted)
 /// 5. `RestrictsSenders` (NIP-11 `auth_required` / `payment_required` / `restricted_writes`)
 /// 6. `RequiresHighPow` (> 22 bits)
 /// 7. `ExcessCount`
@@ -985,7 +986,7 @@ struct EndpointSummary {
 ///   1. Policy-refused (`Retired`, `Invalid`, `Unsafe`)
 ///   2. `Failing`
 ///   3. `PersistentlyUnreachable` (>= 12h)
-///   4. `EventLimitTooSmall` (< 128 KiB)
+///   4. `EventLimitTooSmall` (< 128 KiB on inbox; < 64 KiB on NIP-65, framing-adjusted)
 ///   5. `RestrictsSenders`
 ///   6. `RequiresHighPow`
 ///   7. `ExcessCount` (`Suspected`/`Unchecked` before confirmed `Healthy`,
@@ -1544,7 +1545,8 @@ fn retain_all_changes(
 
 /// Role-specific NIP-11 / effective-limit fault diagnoses for a relay's
 /// capabilities, ordered in strict §6 priority tiers:
-/// - Tier 4: `EventLimitTooSmall` (`< 128 KiB`), smallest byte limit first
+/// - Tier 4: `EventLimitTooSmall` (`< 128 KiB - 10` on Inbox; `< 64 KiB - 10` on
+///   NIP-65), smallest byte limit first
 /// - Tier 5: `RestrictsSenders` (Inbox only), `payment_required` < `restricted_writes` < `auth_required`
 /// - Tier 6: `RequiresHighPow` (`> 22` bits), highest difficulty first
 fn diagnose_capabilities_for_list(
@@ -1552,8 +1554,12 @@ fn diagnose_capabilities_for_list(
     list_kind: RelayListKind,
 ) -> Vec<(RelayRepairReason, u64)> {
     let mut faults = Vec::new();
+    let event_limit_floor = match list_kind {
+        RelayListKind::Inbox => RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES,
+        RelayListKind::Nip65 => RELAY_NIP65_EVENT_LIMIT_WARNING_EVENT_BYTES,
+    };
     if let Some(limit) = capabilities.effective_max_event_bytes
-        && limit < RELAY_EVENT_LIMIT_WARNING_BYTES
+        && limit < event_limit_floor
     {
         faults.push((RelayRepairReason::EventLimitTooSmall, limit));
     }
@@ -1717,8 +1723,10 @@ fn build_list_input(
                 input.fault_tiebreakers.insert(key.clone(), score);
             }
         }
-        if let Some(limit) = row.capabilities.effective_max_event_bytes
-            && (RELAY_EVENT_LIMIT_WARNING_BYTES..RELAY_EVENT_LIMIT_NOTICE_BYTES).contains(&limit)
+        if list_kind == RelayListKind::Inbox
+            && let Some(limit) = row.capabilities.effective_max_event_bytes
+            && (RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES..RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES)
+                .contains(&limit)
         {
             input.limited_headroom_bytes.insert(key.clone(), limit);
         }
@@ -4249,7 +4257,7 @@ mod tests {
                 vec![RelayRole::Read, RelayRole::Write],
                 RelayCapabilitiesSummary {
                     nip11_status: crate::RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(64 * 1024),
+                    effective_max_event_bytes: Some(48 * 1024),
                     ..RelayCapabilitiesSummary::default()
                 },
             ),
@@ -4349,7 +4357,7 @@ mod tests {
 
         // Public account proposal (`Scope::All`) must preserve worst-first
         // capability tie-breakers across both lists instead of sorting equal
-        // reasons alphabetically (32 KiB < 64 KiB < 96 KiB; payment < writes <
+        // reasons alphabetically (32 KiB < 48 KiB < 96 KiB; payment < writes <
         // auth; 28-bit > 25-bit > 23-bit).
         let all_planned = plan_account_relay_repair(
             &status,
@@ -4567,7 +4575,7 @@ mod tests {
         let default_caps = |url: &str| match url {
             "wss://default-small.example" => RelayCapabilitiesSummary {
                 nip11_status: crate::RelayNip11Status::Available,
-                effective_max_event_bytes: Some(64 * 1024),
+                effective_max_event_bytes: Some(32 * 1024),
                 ..RelayCapabilitiesSummary::default()
             },
             "wss://default-high-pow.example" => RelayCapabilitiesSummary {
@@ -4620,5 +4628,233 @@ mod tests {
                 .resulting_endpoints,
             vec!["wss://default-restricted.example"]
         );
+    }
+
+    /// Regression test for mdk#4947:
+    /// - NIP-65-only relays advertising strfry's 128 KiB default (`131_062`
+    ///   effective event bytes) or 64 KiB (`65_526`) yield `NoChanges`.
+    /// - Inbox relays advertising 128 KiB (`131_062`) yield `NoChanges`, while
+    ///   Inbox relays advertising 64 KiB (`65_526`) are proposed for removal.
+    /// - A dual-role relay advertising 64 KiB (`65_526`) is removed from Inbox
+    ///   only and retained in NIP-65.
+    /// - A NIP-65-only relay strictly below 64 KiB (`65_525`) is proposed for
+    ///   removal from NIP-65.
+    #[test]
+    fn strfry_default_128kib_and_nip65_64kib_repair_proposals_match_per_list_floors() {
+        let framing = crate::relay_caps::EVENT_MESSAGE_FRAMING_BYTES;
+        let with_limit = |url: &str, roles: Vec<RelayRole>, effective: u64| {
+            let mut row = healthy_row(url, roles);
+            row.capabilities = RelayCapabilitiesSummary {
+                nip11_status: crate::RelayNip11Status::Available,
+                effective_max_event_bytes: Some(effective),
+                ..RelayCapabilitiesSummary::default()
+            };
+            row
+        };
+
+        // 1. New-account shape: operated 2 MiB inbox relays + strfry 128 KiB and
+        //    64 KiB NIP-65-only relays -> NoChanges.
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-strfry-ok",
+            vec![
+                tag(&["relay", "wss://inbox-1.example"]),
+                tag(&["relay", "wss://inbox-strfry.example"]),
+            ],
+            "",
+        );
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-strfry-ok",
+            vec![
+                tag(&["r", "wss://inbox-1.example"]),
+                tag(&["r", "wss://nos.lol.example"]),
+                tag(&["r", "wss://nostrdev.example"]),
+                tag(&["r", "wss://nip65-64k.example"]),
+            ],
+            "",
+        );
+        let health = account_plan_health(vec![
+            with_limit(
+                "wss://inbox-1.example",
+                vec![RelayRole::Inbox, RelayRole::Write, RelayRole::Read],
+                2 * 1024 * 1024,
+            ),
+            with_limit(
+                "wss://inbox-strfry.example",
+                vec![RelayRole::Inbox],
+                131_072 - framing,
+            ),
+            with_limit(
+                "wss://nos.lol.example",
+                vec![RelayRole::Write, RelayRole::Read],
+                131_072 - framing,
+            ),
+            with_limit(
+                "wss://nostrdev.example",
+                vec![RelayRole::Write, RelayRole::Read],
+                131_072 - framing,
+            ),
+            with_limit(
+                "wss://nip65-64k.example",
+                vec![RelayRole::Write, RelayRole::Read],
+                65_536 - framing,
+            ),
+        ]);
+        let planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            no_default_caps,
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(
+            planned.proposal.mode,
+            RelayRepairMode::NoChanges,
+            "128 KiB inbox and 64/128 KiB NIP-65 relays must produce NoChanges, removing: {:?}",
+            planned.proposal.removing
+        );
+
+        // 2. Dual-role 64 KiB relay is removed from Inbox only (retained in
+        //    NIP-65), while a NIP-65-only relay below 64 KiB (`65_525`) is
+        //    removed from NIP-65.
+        let mut mixed = AccountRelayListStatus::empty();
+        mixed.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-mixed-floor",
+            vec![
+                tag(&["relay", "wss://inbox-good-1.example"]),
+                tag(&["relay", "wss://inbox-good-2.example"]),
+                tag(&["relay", "wss://dual-64k.example"]),
+            ],
+            "",
+        );
+        mixed.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-mixed-floor",
+            vec![
+                tag(&["r", "wss://dual-64k.example"]),
+                tag(&["r", "wss://nip65-below-64k.example"]),
+            ],
+            "",
+        );
+        let mixed_health = account_plan_health(vec![
+            with_limit(
+                "wss://inbox-good-1.example",
+                vec![RelayRole::Inbox],
+                1_048_576,
+            ),
+            with_limit(
+                "wss://inbox-good-2.example",
+                vec![RelayRole::Inbox],
+                1_048_576,
+            ),
+            with_limit(
+                "wss://dual-64k.example",
+                vec![RelayRole::Inbox, RelayRole::Write, RelayRole::Read],
+                65_536 - framing,
+            ),
+            with_limit(
+                "wss://nip65-below-64k.example",
+                vec![RelayRole::Write, RelayRole::Read],
+                65_535 - framing,
+            ),
+        ]);
+        let mixed_planned = plan_account_relay_repair(
+            &mixed,
+            &mixed_health,
+            &CheckSnapshot::default(),
+            &[],
+            no_default_caps,
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(mixed_planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(
+            mixed_planned
+                .inbox_event
+                .as_ref()
+                .expect("inbox removes dual-64k")
+                .resulting_endpoints,
+            vec!["wss://inbox-good-1.example", "wss://inbox-good-2.example"]
+        );
+        assert_eq!(
+            mixed_planned
+                .nip65_event
+                .as_ref()
+                .expect("nip65 removes nip65-below-64k and keeps dual-64k")
+                .resulting_endpoints,
+            vec!["wss://dual-64k.example"]
+        );
+
+        // 3. Excess-count headroom tie-breaking applies only on Inbox (with
+        //    framing-adjusted 512 KiB boundary): NIP-65 128 KiB relays are not
+        //    marked limited_headroom_bytes, while Inbox 128 KiB is and Inbox
+        //    512 KiB (`524_278`) is not.
+        let mut headroom_status = AccountRelayListStatus::empty();
+        headroom_status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-headroom",
+            vec![
+                tag(&["relay", "wss://inbox-128k.example"]),
+                tag(&["relay", "wss://inbox-512k.example"]),
+            ],
+            "",
+        );
+        headroom_status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-headroom",
+            vec![tag(&["r", "wss://nip65-128k.example"])],
+            "",
+        );
+        let headroom_health = account_plan_health(vec![
+            with_limit(
+                "wss://inbox-128k.example",
+                vec![RelayRole::Inbox],
+                131_072 - framing,
+            ),
+            with_limit(
+                "wss://inbox-512k.example",
+                vec![RelayRole::Inbox],
+                524_288 - framing,
+            ),
+            with_limit(
+                "wss://nip65-128k.example",
+                vec![RelayRole::Write, RelayRole::Read],
+                131_072 - framing,
+            ),
+        ]);
+        let (inbox_input, _) = build_list_input(
+            RelayListKind::Inbox,
+            headroom_status.inbox.raw_tags.clone().unwrap(),
+            &headroom_health,
+            &CheckSnapshot::default(),
+            &[],
+            &no_default_caps,
+            2_000,
+        );
+        assert_eq!(
+            inbox_input.limited_headroom_bytes,
+            BTreeMap::from([("wss://inbox-128k.example".to_owned(), 131_072 - framing)])
+        );
+        let (nip65_input, _) = build_list_input(
+            RelayListKind::Nip65,
+            headroom_status.nip65.raw_tags.clone().unwrap(),
+            &headroom_health,
+            &CheckSnapshot::default(),
+            &[],
+            &no_default_caps,
+            2_000,
+        );
+        assert!(nip65_input.limited_headroom_bytes.is_empty());
     }
 }

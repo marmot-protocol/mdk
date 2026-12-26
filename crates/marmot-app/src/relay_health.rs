@@ -68,14 +68,43 @@ pub(crate) const RECOMMENDED_MAX_TOTAL_RELAYS: usize = 8;
 /// Warning ceiling for total distinct account relays (`Warning` above this).
 pub(crate) const WARNING_MAX_TOTAL_RELAYS: usize = 16;
 
-/// Event-size floor in bytes (128 KiB, matching `COMMIT_SIZE_FLOOR_BYTES`).
-/// Effective limits strictly below this raise a `Warning` (`RelayEventLimitTooSmall`).
+/// Recommended inbox event-size floor in bytes (128 KiB, matching
+/// `COMMIT_SIZE_FLOOR_BYTES`), reported as `recommended_value` on inbox
+/// `Warning`-tier `RelayEventLimitTooSmall` warnings.
 pub(crate) const RELAY_EVENT_LIMIT_WARNING_BYTES: u64 =
     transport_nostr::COMMIT_SIZE_FLOOR_BYTES as u64;
 
-/// Recommended event-size headroom in bytes (512 KiB) for large / post-quantum
-/// events. Effective limits in `128 KiB .. 512 KiB` raise a `Notice`.
+/// Recommended inbox event-size headroom in bytes (512 KiB) for large /
+/// post-quantum events, reported as `recommended_value` on inbox
+/// `Notice`-tier `RelayEventLimitTooSmall` warnings.
 pub(crate) const RELAY_EVENT_LIMIT_NOTICE_BYTES: u64 = 512 * 1024;
+
+/// Recommended NIP-65 event-size floor in bytes (64 KiB, matching
+/// `LEARNED_EVENT_SIZE_FLOOR_BYTES` / strfry's `events.maxEventSize`
+/// default), reported as `recommended_value` on NIP-65-only `Warning`-tier
+/// `RelayEventLimitTooSmall` warnings.
+pub(crate) const RELAY_NIP65_EVENT_LIMIT_WARNING_BYTES: u64 =
+    transport_nostr::LEARNED_EVENT_SIZE_FLOOR_BYTES as u64;
+
+/// Convert a WebSocket message-size threshold (64 KiB, 128 KiB, or 512 KiB)
+/// into the corresponding serialized event JSON byte floor so
+/// `effective_max_event_bytes` (`max_message_length - 10`) is compared in the
+/// same unit as the advertised `max_message_length`.
+const fn event_bytes_floor_for_message_limit(message_limit_bytes: u64) -> u64 {
+    message_limit_bytes.saturating_sub(crate::relay_caps::EVENT_MESSAGE_FRAMING_BYTES)
+}
+
+/// Serialized event JSON byte floor for inbox `Warning` (`128 KiB - 10`).
+pub(crate) const RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES: u64 =
+    event_bytes_floor_for_message_limit(RELAY_EVENT_LIMIT_WARNING_BYTES);
+
+/// Serialized event JSON byte floor for inbox `Notice` (`512 KiB - 10`).
+pub(crate) const RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES: u64 =
+    event_bytes_floor_for_message_limit(RELAY_EVENT_LIMIT_NOTICE_BYTES);
+
+/// Serialized event JSON byte floor for NIP-65 `Warning` (`64 KiB - 10`).
+pub(crate) const RELAY_NIP65_EVENT_LIMIT_WARNING_EVENT_BYTES: u64 =
+    event_bytes_floor_for_message_limit(RELAY_NIP65_EVENT_LIMIT_WARNING_BYTES);
 
 /// Maximum NIP-13 proof-of-work difficulty supported by MDK (22 bits, matching
 /// `MAX_WELCOME_POW_DIFFICULTY`). Higher requirements raise a `Warning`.
@@ -538,12 +567,20 @@ pub enum RelayWarningKind {
     /// Warning: the NIP-65 list names relays refused by policy (retired,
     /// invalid, or unsafe). `observed_value` and `recommended_value` are `None`.
     Nip65RelaysNotAllowed,
-    /// Warning (< 128 KiB) or Notice (128 KiB .. 512 KiB): one or more allowed
-    /// account relays advertise or enforce an effective max event size below
-    /// recommended limits. `observed_value` is the smallest limit among `relays`
-    /// in bytes; `recommended_value` is `131_072` (`Warning`) or `524_288`
-    /// (`Notice`). Emitted separately per severity tier when relays fall into
-    /// both buckets. Never emitted when the limit is unknown.
+    /// Warning or Notice: one or more allowed account relays advertise or
+    /// enforce an effective max event size below their role's recommended
+    /// limit (adjusted for the 10-byte `["EVENT",…]` WebSocket framing so an
+    /// advertised `max_message_length` of 64 KiB, 128 KiB, or 512 KiB passes
+    /// its own floor):
+    /// - Inbox relays: `< 128 KiB` → `Warning` (`recommended_value = 131_072`),
+    ///   `128 KiB .. 512 KiB` → `Notice` (`recommended_value = 524_288`).
+    /// - NIP-65-only relays: `< 64 KiB` → `Warning`
+    ///   (`recommended_value = 65_536`), with no headroom `Notice`.
+    ///
+    /// `observed_value` is the smallest effective limit among `relays` in
+    /// bytes. Emitted separately per bucket (inbox `Warning`, NIP-65-only
+    /// `Warning`, inbox `Notice`) so each warning carries its exact threshold
+    /// and removal actions. Never emitted when the limit is unknown.
     RelayEventLimitTooSmall,
     /// Warning: one or more allowed inbox relays advertise NIP-11
     /// `auth_required`, `payment_required`, or `restricted_writes`, which can
@@ -1047,10 +1084,17 @@ pub(crate) fn account_relay_health_with_dismissals(
         }
     }
 
-    // NIP-11 / effective event-size limit warnings across all allowed account relays.
+    // NIP-11 / effective event-size limit warnings across allowed account relays.
     // Never warn when `effective_max_event_bytes` is unknown (`None`).
-    let mut small_limit_warning_rows: Vec<&RelayHealthRow> = Vec::new();
-    let mut small_limit_notice_rows: Vec<&RelayHealthRow> = Vec::new();
+    // Inbox relays use the 128 KiB floor (`Warning`) and 512 KiB headroom
+    // ceiling (`Notice`); NIP-65-only relays carry KeyPackages and account
+    // metadata rather than commits or Welcomes, so they use the 64 KiB floor
+    // (`Warning` only, no headroom `Notice`). Comparisons use framing-adjusted
+    // event byte floors so advertised 64 KiB / 128 KiB / 512 KiB
+    // `max_message_length` values pass their respective thresholds.
+    let mut inbox_small_limit_warning_rows: Vec<&RelayHealthRow> = Vec::new();
+    let mut nip65_small_limit_warning_rows: Vec<&RelayHealthRow> = Vec::new();
+    let mut inbox_small_limit_notice_rows: Vec<&RelayHealthRow> = Vec::new();
     let mut high_pow_warning_rows: Vec<&RelayHealthRow> = Vec::new();
     let mut high_pow_notice_rows: Vec<&RelayHealthRow> = Vec::new();
     for row in &rows {
@@ -1058,10 +1102,17 @@ pub(crate) fn account_relay_health_with_dismissals(
             continue;
         }
         if let Some(limit) = row.capabilities.effective_max_event_bytes {
-            if limit < RELAY_EVENT_LIMIT_WARNING_BYTES {
-                small_limit_warning_rows.push(row);
-            } else if limit < RELAY_EVENT_LIMIT_NOTICE_BYTES {
-                small_limit_notice_rows.push(row);
+            if row.roles.contains(&RelayRole::Inbox) {
+                if limit < RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES {
+                    inbox_small_limit_warning_rows.push(row);
+                } else if limit < RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES {
+                    inbox_small_limit_notice_rows.push(row);
+                }
+            } else if (row.roles.contains(&RelayRole::Write)
+                || row.roles.contains(&RelayRole::Read))
+                && limit < RELAY_NIP65_EVENT_LIMIT_WARNING_EVENT_BYTES
+            {
+                nip65_small_limit_warning_rows.push(row);
             }
         }
         if let Some(difficulty) = row.capabilities.min_pow_difficulty {
@@ -1072,13 +1123,22 @@ pub(crate) fn account_relay_health_with_dismissals(
             }
         }
     }
-    if !small_limit_warning_rows.is_empty() {
-        let min_limit = small_limit_warning_rows
+    if !inbox_small_limit_warning_rows.is_empty() {
+        let min_limit = inbox_small_limit_warning_rows
             .iter()
             .filter_map(|row| row.capabilities.effective_max_event_bytes)
             .min();
-        let actions = removal_actions_for_rows(&small_limit_warning_rows);
-        let urls = small_limit_warning_rows
+        let mut actions = vec![RelayRepairAction::RemoveInboxRelay];
+        if inbox_small_limit_warning_rows.iter().any(|row| {
+            (row.roles.contains(&RelayRole::Write) || row.roles.contains(&RelayRole::Read))
+                && row
+                    .capabilities
+                    .effective_max_event_bytes
+                    .is_some_and(|limit| limit < RELAY_NIP65_EVENT_LIMIT_WARNING_EVENT_BYTES)
+        }) {
+            actions.push(RelayRepairAction::RemoveNip65Relay);
+        }
+        let urls = inbox_small_limit_warning_rows
             .iter()
             .map(|row| row.url.clone())
             .collect();
@@ -1091,13 +1151,30 @@ pub(crate) fn account_relay_health_with_dismissals(
             Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
         );
     }
-    if !small_limit_notice_rows.is_empty() {
-        let min_limit = small_limit_notice_rows
+    if !nip65_small_limit_warning_rows.is_empty() {
+        let min_limit = nip65_small_limit_warning_rows
             .iter()
             .filter_map(|row| row.capabilities.effective_max_event_bytes)
             .min();
-        let actions = removal_actions_for_rows(&small_limit_notice_rows);
-        let urls = small_limit_notice_rows
+        let urls = nip65_small_limit_warning_rows
+            .iter()
+            .map(|row| row.url.clone())
+            .collect();
+        push_warning_with_actions(
+            RelayWarningKind::RelayEventLimitTooSmall,
+            RelayWarningSeverity::Warning,
+            urls,
+            vec![RelayRepairAction::RemoveNip65Relay],
+            min_limit,
+            Some(RELAY_NIP65_EVENT_LIMIT_WARNING_BYTES),
+        );
+    }
+    if !inbox_small_limit_notice_rows.is_empty() {
+        let min_limit = inbox_small_limit_notice_rows
+            .iter()
+            .filter_map(|row| row.capabilities.effective_max_event_bytes)
+            .min();
+        let urls = inbox_small_limit_notice_rows
             .iter()
             .map(|row| row.url.clone())
             .collect();
@@ -1105,7 +1182,7 @@ pub(crate) fn account_relay_health_with_dismissals(
             RelayWarningKind::RelayEventLimitTooSmall,
             RelayWarningSeverity::Notice,
             urls,
-            actions,
+            vec![RelayRepairAction::RemoveInboxRelay],
             min_limit,
             Some(RELAY_EVENT_LIMIT_NOTICE_BYTES),
         );
@@ -3560,8 +3637,8 @@ mod tests {
                 small_warn_inbox.clone(),
                 RelayCapabilitiesSummary {
                     nip11_status: RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
-                    max_content_length: Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES - 1),
+                    max_content_length: Some(RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES - 1),
                     min_pow_difficulty: Some(15), // below 16 -> no PoW warning
                     supports_negentropy: true,
                     name: Some("Secret Name".into()),
@@ -3574,8 +3651,8 @@ mod tests {
                 small_notice_nip65.clone(),
                 RelayCapabilitiesSummary {
                     nip11_status: RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
-                    auth_required: true, // NIP-65-only -> must NOT raise InboxRelayRestrictsSenders
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES),
+                    auth_required: true, // NIP-65-only -> must NOT raise InboxRelayRestrictsSenders or Notice
                     ..RelayCapabilitiesSummary::default()
                 },
             ),
@@ -3583,7 +3660,7 @@ mod tests {
                 restricted_inbox.clone(),
                 RelayCapabilitiesSummary {
                     nip11_status: RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_BYTES - 1),
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES - 1),
                     restricted_writes: true,
                     ..RelayCapabilitiesSummary::default()
                 },
@@ -3592,7 +3669,7 @@ mod tests {
                 high_pow_both.clone(),
                 RelayCapabilitiesSummary {
                     nip11_status: RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_BYTES), // == 512 KiB -> no size warning
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES), // == 512 KiB - 10 -> no size warning
                     min_pow_difficulty: Some(RELAY_POW_WARNING_MAX_BITS + 1), // 23 -> Warning
                     ..RelayCapabilitiesSummary::default()
                 },
@@ -3707,7 +3784,7 @@ mod tests {
                     Warning,
                     vec![small_warn_inbox.clone()],
                     vec![RelayRepairAction::RemoveInboxRelay],
-                    Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
+                    Some(RELAY_EVENT_LIMIT_WARNING_EVENT_BYTES - 1),
                     Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
                 ),
                 (
@@ -3724,12 +3801,9 @@ mod tests {
                 (
                     RelayEventLimitTooSmall,
                     Notice,
-                    vec![small_notice_nip65.clone(), restricted_inbox.clone()],
-                    vec![
-                        RelayRepairAction::RemoveInboxRelay,
-                        RelayRepairAction::RemoveNip65Relay,
-                    ],
-                    Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
+                    vec![restricted_inbox.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    Some(RELAY_EVENT_LIMIT_NOTICE_EVENT_BYTES - 1),
                     Some(RELAY_EVENT_LIMIT_NOTICE_BYTES),
                 ),
                 (
@@ -4251,5 +4325,189 @@ mod tests {
                 .any(|(url, _)| url == "wss://invalid.example")
         );
         assert_eq!(merged.checking, live.checking);
+    }
+
+    /// Regression test for mdk#4947:
+    /// - Advertising strfry's default `max_message_length` (128 KiB ->
+    ///   `effective_max_event_bytes = 131_062` after 10-byte framing) or
+    ///   `512 KiB` (`524_278`) must pass the 128 KiB / 512 KiB thresholds.
+    /// - NIP-65-only relays use a 64 KiB floor (`Warning` only, no 512 KiB
+    ///   `Notice`): 128 KiB and 64 KiB (`65_526`) raise no warning, while
+    ///   `< 64 KiB` (`65_525`) raises a NIP-65 `Warning` (`recommended = 64 KiB`).
+    /// - Dual-role relays carry `RemoveNip65Relay` only when below the NIP-65
+    ///   floor too.
+    #[test]
+    fn strfry_default_128kib_and_nip65_64kib_event_limit_floors_account_for_framing() {
+        use RelayWarningKind::RelayEventLimitTooSmall;
+
+        let framing = crate::relay_caps::EVENT_MESSAGE_FRAMING_BYTES;
+        let inbox_strfry = "wss://a-inbox-strfry.example".to_owned();
+        let inbox_512k = "wss://b-inbox-512k.example".to_owned();
+        let inbox_64k = "wss://c-inbox-64k.example".to_owned();
+        let dual_64k = "wss://d-dual-64k.example".to_owned();
+        let dual_32k = "wss://e-dual-32k.example".to_owned();
+        let nip65_strfry = "wss://f-nip65-strfry.example".to_owned();
+        let nip65_64k = "wss://g-nip65-64k.example".to_owned();
+        let nip65_below_64k = "wss://h-nip65-below-64k.example".to_owned();
+
+        // 1. Account with only strfry-default NIP-65 relays (131_072 - 10 = 131_062)
+        //    and 64 KiB NIP-65 relays (65_536 - 10 = 65_526) plus 512 KiB inbox relays
+        //    must raise zero RelayEventLimitTooSmall warnings or notices.
+        let mut clean_status = AccountRelayListStatus::empty();
+        clean_status.inbox.created_at = 10;
+        clean_status.inbox.relays = vec![inbox_512k.clone(), "wss://b2-inbox-512k.example".into()];
+        clean_status.nip65.created_at = 10;
+        clean_status.nip65.relays = vec![nip65_strfry.clone(), nip65_64k.clone()];
+        clean_status.nip65.write_relays = clean_status.nip65.relays.clone();
+        clean_status.nip65.read_relays = clean_status.nip65.relays.clone();
+        clean_status.refresh();
+
+        let (clean_health, _) = account_relay_health_with_dismissals(
+            &clean_status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| {
+                let effective = if url == nip65_strfry {
+                    Some(131_072 - framing)
+                } else if url == nip65_64k {
+                    Some(65_536 - framing)
+                } else {
+                    Some(524_288 - framing)
+                };
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: effective,
+                    ..RelayCapabilitiesSummary::default()
+                }
+            },
+            &[],
+            1_000,
+        );
+        assert!(
+            clean_health.warnings.is_empty(),
+            "strfry 128 KiB / 64 KiB NIP-65 and 512 KiB inbox must raise no warnings: {:?}",
+            clean_health.warnings
+        );
+
+        // 2. Inbox relay advertising strfry's 128 KiB (`131_062`) raises Notice
+        //    (not Warning); Inbox relay advertising 64 KiB (`65_526`) raises Warning;
+        //    dual-role relay at 64 KiB asks only to remove from Inbox; NIP-65-only
+        //    below 64 KiB (`65_525`) raises its own Warning with 64 KiB recommended.
+        let mut mixed_status = AccountRelayListStatus::empty();
+        mixed_status.inbox.created_at = 10;
+        mixed_status.inbox.relays = vec![inbox_strfry.clone(), inbox_64k.clone(), dual_64k.clone()];
+        mixed_status.nip65.created_at = 10;
+        mixed_status.nip65.relays = vec![
+            dual_64k.clone(),
+            nip65_strfry.clone(),
+            nip65_below_64k.clone(),
+        ];
+        mixed_status.nip65.write_relays = mixed_status.nip65.relays.clone();
+        mixed_status.nip65.read_relays = mixed_status.nip65.relays.clone();
+        mixed_status.refresh();
+
+        let caps = |url: &str| {
+            let effective = if url == inbox_strfry || url == nip65_strfry {
+                Some(131_072 - framing)
+            } else if url == inbox_64k || url == dual_64k {
+                Some(65_536 - framing)
+            } else if url == nip65_below_64k {
+                Some(65_535 - framing)
+            } else {
+                Some(1_048_576)
+            };
+            RelayCapabilitiesSummary {
+                nip11_status: RelayNip11Status::Available,
+                effective_max_event_bytes: effective,
+                ..RelayCapabilitiesSummary::default()
+            }
+        };
+        let (mixed_health, _) = account_relay_health_with_dismissals(
+            &mixed_status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            caps,
+            &[],
+            1_000,
+        );
+        let size_warnings: Vec<_> = mixed_health
+            .warnings
+            .iter()
+            .filter(|w| w.kind == RelayEventLimitTooSmall)
+            .map(|w| {
+                (
+                    w.severity,
+                    w.relays.clone(),
+                    w.actions.clone(),
+                    w.observed_value,
+                    w.recommended_value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            size_warnings,
+            vec![
+                (
+                    Warning,
+                    vec![inbox_64k.clone(), dual_64k.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    Some(65_536 - framing),
+                    Some(131_072),
+                ),
+                (
+                    Warning,
+                    vec![nip65_below_64k.clone()],
+                    vec![RelayRepairAction::RemoveNip65Relay],
+                    Some(65_535 - framing),
+                    Some(65_536),
+                ),
+                (
+                    Notice,
+                    vec![inbox_strfry.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    Some(131_072 - framing),
+                    Some(524_288),
+                ),
+            ]
+        );
+
+        // 3. Dual-role relay below 64 KiB (`32 KiB`) includes both RemoveInboxRelay
+        //    and RemoveNip65Relay in the inbox Warning actions.
+        let mut dual_tiny_status = AccountRelayListStatus::empty();
+        dual_tiny_status.inbox.created_at = 10;
+        dual_tiny_status.inbox.relays = vec![dual_32k.clone(), inbox_512k.clone()];
+        dual_tiny_status.nip65.created_at = 10;
+        dual_tiny_status.nip65.relays = vec![dual_32k.clone()];
+        dual_tiny_status.nip65.write_relays = dual_tiny_status.nip65.relays.clone();
+        dual_tiny_status.nip65.read_relays = dual_tiny_status.nip65.relays.clone();
+        dual_tiny_status.refresh();
+        let (dual_tiny_health, _) = account_relay_health_with_dismissals(
+            &dual_tiny_status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| RelayCapabilitiesSummary {
+                nip11_status: RelayNip11Status::Available,
+                effective_max_event_bytes: Some(if url == dual_32k {
+                    32 * 1024
+                } else {
+                    1_048_576
+                }),
+                ..RelayCapabilitiesSummary::default()
+            },
+            &[],
+            1_000,
+        );
+        let warn = dual_tiny_health
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayEventLimitTooSmall && w.severity == Warning)
+            .expect("dual-role 32 KiB relay emits Warning");
+        assert_eq!(
+            warn.actions,
+            vec![
+                RelayRepairAction::RemoveInboxRelay,
+                RelayRepairAction::RemoveNip65Relay,
+            ]
+        );
     }
 }

@@ -3642,3 +3642,238 @@ async fn idle_worker_refreshes_nip11_capabilities_before_document_expiry() {
     relay_a.server.abort();
     relay_b.server.abort();
 }
+
+/// End-to-end regression test for mdk#4947 over real HTTP NIP-11 documents:
+/// - A NIP-65-only relay advertising strfry's default `max_message_length`
+///   (`131_072`, yielding `effective_max_event_bytes = 131_062`) raises no
+///   warning or notice, and `propose_relay_repair` returns `NoChanges`.
+/// - An inbox relay advertising `131_072` raises `Notice` (not `Warning`) and
+///   is not proposed for removal.
+/// - An inbox relay advertising `65_536` raises `Warning` and is proposed for
+///   removal with `EventLimitTooSmall`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip11_strfry_default_128kib_and_64kib_limits_match_inbox_and_nip65_floors() {
+    let operated_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Operated Relay",
+            "limitation": { "max_message_length": 2_097_152 }
+        })
+        .to_string(),
+    ));
+    let strfry_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "strfry Default",
+            "limitation": { "max_message_length": 131_072 }
+        })
+        .to_string(),
+    ));
+    let small_64k_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Small 64 KiB Relay",
+            "limitation": { "max_message_length": 65_536 }
+        })
+        .to_string(),
+    ));
+    let operated_a = nip11_and_ws_relay(operated_doc.clone()).await;
+    let operated_b = nip11_and_ws_relay(operated_doc).await;
+    let nip65_strfry = nip11_and_ws_relay(strfry_doc.clone()).await;
+    let inbox_strfry = nip11_and_ws_relay(strfry_doc).await;
+    let inbox_64k = nip11_and_ws_relay(small_64k_doc).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![operated_a.url.clone(), operated_b.url.clone()],
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let now = crate::unix_now_seconds();
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = now;
+    lists.inbox.relays = vec![operated_a.url.clone(), operated_b.url.clone()];
+    lists.inbox.raw_tags = Some(vec![
+        vec!["relay".into(), operated_a.url.clone()],
+        vec!["relay".into(), operated_b.url.clone()],
+    ]);
+    lists.inbox.content = Some(String::new());
+    lists.nip65.created_at = now;
+    lists.nip65.relays = vec![operated_a.url.clone(), nip65_strfry.url.clone()];
+    lists.nip65.write_relays = lists.nip65.relays.clone();
+    lists.nip65.read_relays = lists.nip65.relays.clone();
+    lists.nip65.raw_tags = Some(vec![
+        vec!["r".into(), operated_a.url.clone()],
+        vec!["r".into(), nip65_strfry.url.clone()],
+    ]);
+    lists.nip65.content = Some(String::new());
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // 1. NIP-65-only strfry default (`131_072` -> `131_062` effective): zero
+    //    warnings/notices and `NoChanges` proposal.
+    let health = timeout(Duration::from_secs(15), async {
+        loop {
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows.len() == 3
+                && h.rows.iter().all(|r| {
+                    r.state == RelayHealthState::Healthy
+                        && !r.checking
+                        && r.capabilities.nip11_status == crate::RelayNip11Status::Available
+                })
+            {
+                return h;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("startup health and NIP-11 warming settle for strfry NIP-65 relay");
+    let nip65_row = health
+        .rows
+        .iter()
+        .find(|r| r.url == nip65_strfry.url)
+        .unwrap();
+    assert_eq!(
+        nip65_row.capabilities.effective_max_event_bytes,
+        Some(131_062)
+    );
+    assert!(
+        health.warnings.is_empty(),
+        "NIP-65-only 131_072 relay must raise no warnings: {:?}",
+        health.warnings
+    );
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::NoChanges);
+
+    // 2. Inbox relay advertising `131_072`: raises `Notice` (not `Warning`)
+    //    and yields `NoChanges`.
+    lists.inbox.created_at += 10;
+    lists.inbox.relays.push(inbox_strfry.url.clone());
+    lists
+        .inbox
+        .raw_tags
+        .as_mut()
+        .unwrap()
+        .push(vec!["relay".into(), inbox_strfry.url.clone()]);
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+    let _ = app
+        .inner
+        .presentation_signals
+        .profile_updates
+        .send(account.account_id_hex.clone());
+    let with_inbox_strfry = timeout(Duration::from_secs(15), async {
+        loop {
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows
+                .iter()
+                .find(|r| r.url == inbox_strfry.url)
+                .is_some_and(|r| r.capabilities.nip11_status == crate::RelayNip11Status::Available)
+            {
+                return h;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("inbox strfry relay warms NIP-11");
+    let inbox_size_warnings: Vec<_> = with_inbox_strfry
+        .warnings
+        .iter()
+        .filter(|w| w.kind == crate::RelayWarningKind::RelayEventLimitTooSmall)
+        .map(|w| {
+            (
+                w.severity,
+                w.relays.clone(),
+                w.observed_value,
+                w.recommended_value,
+            )
+        })
+        .collect();
+    assert_eq!(
+        inbox_size_warnings,
+        vec![(
+            crate::RelayWarningSeverity::Notice,
+            vec![inbox_strfry.url.clone()],
+            Some(131_062),
+            Some(524_288),
+        )]
+    );
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::NoChanges);
+
+    // 3. Inbox relay advertising `65_536`: raises `Warning` and is proposed
+    //    for removal with `EventLimitTooSmall`.
+    lists.inbox.created_at += 10;
+    lists.inbox.relays.push(inbox_64k.url.clone());
+    lists
+        .inbox
+        .raw_tags
+        .as_mut()
+        .unwrap()
+        .push(vec!["relay".into(), inbox_64k.url.clone()]);
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+    let _ = app
+        .inner
+        .presentation_signals
+        .profile_updates
+        .send(account.account_id_hex.clone());
+    let with_inbox_64k = timeout(Duration::from_secs(15), async {
+        loop {
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows
+                .iter()
+                .find(|r| r.url == inbox_64k.url)
+                .is_some_and(|r| r.capabilities.nip11_status == crate::RelayNip11Status::Available)
+            {
+                return h;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("inbox 64 KiB relay warms NIP-11");
+    assert!(with_inbox_64k.warnings.iter().any(|w| {
+        w.kind == crate::RelayWarningKind::RelayEventLimitTooSmall
+            && w.severity == crate::RelayWarningSeverity::Warning
+            && w.relays == vec![inbox_64k.url.clone()]
+            && w.observed_value == Some(65_526)
+            && w.recommended_value == Some(131_072)
+    }));
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+    assert_eq!(proposal.removing.len(), 1);
+    assert_eq!(proposal.removing[0].url, inbox_64k.url);
+    assert_eq!(
+        proposal.removing[0].reason,
+        Some(crate::RelayRepairReason::EventLimitTooSmall)
+    );
+
+    runtime.shutdown().await;
+    operated_a.server.abort();
+    operated_b.server.abort();
+    nip65_strfry.server.abort();
+    inbox_strfry.server.abort();
+    inbox_64k.server.abort();
+}
