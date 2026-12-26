@@ -111,27 +111,18 @@ pub(crate) async fn read_back(
     let event_bytes = event_json_bytes(event).saturating_mul(2).max(4_096);
     outcome.requests = asked.len();
     let deadline = Instant::now() + READ_BACK_WAIT;
-    let account = if client.is_multi_account() {
-        let Ok(Some(account)) = timeout_at(deadline, client.account_relay_client(account_id)).await
-        else {
-            return outcome;
-        };
-        account
-    } else {
-        client.clone()
-    };
-    let Some(finite) = account.finite_requests() else {
+    let Some(finite) = client.finite_requests() else {
         return outcome;
     };
     for (_, url, _) in &asked {
-        if timeout_at(deadline, account.ensure_read_relay(url))
+        if timeout_at(deadline, client.ensure_read_relay(url))
             .await
             .is_err()
         {
             return outcome;
         }
     }
-    if timeout_at(deadline, account.client().connect())
+    if timeout_at(deadline, client.client().connect())
         .await
         .is_err()
     {
@@ -146,12 +137,11 @@ pub(crate) async fn read_back(
     let filter = Filter::new().ids([frozen.id]).limit(1);
     let cancel = CancellationToken::new();
     let replies = futures::future::join_all(asked.iter().map(|(_, url, _)| {
-        let account = &account;
         let finite = &finite;
         let filter = &filter;
         let cancel = &cancel;
         async move {
-            let Ok(Ok(Some(relay))) = timeout_at(fetch_deadline, account.client().relay(url)).await
+            let Ok(Ok(Some(relay))) = timeout_at(fetch_deadline, client.client().relay(url)).await
             else {
                 return None;
             };

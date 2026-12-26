@@ -210,8 +210,8 @@ struct RelayPlaneTransport {
     adapter: NostrTransportAdapter,
     sdk_relay_client: Option<NostrSdkRelayClient>,
     /// An injected relay client's own relay messages
-    /// ([`NostrRelayClient::relay_notification_source`]), read by the same
-    /// supervised consumer as a single SDK client's.
+    /// ([`NostrRelayClient::relay_notification_source`]), read by one
+    /// supervised consumer for every account.
     injected_notifications: Option<Arc<dyn NostrRelayNotificationSource>>,
     directory_client: Option<NostrSdkClient>,
     directory_events: broadcast::Sender<DirectoryRelayPlaneEvent>,
@@ -2081,10 +2081,10 @@ impl MarmotRelayPlane {
                 }
                 forwarders.insert(
                     account_id.clone(),
-                    spawn_relay_notification_forwarder_scoped(
+                    spawn_account_notification_forwarder(
                         account_client,
                         self.inner.transport.clone(),
-                        Some(account_id.clone()),
+                        account_id.clone(),
                     ),
                 );
             }
@@ -2927,27 +2927,7 @@ impl MarmotRelayPlane {
                 None => true,
                 Some(forwarder) => forwarder.is_finished(),
             };
-            if needs_forwarder
-                && let Some(sdk_relay_client) = &self.inner.transport.sdk_relay_client
-                && !sdk_relay_client.is_multi_account()
-            {
-                if sdk_relay_client.client().is_shutdown() {
-                    notification_forwarder.take();
-                } else {
-                    if notification_forwarder.take().is_some() {
-                        recover_relay_notification_forwarder(
-                            &self.inner.transport,
-                            RelayNotificationConsumerExit::Closed,
-                        );
-                    }
-                    *notification_forwarder = Some(spawn_relay_notification_forwarder(
-                        sdk_relay_client.clone(),
-                        self.inner.transport.clone(),
-                    ));
-                }
-            } else if needs_forwarder
-                && let Some(source) = &self.inner.transport.injected_notifications
-            {
+            if needs_forwarder && let Some(source) = &self.inner.transport.injected_notifications {
                 if notification_forwarder.take().is_some() {
                     recover_relay_notification_forwarder(
                         &self.inner.transport,
@@ -3409,22 +3389,15 @@ impl RelayNotificationSource for InjectedRelayNotificationSource {
     }
 }
 
-fn spawn_relay_notification_forwarder(
-    sdk_relay_client: NostrSdkRelayClient,
+fn spawn_account_notification_forwarder(
+    account_client: NostrSdkRelayClient,
     transport: Arc<RelayPlaneTransport>,
-) -> JoinHandle<()> {
-    spawn_relay_notification_forwarder_scoped(sdk_relay_client, transport, None)
-}
-
-fn spawn_relay_notification_forwarder_scoped(
-    sdk_relay_client: NostrSdkRelayClient,
-    transport: Arc<RelayPlaneTransport>,
-    account_id: Option<MemberId>,
+    account_id: MemberId,
 ) -> JoinHandle<()> {
     let source: Arc<dyn RelayNotificationSource> = Arc::new(SdkRelayNotificationSource {
-        client: sdk_relay_client,
+        client: account_client,
     });
-    spawn_relay_notification_supervisor_scoped(source, transport, account_id)
+    spawn_relay_notification_supervisor_scoped(source, transport, Some(account_id))
 }
 
 /// Filter a live directory `RelayMessage::Event` against active subscriptions
