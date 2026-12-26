@@ -20,9 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use cgka_traits::{MemberId, TransportAdapterError, TransportEndpoint, TransportEndpointFailure};
 use transport_nostr_adapter::{
-    NostrEventPublishRequest, NostrNotificationLoss, NostrNotificationLossError, NostrPublishBatch,
-    NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
-    RelayConnection,
+    NostrEventPublishRequest, NostrPublishBatch, NostrPublishOutcome, NostrRelayClient,
+    NostrSubscribeReport, NostrSubscription, RelayConnection,
 };
 use transport_nostr_peeler::NostrTransportEvent;
 
@@ -440,25 +439,6 @@ impl NostrRelayClient for UnlinkedPublishGate {
         self.inner
             .reply_sent_nothing(account, endpoint, subscription_id)
             .await
-    }
-
-    fn notification_loss(
-        &self,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss()
-    }
-
-    async fn notification_loss_for_account(
-        &self,
-        account_id: &MemberId,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss_for_account(account_id).await
     }
 
     async fn subscribe(

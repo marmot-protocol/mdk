@@ -1092,8 +1092,7 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
         TransportEndpointFailureKind, TransportEndpointRejectionCategory, TransportPublishFailure,
     };
     use transport_nostr_adapter::{
-        NostrNotificationLoss, NostrNotificationLossError, NostrPublishOutcome, NostrRelayClient,
-        NostrSubscribeReport, NostrSubscription,
+        NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
     };
     use transport_nostr_peeler::NostrTransportEvent;
 
@@ -1113,14 +1112,6 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
 
     #[async_trait]
     impl NostrRelayClient for ScriptedTriggerRelay {
-        fn notification_loss(
-            &self,
-        ) -> Result<
-            tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-            NostrNotificationLossError,
-        > {
-            Err(NostrNotificationLossError::Unsupported)
-        }
         async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
             Ok(())
         }

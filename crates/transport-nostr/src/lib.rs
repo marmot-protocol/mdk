@@ -27,11 +27,11 @@ use tokio::time::{timeout, timeout_at};
 use transport_nostr_adapter::NotificationUpdate;
 use transport_nostr_adapter::{
     AccountSubscriptionEose, AccountSubscriptionInput, NostrEventPublishRequest,
-    NostrNotificationLoss, NostrNotificationLossBounds, NostrNotificationLossError,
-    NostrNotificationLossFloor, NostrPublishBatch, NostrPublishOutcome, NostrRelayClient,
-    NostrRelayNotificationSource, NostrSdkNotification, NostrSdkRelayClient, NostrSdkRelayHealth,
-    NostrSubscribeReport, NostrSubscription, NostrTransportAdapter, RelayConnection,
-    RelayExportConsent, RelayLabelResolution, RelayRegistrationOutcome, SubscriptionAttempt,
+    NostrNotificationLossBounds, NostrNotificationLossFloor, NostrPublishBatch,
+    NostrPublishOutcome, NostrRelayClient, NostrRelayNotificationSource, NostrSdkNotification,
+    NostrSdkRelayClient, NostrSdkRelayHealth, NostrSubscribeReport, NostrSubscription,
+    NostrTransportAdapter, RelayConnection, RelayExportConsent, RelayLabelResolution,
+    RelayRegistrationOutcome, SubscriptionAttempt,
 };
 
 pub use transport_nostr_adapter::{
@@ -3279,8 +3279,8 @@ impl RelayNotificationConsumerOutcome {
         }
     }
 
-    /// Record `abandoned` notifications as receiver loss, reading the floors
-    /// at that point.
+    /// The consumer dropped `abandoned` notifications. The source fences the
+    /// rest, and the floors are read at that point.
     fn lagged(
         receiver: RelayNotificationStream,
         source: &dyn RelayNotificationSource,
@@ -3289,7 +3289,7 @@ impl RelayNotificationConsumerOutcome {
         Self {
             receiver,
             exit: RelayNotificationConsumerExit::Lagged(abandoned),
-            lag_bounds: source.record_loss(abandoned),
+            lag_bounds: source.record_loss(),
         }
     }
 }
@@ -3324,15 +3324,17 @@ impl RelayNotificationRestartBackoff {
 trait RelayNotificationSource: Send + Sync {
     fn notifications(&self) -> RelayNotificationStream;
     fn is_shutdown(&self) -> bool;
-    /// Record receiver loss and return the lowest REQ `since` that could have
-    /// delivered the lost notifications, overall and per route. A source
-    /// without that evidence reports it unbounded.
-    fn record_loss(&self, _skipped: u64) -> NostrNotificationLossBounds {
+    /// The consumer lost notifications: fence what the source still holds, and
+    /// return the lowest REQ `since` that could have delivered the lost ones,
+    /// overall and per route. A source without that evidence reports it
+    /// unbounded.
+    fn record_loss(&self) -> NostrNotificationLossBounds {
         NostrNotificationLossBounds::account_wide(NostrNotificationLossFloor::Unbounded)
     }
-    /// Native sources may already have charged their own gap before yielding.
-    fn record_lag(&self, skipped: u64, abandoned: u64) -> NostrNotificationLossBounds {
-        self.record_loss(skipped.saturating_add(abandoned))
+    /// The source itself lagged. A native source has fenced its own gap before
+    /// it reports one.
+    fn record_lag(&self) -> NostrNotificationLossBounds {
+        self.record_loss()
     }
     fn receiver_replaced(&self) {}
     /// Classify a relay's `CLOSED` reason as this source's SDK client settles
@@ -3372,8 +3374,7 @@ impl RelayNotificationSource for SdkRelayNotificationSource {
         self.client.client().is_shutdown()
     }
 
-    fn record_loss(&self, skipped: u64) -> NostrNotificationLossBounds {
-        self.client.record_notification_gap(skipped);
+    fn record_loss(&self) -> NostrNotificationLossBounds {
         // Fence all retained source/worker frames before the supervisor resumes
         // this same receiver. A live REQ may never emit another EOSE.
         self.client.notification_receiver_replaced();
@@ -3382,10 +3383,8 @@ impl RelayNotificationSource for SdkRelayNotificationSource {
         self.client.notification_loss_bounds()
     }
 
-    fn record_lag(&self, _skipped: u64, abandoned: u64) -> NostrNotificationLossBounds {
+    fn record_lag(&self) -> NostrNotificationLossBounds {
         // Native source loss has already advanced the ordered reader frontier.
-        // Only the frontend worker's additional abandoned tail remains to charge.
-        self.client.record_notification_gap(abandoned);
         self.client.notification_loss_bounds()
     }
 
@@ -3792,7 +3791,7 @@ async fn run_relay_notification_consumer_scoped(
                 }
                 Some(NotificationUpdate::Lagged { skipped }) => {
                     let abandoned = pending.load(Ordering::SeqCst);
-                    let lag_bounds = source.record_lag(skipped, abandoned);
+                    let lag_bounds = source.record_lag();
                     return RelayNotificationConsumerOutcome {
                         receiver,
                         exit: RelayNotificationConsumerExit::Lagged(skipped.saturating_add(abandoned)),
