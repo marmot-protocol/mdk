@@ -2790,7 +2790,8 @@ impl<S: StorageProvider> Engine<S> {
         {
             guards.remove(group_id);
         }
-        self.reevaluate_deferred_reinit_welcomes(group_id)
+        self.reevaluate_deferred_reinit_welcomes(group_id);
+        Ok(())
     }
 
     /// Settle `G_old` into terminal `Reinitialized` once bounded convergence selects
@@ -3009,7 +3010,7 @@ impl<S: StorageProvider> Engine<S> {
             },
             origin_commit_id: final_origin_commit_id,
         });
-        self.reevaluate_deferred_reinit_welcomes(group_id)?;
+        self.reevaluate_deferred_reinit_welcomes(group_id);
         Ok(true)
     }
 
@@ -3977,7 +3978,7 @@ impl<S: StorageProvider> Engine<S> {
             if let Some(guards) = self.reinit_guard_groups.as_mut() {
                 guards.remove(&old_group_id);
             }
-            self.reevaluate_deferred_reinit_welcomes(&old_group_id)?;
+            self.reevaluate_deferred_reinit_welcomes(&old_group_id);
             erased_groups.push(old_group_id);
         }
         Ok(erased_groups)
@@ -4005,7 +4006,7 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(guards) = self.reinit_guard_groups.as_mut() {
             guards.remove(old_group_id);
         }
-        self.reevaluate_deferred_reinit_welcomes(old_group_id)?;
+        self.reevaluate_deferred_reinit_welcomes(old_group_id);
         Ok(())
     }
 
@@ -4124,22 +4125,36 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Re-evaluate any deferred Epoch-1 `ReInit` or non-`ReInit` Welcomes waiting on `old_group_id`.
-    pub(crate) fn reevaluate_deferred_reinit_welcomes(
-        &mut self,
-        old_group_id: &GroupId,
-    ) -> Result<(), EngineError> {
+    ///
+    /// Callers come here once their own change is durable. A Welcome that
+    /// cannot be read or joined now stays stored for the next retry, which is
+    /// no failure of that change.
+    pub(crate) fn reevaluate_deferred_reinit_welcomes(&mut self, old_group_id: &GroupId) {
         let now_secs = self.wall_clock.now().0;
-        let welcomes = self.storage.list_welcomes()?;
-        for pending in welcomes {
-            let Some(deferred) = pending.reinit_deferred.as_ref() else {
-                continue;
-            };
-            if &deferred.old_group_id != old_group_id {
-                continue;
-            }
-            let _ = self.reevaluate_one_deferred_reinit_welcome(pending, now_secs)?;
+        let retried = self
+            .storage
+            .list_welcomes()
+            .map_err(EngineError::from)
+            .and_then(|welcomes| {
+                for pending in welcomes {
+                    if pending
+                        .reinit_deferred
+                        .as_ref()
+                        .is_some_and(|deferred| &deferred.old_group_id == old_group_id)
+                    {
+                        self.reevaluate_one_deferred_reinit_welcome(pending, now_secs)?;
+                    }
+                }
+                Ok(())
+            });
+        if retried.is_err() {
+            tracing::debug!(
+                target: "cgka_engine::reinit",
+                method = "reevaluate_deferred_reinit_welcomes",
+                error_kind = "reevaluate_deferred_reinit_welcomes_failed",
+                "deferred ReInit Welcome retry failed cleanly; retained for retry"
+            );
         }
-        Ok(())
     }
 
     pub(crate) fn record_reinit_accepted_welcome_in(

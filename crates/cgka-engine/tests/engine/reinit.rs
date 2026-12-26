@@ -6,6 +6,7 @@
 //! - `(leaf_index, incarnation_start_epoch)` tracking, offer eviction, removal erasure,
 //!   `WelcomeRoute` isolation, and abandonment deadline / explicit dismissal cleanup.
 
+use crate::fault_storage::open_observer;
 use crate::support::group_request;
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use std::collections::BTreeSet;
@@ -1992,6 +1993,9 @@ fn reinit_deferred_cap_no_eviction_and_hydrate_abandonment_sweep() {
 struct WaitingInvites {
     bob: Engine<SqliteAccountStorage>,
     storage: SqliteAccountStorage,
+    /// A second connection to the database of `storage`, which `_directory` holds.
+    observer: rusqlite::Connection,
+    _directory: tempfile::TempDir,
     clock: FixedClock,
     old_gid: GroupId,
     waiting_since: u64,
@@ -2001,7 +2005,17 @@ fn waiting_invites() -> WaitingInvites {
     let waiting_since = SystemWallClock.now().0;
     let clock = FixedClock::at(waiting_since);
     let (mut alice, _) = build_client(b"wait-alice", clock.clone());
-    let (mut bob, storage) = build_client(b"wait-bob", clock.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("bob.sqlite");
+    let key = storage_sqlite::SqlCipherKey::raw([0x42; 32]);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let open_bob = || {
+        reinit_client_builder(b"wait-bob", &storage, clock.clone())
+            .supported_app_components(reinit_components())
+            .build()
+            .unwrap()
+    };
+    let mut bob = open_bob();
     let [old_gid, new_gid] = [("Old", 0x71), ("New", 0x72)].map(|(name, route)| {
         let key_package = bob.fresh_key_package().unwrap();
         found_and_join(
@@ -2018,10 +2032,7 @@ fn waiting_invites() -> WaitingInvites {
         sha256_id(b"waiting-candidate"),
     );
     drop(bob);
-    let mut bob = reinit_client_builder(b"wait-bob", &storage, clock.clone())
-        .supported_app_components(reinit_components())
-        .build()
-        .unwrap();
+    let mut bob = open_bob();
     bob.hydrate_all_stored_groups().unwrap();
 
     let [first, second] = [0x81, 0x82].map(|tag| {
@@ -2048,6 +2059,8 @@ fn waiting_invites() -> WaitingInvites {
     WaitingInvites {
         bob,
         storage,
+        observer: open_observer(&database, &key),
+        _directory: directory,
         clock,
         old_gid,
         waiting_since,
@@ -2063,6 +2076,7 @@ fn an_invite_waiting_on_a_reinit_is_kept_until_its_offer_lifetime_ends() {
         storage,
         clock,
         waiting_since,
+        _directory,
         ..
     } = waiting_invites();
     for (past_lifetime, still_waiting) in [(0, 3), (1, 0)] {
@@ -2082,6 +2096,7 @@ fn invites_waiting_on_a_reinit_become_one_rejoin_offer_each() {
         mut bob,
         storage,
         old_gid,
+        _directory,
         ..
     } = waiting_invites();
     let maintenance = storage.maintenance_storage().unwrap();
@@ -2093,4 +2108,44 @@ fn invites_waiting_on_a_reinit_become_one_rejoin_offer_each() {
     let offers = storage.list_welcomes().unwrap();
     assert_eq!(offers.len(), 2);
     assert!(offers.iter().all(|offer| offer.rejoin.is_some()));
+}
+
+/// A dismissed ReInit is durable before the invites that waited on it are tried
+/// again. Invites that cannot be read then are no failure of the dismissal.
+#[test]
+fn a_reinit_is_dismissed_although_its_waiting_invites_cannot_be_read() {
+    use cgka_traits::storage::WelcomeStorage as _;
+
+    let WaitingInvites {
+        mut bob,
+        storage,
+        observer,
+        old_gid,
+        waiting_since,
+        _directory,
+        ..
+    } = waiting_invites();
+    let mut group = storage.get_group(&old_gid).unwrap();
+    group.reinitialized = Some(settled_tombstone(
+        GroupId::new(vec![0x72; 16]),
+        bob.self_id(),
+        vec![0x77; 32],
+        waiting_since,
+        waiting_since + 1_000,
+    ));
+    storage.put_group_keeping_roster(&group).unwrap();
+
+    // A record is a BLOB. Text in its place makes every read of the list fail.
+    observer
+        .execute_batch("UPDATE cgka_welcomes SET record = CAST(record AS TEXT)")
+        .unwrap();
+    assert!(storage.list_welcomes().is_err());
+    bob.dismiss_reinit_predecessor(&old_gid)
+        .expect("the dismissal itself is done");
+    assert!(bob.reinit_tombstone(&old_gid).unwrap().unwrap().dismissed);
+
+    observer
+        .execute_batch("UPDATE cgka_welcomes SET record = CAST(record AS BLOB)")
+        .unwrap();
+    assert_eq!(storage.list_welcomes().unwrap().len(), 3);
 }

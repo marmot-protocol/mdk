@@ -1655,6 +1655,8 @@ struct FaultStorage {
     lifecycle_fault: FailNext,
     disband_request_fault: FailNext,
     queued_intent_list_fault: FailNext,
+    /// The `list_messages` call that fails, counted from now. 0 is none.
+    failing_message_list: Arc<AtomicUsize>,
     confirmation_fault: ConfirmationFault,
 }
 
@@ -1667,6 +1669,7 @@ impl FaultStorage {
             lifecycle_fault: FailNext::default(),
             disband_request_fault: FailNext::default(),
             queued_intent_list_fault: FailNext::default(),
+            failing_message_list: Arc::default(),
             confirmation_fault: ConfirmationFault::default(),
         }
     }
@@ -1738,6 +1741,14 @@ impl MessageStorage for FaultStorage {
         group_id: &GroupId,
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
+        let calls_left =
+            self.failing_message_list
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |calls| {
+                    calls.checked_sub(1)
+                });
+        if calls_left == Ok(1) {
+            return Err(StorageError::Busy("injected message list lock".into()));
+        }
         let records = self.inner.list_messages(group_id, at_or_after_epoch)?;
         self.message_rows.fetch_add(records.len(), Ordering::SeqCst);
         Ok(records)
@@ -2902,6 +2913,105 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
         fault.replay.arm(1);
         advance_replay(&mut alice, &group_id, mode, 5_000).unwrap();
         assert!(alice.drain_events().is_empty());
+    }
+}
+
+/// The rollback is durable before the held-back input is replayed. An error
+/// would ask the caller to repeat a rollback whose slot is gone.
+#[test]
+fn a_finished_rollback_succeeds_when_the_replay_after_it_fails() {
+    use cgka_traits::engine::GroupEvent;
+
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let faults = FaultStorage::new(SqliteAccountStorage::in_memory_for_test().unwrap());
+    let replay = faults.confirmation_fault.replay.clone();
+    let mut alice = legacy_builder(b"replay-rollback-alice", faults)
+        .convergence_clock(Arc::new(clock))
+        .build()
+        .unwrap();
+    let mut bob = build(b"replay-rollback-bob");
+    let group_id = group_with_bob(&mut alice, &mut bob);
+    let (_, pending) = stage_self_update(&mut alice, &group_id, "a staged self-update");
+    let payload = app_payload_for(&bob, "sent during the publication");
+    let SendResult::ApplicationMessage { msg, .. } =
+        bob.send(app_message(&group_id, payload, None)).unwrap()
+    else {
+        panic!("peer application message");
+    };
+    assert!(matches!(
+        alice
+            .ingest(support::route_group_message(msg, &group_id))
+            .unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    alice.drain_events();
+
+    replay.arm(1);
+    alice
+        .publish_failed(pending)
+        .expect("the rollback itself is done");
+    assert_eq!(replay.remaining(), 0, "the replay ran and failed");
+    assert_eq!(cutoff_delay(&mut alice, &group_id), Some(0));
+    alice
+        .advance_convergence_inputs_until_settled(&group_id, 1_000)
+        .unwrap();
+    assert!(
+        alice
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, GroupEvent::MessageReceived { .. }))
+    );
+}
+
+/// A rollback that fails has changed nothing, so its caller can repeat it,
+/// whichever of its reads failed. One of them finds the leaves whose commit
+/// has to be scheduled again.
+#[test]
+fn a_rollback_that_cannot_read_the_messages_can_be_repeated() {
+    for failing_read in 1..=2 {
+        let clock = ManualConvergenceClock::new(1_000, 10_000);
+        let faults = FaultStorage::new(SqliteAccountStorage::in_memory_for_test().unwrap());
+        let failing_message_list = faults.failing_message_list.clone();
+        let mut alice = legacy_builder(b"leave-rollback-alice", faults)
+            .convergence_clock(Arc::new(clock.clone()))
+            .build()
+            .unwrap();
+        let mut bob = build(b"leave-rollback-bob");
+        let group_id = group_with_bob(&mut alice, &mut bob);
+        let SendResult::Proposal { msg } = bob
+            .send(SendIntent::Leave {
+                group_id: group_id.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("a leave is a proposal");
+        };
+        alice
+            .ingest(support::route_group_message(msg, &group_id))
+            .unwrap();
+        let delay = alice
+            .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+            .unwrap()
+            .expect("bob's leave waits for its commit");
+        clock.advance_ms(delay);
+        alice
+            .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
+            .unwrap();
+        let pending = alice.drain_auto_publish().remove(0).pending;
+
+        failing_message_list.store(failing_read, Ordering::SeqCst);
+        let error = alice.publish_failed(pending).unwrap_err();
+        assert!(error.is_transient(), "read {failing_read}: {error:?}");
+        alice
+            .publish_failed(pending)
+            .unwrap_or_else(|error| panic!("read {failing_read} left a change: {error:?}"));
+        assert!(
+            alice
+                .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+                .unwrap()
+                .is_some(),
+            "bob's leave waits for its commit again"
+        );
     }
 }
 
