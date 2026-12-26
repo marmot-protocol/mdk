@@ -400,6 +400,20 @@ const APP_EVENT_REPLAY_COLUMNS: &str = "message_id_hex, direction, group_id_hex,
      received_at, insert_order, moderation_grant, invalidated, authority_state, \
      authority_context";
 
+/// Shared `SELECT` prefix for `group_push_gossip_state` queries decoded by
+/// [`group_push_gossip_state_from_row`].
+macro_rules! group_push_gossip_select {
+    ($tail:literal) => {
+        concat!(
+            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch, \
+                    joining_since_ms, join_window_counted_ms, announce_owed_at_ms, \
+                    join_window_jitter_draw, announce_retry_count, announce_retry_after_ms \
+             FROM group_push_gossip_state ",
+            $tail
+        )
+    };
+}
+
 /// The ONE ascending order for the raw-event replay surface (recovery / lag
 /// replay), shared by [`SqliteAppStorage::app_messages`] and — via
 /// [`AppEventReplayCursor`]'s `Ord` — the runtime recovery watermark and
@@ -2853,19 +2867,7 @@ impl SqliteAppStorage {
                     .storage()?;
                 }
             } else if !enabled {
-                let existing = conn
-                    .query_row_cached(
-                        "SELECT account_label, account_id_hex, platform, token_fingerprint,
-                                token_bytes, server_pubkey_hex, relay_hint, created_at_ms,
-                                updated_at_ms, last_shared_at_ms
-                         FROM push_registration
-                         WHERE account_label = ?1",
-                        params![account_label],
-                        stored_push_registration_from_row,
-                    )
-                    .optional()
-                    .storage()?;
-                if let Some(existing) = existing {
+                if let Some(existing) = push_registration_with_conn(&conn, account_label)? {
                     queue_push_registration_removals_with_conn(
                         &conn,
                         &existing.registration,
@@ -2955,6 +2957,23 @@ impl SqliteAppStorage {
         })
     }
 
+    fn update_chat_notification_setting(
+        &self,
+        group_id_hex: &str,
+        write: impl FnOnce(&Connection, &str) -> StorageResult<()>,
+    ) -> StorageResult<AccountChatNotificationSettings> {
+        self.connection.with_transaction(|| {
+            let head = {
+                let conn = self.lock()?;
+                let head =
+                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
+                write(&conn, &head)?;
+                head
+            };
+            self.chat_notification_settings(&head)
+        })
+    }
+
     /// Mute a chat, by any id of its `ReInit` chain: the head is resolved in
     /// the write's transaction, so a stitch cannot leave the mute on a hidden
     /// predecessor.
@@ -2963,25 +2982,19 @@ impl SqliteAppStorage {
         group_id_hex: &str,
         muted_until_ms: Option<i64>,
     ) -> StorageResult<AccountChatNotificationSettings> {
-        self.connection.with_transaction(|| {
-            let head = {
-                let conn = self.lock()?;
-                let head =
-                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-                conn.execute_cached(
-                    "INSERT INTO chat_notification_settings (
-                        group_id_hex, muted_until_ms, updated_at_ms
-                     )
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                        muted_until_ms = excluded.muted_until_ms,
-                        updated_at_ms = excluded.updated_at_ms",
-                    params![&head, muted_until_ms, unix_now_ms()],
-                )
-                .storage()?;
-                head
-            };
-            self.chat_notification_settings(&head)
+        self.update_chat_notification_setting(group_id_hex, |conn, head| {
+            conn.execute_cached(
+                "INSERT INTO chat_notification_settings (
+                    group_id_hex, muted_until_ms, updated_at_ms
+                 )
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(group_id_hex) DO UPDATE SET
+                    muted_until_ms = excluded.muted_until_ms,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![head, muted_until_ms, unix_now_ms()],
+            )
+            .storage()?;
+            Ok(())
         })
     }
 
@@ -2990,19 +3003,13 @@ impl SqliteAppStorage {
         &self,
         group_id_hex: &str,
     ) -> StorageResult<AccountChatNotificationSettings> {
-        self.connection.with_transaction(|| {
-            let head = {
-                let conn = self.lock()?;
-                let head =
-                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-                conn.execute_cached(
-                    "DELETE FROM chat_notification_settings WHERE group_id_hex = ?1",
-                    params![&head],
-                )
-                .storage()?;
-                head
-            };
-            self.chat_notification_settings(&head)
+        self.update_chat_notification_setting(group_id_hex, |conn, head| {
+            conn.execute_cached(
+                "DELETE FROM chat_notification_settings WHERE group_id_hex = ?1",
+                params![head],
+            )
+            .storage()?;
+            Ok(())
         })
     }
 
@@ -3015,23 +3022,17 @@ impl SqliteAppStorage {
         group_id_hex: &str,
         mode: AccountChatNotificationMode,
     ) -> StorageResult<AccountChatNotificationSettings> {
-        self.connection.with_transaction(|| {
-            let head = {
-                let conn = self.lock()?;
-                let head =
-                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-                // An explicit `All` keeps its row so a later upstream `ReInit`
-                // stitch cannot replace it with a predecessor's mode.
-                conn.execute_cached(
-                    "INSERT INTO chat_notification_modes (group_id_hex, mode)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(group_id_hex) DO UPDATE SET mode = excluded.mode",
-                    params![&head, mode.to_db()],
-                )
-                .storage()?;
-                head
-            };
-            self.chat_notification_settings(&head)
+        self.update_chat_notification_setting(group_id_hex, |conn, head| {
+            // An explicit `All` keeps its row so a later upstream `ReInit`
+            // stitch cannot replace it with a predecessor's mode.
+            conn.execute_cached(
+                "INSERT INTO chat_notification_modes (group_id_hex, mode)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(group_id_hex) DO UPDATE SET mode = excluded.mode",
+                params![head, mode.to_db()],
+            )
+            .storage()?;
+            Ok(())
         })
     }
 
@@ -3039,20 +3040,7 @@ impl SqliteAppStorage {
         &self,
         account_label: &str,
     ) -> StorageResult<Option<AccountStoredPushRegistration>> {
-        let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT account_label, account_id_hex, platform, token_fingerprint,
-                        token_bytes, server_pubkey_hex, relay_hint, created_at_ms,
-                        updated_at_ms, last_shared_at_ms
-                 FROM push_registration
-                 WHERE account_label = ?1",
-            )
-            .storage()?;
-        statement
-            .query_row(params![account_label], stored_push_registration_from_row)
-            .optional()
-            .storage()
+        push_registration_with_conn(&*self.lock()?, account_label)
     }
 
     pub fn upsert_push_registration(
@@ -3171,16 +3159,7 @@ impl SqliteAppStorage {
         server_pubkey_hex: &str,
     ) -> StorageResult<Option<AccountPushServerKemConfig>> {
         let server_pubkey_hex = server_pubkey_hex.trim().to_ascii_lowercase();
-        self.lock()?
-            .query_row_cached(
-                "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
-                 FROM push_server_kem_configs
-                 WHERE server_pubkey_hex = ?1",
-                params![server_pubkey_hex],
-                push_server_kem_config_from_row,
-            )
-            .optional()
-            .storage()
+        push_server_kem_config_with_conn(&*self.lock()?, &server_pubkey_hex)
     }
 
     /// Persist or rotate an authenticated server KEM public key. Returns `(stored,
@@ -3195,17 +3174,7 @@ impl SqliteAppStorage {
         let server_key_id_hex = config.server_key_id_hex.trim().to_ascii_lowercase();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let existing = conn
-                .query_row_cached(
-                    "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
-                     FROM push_server_kem_configs
-                     WHERE server_pubkey_hex = ?1",
-                    params![&server_pubkey_hex],
-                    push_server_kem_config_from_row,
-                )
-                .optional()
-                .storage()?;
-            if let Some(existing) = existing
+            if let Some(existing) = push_server_kem_config_with_conn(&conn, &server_pubkey_hex)?
                 && existing.server_kem_pk == config.server_kem_pk
                 && existing.server_key_id_hex == server_key_id_hex
             {
@@ -3228,15 +3197,10 @@ impl SqliteAppStorage {
                 ],
             )
             .storage()?;
-            let stored = conn
-                .query_row_cached(
-                    "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
-                     FROM push_server_kem_configs
-                     WHERE server_pubkey_hex = ?1",
-                    params![&server_pubkey_hex],
-                    push_server_kem_config_from_row,
-                )
-                .storage()?;
+            let stored =
+                push_server_kem_config_with_conn(&conn, &server_pubkey_hex)?.ok_or_else(|| {
+                    StorageError::Backend("upserted push server KEM config missing".to_owned())
+                })?;
             let reg_stamp = conn
                 .query_row_cached(
                     "SELECT token_fingerprint, updated_at_ms
@@ -3470,19 +3434,7 @@ impl SqliteAppStorage {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let Some(stored) = conn
-                .query_row_cached(
-                    "SELECT account_label, account_id_hex, platform, token_fingerprint,
-                            token_bytes, server_pubkey_hex, relay_hint, created_at_ms,
-                            updated_at_ms, last_shared_at_ms
-                     FROM push_registration
-                     WHERE account_label = ?1",
-                    params![account_label],
-                    stored_push_registration_from_row,
-                )
-                .optional()
-                .storage()?
-            else {
+            let Some(stored) = push_registration_with_conn(&conn, account_label)? else {
                 return Ok(None);
             };
             insert_push_registration_removal_with_conn(
@@ -3799,11 +3751,7 @@ impl SqliteAppStorage {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         self.lock()?
             .query_row_cached(
-                "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
-                        joining_since_ms, join_window_counted_ms, announce_owed_at_ms,
-                        join_window_jitter_draw, announce_retry_count, announce_retry_after_ms
-                 FROM group_push_gossip_state
-                 WHERE group_id_hex = ?1",
+                group_push_gossip_select!("WHERE group_id_hex = ?1"),
                 params![group_id_hex.as_ref()],
                 group_push_gossip_state_from_row,
             )
@@ -3816,12 +3764,9 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         projection_rows(
             &conn,
-            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
-                        joining_since_ms, join_window_counted_ms, announce_owed_at_ms,
-                        join_window_jitter_draw, announce_retry_count, announce_retry_after_ms
-                 FROM group_push_gossip_state
-                 WHERE snapshot_owed_after_epoch IS NOT NULL
-                 ORDER BY group_id_hex",
+            group_push_gossip_select!(
+                "WHERE snapshot_owed_after_epoch IS NOT NULL ORDER BY group_id_hex"
+            ),
             [],
             group_push_gossip_state_from_row,
         )
@@ -3835,12 +3780,7 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         projection_rows(
             &conn,
-            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
-                        joining_since_ms, join_window_counted_ms, announce_owed_at_ms,
-                        join_window_jitter_draw, announce_retry_count, announce_retry_after_ms
-                 FROM group_push_gossip_state
-                 WHERE joining_since_ms IS NOT NULL
-                 ORDER BY group_id_hex",
+            group_push_gossip_select!("WHERE joining_since_ms IS NOT NULL ORDER BY group_id_hex"),
             [],
             group_push_gossip_state_from_row,
         )
@@ -3854,12 +3794,9 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         projection_rows(
             &conn,
-            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
-                        joining_since_ms, join_window_counted_ms, announce_owed_at_ms,
-                        join_window_jitter_draw, announce_retry_count, announce_retry_after_ms
-                 FROM group_push_gossip_state
-                 WHERE announce_owed_at_ms IS NOT NULL
-                 ORDER BY group_id_hex",
+            group_push_gossip_select!(
+                "WHERE announce_owed_at_ms IS NOT NULL ORDER BY group_id_hex"
+            ),
             [],
             group_push_gossip_state_from_row,
         )
@@ -3874,13 +3811,11 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         projection_rows(
             &conn,
-            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
-                        joining_since_ms, join_window_counted_ms, announce_owed_at_ms,
-                        join_window_jitter_draw, announce_retry_count, announce_retry_after_ms
-                 FROM group_push_gossip_state
-                 WHERE announce_retry_after_ms IS NOT NULL
-                   AND announce_retry_after_ms <= ?1
-                 ORDER BY group_id_hex",
+            group_push_gossip_select!(
+                "WHERE announce_retry_after_ms IS NOT NULL \
+                   AND announce_retry_after_ms <= ?1 \
+                 ORDER BY group_id_hex"
+            ),
             params![now_ms],
             group_push_gossip_state_from_row,
         )
@@ -5744,6 +5679,23 @@ fn app_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAppMe
     })
 }
 
+fn push_registration_with_conn(
+    conn: &Connection,
+    account_label: &str,
+) -> StorageResult<Option<AccountStoredPushRegistration>> {
+    conn.query_row_cached(
+        "SELECT account_label, account_id_hex, platform, token_fingerprint,
+                token_bytes, server_pubkey_hex, relay_hint, created_at_ms,
+                updated_at_ms, last_shared_at_ms
+         FROM push_registration
+         WHERE account_label = ?1",
+        params![account_label],
+        stored_push_registration_from_row,
+    )
+    .optional()
+    .storage()
+}
+
 fn stored_push_registration_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<AccountStoredPushRegistration> {
@@ -6003,6 +5955,21 @@ fn delete_push_v2_row(
     )
     .storage()?;
     Ok(())
+}
+
+fn push_server_kem_config_with_conn(
+    conn: &Connection,
+    server_pubkey_hex: &str,
+) -> StorageResult<Option<AccountPushServerKemConfig>> {
+    conn.query_row_cached(
+        "SELECT server_pubkey_hex, server_kem_pk, server_key_id_hex, updated_at_ms
+         FROM push_server_kem_configs
+         WHERE server_pubkey_hex = ?1",
+        params![server_pubkey_hex],
+        push_server_kem_config_from_row,
+    )
+    .optional()
+    .storage()
 }
 
 fn push_server_kem_config_from_row(
