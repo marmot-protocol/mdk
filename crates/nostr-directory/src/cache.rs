@@ -697,6 +697,24 @@ impl DirectoryCache {
         Ok(Some((follows, u64::try_from(created_at).unwrap_or(0))))
     }
 
+    /// `created_at` of the contact lists held for one account, in its row of
+    /// `directory_users` and in the search graph, without reading any follows.
+    pub(crate) fn follow_list_dates(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<Vec<u64>, DirectoryError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT follows_created_at FROM directory_users WHERE account_id_hex = ?1
+             UNION ALL
+             SELECT follows_created_at FROM directory_search_graph_users WHERE account_id_hex = ?1",
+        )?;
+        let dates = statement.query_map([account_id_hex], |row| row.get::<_, i64>(0))?;
+        dates
+            .map(|date| Ok(u64::try_from(date?).unwrap_or(0)))
+            .collect()
+    }
+
     fn search_graph_follows_created_at(
         conn: &Connection,
         account_id_hex: &str,

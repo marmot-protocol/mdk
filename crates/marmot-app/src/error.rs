@@ -259,7 +259,8 @@ pub enum AppError {
     MissingDefaultRelays,
     #[error("missing account relay lists: {0:?}")]
     MissingRelayLists(Vec<MissingRelayListKind>),
-    /// The selected relay set returned no current kind-3 contact-list event.
+    /// The selected relay set returned no current kind-3 contact-list event:
+    /// none at all, or an older one than this device has seen.
     ///
     /// Follow updates replace the entire list, so treating an absent event as
     /// an empty list could silently erase follows published elsewhere.

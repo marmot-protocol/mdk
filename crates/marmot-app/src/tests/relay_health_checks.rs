@@ -2028,11 +2028,12 @@ async fn relay_repair_apply_reports_partial_publish_and_does_not_confirm_rejecte
     reject_all_relay.server.abort();
 }
 
+/// Reports each signature it is asked for and waits for the test to allow it.
 #[derive(Debug)]
-struct PausedEventSigner {
-    keys: nostr::prelude::Keys,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
+pub(super) struct PausedEventSigner {
+    pub(super) keys: nostr::prelude::Keys,
+    pub(super) entered: Arc<Notify>,
+    pub(super) release: Arc<Notify>,
 }
 
 impl transport_nostr_peeler::MarmotNostrSigner for PausedEventSigner {

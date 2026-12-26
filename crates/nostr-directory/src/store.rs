@@ -404,6 +404,29 @@ impl<R: DirectoryResources> Directory<R> {
         Ok(false)
     }
 
+    /// `created_at` of the newest kind-3 contact list that any stored directory
+    /// tier holds for `account_id_hex`, zero for none. An account cache holds
+    /// one in its search graph also for an account without a directory entry.
+    /// A list dated beyond the future limit does not count, and does not hide
+    /// an older one in another tier.
+    pub fn latest_follow_list_created_at_for_account_id(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<u64, DirectoryError> {
+        let account_id_hex = parse_account_id_hex(account_id_hex)?;
+        let mut dates = Vec::new();
+        for cache in self.resources.current_caches()? {
+            dates.extend(cache.follow_list_dates(&account_id_hex)?);
+        }
+        let shared_storage = self.resources.shared_storage()?;
+        if let Some(record) = shared_storage.public_directory_user(&account_id_hex)? {
+            dates.push(record.follows_created_at);
+        }
+        let limit = self.directory_freshness().max_created_at;
+        dates.retain(|created_at| *created_at <= limit);
+        Ok(dates.into_iter().max().unwrap_or(0))
+    }
+
     /// Resolve compact cached kind:0 profile summaries (`name`, `display_name`,
     /// `picture`, `created_at`) for a set of canonical account IDs using
     /// chunked `O(stores * ceil(ids / 900))` per-store reads, preserving the

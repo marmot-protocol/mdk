@@ -4547,19 +4547,23 @@ impl MarmotApp {
     /// holds, whichever device or app wrote it. One dated beyond the
     /// directory's future limit does not count, as for every reader.
     fn newest_seen_version(&self, account_id_hex: &str, kind: u64) -> Result<u64, AppError> {
-        let Some(entry) = self
+        let version_held: fn(UserDirectoryRecord) -> u64 = match kind {
+            // Follow lists are also held for accounts without an entry.
+            KIND_NOSTR_CONTACT_LIST => {
+                return Ok(self
+                    .directory()
+                    .latest_follow_list_created_at_for_account_id(account_id_hex)?);
+            }
+            KIND_NOSTR_METADATA => |entry| entry.profile.map_or(0, |profile| profile.created_at),
+            KIND_NIP65_RELAY_LIST => |entry| entry.relay_lists.nip65.created_at,
+            KIND_MARMOT_INBOX_RELAY_LIST => |entry| entry.relay_lists.inbox.created_at,
+            // The directory holds no other kind.
+            _ => return Ok(0),
+        };
+        let created_at = self
             .directory()
             .directory_entry_for_account_id(account_id_hex)?
-        else {
-            return Ok(0);
-        };
-        let created_at = match kind {
-            KIND_NOSTR_METADATA => entry.profile.map_or(0, |profile| profile.created_at),
-            KIND_NOSTR_CONTACT_LIST => entry.follows_created_at,
-            KIND_NIP65_RELAY_LIST => entry.relay_lists.nip65.created_at,
-            KIND_MARMOT_INBOX_RELAY_LIST => entry.relay_lists.inbox.created_at,
-            _ => 0,
-        };
+            .map_or(0, version_held);
         let limit = self
             .wall_now_seconds()
             .saturating_add(self.inner.config.directory_max_future_skew.as_secs());

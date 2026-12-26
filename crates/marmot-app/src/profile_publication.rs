@@ -173,6 +173,7 @@ impl MarmotApp {
             .collect();
         self.publish_account_follow_list_event(
             label,
+            None,
             tags,
             String::new(),
             cached_follows,
@@ -186,8 +187,9 @@ impl MarmotApp {
     ///
     /// A follow appends one `p` tag and an unfollow removes that account's
     /// `p` tags; every other tag and the content are republished verbatim.
-    /// Nothing is published when the list already says so, when no current
-    /// event is found (`FollowListUnavailable`), or when the list has
+    /// Nothing is published when the list already says so, when the relays
+    /// answer with no list or this device has seen a newer one than theirs
+    /// (`FollowListUnavailable`), or when the list has
     /// `MAX_FOLLOW_LIST_ENTRIES` follows or more (`FollowListTooLarge`),
     /// because MDK reads no more than that from one list. Callers serialize
     /// edits per account.
@@ -206,6 +208,8 @@ impl MarmotApp {
             .fetch_current_follow_list_event_for_account_id(&account.account_id_hex, source_relays)
             .await?
             .ok_or(AppError::FollowListUnavailable)?;
+        let edited_at = current.follow_list.created_at;
+        self.require_current_follow_list(&account.account_id_hex, edited_at)?;
         if current.reached_cap() {
             return Err(AppError::FollowListTooLarge);
         }
@@ -215,6 +219,7 @@ impl MarmotApp {
         let follows = follows_from_tags(&tags);
         self.publish_account_follow_list_event(
             &account.label,
+            Some(edited_at),
             tags,
             current.content,
             follows.clone(),
@@ -224,11 +229,26 @@ impl MarmotApp {
         Ok(follows)
     }
 
+    /// Refuse to edit a list dated `edited_at` once this device has seen a
+    /// newer one: the edit would undo what changed since.
+    fn require_current_follow_list(
+        &self,
+        account_id_hex: &str,
+        edited_at: u64,
+    ) -> Result<(), AppError> {
+        if self.newest_seen_version(account_id_hex, KIND_NOSTR_CONTACT_LIST)? > edited_at {
+            return Err(AppError::FollowListUnavailable);
+        }
+        Ok(())
+    }
+
     /// Sign and publish a kind-3 event, then cache `cached_follows` as the
-    /// account's follow edges.
+    /// account's follow edges. An edit says in `edited_at` when the list it
+    /// started from is dated.
     pub(crate) async fn publish_account_follow_list_event(
         &self,
         label: &str,
+        edited_at: Option<u64>,
         tags: Vec<Vec<String>>,
         content: String,
         cached_follows: Vec<String>,
@@ -254,6 +274,10 @@ impl MarmotApp {
                 ),
             )
             .await?;
+        // Signing can wait for a person, and a newer list can arrive meanwhile.
+        if let Some(edited_at) = edited_at {
+            self.require_current_follow_list(&account.account_id_hex, edited_at)?;
+        }
         self.publish_replaceable_event(&account.account_id_hex, nostr_signer, &endpoints, &event)
             .await?;
         // Publishing a local kind-3 list must make its own cached edge set
