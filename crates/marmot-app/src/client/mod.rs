@@ -5041,7 +5041,15 @@ impl AppClient {
         let group_id = &self.resolve_existing_group(group_id)?;
         self.runtime.cancel_leave(group_id)?;
         self.pending_convergence_groups.insert(group_id.clone());
-        self.reconcile_canonical_self_membership(group_id)?;
+        let restored = self.reconcile_canonical_self_membership(group_id)?;
+        if !restored
+            && self.app.queue_current_push_registration_share_for_group(
+                &self.state.label,
+                &hex::encode(group_id.as_slice()),
+            )?
+        {
+            self.push_registration_share_queued = true;
+        }
         Ok(())
     }
 
@@ -5664,6 +5672,14 @@ impl AppClient {
                     &comp.token_fingerprint,
                     comp.registration_updated_at_ms,
                 )?;
+                if comp.drained_other_share {
+                    let _ = self.app.mark_push_registration_shared(
+                        &self.state.label,
+                        &comp.token_fingerprint,
+                        comp.registration_updated_at_ms,
+                        self.wall_now_ms(),
+                    )?;
+                }
             }
             return Ok(summary);
         }
@@ -5695,6 +5711,16 @@ impl AppClient {
                 &group_id_hex,
                 &comp.token_fingerprint,
                 comp.registration_updated_at_ms,
+            )?;
+        }
+        if let Some(comp) = pre_departure_compensation.as_ref()
+            && comp.drained_other_share
+        {
+            let _ = self.app.mark_push_registration_shared(
+                &self.state.label,
+                &comp.token_fingerprint,
+                comp.registration_updated_at_ms,
+                self.wall_now_ms(),
             )?;
         }
         Ok(summary)

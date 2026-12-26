@@ -3454,7 +3454,41 @@ async fn sign_out_leaves_and_local_delete_preserve_push_invariants() {
         vec![member_group_hex.clone()]
     );
 
-    // Relay works again; Bob wipes local chat history without leaving MLS.
+    // Relay accepts the removal but rejects the compensating share: local
+    // deletion must fail instead of wiping `pending_push_registration_shares`
+    // after retiring the token on peers.
+    relay.script([true, false]);
+    let local_delete_err = bob
+        .client
+        .delete_group_local(&member_group)
+        .await
+        .unwrap_err();
+    assert!(
+        local_delete_err
+            .to_string()
+            .contains("push registration share remains pending"),
+        "expected share drain failure before local wipe, got {local_delete_err}"
+    );
+    assert!(
+        app.pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty(),
+        "removal published during the failed local-delete attempt"
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &bob_reg.registration.token_fingerprint,
+            bob_reg.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![member_group_hex.clone()],
+        "compensating share must remain durable when local delete aborts"
+    );
+
+    // Relay works again with only the compensating share remaining (no removal
+    // row left): local delete must still drain the share before wiping local
+    // projection so Bob's push token stays active on peers.
     assert!(bob.client.delete_group_local(&member_group).await.unwrap());
     alice.deliver(&relay).await;
     assert_eq!(
@@ -3570,5 +3604,179 @@ async fn sign_out_leaves_and_local_delete_preserve_push_invariants() {
             .unwrap()
             .is_empty(),
         "queued_for_sign_out must not resurrect Bob's push token on subsequent retry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_leave_request_retires_stale_compensating_share_on_reopen_and_updates_last_shared()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x59);
+    let raw_token = "v2-token-durable-leave-reopen";
+
+    let group_a = alice
+        .client
+        .create_group("Durable Leave Stale Share A", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_a_hex = hex::encode(group_a.as_slice());
+    bob.join(&relay, &group_a).await;
+    bob.self_update(&group_a).await;
+    alice.deliver(&relay).await;
+
+    let group_b = alice
+        .client
+        .create_group("Durable Leave Stale Share B", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_b_hex = hex::encode(group_b.as_slice());
+    bob.join(&relay, &group_b).await;
+    bob.self_update(&group_b).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, raw_token, &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+
+    // 1. Leave group A while group B has a pending share (and `last_shared_at_ms`
+    //    is NULL): draining group A's removal publishes group B's share, and
+    //    completing group A's leave refreshes `last_shared_at_ms` once group A's
+    //    skipped compensating share is cleared.
+    assert!(
+        app.queue_current_push_registration_share_for_group("bob", &group_b_hex)
+            .unwrap()
+    );
+    assert!(
+        app.push_registration("bob")
+            .unwrap()
+            .unwrap()
+            .last_shared_at_ms
+            .is_none()
+    );
+    bob.client.leave_group(&group_a).await.unwrap();
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        app.push_registration("bob")
+            .unwrap()
+            .unwrap()
+            .last_shared_at_ms
+            .is_some(),
+        "leaving group A after draining group B's share must record last_shared_at_ms"
+    );
+
+    // 2. Simulate a crash after the engine commits a durable `LeaveRequest`
+    //    for group B and before app-side departure cleanup deletes the
+    //    compensating share or writes `SelfMembership::Left`:
+    //    - Pre-departure removal drains while compensating share remains on disk.
+    //    - Engine commits durable `LeaveRequest` (`leave_in_progress == true`).
+    //    - Process drops and reopens Bob's client before app cleanup runs.
+    let comp = bob
+        .client
+        .drain_push_registration_removal_before_departure(&group_b)
+        .await
+        .unwrap();
+    assert!(comp.is_some());
+    let _ = bob
+        .client
+        .runtime
+        .send_host_change_with_audit_context(
+            SendIntent::Leave {
+                group_id: group_b.clone(),
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(bob.client.runtime.leave_in_progress(&group_b).unwrap());
+    assert_eq!(
+        app.group("bob", &group_b_hex)
+            .unwrap()
+            .unwrap()
+            .self_membership,
+        SelfMembership::Member
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![group_b_hex.clone()],
+        "stale compensating share is still on disk at the crash point"
+    );
+
+    let bob_cursor = bob.cursor;
+    let bob_id = bob.account_id_hex.clone();
+    drop(bob);
+    let mut bob = PushV2Device {
+        label: "bob".to_owned(),
+        account_id_hex: bob_id,
+        client: app.client("bob").await.unwrap(),
+        cursor: bob_cursor,
+    };
+    assert!(bob.client.runtime.leave_in_progress(&group_b).unwrap());
+    let published_before_reopen_retry = relay.published_events.lock().unwrap().len();
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await,
+        "reopened retry must reconcile the stale share instead of spinning"
+    );
+    assert_eq!(
+        relay.published_events.lock().unwrap().len(),
+        published_before_reopen_retry,
+        "reopened retry must not publish a push token while leave is in progress"
+    );
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap()
+        .is_empty(),
+        "stale pending share must be retired during recovery"
+    );
+    assert!(
+        !bob.client.has_pending_push_registration_work(),
+        "worker retry must not spin while departure is pending"
+    );
+    assert!(
+        app.pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.group("bob", &group_a_hex)
+            .unwrap()
+            .unwrap()
+            .self_membership
+            == SelfMembership::Left
     );
 }
