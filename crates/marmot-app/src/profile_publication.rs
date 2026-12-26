@@ -33,7 +33,7 @@ impl MarmotApp {
         );
         self.publish_user_profile_to_endpoints_and_indexers(
             &account.label,
-            profile,
+            |_| profile,
             endpoints,
             bootstrap.indexer_relays,
             bootstrap
@@ -46,19 +46,21 @@ impl MarmotApp {
         .map(|_| ())
     }
 
-    /// Publish kind-0 metadata to an already-selected, account-scoped route,
-    /// returning the authored event's `created_at` for the local cache.
+    /// Publish what `edit` makes of the newest profile the directory holds, an
+    /// empty one if it holds none, to an already-selected, account-scoped
+    /// route. Returns it with the authored event's `created_at` for the local
+    /// cache.
     ///
     /// This is the action boundary used when the runtime has captured one
     /// coherent relay-list snapshot and must not re-read it before publishing.
     pub(crate) async fn publish_user_profile_to_endpoints_and_indexers(
         &self,
         label: &str,
-        profile: UserProfileMetadata,
+        edit: impl FnOnce(UserProfileMetadata) -> UserProfileMetadata,
         endpoints: Vec<TransportEndpoint>,
         indexer_relays: Vec<TransportEndpoint>,
         declared_relays: Vec<TransportEndpoint>,
-    ) -> Result<u64, AppError> {
+    ) -> Result<UserProfileMetadata, AppError> {
         let observed = self.inner.product_analytics.observed(
             crate::ProductFamily::Directory,
             "publish",
@@ -67,14 +69,6 @@ impl MarmotApp {
         let work = async move {
             let account = self.account_home().account(label)?;
             let signer = self.account_signer_for_summary(&account)?;
-            let content = serde_json::to_string(&profile_content_json(&profile))?;
-            let mut event = NostrTransportEvent::new_unsigned(
-                account.account_id_hex.clone(),
-                KIND_NOSTR_METADATA,
-                Vec::new(),
-                content,
-                &cgka_traits::SystemWallClock,
-            );
             let indexers = self.public_indexer_publish_endpoints(
                 &indexer_relays,
                 &endpoints,
@@ -83,11 +77,30 @@ impl MarmotApp {
             );
             let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
             let nostr_signer = signer.as_nostr_signer();
+            // Read the version to edit once, and date the event after that same
+            // version. If it were dated after one that arrives meanwhile, the
+            // save would undo what that one changed.
+            let current = self
+                .directory()
+                .directory_entry_for_account_id(&account.account_id_hex)?
+                .and_then(|entry| entry.profile)
+                .unwrap_or_default();
+            let seen = current.created_at;
+            let mut profile = edit(current);
+            let event = NostrTransportEvent::new_unsigned(
+                account.account_id_hex.clone(),
+                KIND_NOSTR_METADATA,
+                Vec::new(),
+                serde_json::to_string(&profile_content_json(&profile))?,
+                &cgka_traits::SystemWallClock,
+            );
+            let created_at =
+                self.reserve_replaceable_identity_created_at_after(label, &event, seen)?;
             // Sign before sending so indexer copies carry the exact event the
             // account relays acknowledged.
-            event = self
-                .sign_replaceable_identity_event(label, nostr_signer.clone(), &event)
-                .await?;
+            let event =
+                crate::sign_replaceable_identity_event_at(nostr_signer.clone(), &event, created_at)
+                    .await?;
             let outcome = self
                 .publish_replaceable_event(
                     &account.account_id_hex,
@@ -101,7 +114,7 @@ impl MarmotApp {
                     "no account relay acknowledged profile metadata".into(),
                 ));
             }
-            let created_at = event.created_at;
+            profile.created_at = event.created_at;
             let relay_client =
                 self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
             if let Some(copy) =
@@ -109,7 +122,7 @@ impl MarmotApp {
             {
                 self.spawn_public_indexer_copy(copy);
             }
-            Ok(created_at)
+            Ok(profile)
         };
         observed
             .run_async(work, marmot_observability::success_or_failure)

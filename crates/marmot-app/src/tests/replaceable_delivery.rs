@@ -457,11 +457,6 @@ async fn repeated_bootstrap_caches_the_authored_profile_timestamp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_save_is_dated_after_the_version_another_device_wrote() {
     let (_directory, app, relay, label) = quorum_app();
-    let account = app.account_home().account(&label).unwrap();
-    let signer = app
-        .account_signer_for_summary(&account)
-        .unwrap()
-        .as_nostr_signer();
     let ahead = crate::unix_now_seconds() + 60;
     let lists_fast = |tag: &str| vec![vec![tag.to_owned(), FAST.to_owned()]];
     let records = [
@@ -471,23 +466,8 @@ async fn a_save_is_dated_after_the_version_another_device_wrote() {
         (KIND_MARMOT_INBOX_RELAY_LIST, lists_fast("relay"), ""),
     ];
     for (kind, tags, content) in records.clone() {
-        let event = NostrTransportEvent::new_unsigned_at(
-            account.account_id_hex.clone(),
-            kind,
-            tags,
-            content.to_owned(),
-            ahead,
-        );
-        let event =
-            transport_nostr_adapter::sign_transport_event_for_publish(signer.clone(), &event)
-                .await
-                .unwrap();
-        app.directory()
-            .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints: vec![endpoint(FAST)],
-                event,
-            })
-            .unwrap();
+        let event = written_elsewhere(&app, &label, kind, tags, content, ahead).await;
+        see(&app, event);
     }
 
     app.publish_user_profile(&label, named_profile("Here"), two_relay_bootstrap())
@@ -506,6 +486,152 @@ async fn a_save_is_dated_after_the_version_another_device_wrote() {
         .filter(|(_, created_at)| *created_at <= ahead)
         .collect::<Vec<_>>();
     assert_eq!(losing, [], "saves not dated after the version from {ahead}");
+}
+
+/// A record of this account that another device or app wrote.
+async fn written_elsewhere(
+    app: &MarmotApp,
+    label: &str,
+    kind: u64,
+    tags: Vec<Vec<String>>,
+    content: &str,
+    created_at: u64,
+) -> NostrTransportEvent {
+    let account = app.account_home().account(label).unwrap();
+    let signer = app.account_signer_for_summary(&account).unwrap();
+    let event = NostrTransportEvent::new_unsigned_at(
+        account.account_id_hex,
+        kind,
+        tags,
+        content.to_owned(),
+        created_at,
+    );
+    transport_nostr_adapter::sign_transport_event_for_publish(signer.as_nostr_signer(), &event)
+        .await
+        .unwrap()
+}
+
+/// Let this device see `event` without asking for it.
+fn see(app: &MarmotApp, event: NostrTransportEvent) {
+    app.directory()
+        .ingest_directory_relay_event(DirectoryRelayEventRecord {
+            endpoints: vec![endpoint(FAST)],
+            event,
+        })
+        .unwrap();
+}
+
+/// A save is dated after every version this device has seen, so it must also
+/// start from the newest one. That one can arrive while the save waits for a
+/// relay that still answers with an older profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_save_keeps_a_newer_version_that_arrives_while_a_relay_answers() {
+    let (_directory, mut app, relay, label) = quorum_app();
+    let now = crate::unix_now_seconds();
+    let older = r#"{"name":"Before","banner":"https://example.test/old.png","website":"https://old.example"}"#;
+    let newer = r#"{"name":"Elsewhere","banner":"https://example.test/new.png","website":"https://new.example"}"#;
+    let older = written_elsewhere(&app, &label, KIND_NOSTR_METADATA, vec![], older, now - 60).await;
+    let newer = written_elsewhere(&app, &label, KIND_NOSTR_METADATA, vec![], newer, now).await;
+    let lagging = Arc::new(MemberResolutionDirectoryFetcher::default());
+    lagging.events.lock().unwrap().push(older);
+    let (asked, answer) = lagging.hold_fetches_for_kind(KIND_NOSTR_METADATA);
+    app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay.clone(), lagging, false);
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+
+    let mut save = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .publish_user_profile(&label, named_profile("Here"), two_relay_bootstrap())
+                .await
+        }
+    });
+    tokio::select! {
+        () = asked.notified() => {}
+        ended = &mut save => panic!("the save ended before it asked a relay: {ended:?}"),
+    }
+    see(&app, newer);
+    answer.notify_one();
+    save.await.unwrap().expect("save the profile");
+
+    let sent = relay
+        .attempted_events()
+        .into_iter()
+        .find(|event| event.kind == KIND_NOSTR_METADATA)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sent.content).unwrap(),
+        serde_json::json!({
+            "name": "Here",
+            "banner": "https://example.test/new.png",
+            "website": "https://new.example",
+        })
+    );
+    runtime.shutdown().await;
+}
+
+/// A version that arrives once the save has read the profile is not part of
+/// it, so the save must not be dated after that version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_save_does_not_outdate_a_version_it_did_not_read() {
+    let (_directory, mut app, relay, label) = quorum_app();
+    let ahead = crate::unix_now_seconds() + 60;
+    let content = r#"{"name":"Elsewhere"}"#;
+    let unread = written_elsewhere(&app, &label, KIND_NOSTR_METADATA, vec![], content, ahead).await;
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        Arc::new(MemberResolutionDirectoryFetcher::default()),
+        false,
+    );
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+
+    let edit = |_| {
+        see(&app, unread);
+        named_profile("Here")
+    };
+    runtime
+        .update_user_profile(&label, edit, two_relay_bootstrap())
+        .await
+        .expect("save the profile");
+
+    let saved = newest_authored(&relay, KIND_NOSTR_METADATA);
+    assert!(saved < ahead, "{saved} replaces the version from {ahead}");
+    let account_id_hex = app.account_home().account(&label).unwrap().account_id_hex;
+    let kept = app
+        .directory()
+        .directory_entry_for_account_id(&account_id_hex)
+        .unwrap()
+        .and_then(|entry| entry.profile)
+        .unwrap();
+    assert_eq!(kept.name.as_deref(), Some("Elsewhere"));
+    assert_eq!(kept.created_at, ahead);
+    runtime.shutdown().await;
+}
+
+/// A version dated beyond the directory's future limit was stored while a clock
+/// was wrong. Relays would refuse a save dated after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_save_is_not_dated_after_a_version_beyond_the_future_limit() {
+    let (_directory, app, relay, label) = quorum_app();
+    let account_id_hex = app.account_home().account(&label).unwrap().account_id_hex;
+    let limit = app.inner.config.directory_max_future_skew.as_secs();
+    let beyond = crate::unix_now_seconds() + limit + 60;
+    let held = UserProfileMetadata {
+        created_at: beyond,
+        ..named_profile("Before")
+    };
+    app.directory()
+        .remember_directory_profile(&account_id_hex, &held)
+        .unwrap();
+
+    app.publish_user_profile(&label, named_profile("Here"), two_relay_bootstrap())
+        .await
+        .unwrap();
+
+    let saved = newest_authored(&relay, KIND_NOSTR_METADATA);
+    assert!(saved < beyond, "{saved} is dated after {beyond}");
 }
 
 fn newest_authored(relay: &ScriptedPushRelayClient, kind: u64) -> u64 {

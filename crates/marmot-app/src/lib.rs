@@ -4565,10 +4565,36 @@ impl MarmotApp {
             .directory()
             .directory_entry_for_account_id(account_id_hex)?
             .map_or(0, version_held);
+        Ok(self.bounded_seen_version(created_at))
+    }
+
+    /// `created_at` of a version the directory holds, or 0 if it is dated
+    /// beyond the directory's future limit.
+    fn bounded_seen_version(&self, created_at: u64) -> u64 {
         let limit = self
             .wall_now_seconds()
             .saturating_add(self.inner.config.directory_max_future_skew.as_secs());
-        Ok(if created_at > limit { 0 } else { created_at })
+        if created_at > limit { 0 } else { created_at }
+    }
+
+    /// Reserve a `created_at` for `event`, which edits the version dated
+    /// `seen`. A newer version the directory holds by now is left out: dated
+    /// after that one, the edit would undo what it changed.
+    fn reserve_replaceable_identity_created_at_after(
+        &self,
+        account_ref: &str,
+        event: &NostrTransportEvent,
+        seen: u64,
+    ) -> Result<u64, AppError> {
+        let seen = self.bounded_seen_version(seen);
+        match self.reserve_replaceable_identity_created_at_with_seen(
+            account_ref,
+            event,
+            seen,
+            u64::MAX,
+        )? {
+            Ok(created_at) | Err(created_at) => Ok(created_at),
+        }
     }
 
     fn reserve_replaceable_identity_created_at_within(
@@ -4578,6 +4604,21 @@ impl MarmotApp {
         max_created_at: u64,
     ) -> Result<Result<u64, u64>, AppError> {
         let seen = self.newest_seen_version(&event.pubkey, event.kind)?;
+        self.reserve_replaceable_identity_created_at_with_seen(
+            account_ref,
+            event,
+            seen,
+            max_created_at,
+        )
+    }
+
+    fn reserve_replaceable_identity_created_at_with_seen(
+        &self,
+        account_ref: &str,
+        event: &NostrTransportEvent,
+        seen: u64,
+        max_created_at: u64,
+    ) -> Result<Result<u64, u64>, AppError> {
         let mut latest = self
             .inner
             .replaceable_identity_created_at
