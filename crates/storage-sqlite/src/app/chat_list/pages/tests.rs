@@ -1110,3 +1110,270 @@ fn window_reads_reject_invalid_queries_and_missing_base_rows() {
         ))
     ));
 }
+
+#[test]
+fn window_read_batches_row_metadata_and_matches_per_row_presentations() {
+    use crate::{
+        AvatarAcquisitionState, AvatarAvailability, AvatarImage, AvatarImageFormat,
+        ChatListAttachmentKind, ConversationPresentation, PresentationResolution,
+        PresentationSource, PresentationText, SelectedAvatar, SelectedChatPreview,
+        StoredChatPresentation, StoredMessageDraftAttachment,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let peer = "bb".repeat(32);
+
+    let store_avatar_presentation = |id: &str, avatar: SelectedAvatar, peer_id: Option<String>| {
+        let input = app.chat_presentation_input(id).unwrap().unwrap();
+        let avatar_source = match &avatar {
+            SelectedAvatar::RemoteImage { .. } => PresentationSource::PeerProfile,
+            _ => PresentationSource::GroupFallback,
+        };
+        app.store_chat_presentation(
+            &input,
+            &StoredChatPresentation {
+                presentation: ConversationPresentation {
+                    title: PresentationText::Literal(format!("Chat {id}")),
+                    avatar,
+                    title_source: PresentationSource::Group,
+                    avatar_source,
+                    peer_id,
+                    resolution: PresentationResolution::Cached,
+                },
+                profile_version: None,
+            },
+        )
+        .unwrap();
+    };
+
+    for i in 0..50 {
+        let id = format!("{i:04x}");
+        seed(&store, &id, false, "member", 1, false);
+        if i == 4 {
+            prepare_window_fixture(&app, &id);
+        } else {
+            let avatar = SelectedAvatar::RemoteImage {
+                url: format!("https://example.com/{id}.png"),
+                cache_key: format!("key-{id}"),
+            };
+            let peer_id = (i == 2).then(|| peer.clone());
+            if i == 2 {
+                write_sql(
+                    &store,
+                    "UPDATE account_groups SET member_count = 2 WHERE group_id_hex = ?1",
+                    [&id],
+                );
+                app.set_chat_presentation_members(&id, &["aa".repeat(32), peer.clone()])
+                    .unwrap();
+            }
+            store_avatar_presentation(&id, avatar, peer_id);
+        }
+    }
+
+    // 0000: ready cached remote avatar + text & photo draft.
+    let target_0 = app
+        .avatar_target_presentation(
+            "0000",
+            None,
+            &SelectedAvatar::RemoteImage {
+                url: "https://example.com/0000.png".into(),
+                cache_key: "key-0000".into(),
+            },
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .target;
+    let owner_0 = format!(
+        "chat:{}",
+        target_0.to_opaque().split(':').nth(2).expect("row epoch")
+    );
+    let ref_0 = app.bind_avatar_source(&owner_0, "key-0000").unwrap();
+    app.publish_avatar(
+        &ref_0,
+        0,
+        &AvatarImage::new(vec![1, 2, 3, 4], AvatarImageFormat::Png, 16, 16).unwrap(),
+        None,
+    )
+    .unwrap();
+    app.save_message_draft(
+        "0000",
+        "  draft hello  ",
+        None,
+        &[StoredMessageDraftAttachment {
+            id: "att-1".into(),
+            file_name: "pic.png".into(),
+            media_type: "image/png".into(),
+            plaintext: vec![9; 8],
+            dim: None,
+            thumbhash: None,
+            duration_seconds: None,
+            waveform_samples: Vec::new(),
+        }],
+    )
+    .unwrap();
+
+    // 0001: queued remote avatar + whitespace-only draft (keeps draft_version, no draft preview).
+    let target_1 = app
+        .avatar_target_presentation(
+            "0001",
+            None,
+            &SelectedAvatar::RemoteImage {
+                url: "https://example.com/0001.png".into(),
+                cache_key: "key-0001".into(),
+            },
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_avatar_target(
+        &target_1,
+        &SelectedAvatar::RemoteImage {
+            url: "https://example.com/0001.png".into(),
+            cache_key: "key-0001".into(),
+        },
+        None,
+        0,
+    )
+    .unwrap();
+    app.save_message_draft("0001", "   \n\t  ", None, &[])
+        .unwrap();
+
+    // 0002: blocked peer holds avatar acquisition.
+    write_sql(
+        &store,
+        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+        [&peer],
+    );
+
+    // 0003: avatar_assets row exists for same owner_key but different source_key (must not match).
+    let target_3 = app
+        .avatar_target_presentation(
+            "0003",
+            None,
+            &SelectedAvatar::RemoteImage {
+                url: "https://example.com/0003.png".into(),
+                cache_key: "key-0003".into(),
+            },
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .target;
+    let owner_3 = format!(
+        "chat:{}",
+        target_3.to_opaque().split(':').nth(2).expect("row epoch")
+    );
+    app.bind_avatar_source(&owner_3, "stale-other-key").unwrap();
+
+    // 0004: placeholder avatar + cleared draft (revision exists, draft row absent).
+    app.save_message_draft("0004", "temporary", None, &[])
+        .unwrap();
+    app.delete_message_draft("0004").unwrap();
+
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&statements);
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+
+    let read = app
+        .read_chat_list_window(window_query(50, &["ffff", "0010"], 16))
+        .unwrap();
+    let stmt_count = statements.load(Ordering::Relaxed);
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
+
+    assert_eq!(read.anchor.as_deref(), Some("0010"));
+    assert!(read.pending_presentations.is_empty());
+    let snapshot = read.snapshot.expect("complete snapshot");
+    assert_eq!(snapshot.rows.len(), 50);
+
+    // Batched window read must not issue per-row presentation/draft/avatar queries.
+    assert!(
+        stmt_count <= 30,
+        "50-row window with avatars should use batched SQL, ran {stmt_count} statements"
+    );
+
+    let row = |id: &str| {
+        snapshot
+            .rows
+            .iter()
+            .find(|r| r.row.group_id_hex == id)
+            .expect("row present")
+    };
+
+    // 0000: ready avatar + trimmed draft with attachment summary.
+    let r0 = row("0000");
+    let a0 = r0.avatar_asset.as_ref().expect("0000 avatar");
+    assert_eq!(a0.status.availability, AvatarAvailability::Ready);
+    assert_eq!(a0.status.byte_count, 4);
+    assert!(a0.reference.is_some());
+    assert!(r0.draft_version.is_some());
+    match &r0.preview {
+        SelectedChatPreview::Draft(draft) => {
+            assert_eq!(draft.text, "draft hello");
+            assert!(!draft.text_truncated);
+            assert_eq!(draft.attachment_count, 1);
+            assert_eq!(draft.attachment_kind, Some(ChatListAttachmentKind::Photo));
+        }
+        other => panic!("expected draft preview for 0000, got {other:?}"),
+    }
+
+    // 0001: queued avatar + whitespace-only draft falls back to Empty while keeping draft_version.
+    let r1 = row("0001");
+    let a1 = r1.avatar_asset.as_ref().expect("0001 avatar");
+    assert_eq!(a1.acquisition, Some(AvatarAcquisitionState::Queued));
+    assert!(r1.draft_version.is_some());
+    assert_eq!(r1.preview, SelectedChatPreview::Empty);
+
+    // 0002: blocked peer holds avatar.
+    let r2 = row("0002");
+    let a2 = r2.avatar_asset.as_ref().expect("0002 avatar");
+    assert_eq!(
+        a2.acquisition,
+        Some(AvatarAcquisitionState::HeldForBlockedAccount)
+    );
+
+    // 0003: mismatched source_key in avatar_assets must not leak a stale reference.
+    let r3 = row("0003");
+    let a3 = r3.avatar_asset.as_ref().expect("0003 avatar");
+    assert!(a3.reference.is_none());
+    assert_eq!(a3.status.availability, AvatarAvailability::Missing);
+    assert_eq!(a3.acquisition, None);
+
+    // 0004: placeholder avatar + cleared draft revision retained.
+    let r4 = row("0004");
+    assert!(r4.avatar_asset.is_none());
+    assert!(r4.draft_version.is_some());
+    assert_eq!(r4.preview, SelectedChatPreview::Empty);
+
+    // Every row's batched avatar_asset matches single-row avatar_target_presentation.
+    let now = crate::base::codec::unix_now_seconds();
+    for id in ["0000", "0001", "0002", "0003", "0004", "0005"] {
+        let presented = row(id);
+        let single = app
+            .avatar_target_presentation(id, None, &presented.presentation.avatar, now)
+            .unwrap();
+        assert_eq!(presented.avatar_asset, single, "avatar mismatch for {id}");
+    }
+}

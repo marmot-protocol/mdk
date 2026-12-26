@@ -7,6 +7,8 @@ use crate::{ChatListAttachmentKind, ChatListRow, SelfMembership};
 use cgka_traits::GroupLifecycleState;
 
 pub const CHAT_LIST_DRAFT_PREVIEW_CHARS: usize = 1024;
+pub(crate) const CHAT_LIST_DRAFT_PREVIEW_MAX_BYTES: i64 =
+    ((CHAT_LIST_DRAFT_PREVIEW_CHARS + 1) * 4) as i64;
 
 /// Message uses the existing `row.last_message`, including its prepared metadata.
 /// Invitation/Empty are localization keys, never English display strings.
@@ -105,13 +107,22 @@ pub(crate) fn selected_preview_tx(
             params![
                 group_id_hex.as_ref(),
                 DRAFT_WHITE_SPACE,
-                ((CHAT_LIST_DRAFT_PREVIEW_CHARS + 1) * 4) as i64
+                CHAT_LIST_DRAFT_PREVIEW_MAX_BYTES
             ],
             |r| r.get(0),
         )
         .optional()
         .storage()?;
+    selected_preview_from_draft_bytes_tx(conn, row, bytes)
+}
+
+pub(crate) fn selected_preview_from_draft_bytes_tx(
+    conn: &rusqlite::Connection,
+    row: &ChatListRow,
+    bytes: Option<Vec<u8>>,
+) -> StorageResult<SelectedChatPreview> {
     if let Some(bytes) = bytes {
+        let group_id_hex = canonical_group_id_hex(&row.group_id_hex);
         // BLOB slicing preserves embedded NUL (SQLite text substr stops there).
         // At most one incomplete UTF-8 scalar can end this bounded prefix. We
         // already have more than 1,024 complete scalars when that happens.

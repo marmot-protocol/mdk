@@ -426,11 +426,23 @@ pub(crate) fn chat_list_version_tx(
         )
         .optional()
         .storage()?;
-    Ok(revision.map(|revision| ChatListDraftVersion {
-        store_epoch: store_epoch.to_vec(),
-        group_id_hex: group.into_owned(),
+    Ok(chat_list_version_from_revision(
+        group.as_ref(),
+        store_epoch,
         revision,
-    }))
+    ))
+}
+
+pub(crate) fn chat_list_version_from_revision(
+    group: &str,
+    store_epoch: &[u8],
+    revision: Option<i64>,
+) -> Option<ChatListDraftVersion> {
+    revision.map(|revision| ChatListDraftVersion {
+        store_epoch: store_epoch.to_vec(),
+        group_id_hex: canonical_group_id_hex(group).into_owned(),
+        revision,
+    })
 }
 
 pub(super) fn check_revision_tx(
