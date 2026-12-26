@@ -1706,13 +1706,17 @@ impl MessageStorage for FaultStorage {
         ) -> StorageResult<()>;
         fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
         fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
-        fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
-        fn has_messages_in_states(
+        fn rollback_group_state_to_snapshot(
             &self,
             group_id: &GroupId,
-            states: &[MessageState],
-            at_or_after_epoch: EpochId,
-        ) -> StorageResult<bool>;
+            name: &str,
+        ) -> StorageResult<()>;
+        fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+        fn list_deferred_message_metadata(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
+        fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
     }
 
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
@@ -1735,6 +1739,23 @@ impl MessageStorage for FaultStorage {
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
         let records = self.inner.list_messages(group_id, at_or_after_epoch)?;
+        self.message_rows.fetch_add(records.len(), Ordering::SeqCst);
+        Ok(records)
+    }
+
+    fn list_openmls_messages_in_states(
+        &self,
+        group_id: &GroupId,
+        states: &[MessageState],
+        at_or_after_epoch: EpochId,
+        filter: cgka_traits::storage::OpenMlsContentFilter,
+    ) -> StorageResult<Vec<MessageRecord>> {
+        let records = self.inner.list_openmls_messages_in_states(
+            group_id,
+            states,
+            at_or_after_epoch,
+            filter,
+        )?;
         self.message_rows.fetch_add(records.len(), Ordering::SeqCst);
         Ok(records)
     }
@@ -1911,6 +1932,18 @@ impl MaintenanceStorage for FaultStorage {
         fn transport_fanout(&self, id: &MessageId) -> StorageResult<Option<DurableTransportFanout>>;
         fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
         fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()>;
+        fn transport_fanouts_by_ids(
+            &self,
+            ids: &[MessageId],
+        ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>>;
+        fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
+        fn list_transport_fanout_schedules(
+            &self,
+        ) -> StorageResult<Vec<cgka_traits::maintenance::TransportFanoutSchedule>>;
+        fn list_reinit_guard_group_ids(
+            &self,
+            group_ids: &[GroupId],
+        ) -> StorageResult<Vec<GroupId>>;
         fn periodic_maintenance_policy(&self) -> StorageResult<PeriodicMaintenancePolicy>;
         fn put_periodic_maintenance_policy(
             &self,
@@ -1936,7 +1969,18 @@ impl StorageProvider for FaultStorage {
     type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
 
     forward_provider!();
+    forward_provider!(snapshot_loader);
     forward_provider!(transactions);
+    forward_sqlite! {
+        fn private_key_package_storage(
+            &self,
+        ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
+        fn rollback_group_state_keeping_live_records(
+            &self,
+            group_id: &GroupId,
+            name: &str,
+        ) -> StorageResult<()>;
+    }
 
     fn maintenance_storage(&self) -> Option<&dyn MaintenanceStorage> {
         Some(self)

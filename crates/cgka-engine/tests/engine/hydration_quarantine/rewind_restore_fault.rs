@@ -5,13 +5,17 @@
 //! anchor outside any transaction. When their restore fails, the group is
 //! quarantined for `RewindRestoreFailed` for the rest of the session, with its
 //! input retained, and the next open restores the live image the window
-//! snapshotted. On SQLite (`has_atomic_group_savepoints() == true`), all of
-//! these speculative probes plus historical peel run inside rolled-back
-//! savepoints and write zero guard snapshots.
+//! snapshotted. On SQLite no window commits: a probe reads the anchor through
+//! an overlay in memory, any other window runs in a savepoint that is rolled
+//! back, and no guard snapshot is written.
 //!
 //! A backend without atomic group savepoints commits a contained window as it
 //! goes too, so the window must leave only what that open restores, and fail
 //! as a committing window does (mdk#3278).
+//!
+//! No backend in this workspace is like that any more. Most tests here cover
+//! the engine's fallback for one, through
+//! [`FlakyGroupRecordStorage::without_savepoints`], until it goes (mdk#4936).
 
 use super::*;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
@@ -257,7 +261,7 @@ impl Window {
         fork
     }
 
-    /// Carol reopened on a non-savepoint backend (`FlakyGroupRecordStorage`) so
+    /// Carol reopened on `FlakyGroupRecordStorage::without_savepoints` so
     /// `Pass`, `PassSlice`, and `Sweep` exercise the committing
     /// `SnapshotRollbackGuard::rewind` path and its `RewindRestoreFailed`
     /// quarantine invariants.
@@ -1338,7 +1342,7 @@ fn a_failed_contained_restore_leaves_live_state_unchanged() {
 fn carol_without_savepoints(
     storage: SqliteAccountStorage,
 ) -> (Engine<FlakyGroupRecordStorage>, FlakyGroupRecordStorage) {
-    let flaky = FlakyGroupRecordStorage::new(storage);
+    let flaky = FlakyGroupRecordStorage::new(storage).without_savepoints();
     let carol = EngineBuilder::new(flaky.clone())
         .legacy_compatibility_profile()
         .identity(pad32(CAROL))

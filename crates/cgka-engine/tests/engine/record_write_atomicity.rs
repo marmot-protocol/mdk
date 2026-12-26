@@ -472,12 +472,12 @@ impl DeferredReleaseReadFault {
     }
 }
 
-/// Counts rollbacks onto a retained epoch anchor. One per anchor per candidate
+/// Counts reads of a retained epoch anchor. One per anchor per candidate
 /// generation is the cached shape; one per anchor per bounded slice is not.
 #[derive(Clone, Default)]
-struct RetainedAnchorRewindCounter(Arc<AtomicUsize>);
+struct RetainedAnchorReadCounter(Arc<AtomicUsize>);
 
-impl RetainedAnchorRewindCounter {
+impl RetainedAnchorReadCounter {
     fn note(&self, name: &str) {
         if name.starts_with("openmls-retained-anchor-") {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -549,19 +549,19 @@ impl DeferredUsageReadFault {
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on
 /// selected record/cache writes and an armed deferred-account scan.
-/// Every other call delegates unchanged.
+/// Every other call delegates unchanged, unless [`Self::with_generic_rewind`]
+/// takes SQLite's rewind away.
 struct FaultStorage {
     inner: SqliteAccountStorage,
     fault: FailNext,
     leave_write_fault: LeaveWriteFault,
     intent_write_fault: LeaveWriteFault,
     failed_state_fault: FailedStateWriteFault,
-    /// Faults `delete_message`, which is how the `MessageStorage` default
-    /// `release_message_for_replay` drops retained bytes.
+    /// Faults the release of retained bytes.
     release_fault: LeaveWriteFault,
     preparation_delay: PreparationDelay,
     deferred_usage_read_fault: DeferredUsageReadFault,
-    retained_anchor_rewinds: RetainedAnchorRewindCounter,
+    retained_anchor_reads: RetainedAnchorReadCounter,
     apply_snapshots: ApplySnapshotCounter,
     termination_fault: LeaveWriteFault,
     post_commit_disband_read_fault: LeaveWriteFault,
@@ -569,11 +569,21 @@ struct FaultStorage {
     /// Faults `list_messages`, the scan a Cancel of a blocked leave reads
     /// before its one durable step.
     message_list_fault: LeaveWriteFault,
+    generic_rewind: bool,
 }
 
 impl FaultStorage {
     fn new(inner: SqliteAccountStorage) -> Self {
         Self::with_leave_fault(inner, LeaveWriteFault::default())
+    }
+
+    /// Rewind as a backend whose rollback restores a snapshot's full image:
+    /// the live rows are put back afterwards.
+    fn with_generic_rewind(self) -> Self {
+        Self {
+            generic_rewind: true,
+            ..self
+        }
     }
 
     fn in_memory() -> Self {
@@ -590,12 +600,13 @@ impl FaultStorage {
             release_fault: LeaveWriteFault::default(),
             preparation_delay: PreparationDelay::default(),
             deferred_usage_read_fault: DeferredUsageReadFault::default(),
-            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
+            retained_anchor_reads: RetainedAnchorReadCounter::default(),
             apply_snapshots: ApplySnapshotCounter::default(),
             termination_fault: LeaveWriteFault::default(),
             post_commit_disband_read_fault: LeaveWriteFault::default(),
             deferred_release_read_fault: DeferredReleaseReadFault::default(),
             message_list_fault: LeaveWriteFault::default(),
+            generic_rewind: false,
         }
     }
 
@@ -662,6 +673,20 @@ struct PreparationDelay {
     monotonic: Arc<support::ManualMonotonicClock>,
 }
 
+impl PreparationDelay {
+    /// Count and delay a listing that includes processed rows.
+    fn graph_listing(&self, states: &[MessageState]) {
+        if !states.contains(&MessageState::Processed) {
+            return;
+        }
+        self.graph_calls.fetch_add(1, Ordering::SeqCst);
+        let delay_ms = self.graph_ms.load(Ordering::SeqCst) as u64;
+        if delay_ms > 0 {
+            self.monotonic.advance_ms(delay_ms);
+        }
+    }
+}
+
 impl MessageStorage for FaultStorage {
     forward_message_records!();
     forward_sqlite! {
@@ -669,7 +694,21 @@ impl MessageStorage for FaultStorage {
             &self,
             event: &cgka_traits::engine::GroupEvent,
         ) -> StorageResult<()>;
+        fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+        fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+        fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
         fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+    }
+
+    fn rollback_group_state_to_snapshot(
+        &self,
+        group_id: &GroupId,
+        name: &str,
+    ) -> StorageResult<()> {
+        if self.generic_rewind {
+            return self.inner.rollback_group_to_snapshot(group_id, name);
+        }
+        self.inner.rollback_group_state_to_snapshot(group_id, name)
     }
 
     fn list_deferred_message_metadata(
@@ -694,21 +733,12 @@ impl MessageStorage for FaultStorage {
         states: &[MessageState],
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
-        if states.contains(&MessageState::Processed) {
-            self.preparation_delay
-                .graph_calls
-                .fetch_add(1, Ordering::SeqCst);
-            let delay_ms = self.preparation_delay.graph_ms.load(Ordering::SeqCst) as u64;
-            if delay_ms > 0 {
-                self.preparation_delay.monotonic.advance_ms(delay_ms);
-            }
-        }
+        self.preparation_delay.graph_listing(states);
         self.deferred_usage_read_fault
             .read(&self.inner, group_id, states, at_or_after_epoch)
     }
-    /// A failed batch's input check reads through the backend's filter. Every
-    /// other listing keeps the trait default, so `graph_calls` still counts
-    /// each reseed's graph listing.
+
+    /// A failed batch's input check is not a graph listing.
     fn list_openmls_messages_in_states(
         &self,
         group_id: &GroupId,
@@ -716,18 +746,14 @@ impl MessageStorage for FaultStorage {
         at_or_after_epoch: EpochId,
         filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
-        if matches!(
+        if !matches!(
             filter,
             OpenMlsContentFilter::CommitsAndProposalsBetween { .. }
         ) {
-            return self.inner.list_openmls_messages_in_states(
-                group_id,
-                states,
-                at_or_after_epoch,
-                filter,
-            );
+            self.preparation_delay.graph_listing(states);
         }
-        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+        self.inner
+            .list_openmls_messages_in_states(group_id, states, at_or_after_epoch, filter)
     }
 
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
@@ -739,11 +765,11 @@ impl MessageStorage for FaultStorage {
         self.inner.put_message(record)
     }
 
-    fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
+    fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
         if self.release_fault.should_fail() {
-            return Err(StorageError::Busy("injected release/delete failure".into()));
+            return Err(StorageError::Busy("injected release failure".into()));
         }
-        self.inner.delete_message(id)
+        self.inner.release_message_for_replay(record)
     }
 
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
@@ -769,11 +795,6 @@ impl MessageStorage for FaultStorage {
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.apply_snapshots.note(name);
         self.inner.create_group_snapshot(group_id, name)
-    }
-
-    fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.retained_anchor_rewinds.note(name);
-        self.inner.rollback_group_to_snapshot(group_id, name)
     }
 }
 
@@ -802,6 +823,20 @@ impl OutboundIntentStorage for FaultStorage {
             ));
         }
         self.inner.delete_queued_outbound_intent(id)
+    }
+
+    fn retire_refused_queued_outbound_intent(
+        &self,
+        record: &QueuedOutboundIntent,
+        error_kind: &str,
+    ) -> StorageResult<()> {
+        if self.termination_fault.should_fail() {
+            return Err(StorageError::Busy(
+                "injected termination cleanup failure".into(),
+            ));
+        }
+        self.inner
+            .retire_refused_queued_outbound_intent(record, error_kind)
     }
 
     fn put_own_commit_intent(
@@ -917,9 +952,37 @@ impl StorageProvider for FaultStorage {
 
     forward_provider!();
     forward_provider!(transactions);
+    forward_sqlite! {
+        fn maintenance_storage(
+            &self,
+        ) -> Option<&dyn cgka_traits::storage::MaintenanceStorage>;
+        fn private_key_package_storage(
+            &self,
+        ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
+    }
 
-    fn past_peel_context_generation(&self) -> Option<u64> {
-        self.inner.past_peel_context_generation()
+    fn rollback_group_state_keeping_live_records(
+        &self,
+        group_id: &GroupId,
+        name: &str,
+    ) -> StorageResult<()> {
+        if self.generic_rewind {
+            return cgka_traits::storage::rollback_group_state_and_put_back_live_records(
+                self, group_id, name,
+            );
+        }
+        self.inner
+            .rollback_group_state_keeping_live_records(group_id, name)
+    }
+
+    fn load_group_state_snapshot_readonly(
+        &self,
+        group_id: &GroupId,
+        name: &str,
+    ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>> {
+        self.retained_anchor_reads.note(name);
+        self.inner
+            .load_group_state_snapshot_readonly(group_id, name)
     }
 }
 
@@ -1774,11 +1837,10 @@ fn sqlite_reorg_side(
     )
 }
 
-/// `FaultStorage` keeps the generic rewind: it does not delegate
-/// `rollback_group_state_keeping_live_records`, so its retained anchor rolls
-/// back as a full image.
 fn generic_reorg_side(id: &[u8]) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    FaultStorage::in_memory().selfremove_client(id)
+    FaultStorage::in_memory()
+        .with_generic_rewind()
+        .selfremove_client(id)
 }
 
 /// Replace the retained anchor of `epoch` with a full snapshot, the shape
@@ -1858,30 +1920,15 @@ fn pending_message_ids(handle: &SqliteAccountStorage) -> Vec<MessageId> {
 /// rewind and the generic one that puts the live rows back must hold this.
 #[test]
 fn reorg_onto_a_legacy_full_anchor_keeps_live_records() {
-    reorg_onto_a_legacy_full_anchor("sqlite", sqlite_reorg_side, None);
-    reorg_onto_a_legacy_full_anchor("generic", generic_reorg_side, None);
-}
-
-/// A probe that reads the anchor holds only its snapshot guard, which puts
-/// rows back but not pending app-visible output. When a write fails part way
-/// through the generic rewind, after its full rollback has deleted the late
-/// application's pending output, the rewind must undo itself as one unit:
-/// the output stays durable for a restart, and the retried pass reorgs.
-#[test]
-fn a_failed_generic_rewind_keeps_pending_app_output() {
-    let fault = LeaveWriteFault::default();
-    let sides = fault.clone();
-    reorg_onto_a_legacy_full_anchor(
-        "generic-faulted",
-        move |id: &[u8]| build_leave_write_fault_client(id, sides.clone(), Box::new(RECORD_PEELER)),
-        Some(&fault),
-    );
+    reorg_onto_a_legacy_full_anchor("sqlite", sqlite_reorg_side);
+    reorg_onto_a_legacy_full_anchor("generic", generic_reorg_side);
 }
 
 /// The generic rewind must put back the complete pending app output when a
-/// legacy full snapshot removes its source row. Native SQLite produces the
-/// output before the delegating provider exists, and this call has no outer
-/// probe or transaction that could undo or conceal its committed result.
+/// legacy full snapshot removes its source row, and must undo itself as one
+/// unit when a write fails after its full rollback. Native SQLite produces the
+/// output before the delegating provider exists, and these calls have no outer
+/// probe or transaction that could undo or conceal their committed result.
 #[test]
 fn generic_rewind_puts_back_complete_pending_application_output() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
@@ -1938,18 +1985,39 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
         GroupEvent::GroupJoined { via_welcome, .. } => via_welcome.as_slice().to_vec(),
         _ => panic!("pending output must be MessageReceived or GroupJoined"),
     };
-    let mut pending_before = handle.list_pending_application_events().unwrap();
-    pending_before.sort_by_key(pending_key);
+    let sorted_pending = || {
+        let mut pending = handle.list_pending_application_events().unwrap();
+        pending.sort_by_key(pending_key);
+        pending
+    };
+    let pending_before = sorted_pending();
     assert!(pending_before.iter().any(|event| event == &expected_output));
     drop(bob);
 
-    let generic = FaultStorage::new(handle.clone());
+    let fault = LeaveWriteFault::default();
+    let generic =
+        FaultStorage::with_leave_fault(handle.clone(), fault.clone()).with_generic_rewind();
+    // The full rollback has deleted the chat when the first message is put back.
+    fault.arm_on_write(1);
+    assert!(matches!(
+        generic.rollback_group_state_keeping_live_records(&group_id, snapshot),
+        Err(StorageError::Busy(_))
+    ));
+    assert_eq!(fault.remaining(), 0, "the fault never fired");
+    assert!(
+        sorted_pending() == pending_before,
+        "a failed rewind changed complete pending output"
+    );
+    assert!(
+        sorted_records() == records_before,
+        "a failed rewind changed complete message records"
+    );
+
     generic
         .rollback_group_state_keeping_live_records(&group_id, snapshot)
         .unwrap();
 
-    let mut pending_after = handle.list_pending_application_events().unwrap();
-    pending_after.sort_by_key(pending_key);
+    let pending_after = sorted_pending();
     assert!(pending_after.iter().any(|event| {
         matches!(event, GroupEvent::MessageReceived { message_id: id, .. } if id == &message_id)
     }));
@@ -1962,12 +2030,10 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
 }
 
 /// Fork two co-admins at epoch 1 and reorg the loser onto a legacy full
-/// anchor of epoch 1. With `fault_first_put`, the loser's first convergence
-/// attempt fails at its first `put_message` and the retry settles.
+/// anchor of epoch 1.
 fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     label: &str,
     build: impl Fn(&[u8]) -> (cgka_engine::Engine<S>, SqliteAccountStorage),
-    fault_first_put: Option<&LeaveWriteFault>,
 ) {
     let alice_id = format!("alice-{label}");
     let bob_id = format!("bob-{label}");
@@ -1988,10 +2054,10 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     let bob_commit = published_invite(&mut bob, &group_id, eve_kp);
     let bob_wins =
         invite_order(bob.self_id(), &bob_commit) < invite_order(alice.self_id(), &alice_commit);
-    let (mut loser, handle, loser_id, winner_app, winner_commit) = if bob_wins {
-        (alice, alice_handle, alice_id, bob_app, bob_commit)
+    let (mut loser, handle, winner_app, winner_commit) = if bob_wins {
+        (alice, alice_handle, bob_app, bob_commit)
     } else {
-        (bob, bob_handle, bob_id, alice_app, alice_commit)
+        (bob, bob_handle, alice_app, alice_commit)
     };
     assert_eq!(loser.epoch(&group_id).unwrap(), EpochId(2));
 
@@ -2087,62 +2153,8 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     let records_before = sorted_records();
     let pending_events_before = sorted_pending_events();
     let late_record_before = handle.get_message(&late_app).unwrap();
-    let late_event_before = pending_events_before
-        .iter()
-        .find(|(_, event)| {
-            matches!(event, GroupEvent::MessageReceived { message_id, .. } if message_id == &late_app)
-        })
-        .expect("the late application has a complete pending output")
-        .1
-        .clone();
     let winning_message_id = sha256_id(&routed_winner.payload);
     let winning_record_before = handle.get_message(&winning_message_id).unwrap();
-
-    if let Some(fault) = fault_first_put {
-        fault.arm_on_write(1);
-        let failed = loser.converge_stored_openmls_messages_at(&group_id, u64::MAX);
-        assert!(
-            matches!(
-                &failed,
-                Err(OpenMlsProjectionError::Snapshot(detail))
-                    if detail.contains("injected leave-persistence write failure")
-            ),
-            "{label}: the injected write failure must surface, got {failed:?}"
-        );
-        assert_eq!(fault.remaining(), 0, "{label}: the fault never fired");
-        assert_eq!(
-            pending_message_ids(&handle),
-            pending_before,
-            "{label}: a failed rewind dropped pending app output"
-        );
-        assert_eq!(sorted_rows(), rows_before, "{label}");
-        assert!(
-            sorted_records() == records_before,
-            "{label}: a failed rewind changed complete message records"
-        );
-        assert!(
-            sorted_pending_events() == pending_events_before,
-            "{label}: a failed rewind changed complete pending output"
-        );
-        assert_eq!(queued_intents(&handle, &group_id), queued_before, "{label}");
-        // A restart seeds app output from the durable pending events.
-        let mut reopened = build_selfremove_client_on_storage(loser_id.as_bytes(), handle.clone());
-        let rebuilt_events = reopened.drain_events();
-        assert!(
-            rebuilt_events.iter().any(|event| matches!(
-                event,
-                cgka_traits::engine::GroupEvent::MessageReceived { message_id, .. }
-                    if *message_id == late_app
-            )),
-            "{label}: a reopened engine must still surface the late application"
-        );
-        assert!(
-            rebuilt_events
-                .iter()
-                .any(|event| event == &late_event_before),
-            "{label}: the rebuilt engine must surface the complete original application output"
-        );
-    }
 
     let result = loser
         .converge_stored_openmls_messages_at(&group_id, u64::MAX)
@@ -2354,11 +2366,11 @@ fn past_peel_backlog_case(
     SqliteAccountStorage,
     GroupId,
     Vec<MessageId>,
-    RetainedAnchorRewindCounter,
+    RetainedAnchorReadCounter,
 ) {
     let faults = FaultStorage::in_memory();
     let handle = faults.inner.clone();
-    let rewinds = faults.retained_anchor_rewinds.clone();
+    let anchor_reads = faults.retained_anchor_reads.clone();
     let mut bob = signed_builder(faults, b"past-peel-backlog")
         .legacy_compatibility_profile()
         .peeler(Box::new(OpaquePeeler))
@@ -2400,21 +2412,20 @@ fn past_peel_backlog_case(
         ));
         ids.push(message.id);
     }
-    (bob, handle, group_id, ids, rewinds)
+    (bob, handle, group_id, ids, anchor_reads)
 }
 
 /// A historical peel context is derived from an immutable retained anchor, so
 /// it stays valid for the whole candidate generation. Re-deriving it per
-/// bounded slice made a long backlog pay one rewind of live state per anchor
-/// per slice.
+/// bounded slice made a long backlog pay one read of every anchor per slice.
 #[test]
 fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice() {
     const ANCHORS: usize = 3;
     // Deeper than two explicit-time row slices, so the generation is still
-    // open after the second one and no completion convergence rewinds on its
-    // own account.
-    let (mut bob, storage, group_id, ids, rewinds) = past_peel_backlog_case(ANCHORS, 200);
-    let before_sweeps = rewinds.count();
+    // open after the second one and no completion convergence reads an anchor
+    // on its own account.
+    let (mut bob, storage, group_id, ids, anchor_reads) = past_peel_backlog_case(ANCHORS, 200);
+    let before_sweeps = anchor_reads.count();
     assert_eq!(
         before_sweeps, ANCHORS,
         "live ingest derives each anchor once"
@@ -2422,10 +2433,10 @@ fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice() {
 
     bob.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
         .unwrap();
-    let first_slice_rewinds = rewinds.count() - before_sweeps;
+    let first_slice_reads = anchor_reads.count() - before_sweeps;
     let attempts_after_first_slice = deferred_attempts(&storage, &ids);
     assert_eq!(
-        first_slice_rewinds, 0,
+        first_slice_reads, 0,
         "the first slice must reuse the contexts warmed by live ingest"
     );
 
@@ -2436,8 +2447,8 @@ fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice() {
         "the second slice must offer those contexts to further rows"
     );
     assert_eq!(
-        rewinds.count() - before_sweeps,
-        first_slice_rewinds,
+        anchor_reads.count() - before_sweeps,
+        first_slice_reads,
         "a later slice of the same generation must reuse those contexts"
     );
 }
@@ -5114,9 +5125,8 @@ fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     assert_eq!(stored_marker(), Some(LeaveBlockReason::LastActiveAdmin));
     assert!(!engine.leave_redrive_owed(&group_id).unwrap());
 
-    // The second scan: the first is Cancel's settled check, the second the
-    // read of the schedules it restores.
-    message_list_fault.arm_on_write(2);
+    // The read of the schedules that Cancel restores.
+    message_list_fault.arm_on_write(1);
     assert!(matches!(
         engine.cancel_leave(&group_id),
         Err(EngineError::Storage(_))
