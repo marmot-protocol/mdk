@@ -101,6 +101,7 @@ mod windows_ipc {
 
     const ERROR_PIPE_BUSY: i32 = 231;
     const ERROR_SEM_TIMEOUT: u32 = 121;
+    const NMPWAIT_NOWAIT: u32 = 1;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
     const SDDL_REVISION_1: u32 = 1;
@@ -195,52 +196,72 @@ mod windows_ipc {
         }
     }
 
-    /// Query the current process's user token buffer and return `(buffer, sid_ptr)`.
-    fn current_user_token_buf() -> io::Result<(Vec<u8>, *mut c_void)> {
-        let mut raw_token: *mut c_void = ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; raw_token is a valid out pointer.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = OwnedHandle(raw_token);
+    /// Aligned owner for a `TOKEN_USER` buffer returned by `GetTokenInformation`.
+    struct CurrentUserToken {
+        buf: Vec<usize>,
+    }
 
-        let mut needed: u32 = 0;
-        // SAFETY: querying required buffer length with null buffer is documented Win32 usage.
-        unsafe {
-            GetTokenInformation(token.0, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
-        }
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
+    impl CurrentUserToken {
+        fn query() -> io::Result<Self> {
+            let mut raw_token: *mut c_void = ptr::null_mut();
+            // SAFETY: GetCurrentProcess returns a pseudo-handle; raw_token is a valid out pointer.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle(raw_token);
+
+            let mut needed: u32 = 0;
+            // SAFETY: querying required buffer length with null buffer is documented Win32 usage.
+            unsafe {
+                GetTokenInformation(token.0, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+            }
+            if (needed as usize) < std::mem::size_of::<TokenUser>() {
+                return Err(io::Error::last_os_error());
+            }
+
+            let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let byte_len = (words * std::mem::size_of::<usize>()) as u32;
+            // SAFETY: `buf` is usize-aligned and has at least `needed` bytes.
+            if unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TOKEN_USER_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    byte_len,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if (needed as usize) < std::mem::size_of::<TokenUser>() {
+                return Err(io::Error::other("TOKEN_USER buffer smaller than TokenUser"));
+            }
+
+            let result = Self { buf };
+            let _ = result.sid()?;
+            Ok(result)
         }
 
-        let mut buf = vec![0u8; needed as usize];
-        // SAFETY: buf has `needed` bytes allocated and aligned sufficiently for TOKEN_USER query.
-        if unsafe {
-            GetTokenInformation(
-                token.0,
-                TOKEN_USER_CLASS,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        fn sid(&self) -> io::Result<*mut c_void> {
+            // SAFETY: `self.buf` is usize-aligned (matching `TokenUser` alignment)
+            // and initialized by `GetTokenInformation(TokenUser)` with at least
+            // `size_of::<TokenUser>()` bytes.
+            let token_user = unsafe { &*(self.buf.as_ptr().cast::<TokenUser>()) };
+            let sid = token_user.user.sid;
+            if sid.is_null() {
+                return Err(io::Error::other("current process user SID is null"));
+            }
+            Ok(sid)
         }
-
-        // SAFETY: GetTokenInformation(TokenUser) initializes a TokenUser struct at the start of buf.
-        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
-        let sid = token_user.user.sid;
-        if sid.is_null() {
-            return Err(io::Error::other("current process user SID is null"));
-        }
-        Ok((buf, sid))
     }
 
     fn current_user_sid_string() -> io::Result<String> {
-        let (_buf, sid) = current_user_token_buf()?;
+        let token = CurrentUserToken::query()?;
+        let sid = token.sid()?;
         let mut wide_ptr: *mut u16 = ptr::null_mut();
-        // SAFETY: `sid` points into `_buf`, which stays alive for this call.
+        // SAFETY: `sid` points into `token`, which stays alive for this call.
         if unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -254,11 +275,14 @@ mod windows_ipc {
         Ok(String::from_utf16_lossy(slice))
     }
 
-    /// Build a Protected DACL granting Generic All exclusively to the current user SID
-    /// (`D:P(A;;GA;;;<SID>)`), excluding `Everyone` and `ANONYMOUS LOGON`.
+    /// Build a security descriptor stamping the current `TokenUser` as explicit
+    /// owner (`O:<SID>`) with a Protected DACL granting Generic All exclusively
+    /// to that SID (`D:P(A;;GA;;;<SID>)`), excluding `Everyone` and
+    /// `ANONYMOUS LOGON` and matching `verify_pipe_owner_is_current_user` even
+    /// under elevated Administrator tokens.
     fn owner_only_security_descriptor() -> io::Result<LocalMem> {
         let sid_str = current_user_sid_string()?;
-        let sddl = format!("D:P(A;;GA;;;{sid_str})");
+        let sddl = format!("O:{sid_str}D:P(A;;GA;;;{sid_str})");
         let wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -280,7 +304,8 @@ mod windows_ipc {
     }
 
     fn verify_pipe_owner_is_current_user(client: &NamedPipeClient) -> io::Result<()> {
-        let (_buf, current_sid) = current_user_token_buf()?;
+        let token = CurrentUserToken::query()?;
+        let current_sid = token.sid()?;
         let mut owner_sid: *mut c_void = ptr::null_mut();
         let mut sd: *mut c_void = ptr::null_mut();
         // SAFETY: client handle is valid and open; sd is freed via LocalMem on drop.
@@ -348,8 +373,10 @@ mod windows_ipc {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name.
-        if unsafe { WaitNamedPipeW(wide.as_ptr(), 0) } != 0 {
+        // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name. Pass NMPWAIT_NOWAIT
+        // (1) rather than 0 (NMPWAIT_USE_DEFAULT_WAIT) so a pre-created pipe with
+        // a large server default timeout cannot stall discovery.
+        if unsafe { WaitNamedPipeW(wide.as_ptr(), NMPWAIT_NOWAIT) } != 0 {
             return true;
         }
         // ERROR_SEM_TIMEOUT means the pipe exists, though no instance is idle right now.

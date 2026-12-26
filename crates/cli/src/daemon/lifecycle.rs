@@ -197,8 +197,8 @@ pub(crate) fn authorize_daemon_peer(stream: &DaemonStream) -> std::io::Result<()
 
 #[cfg(windows)]
 pub(crate) fn authorize_daemon_peer(_stream: &DaemonStream) -> std::io::Result<()> {
-    // Windows named pipes are created with `reject_remote_clients(true)` and
-    // default per-user pipe ACLs.
+    // Windows named pipes are created with an explicit owner-only protected
+    // DACL (`O:<sid>D:P(A;;GA;;;<sid>)`) and `reject_remote_clients(true)`.
     Ok(())
 }
 
