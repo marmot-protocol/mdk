@@ -1061,6 +1061,7 @@ impl AccountHome {
     /// Bytes are private and atomically replaced; this layer assigns no meaning
     /// to their schema or to the onboarding policy.
     pub fn set_account_onboarding(&self, account_ref: &str, bytes: &[u8]) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         write_private_bytes(
             self.account_dir(&account.label).join("onboarding.json"),
@@ -1139,6 +1140,7 @@ impl AccountHome {
         account_ref: &str,
         bytes: Option<&[u8]>,
     ) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let path = self.relay_list_replication_path(&account.label);
         write_optional_bytes(path, bytes)
@@ -1199,6 +1201,7 @@ impl AccountHome {
         account_ref: &str,
         bytes: &[u8],
     ) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         write_private_bytes(
             self.account_dir(&account.label)
@@ -2702,6 +2705,7 @@ impl AccountHome {
     /// Mark `account_ref`'s key as handled insecurely (NIP-49 KEY_SECURITY_BYTE
     /// 0x00). Idempotent and monotonic: once 0x00 it stays 0x00 across restarts.
     pub fn mark_key_handled_insecurely(&self, account_ref: &str) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let path = self
             .account_dir(&account.label)

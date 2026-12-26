@@ -272,6 +272,59 @@ fn unpublished_setup_rollback_prevents_a_later_publication_intent_write() {
     assert!(!reopened.account_dir(&account.label).exists());
 }
 
+/// A writer that does not wait can find the account before the removal and
+/// write after it, which creates the removed account's directory again.
+#[test]
+fn account_file_writers_wait_for_a_removal_under_way() {
+    type Write = fn(&AccountHome, &str) -> Result<(), AccountHomeError>;
+    let writers: [(&str, Write); 4] = [
+        ("onboarding", |home, label| {
+            home.set_account_onboarding(label, b"{}")
+        }),
+        ("onboarding recovery", |home, label| {
+            home.set_account_onboarding_recovery(label, b"{}")
+        }),
+        ("relay-list replication", |home, label| {
+            home.set_relay_list_replication(label, Some(b"{}"))
+        }),
+        ("revealed key", |home, label| {
+            home.mark_key_handled_insecurely(label)
+        }),
+    ];
+    let (_dir, home) = file_home();
+    let account = home.create_nostr_account_for_setup().unwrap();
+    let label = &account.label;
+    let (started, wait_started) = std::sync::mpsc::channel();
+    let (finished, wait_finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        home.rollback_account_setup(&account, || {
+            for (name, write) in writers {
+                let (home, started, finished) = (&home, started.clone(), finished.clone());
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    finished.send((name, write(home, label))).unwrap();
+                });
+                wait_started.recv().unwrap();
+            }
+            // The removal is under way until this returns.
+            let early = wait_finished.recv_timeout(std::time::Duration::from_millis(200));
+            assert!(early.is_err(), "wrote during the removal: {early:?}");
+            Ok::<_, AccountHomeError>(())
+        })
+        .unwrap();
+    });
+    drop(finished);
+    let results: Vec<_> = wait_finished.iter().collect();
+    assert_eq!(results.len(), writers.len());
+    for (name, result) in results {
+        assert!(
+            matches!(&result, Err(AccountHomeError::UnknownAccount(removed)) if removed == label),
+            "{name}: {result:?}"
+        );
+    }
+    assert!(!home.account_dir(label).exists());
+}
+
 #[test]
 fn generic_setup_rollback_preserves_recovered_account_id_credential() {
     let (dir, store, home) = memory_home(true);
