@@ -39,6 +39,7 @@ pub(crate) use crypto::media_hash_from_reference;
 pub(crate) use crypto::{MediaKey, media_file_key_for_reference};
 mod group_image;
 mod host_safety;
+mod upload_retry;
 
 pub(crate) use blossom::{
     RatchetTreeHeadStatus, UploadRules, blossom_upload_endpoint_allowed, delete_blossom_blob,
@@ -1174,64 +1175,51 @@ async fn upload_encrypted_media_attachment(
         .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
         .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
     let encrypted_size_bytes = encrypted.len() as u64;
-    let ciphertext_sha256 = hex::encode(Sha256::digest(&encrypted));
+    let ciphertext_digest: [u8; 32] = Sha256::digest(&encrypted).into();
+    let ciphertext_sha256 = hex::encode(ciphertext_digest);
     let encrypted_bytes = Bytes::from(encrypted);
     // One identity for this ciphertext across primary failover and deployment mirroring.
     let upload_keys = nostr::prelude::Keys::generate();
     let mut tried_keys = std::collections::HashSet::new();
-    let mut failures = Vec::new();
-    let mut timed_out = false;
-    let mut winning: Option<(&str, MediaAttachmentReference)> = None;
-    for (idx, server) in targets.primary.iter().enumerate() {
-        if let Some(key) =
-            blossom::canonical_group_blossom_upload_url(server, policy.allow_loopback_http)
-        {
-            tried_keys.insert(key);
-        }
-        let outcome = match upload_blossom_blob(
-            server,
-            encrypted_bytes.clone(),
-            &ciphertext_sha256,
-            &upload_keys,
-            transport,
-        )
-        .await
-        {
-            Ok(url) => descriptor.build_reference(
-                policy,
-                source_epoch,
-                nonce,
-                plaintext_hash,
-                &ciphertext_sha256,
-                url,
-            ),
-            Err(err) => Err(err),
-        };
-        match outcome {
-            Ok(reference) => {
-                winning = Some((server.as_str(), reference));
-                break;
+    let mut passes = upload_retry::UploadPasses::new(targets.primary.len());
+    let (winning_server, reference) = 'upload: loop {
+        for (idx, server) in targets.primary.iter().enumerate() {
+            if !passes.admits(idx) {
+                continue;
             }
-            Err(err) => {
-                timed_out |= matches!(err, AppError::MediaUploadTimedOut);
-                failures.push(format!(
-                    "server {}: {}",
-                    idx + 1,
-                    upload_error_summary(&err)
-                ));
+            if let Some(key) =
+                blossom::canonical_group_blossom_upload_url(server, policy.allow_loopback_http)
+            {
+                tried_keys.insert(key);
+            }
+            let outcome = match blossom::upload_blossom_attachment(
+                server,
+                encrypted_bytes.clone(),
+                ciphertext_digest,
+                &upload_keys,
+                transport,
+            )
+            .await
+            {
+                Ok(url) => descriptor
+                    .build_reference(
+                        policy,
+                        source_epoch,
+                        nonce,
+                        plaintext_hash,
+                        &ciphertext_sha256,
+                        url,
+                    )
+                    .map_err(Into::into),
+                Err(failure) => Err(failure),
+            };
+            match outcome {
+                Ok(reference) => break 'upload (server.as_str(), reference),
+                Err(failure) => passes.record(idx, &failure),
             }
         }
-    }
-    let (winning_server, reference) = match winning {
-        Some(result) => result,
-        // Any pre-publication timeout keeps the aggregate safely retryable,
-        // even when another fallback also returned a terminal rejection.
-        None if timed_out => return Err(AppError::MediaUploadTimedOut),
-        None => {
-            return Err(AppError::BlobStore(format!(
-                "upload failed for all Blossom servers: {}",
-                failures.join("; ")
-            )));
+        if !passes.next().await {
+            return Err(passes.into_error());
         }
     };
     let mirror_servers = mirror_budget.candidates(

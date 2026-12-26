@@ -846,7 +846,7 @@ fn http_error_response(status: u16, reason: &str, headers: &[(&str, &str)], body
     .into_bytes()
 }
 
-fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
+pub(super) fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
     crate::AppBlobEndpoint {
         locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
         base_url,
@@ -875,7 +875,7 @@ async fn upload_v1(
     .await
 }
 
-async fn upload_v2(
+pub(super) async fn upload_v2(
     request: MediaUploadRequest,
     epoch: u64,
     endpoints: &[crate::AppBlobEndpoint],
@@ -897,7 +897,7 @@ async fn upload_v2(
     .await
 }
 
-fn media_upload_request(blossom_server: Option<String>) -> MediaUploadRequest {
+pub(super) fn media_upload_request(blossom_server: Option<String>) -> MediaUploadRequest {
     MediaUploadRequest {
         message_tags: Vec::new(),
         attachments: vec![MediaUploadAttachmentRequest {
@@ -5165,21 +5165,23 @@ async fn a_ratchet_tree_upload_to_a_stalled_endpoint_gives_up_after_a_minute() {
 
 #[tokio::test(start_paused = true)]
 async fn file_upload_idle_watchdog_allows_setup_then_rejects_a_stalled_body() {
-    let (progress, observer) = tokio::sync::watch::channel(());
-    let watchdog = tokio::spawn(super::blossom::file_upload_idle_timeout(observer));
+    let (progress, observer) = tokio::sync::watch::channel(0);
+    let watchdog = tokio::spawn(super::blossom::upload_stalled(observer));
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(31)).await;
+    // Longer than the largest idle limit.
+    tokio::time::advance(Duration::from_secs(125)).await;
+    tokio::task::yield_now().await;
     assert!(
         !watchdog.is_finished(),
         "setup must use the request deadline"
     );
-    progress.send_replace(());
+    progress.send_replace(1024);
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
     assert!(!watchdog.is_finished());
-    progress.send_replace(());
+    progress.send_replace(1024);
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
     assert!(
         !watchdog.is_finished(),
         "body progress resets the idle clock"
@@ -5194,6 +5196,61 @@ async fn file_upload_idle_watchdog_allows_setup_then_rejects_a_stalled_body() {
     ));
     assert!(
         (Duration::from_secs(1)..=Duration::from_millis(1001)).contains(&last_second.elapsed())
+    );
+}
+
+/// A server that takes the request and never answers fails an in-memory
+/// upload after the time its body needs, not after the transfer deadline.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_byte_upload_ends_after_the_time_its_body_needs() {
+    const MIB: u64 = 1024 * 1024;
+    for (sent, seconds) in [(20 * 1024, 61), (3 * MIB, 108), (100 * MIB, 124)] {
+        let (progress, observer) = tokio::sync::watch::channel(0);
+        let stalled = tokio::spawn(super::blossom::upload_stalled(observer));
+        tokio::task::yield_now().await;
+        progress.send_replace(sent);
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            stalled.await.unwrap(),
+            AppError::MediaUploadTimedOut
+        ));
+        let waited = started.elapsed();
+        assert!(
+            (Duration::from_secs(seconds)..Duration::from_secs(seconds + 1)).contains(&waited),
+            "{sent} bytes: {waited:?}"
+        );
+    }
+}
+
+/// The server takes the whole body and never answers. The clock is paused from
+/// then on, so it jumps to the first limit that ends the upload.
+#[tokio::test]
+async fn byte_upload_gives_up_on_a_server_that_never_answers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut socket);
+        let headers = read_headers(&mut reader).await;
+        read_upload_body(&mut reader, &headers).await;
+        tokio::time::pause();
+        (socket, tokio::time::Instant::now())
+    });
+    let error = upload_v2(
+        media_upload_request(None),
+        42,
+        &[blossom_endpoint(server)],
+        &["blossom-v1".to_owned()],
+    )
+    .await
+    .unwrap_err();
+    let (_socket, taken_at) = silent.await.unwrap();
+    assert!(matches!(error, AppError::MediaUploadTimedOut), "{error}");
+    // About 61 s. The last chunk left shortly before the clock was paused.
+    let waited = taken_at.elapsed();
+    assert!(
+        (std::time::Duration::from_secs(50)..std::time::Duration::from_secs(120)).contains(&waited),
+        "{waited:?}"
     );
 }
 

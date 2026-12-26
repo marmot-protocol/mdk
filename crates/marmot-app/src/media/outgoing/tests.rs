@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::media::UploadRules;
-use crate::media::tests::{SignerReply, read_headers, read_upload_body};
+use crate::media::tests::{
+    SignerReply, blossom_endpoint, media_upload_request, read_headers, read_upload_body, upload_v2,
+};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
@@ -394,6 +396,170 @@ async fn staged_upload_fails_over_missing_or_mismatched_descriptor_and_reports_a
         matches!(&failure, AppError::BlobStore(detail) if detail.contains("server 1") && detail.contains("server 2")),
         "aggregate failure keeps per-server summaries"
     );
+}
+
+/// A server that refused the body, and one that is busy for a moment. Asked
+/// again, the first would take the body, so an upload that repeats a refused
+/// request ends there.
+async fn refusing_and_busy_servers() -> (
+    [String; 2],
+    [tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>; 2],
+) {
+    let (refusing, first) =
+        scripted_upload_server(vec![Reply::Status(413), Reply::Descriptor]).await;
+    let (busy, second) = scripted_upload_server(vec![Reply::Status(503), Reply::Descriptor]).await;
+    ([refusing, busy], [first, second])
+}
+
+fn assert_only_the_busy_server_was_asked_again(
+    reference: &crate::media::MediaAttachmentReference,
+    servers: &[String; 2],
+    received: &mut [tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>; 2],
+) {
+    assert!(reference.locators[0].value.starts_with(&servers[1]));
+    let refused = received[0].try_recv().expect("the first server was asked");
+    assert!(
+        received[0].try_recv().is_err(),
+        "a refusal must not be repeated"
+    );
+    let busy = received[1].try_recv().expect("the second server was asked");
+    let again = received[1]
+        .try_recv()
+        .expect("a busy server is asked again");
+    assert_eq!(refused.0, reference.ciphertext_sha256);
+    assert_eq!(busy, refused);
+    assert_eq!(again, refused, "the same ciphertext and upload key");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_upload_asks_a_busy_server_again_with_identical_ciphertext() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 1024);
+    let (servers, mut received) = refusing_and_busy_servers().await;
+    let result = upload_with(
+        &media,
+        &servers,
+        vec![stage_generated(&catalog, &media, &path, 0)],
+        Arc::default(),
+    )
+    .await
+    .unwrap();
+    assert_only_the_busy_server_was_asked_again(
+        &result.attachments[0].reference,
+        &servers,
+        &mut received,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_upload_asks_a_busy_server_again_with_identical_ciphertext() {
+    let (servers, mut received) = refusing_and_busy_servers().await;
+    let endpoints = servers.clone().map(blossom_endpoint);
+    let result = upload_v2(
+        media_upload_request(None),
+        42,
+        &endpoints,
+        &["blossom-v1".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_only_the_busy_server_was_asked_again(
+        &result.attachments[0].reference,
+        &servers,
+        &mut received,
+    );
+}
+
+/// The wait for a silent server must not use up the time in which the next
+/// one, busy for a moment, is asked again.
+#[tokio::test]
+async fn a_busy_server_is_asked_again_after_a_silent_one() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let _silent = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut socket);
+        let headers = read_headers(&mut reader).await;
+        read_upload_body(&mut reader, &headers).await;
+        // Past the idle limit of a small body, which is 61 s.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(62)).await;
+        tokio::time::resume();
+        std::future::pending::<()>().await;
+    });
+    let (busy, mut received) =
+        scripted_upload_server(vec![Reply::Status(503), Reply::Descriptor]).await;
+    let result = upload_v2(
+        media_upload_request(None),
+        42,
+        &[silent, busy.clone()].map(blossom_endpoint),
+        &["blossom-v1".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&busy)
+    );
+    assert_eq!(received.try_recv().unwrap(), received.try_recv().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_the_pause_asks_no_server_again() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 1024);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers = [format!("http://{}", listener.local_addr().unwrap())];
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let _busy = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let headers = read_headers(&mut reader).await;
+            read_upload_body(&mut reader, &headers).await;
+            socket
+                .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            // The client hangs up once it has the answer: the pause begins.
+            let _ = socket.read(&mut [0]).await;
+            let _ = answered.send(());
+        }
+    });
+    let control = Arc::new(MediaFileTransferControl::default());
+    let (cancelled, cancelled_at) = tokio::join!(
+        upload_with(
+            &media,
+            &servers,
+            vec![stage_generated(&catalog, &media, &path, 0)],
+            control.clone(),
+        ),
+        async {
+            // Into the second pause, which lasts 3 s.
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(10), answers.recv())
+                    .await
+                    .expect("the busy server is asked twice")
+                    .expect("the server answered");
+            }
+            control.cancel();
+            tokio::time::Instant::now()
+        }
+    );
+    assert!(
+        matches!(cancelled, Err(AppError::InvalidEncryptedMedia(reason)) if reason == "media transfer cancelled")
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_millis(1500),
+        "a cancel must not wait for the pause to end"
+    );
+    assert!(answers.try_recv().is_err());
 }
 
 /// A staged upload keeps the rules of the payload the host handed over: file

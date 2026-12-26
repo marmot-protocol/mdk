@@ -731,63 +731,57 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
         // One identity for this ciphertext across primary failover and deployment mirroring.
         let upload_keys = nostr::prelude::Keys::generate();
         let mut tried_keys = std::collections::HashSet::new();
-        let mut failures = Vec::new();
-        let mut uploaded: Option<(&str, super::MediaAttachmentReference)> = None;
-        let mut timed_out = false;
-        for (index, server) in targets.primary.iter().enumerate() {
-            control.check()?;
-            if let Some(key) = super::blossom::canonical_group_blossom_upload_url(
-                server,
-                policy.allow_loopback_http,
-            ) {
-                tried_keys.insert(key);
+        let mut passes = super::upload_retry::UploadPasses::new(targets.primary.len());
+        let (winning_server, reference) = 'upload: loop {
+            for (index, server) in targets.primary.iter().enumerate() {
+                if !passes.admits(index) {
+                    continue;
+                }
+                control.check()?;
+                if let Some(key) = super::blossom::canonical_group_blossom_upload_url(
+                    server,
+                    policy.allow_loopback_http,
+                ) {
+                    tried_keys.insert(key);
+                }
+                let outcome = match super::blossom::upload_blossom_file(
+                    server,
+                    &body,
+                    &upload_keys,
+                    transport,
+                    control.clone(),
+                    rules,
+                )
+                .await
+                {
+                    Ok(url) => source
+                        .descriptor
+                        .build_reference(
+                            policy,
+                            source_epoch,
+                            nonce,
+                            source.digest,
+                            &ciphertext_sha256,
+                            url,
+                        )
+                        .map_err(Into::into),
+                    Err(failure) => Err(failure),
+                };
+                match outcome {
+                    Ok(reference) => break 'upload (server.as_str(), reference),
+                    Err(failure) => {
+                        control.check()?;
+                        passes.record(index, &failure);
+                    }
+                }
             }
-            let outcome = match super::blossom::upload_blossom_file(
-                server,
-                &body,
-                &upload_keys,
-                transport,
-                control.clone(),
-                rules,
-            )
-            .await
-            {
-                Ok(url) => source.descriptor.build_reference(
-                    policy,
-                    source_epoch,
-                    nonce,
-                    source.digest,
-                    &ciphertext_sha256,
-                    url,
-                ),
-                Err(error) => Err(error),
+            let again = tokio::select! {
+                again = passes.next() => again,
+                () = control.cancelled() => false,
             };
-            match outcome {
-                Ok(reference) => {
-                    uploaded = Some((server.as_str(), reference));
-                    break;
-                }
-                Err(error) => {
-                    control.check()?;
-                    timed_out |= matches!(error, AppError::MediaUploadTimedOut);
-                    failures.push(format!(
-                        "server {}: {}",
-                        index + 1,
-                        super::upload_error_summary(&error)
-                    ));
-                }
-            }
-        }
-        let (winning_server, reference) = match uploaded {
-            Some(result) => result,
-            // Same aggregate as the in-memory path: any pre-publication
-            // timeout keeps the batch safely retryable.
-            None if timed_out => return Err(AppError::MediaUploadTimedOut),
-            None => {
-                return Err(AppError::BlobStore(format!(
-                    "upload failed for all Blossom servers: {}",
-                    failures.join("; ")
-                )));
+            control.check()?;
+            if !again {
+                return Err(passes.into_error());
             }
         };
         let mirror_servers = mirror_budget.candidates(
