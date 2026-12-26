@@ -6,7 +6,8 @@ use crate::{
     ChatListPage, ChatListPageDirection, ChatListPageError, ChatPresentationVersion,
     PresentedChatListSnapshot, PresentedChatRow, SqliteAppStorage, SqliteResultExt,
 };
-use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
+use std::collections::HashMap;
 
 /// Internal foundation for a live runtime window; callers never splice old pages.
 #[derive(Clone)]
@@ -32,6 +33,14 @@ pub struct ChatListWindowRead {
     /// among the chats in its view, visible or not. A live window re-reads then,
     /// when such a chat enters or leaves the query's matches.
     pub next_mute_expiry_ms: Option<i64>,
+}
+
+struct WindowRowMeta {
+    presentation_json: Option<Vec<u8>>,
+    dirty: bool,
+    row_epoch: Vec<u8>,
+    draft_revision: Option<i64>,
+    draft_bytes: Option<Vec<u8>>,
 }
 
 impl SqliteAppStorage {
@@ -153,25 +162,124 @@ impl SqliteAppStorage {
                 .storage()?;
             let mut pending_presentations = Vec::new();
             let mut rows = Vec::with_capacity(page.rows.len());
-            let mut statement = conn.prepare_cached("SELECT presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE group_id_hex=?1").storage()?;
-            for row in &page.rows {
-                let (bytes, dirty): (Option<Vec<u8>>, bool) = statement
-                    .query_row([&row.group_id_hex], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .storage()?;
-                if let Some(bytes) = bytes {
-                    let presentation = crate::app::chat_presentation::decode_retained(&bytes, dirty)?.presentation;
-                    let avatar_asset = crate::app::avatar_cache::access::target_presentation(conn, &row.group_id_hex, None, &presentation.avatar, crate::base::codec::unix_now_seconds())?;
-                    rows.push(PresentedChatRow {
-                        draft_version: crate::app::message_drafts::revisioned::chat_list_version_tx(conn, &row.group_id_hex, &presentation_version.store_epoch)?,
-                        preview: crate::app::chat_presentation::row_contract::selected_preview_tx(conn, row)?,
-                        actions: crate::ChatListRowActions::for_row(row),
-                        row: row.clone(), presentation, avatar_asset
-                    });
-                } else {
-                    pending_presentations.push(row.group_id_hex.clone());
+            if !page.rows.is_empty() {
+                let ids: Vec<&str> = page.rows.iter().map(|r| r.group_id_hex.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids).map_err(|_| {
+                    cgka_traits::storage::StorageError::Serialization(
+                        "chat window key encoding failed".into(),
+                    )
+                })?;
+                let mut meta_by_group = HashMap::with_capacity(page.rows.len());
+                {
+                    let mut statement = conn
+                        .prepare_cached(
+                            "SELECT r.group_id_hex,
+                                    r.presentation_json,
+                                    r.presentation_applied_source_revision != r.presentation_source_revision,
+                                    r.presentation_row_epoch,
+                                    dr.revision,
+                                    CASE WHEN r.presentation_json IS NOT NULL AND d.group_id_hex IS NOT NULL
+                                         THEN coalesce(substr(CAST(trim(d.content, ?2) AS BLOB), 1, ?3), x'')
+                                         ELSE NULL END
+                             FROM chat_list_rows r
+                             LEFT JOIN message_draft_revisions dr ON dr.group_id_hex = r.group_id_hex
+                             LEFT JOIN message_drafts d ON d.group_id_hex = r.group_id_hex
+                             WHERE r.group_id_hex IN (SELECT value FROM json_each(?1))",
+                        )
+                        .storage()?;
+                    let mapped = statement
+                        .query_map(
+                            params![
+                                &ids_json,
+                                crate::app::chat_presentation::row_contract::DRAFT_WHITE_SPACE,
+                                crate::app::chat_presentation::row_contract::CHAT_LIST_DRAFT_PREVIEW_MAX_BYTES,
+                            ],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    WindowRowMeta {
+                                        presentation_json: r.get(1)?,
+                                        dirty: r.get(2)?,
+                                        row_epoch: r.get(3)?,
+                                        draft_revision: r.get(4)?,
+                                        draft_bytes: r.get(5)?,
+                                    },
+                                ))
+                            },
+                        )
+                        .storage()?;
+                    for entry in mapped {
+                        let (group_id_hex, meta) = entry.storage()?;
+                        meta_by_group.insert(group_id_hex, meta);
+                    }
+                }
+
+                let mut ready = Vec::with_capacity(page.rows.len());
+                for row in &page.rows {
+                    let meta = meta_by_group.remove(&row.group_id_hex).ok_or_else(|| {
+                        cgka_traits::storage::StorageError::Backend(
+                            "chat window row missing in read snapshot".into(),
+                        )
+                    })?;
+                    if let Some(bytes) = meta.presentation_json {
+                        let presentation =
+                            crate::app::chat_presentation::decode_retained(&bytes, meta.dirty)?
+                                .presentation;
+                        ready.push((
+                            row,
+                            presentation,
+                            meta.row_epoch,
+                            meta.draft_revision,
+                            meta.draft_bytes,
+                        ));
+                    } else {
+                        pending_presentations.push(row.group_id_hex.clone());
+                    }
+                }
+
+                if !ready.is_empty() {
+                    let now_secs = crate::base::codec::unix_now_seconds();
+                    let avatar_requests: Vec<_> = ready
+                        .iter()
+                        .map(|(row, presentation, row_epoch, _, _)| {
+                            (
+                                row.group_id_hex.as_str(),
+                                row_epoch.as_slice(),
+                                &presentation.avatar,
+                            )
+                        })
+                        .collect();
+                    let avatar_assets =
+                        crate::app::avatar_cache::access::chat_target_presentations_batch(
+                            conn,
+                            &presentation_version.store_epoch,
+                            &avatar_requests,
+                            now_secs,
+                        )?;
+                    for ((row, presentation, _, draft_revision, draft_bytes), avatar_asset) in
+                        ready.into_iter().zip(avatar_assets)
+                    {
+                        rows.push(PresentedChatRow {
+                            draft_version:
+                                crate::app::message_drafts::revisioned::chat_list_version_from_revision(
+                                    &row.group_id_hex,
+                                    &presentation_version.store_epoch,
+                                    draft_revision,
+                                ),
+                            preview:
+                                crate::app::chat_presentation::row_contract::selected_preview_from_draft_bytes_tx(
+                                    conn,
+                                    row,
+                                    draft_bytes,
+                                )?,
+                            actions: crate::ChatListRowActions::for_row(row),
+                            row: row.clone(),
+                            presentation,
+                            avatar_asset,
+                        });
+                    }
                 }
             }
-            drop(statement);
             let snapshot = pending_presentations
                 .is_empty()
                 .then_some(PresentedChatListSnapshot {
@@ -225,8 +333,8 @@ fn choose_anchor(
         let params = compiled
             .params
             .iter()
-            .cloned()
-            .chain([Value::from(key.clone())]);
+            .map(|value| value as &dyn ToSql)
+            .chain([key as &dyn ToSql]);
         if let Some(key) = stmt
             .query_row(params_from_iter(params), |r| r.get(0))
             .optional()
