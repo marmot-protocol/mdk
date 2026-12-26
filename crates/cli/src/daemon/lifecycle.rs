@@ -1,5 +1,6 @@
 //! Daemon lifecycle: start/stop/status, pid/log/socket files, and process setup.
 
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 
 use super::*;
@@ -133,10 +134,14 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
     }
 }
 
-pub(crate) fn prepare_socket_dir(
-    parent: &Path,
-    home: &Path,
-) -> std::io::Result<fs_private::PreparedDirectory> {
+#[cfg(unix)]
+pub(crate) type SocketDir = fs_private::PreparedDirectory;
+
+#[cfg(windows)]
+pub(crate) type SocketDir = PathBuf;
+
+#[cfg(unix)]
+pub(crate) fn prepare_socket_dir(parent: &Path, home: &Path) -> std::io::Result<SocketDir> {
     let policy = if is_daemon_owned_socket_dir(parent, home) {
         fs_private::ExistingDirectoryMode::Enforce
     } else {
@@ -159,6 +164,12 @@ pub(crate) fn prepare_socket_dir(
     Ok(prepared)
 }
 
+#[cfg(windows)]
+pub(crate) fn prepare_socket_dir(parent: &Path, _home: &Path) -> std::io::Result<SocketDir> {
+    create_private_dir_all(parent)?;
+    Ok(parent.to_path_buf())
+}
+
 /// Whether `parent` is under the home's `dev` directory, which the daemon
 /// owns and tightens. Both sides are compared in absolute form, so a relative
 /// `--socket` or `WN_SOCKET` naming that directory under an absolute resolved
@@ -171,7 +182,8 @@ pub(crate) fn is_daemon_owned_socket_dir(parent: &Path, home: &Path) -> bool {
     parent.starts_with(home.join("dev"))
 }
 
-pub(crate) fn authorize_daemon_peer(stream: &UnixStream) -> std::io::Result<()> {
+#[cfg(unix)]
+pub(crate) fn authorize_daemon_peer(stream: &DaemonStream) -> std::io::Result<()> {
     let peer_uid = stream.peer_cred()?.uid();
     let server_uid = current_effective_uid();
     if daemon_peer_uid_authorized(peer_uid, server_uid) {
@@ -183,10 +195,19 @@ pub(crate) fn authorize_daemon_peer(stream: &UnixStream) -> std::io::Result<()> 
     ))
 }
 
+#[cfg(windows)]
+pub(crate) fn authorize_daemon_peer(_stream: &DaemonStream) -> std::io::Result<()> {
+    // Windows named pipes are created with `reject_remote_clients(true)` and
+    // default per-user pipe ACLs.
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn current_effective_uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(unix)]
 pub(crate) fn daemon_peer_uid_authorized(peer_uid: libc::uid_t, server_uid: libc::uid_t) -> bool {
     peer_uid == server_uid
 }
@@ -408,12 +429,16 @@ pub(crate) async fn start_daemon(
     // Ctrl-C stops the daemon this command starts: it runs in its own process
     // group, so the terminal's SIGINT does not reach it. Register before the
     // spawn so no SIGINT can end this process with the daemon left starting.
+    #[cfg(unix)]
     let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     let interrupted = async move {
+        #[cfg(unix)]
         let received = match sigint {
             Ok(mut sigint) => sigint.recv().await.is_some(),
             Err(_) => false,
         };
+        #[cfg(not(unix))]
+        let received = tokio::signal::ctrl_c().await.is_ok();
         if !received {
             std::future::pending::<()>().await;
         }
@@ -664,6 +689,26 @@ fn process_running(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let needle = format!(",\"{pid}\",");
+    stdout.lines().any(|line| line.contains(&needle))
+}
+
 pub(crate) async fn status_daemon(json: bool, socket: &Path) -> CliOutput {
     let status = match DaemonClient::new(socket).status().await {
         Ok(status) => status,
@@ -865,7 +910,7 @@ pub(crate) fn unix_now() -> u64 {
 
 pub(crate) async fn claim_daemon_socket(
     socket: &Path,
-    directory: &fs_private::PreparedDirectory,
+    directory: &SocketDir,
 ) -> std::io::Result<fs_private::PrivateExclusiveFileLease> {
     let mut lock_name = socket
         .file_name()
@@ -877,13 +922,20 @@ pub(crate) async fn claim_daemon_socket(
 
     tokio::time::timeout(DAEMON_START_TIMEOUT, async {
         loop {
-            let lease = match directory.try_acquire_private_exclusive_file_lease(&lock_name) {
+            #[cfg(unix)]
+            let lease_result = directory.try_acquire_private_exclusive_file_lease(&lock_name);
+            #[cfg(windows)]
+            let lease_result =
+                fs_private::try_acquire_private_exclusive_file_lease(&directory.join(&lock_name));
+
+            let lease = match lease_result {
                 Ok(lease) => Some(lease),
                 Err(err) if err.kind() == ErrorKind::WouldBlock => None,
                 Err(err) => return Err(err),
             };
             let stale = probe_daemon_socket(socket).await?;
             if let Some(lease) = lease {
+                #[cfg(unix)]
                 if stale {
                     match std::fs::remove_file(socket) {
                         Ok(()) => {}
@@ -891,6 +943,8 @@ pub(crate) async fn claim_daemon_socket(
                         Err(err) => return Err(err),
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = stale;
                 return Ok(lease);
             }
             // The owner may not have bound its socket yet. Wait for its Ping
@@ -911,6 +965,7 @@ pub(crate) async fn claim_daemon_socket(
 }
 
 /// `Ok(true)` means a socket exists but has no listening peer to preserve.
+#[cfg(unix)]
 async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
     match socket.symlink_metadata() {
         Ok(metadata) if metadata.file_type().is_socket() => {}
@@ -949,6 +1004,27 @@ async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
+    match send_request(socket, &DaemonRequest::Ping).await {
+        Ok(_) => Err(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("daemon already running at {}", socket.display()),
+        )),
+        Err(DaemonClientError::Connect { source, .. }) => match source.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Ok(false),
+            _ => Err(source),
+        },
+        Err(err) => Err(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "daemon endpoint at {} exists but did not respond as wnd: {err}",
+                socket.display()
+            ),
+        )),
+    }
+}
+
 pub(crate) fn relay_error_code(err: &crate::WnError) -> &'static str {
     match err {
         crate::WnError::EmptyRelayUrl => "empty_relay_url",
@@ -962,14 +1038,24 @@ pub(crate) fn detach_daemon_command(command: &mut Command) {
     command.process_group(0);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn detach_daemon_command(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn detach_daemon_command(_command: &mut Command) {}
 
 pub(crate) fn daemon_executable() -> Result<PathBuf, String> {
+    let binary_name = if cfg!(windows) { "wnd.exe" } else { "wnd" };
     if let Ok(current) = std::env::current_exe()
         && let Some(parent) = current.parent()
     {
-        let sibling = parent.join("wnd");
+        let sibling = parent.join(binary_name);
         if sibling.is_file() {
             return Ok(sibling);
         }
@@ -978,9 +1064,9 @@ pub(crate) fn daemon_executable() -> Result<PathBuf, String> {
     std::env::var_os("PATH")
         .and_then(|paths| {
             std::env::split_paths(&paths).find_map(|dir| {
-                let candidate = dir.join("wnd");
+                let candidate = dir.join(binary_name);
                 candidate.is_file().then_some(candidate)
             })
         })
-        .ok_or_else(|| "wnd not found; ensure it is built and on PATH".to_owned())
+        .ok_or_else(|| format!("{binary_name} not found; ensure it is built and on PATH"))
 }

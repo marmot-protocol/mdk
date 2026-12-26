@@ -187,7 +187,7 @@ async fn write_pairing_offer(stream: &mut (impl AsyncWrite + Unpin), uri: String
 
 pub(crate) async fn handle_nip46_pair_connection(
     cli: Box<Cli>,
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
