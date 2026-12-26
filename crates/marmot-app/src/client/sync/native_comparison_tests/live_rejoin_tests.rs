@@ -68,16 +68,24 @@ async fn drain_and_check_history(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_publish_keeps_history() {
     timeout(Duration::from_secs(120), async {
-        assert_eq!(cgka_engine::wire_format::DEFAULT_OUT_OF_ORDER_TOLERANCE, 100);
+        assert_eq!(
+            cgka_engine::wire_format::DEFAULT_OUT_OF_ORDER_TOLERANCE,
+            100
+        );
         let mut fixture = crypto_fixture().await;
         let (events, expected) = encrypted_texts(&mut fixture.sender, &fixture.group).await;
-        let first = fixture.receiver.adapter.recovered_deliveries(events[0].clone()).await.unwrap().pop().unwrap();
+        let first = fixture
+            .receiver
+            .adapter
+            .recovered_deliveries(events[0].clone())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
         let TransportEnvelope::GroupMessage { transport_group_id } = first.message.envelope else {
             panic!("the fixture produces real MLS group ciphertext");
         };
         let account = first.account_id;
-        let sender = cgka_traits::MemberId::new(hex::decode(fixture.sender.app.account_home().account("sender").unwrap().account_id_hex).unwrap());
-        assert_ne!(sender, account);
         let endpoint = cgka_traits::TransportEndpoint(ENDPOINT.into());
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let adapter = transport_nostr_adapter::NostrTransportAdapter::new(relay.clone());
@@ -87,25 +95,30 @@ async fn local_publish_keeps_history() {
             endpoints: vec![endpoint.clone()],
             retained_since: None,
         };
-        // Both real account identities are locally active. The sender keeps a
-        // legacy adapter consumer, while the receiver owns native replay.
-        adapter.activate_account(TransportAccountActivation {
-            account_id: sender.clone(),
-            inbox_endpoints: Vec::new(),
-            group_subscriptions: vec![group.clone()],
-            since: None,
-        }).await.unwrap();
         fixture.receiver.recovery_owner.native_batch = None;
         fixture.receiver.recovery_owner.native_ingress = None;
-        let ingress = adapter.open_replay_ingress(&account, Vec::new()).await.unwrap();
-        adapter.activate_account(TransportAccountActivation {
-            account_id: account.clone(),
-            inbox_endpoints: Vec::new(),
-            group_subscriptions: vec![group],
-            since: None,
-        }).await.unwrap();
+        let ingress = adapter
+            .open_replay_ingress(&account, Vec::new())
+            .await
+            .unwrap();
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: Vec::new(),
+                group_subscriptions: vec![group],
+                since: None,
+            })
+            .await
+            .unwrap();
         fixture.receiver.recovery_owner.native_ingress = Some(ingress);
-        let id = relay.accepted_subscriptions().into_iter().find(|subscription| subscription.account_id() == &account && subscription.carries_group(&fixture.group)).unwrap().subscription_id();
+        let id = relay
+            .accepted_subscriptions()
+            .into_iter()
+            .find(|subscription| {
+                subscription.account_id() == &account && subscription.carries_group(&fixture.group)
+            })
+            .unwrap()
+            .subscription_id();
         for event in events[..180].iter().rev() {
             let mut event = event.clone();
             event.subscription_id = Some(id.clone());
@@ -116,32 +129,46 @@ async fn local_publish_keeps_history() {
         // lane or pretend to settle that historical source.
         for event in &events[180..] {
             let message = event.event.to_transport_message().unwrap();
-            assert_eq!(adapter.deliver_local_publish(&message, std::slice::from_ref(&endpoint)).await.unwrap(), 2);
+            assert_eq!(
+                adapter
+                    .deliver_local_publish(&message, std::slice::from_ref(&endpoint))
+                    .await
+                    .unwrap(),
+                1
+            );
         }
-        let mut legacy = BTreeSet::new();
-        for _ in 180..TEXTS {
-            let delivery = timeout(Duration::from_secs(5), adapter.receive()).await.unwrap().unwrap().unwrap();
-            assert_eq!(delivery.account_id, sender, "only the legacy-only account may receive local group fanout through the ordinary queue");
-            assert_eq!(delivery.source.subscription_id.as_deref(), Some("local-publish"));
-            assert!(delivery.source.wire.is_none());
-            legacy.insert(hex::encode(delivery.message.id.as_slice()));
-        }
-        assert_eq!(legacy, events[180..].iter().map(|event| event.event.id.clone()).collect::<BTreeSet<_>>());
-        assert!(timeout(Duration::from_millis(25), adapter.receive()).await.is_err(), "the native receiver's local fanout never enters the ordinary queue");
+        assert!(
+            timeout(Duration::from_millis(25), adapter.receive())
+                .await
+                .is_err(),
+            "local fanout of a group message never enters the ordinary queue"
+        );
         assert!(!adapter.account_subscription_eose(&account).await.complete());
-        assert!(!fixture.receiver.admit_native_turn(None).await.unwrap(), "new local ciphertext cannot overtake an in-deadline historical prefix");
-        assert!(fixture.receiver.take_pending_applied_sync_summary().messages.is_empty());
+        assert!(
+            !fixture.receiver.admit_native_turn(None).await.unwrap(),
+            "new local ciphertext cannot overtake an in-deadline historical prefix"
+        );
+        assert!(
+            fixture
+                .receiver
+                .take_pending_applied_sync_summary()
+                .messages
+                .is_empty()
+        );
         adapter.handle_relay_eose(endpoint, id).await;
         drain_and_check_history(
             &mut fixture,
             expected,
             "the combined group lane drains in bounded owner turns",
             "all real MLS plaintexts survive local fanout while older native history is pending",
-        ).await;
+        )
+        .await;
         let status = adapter.take_replay_status(&account).await;
         assert!(!status.pending);
         assert!(status.loss.is_none());
-    }).await.expect("bounded real MLS local-fanout ordering proof");
+    })
+    .await
+    .expect("bounded real MLS local-fanout ordering proof");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -209,7 +236,7 @@ async fn queued_live_rejoins() {
             timeout(Duration::from_millis(25), adapter.receive())
                 .await
                 .is_err(),
-            "registered native consumers must never receive group tails through the ordinary queue"
+            "group tails never enter the ordinary queue"
         );
         let ReplayBatchTake::Ready(prefix) = ingress.take_batch(Some(&fixture.group)).await else {
             panic!("the live prefix remains owned by the native group lane");

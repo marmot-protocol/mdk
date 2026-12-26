@@ -145,15 +145,20 @@ async fn duplicate_group_relay_delivery_is_idempotent_at_session_boundary() {
         .expect("first delivery should reach bob");
     assert_eq!(first.outcome, IngestOutcome::Processed);
 
-    let duplicate = stack
+    let repeated = stack
         .deliver_event_to_session(
             &mut bob,
             stack.group_endpoint(),
-            "duplicate-delivery",
-            published.event,
+            "second-delivery",
+            published.event.clone(),
         )
+        .await;
+    assert!(repeated.is_none(), "live, bob gets the message once");
+
+    let duplicate = stack
+        .recover_event_to_session(&mut bob, published.event)
         .await
-        .expect("duplicate delivery should still route to bob");
+        .expect("recovery hands bob a second copy");
     assert!(matches!(
         duplicate.outcome,
         IngestOutcome::Ignored {

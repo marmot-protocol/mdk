@@ -2839,7 +2839,7 @@ impl ReplaySupervisor {
 
     async fn drain_deliveries(&self) {
         loop {
-            let mut deliveries = {
+            let deliveries = {
                 let Some(state) = self.state.upgrade() else {
                     return;
                 };
@@ -2857,9 +2857,9 @@ impl ReplaySupervisor {
                     coverage.wake_replay();
                     return;
                 }
-                VecDeque::from(deliveries)
+                deliveries
             };
-            while let Some(item) = deliveries.pop_front() {
+            for delivery in deliveries {
                 let permit = tokio::select! {
                     biased;
                     _ = self.cancellation.cancelled() => return,
@@ -2884,18 +2884,9 @@ impl ReplaySupervisor {
                     // and recorded its loss before aborting the drain task.
                     return;
                 }
-                // Capacity waits may cross a metadata-only source restart or
-                // an older arrival. Rejoin the still-owned suffix before any
-                // unstarted handoff; the next range is sorted after all peers
-                // settle. The permit send and this check share the state lock.
-                if coverage.draining_rejoins(&item.delivery) {
-                    deliveries.push_front(item);
-                    coverage.restore_draining(deliveries);
-                    break;
-                }
                 coverage.releasing_items -= 1;
-                coverage.releasing_bytes -= item.delivery.message.payload.len();
-                permit.send(item.delivery);
+                coverage.releasing_bytes -= delivery.message.payload.len();
+                permit.send(delivery);
             }
         }
     }
@@ -3150,6 +3141,8 @@ impl TransportAdapter for NostrTransportAdapter {
         })
     }
 
+    /// The next inbox message of any account. Group messages leave through
+    /// their account's [`ReplayIngress`].
     async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
         Ok(self.delivery_rx.lock().await.recv().await)
     }
@@ -3197,40 +3190,23 @@ impl NostrTransportAdapter {
                     &delivery.message.envelope,
                     TransportEnvelope::GroupMessage { .. }
                 ) {
-                    let mut permit: Option<mpsc::Permit<'_, TransportDelivery>> = None;
-                    loop {
-                        let mut state = self.state.write().await;
-                        let relay = state.relay_index.existing_index_for(endpoint);
-                        if let Some(coverage) =
-                            state.account_replay_coverage.get_mut(&delivery.account_id)
-                            && coverage.ingress.is_some()
-                        {
-                            // Local publication is not a relay history boundary.
-                            // The registered group consumer still owns its order
-                            // relative to every pending current replay source.
-                            coverage.stage_delivery(
-                                delivery,
-                                relay,
-                                ReplayInput::Untracked,
-                                &self.delivery_tx,
-                            )?;
-                            break;
-                        }
-                        if let Some(permit) = permit {
-                            // A consumer may register while ordinary capacity
-                            // is unavailable. Recheck after that wait and keep
-                            // the final legacy handoff under the same lock.
-                            permit.send(delivery);
-                            break;
-                        }
-                        drop(state);
-                        permit = Some(
-                            self.delivery_tx
-                                .reserve()
-                                .await
-                                .map_err(|_| TransportAdapterError::Closed)?,
-                        );
-                    }
+                    let mut state = self.state.write().await;
+                    let relay = state.relay_index.existing_index_for(endpoint);
+                    let Some(coverage) =
+                        state.account_replay_coverage.get_mut(&delivery.account_id)
+                    else {
+                        // Deactivated since its routes were read.
+                        continue;
+                    };
+                    // Local publication is not a relay history boundary. The
+                    // group consumer still owns its order relative to every
+                    // pending current replay source.
+                    coverage.stage_delivery(
+                        delivery,
+                        relay,
+                        ReplayInput::Untracked,
+                        &self.delivery_tx,
+                    )?;
                 } else {
                     self.delivery_tx
                         .send(delivery)
@@ -3369,7 +3345,9 @@ struct AccountReplayCoverage {
     buffered_items: usize,
     releasing_bytes: usize,
     releasing_items: usize,
-    outbox: VecDeque<DrainingDelivery>,
+    /// Inbox messages waiting for room in the shared queue. Group messages
+    /// leave through `ingress`.
+    outbox: VecDeque<TransportDelivery>,
     inbox_placements: usize,
     /// Covers retired windows and wider reconciliation bodies until scope exit.
     retained_since: Option<u64>,
@@ -3377,7 +3355,7 @@ struct AccountReplayCoverage {
     release_order: VecDeque<[u8; 32]>,
     unplaced: HashMap<[u8; 32], HashSet<GroupId>>,
     native_ids: HashMap<[u8; 32], ReplayFrameOrigin>,
-    ingress: Option<Arc<replay_ingress::ReplayIngressState>>,
+    ingress: Arc<replay_ingress::ReplayIngressState>,
     scope: Arc<std::sync::atomic::AtomicBool>,
     deadlines: std::collections::BTreeMap<tokio::time::Instant, Vec<(GroupId, ReplayOwner)>>,
     endpoint_deadlines: HashMap<String, HashMap<RelayIndex, ReplayEndpoint>>,
@@ -3457,13 +3435,9 @@ struct GroupReplay {
     events: HashMap<[u8; 32], BufferedReplay>,
     live: HashSet<[u8; 32]>,
     ready_history: HashSet<[u8; 32]>,
-    placements: usize,
     /// The fence on its live frames, from the count or plan that began it
     /// until it is spent (see `replay_fence`).
     fence: Option<replay_fence::GroupFence>,
-    /// Hand-offs that rejoined the buffer, each keeping its placement pin
-    /// until its next hand-off: a fence that holds one there exempts its pin.
-    restored: HashSet<[u8; 32]>,
 }
 
 impl GroupReplay {
@@ -3756,11 +3730,6 @@ impl BufferedReplay {
     }
 }
 
-struct DrainingDelivery {
-    delivery: TransportDelivery,
-    live_seq: Option<u64>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RelayCopy {
     Deduplicated,
@@ -3914,9 +3883,11 @@ impl AccountReplayCoverage {
         account: MemberId,
         losses: Arc<ReplayLosses>,
         clock: Arc<std::sync::atomic::AtomicU64>,
+        ingress: Arc<replay_ingress::ReplayIngressState>,
     ) -> Self {
         let mut coverage = Self::default();
         coverage.scope = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        coverage.attach_ingress(ingress);
         coverage.loss = Some((account, losses));
         coverage.changes.clock = clock;
         coverage.change_sources();
@@ -4063,8 +4034,8 @@ impl AccountReplayCoverage {
         self.flushing
             || !self.replayed.is_empty()
             || self.buffered_items != self.fence_held_items()
-            || self.native_held().0 != 0
-            || self.unplaced_pending()
+            || self.ingress.held().0 != 0
+            || !self.unplaced.is_empty()
             || self.groups.values().any(|group| {
                 group
                     .streams
@@ -4082,9 +4053,7 @@ impl AccountReplayCoverage {
         let Some(group) = self.groups.get(group_id) else {
             return false;
         };
-        if (self.ingress.is_none() && group.placements != self.held_pins(group_id, group))
-            || !self.request_ready(group, id)
-        {
+        if !self.request_ready(group, id) {
             return false;
         }
         let Some(expected_routes) = group.routes.get(id) else {
@@ -4150,11 +4119,8 @@ impl AccountReplayCoverage {
                 entry.insert(HashSet::new())
             }
         };
-        if let Some(group_id) = group_id
-            && groups.insert(group_id.clone())
-            && let Some(group) = self.groups.get_mut(group_id)
-        {
-            group.placements += 1;
+        if let Some(group_id) = group_id {
+            groups.insert(group_id.clone());
         }
     }
 
@@ -4162,16 +4128,13 @@ impl AccountReplayCoverage {
         let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
             return;
         };
-        let native = self.native_ids.remove(&id).is_some();
+        self.native_ids.remove(&id);
         if let Some(groups) = self.unplaced.remove(&id) {
             self.inbox_placements -= usize::from(groups.is_empty());
             for group_id in groups {
                 if let Some(group) = self.groups.get_mut(&group_id) {
-                    group.placements -= 1;
-                    if native {
-                        for stream in group.streams.values_mut() {
-                            stream.claims.remove(&id);
-                        }
+                    for stream in group.streams.values_mut() {
+                        stream.claims.remove(&id);
                     }
                 }
             }
@@ -4255,9 +4218,7 @@ impl AccountReplayCoverage {
                         },
                     );
                     if phase == ReplayAdmission::Waiting {
-                        if let Some(ingress) = &self.ingress {
-                            ingress.invalidate_group(group_id);
-                        }
+                        self.ingress.invalidate_group(group_id);
                         self.deadlines
                             .entry(deadline)
                             .or_default()
@@ -4386,7 +4347,7 @@ impl AccountReplayCoverage {
         if !self.flushing && self.outbox.is_empty() {
             match delivery_tx.try_reserve() {
                 Ok(permit) => {
-                    self.pin_delivery(id, delivery.group_id_hint.as_ref());
+                    self.pin_delivery(id, None);
                     permit.send(delivery);
                     return Ok(());
                 }
@@ -4405,12 +4366,7 @@ impl AccountReplayCoverage {
         }
         self.buffered_items += 1;
         self.buffered_bytes += bytes;
-        let live_seq = delivery
-            .group_id_hint
-            .is_some()
-            .then(|| self.next_live_seq());
-        self.outbox
-            .push_back(DrainingDelivery { delivery, live_seq });
+        self.outbox.push_back(delivery);
         self.wake_replay();
         Ok(())
     }
@@ -4465,11 +4421,8 @@ impl AccountReplayCoverage {
             return;
         }
         let native = historical && self.native_owned(group_id, &id);
-        if historical
-            && !native
-            && let Some(ingress) = &self.ingress
-        {
-            ingress.invalidate_group(group_id);
+        if historical && !native {
+            self.ingress.invalidate_group(group_id);
         }
         let group = self.groups.get_mut(group_id).expect("buffered group");
         let claimed = if historical {
@@ -4543,14 +4496,6 @@ impl AccountReplayCoverage {
         let fenced = group
             .held_from()
             .is_some_and(|from| delivery.message.timestamp.0 >= from);
-        if input == ReplayInput::Untracked
-            && self.ingress.is_none()
-            && group.events.is_empty()
-            && !fenced
-            && self.group_ready(group)
-        {
-            return self.stage_ready(delivery, id, delivery_tx);
-        }
         let route = match &delivery.message.envelope {
             TransportEnvelope::GroupMessage { transport_group_id } => {
                 let Ok(route) = <[u8; 32]>::try_from(transport_group_id.as_slice()) else {
@@ -4603,34 +4548,8 @@ impl AccountReplayCoverage {
         }
         // Newly recovered history can precede a borrowed suffix. Revoke that
         // loan until the complete range can merge; already-owned aliases do not.
-        if historical && let Some(ingress) = &self.ingress {
-            ingress.invalidate_group(group_id);
-        }
-        if !self.flushing
-            && self.outbox.is_empty()
-            && self.ingress.is_none()
-            && self.group_ready(group)
-            && group.events.is_empty()
-            && !fenced
-            && (!historical
-                || owner
-                    .as_ref()
-                    .is_some_and(|owner| group.streams[owner].phase == ReplayAdmission::Complete))
-        {
-            // No await separates the admission pin from the actual handoff.
-            match delivery_tx.try_reserve() {
-                Ok(permit) => {
-                    self.remember_delivery(id);
-                    self.pin_delivery(id, Some(group_id));
-                    permit.send(delivery);
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.record_loss(self.retained_since.unwrap_or(0));
-                    return Err(TransportAdapterError::Closed);
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-            }
+        if historical {
+            self.ingress.invalidate_group(group_id);
         }
         let fresh = !group.events.contains_key(&id);
         let bytes = delivery.message.payload.len();
@@ -4675,11 +4594,11 @@ impl AccountReplayCoverage {
     }
 
     fn buffer_available(&self) -> (usize, usize) {
-        let (native_items, native_bytes) = self.native_held();
+        let (native_items, native_bytes) = self.ingress.held();
         let items = self.buffered_items + native_items;
         let bytes = self.buffered_bytes + native_bytes;
-        // Preserve the pending pool plus one draining allowance. Restoring a
-        // revoked suffix cannot grow that allowance on each source restart.
+        // One pool for everything that waits, whatever the consumer holds
+        // included, and as much again for inbox messages being handed out.
         (
             REPLAY_BUFFER_MAX_ITEMS
                 .saturating_sub(items)
@@ -4690,121 +4609,31 @@ impl AccountReplayCoverage {
         )
     }
 
-    fn take_ready_deliveries(&mut self) -> Vec<DrainingDelivery> {
+    /// Queue every ready group range for the account's consumer, and take the
+    /// staged inbox messages.
+    fn take_ready_deliveries(&mut self) -> Vec<TransportDelivery> {
         self.admit_retained();
         self.queue_owner_batches();
-        let ready = self
-            .groups
+        let deliveries = Vec::from(std::mem::take(&mut self.outbox));
+        let bytes = deliveries
             .iter()
-            .filter(|(_, group)| {
-                self.ingress.is_none()
-                    && group.events.values().any(|event| !group.holds(event))
-                    && self.group_ready(group)
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        let mut deliveries = self.outbox.drain(..).collect::<Vec<_>>();
-        let ready_count = deliveries.len();
-        self.buffered_items -= ready_count;
-        self.buffered_bytes -= deliveries
-            .iter()
-            .map(|item| item.delivery.message.payload.len())
+            .map(|delivery| delivery.message.payload.len())
             .sum::<usize>();
-        for group_id in ready {
-            let group = self.groups.get_mut(&group_id).expect("ready group exists");
-            for (_, event) in group.release() {
-                self.buffered_items -= 1;
-                self.buffered_bytes -= event.delivery.message.payload.len();
-                deliveries.push(DrainingDelivery {
-                    delivery: event.delivery,
-                    live_seq: event.live_seq,
-                });
-            }
-        }
-        deliveries[ready_count..].sort_unstable_by(|a, b| {
-            (
-                a.delivery.message.timestamp,
-                a.live_seq,
-                a.delivery.message.id.as_slice(),
-            )
-                .cmp(&(
-                    b.delivery.message.timestamp,
-                    b.live_seq,
-                    b.delivery.message.id.as_slice(),
-                ))
-                .then_with(|| {
-                    a.delivery
-                        .group_id_hint
-                        .as_ref()
-                        .map(|id| id.as_slice())
-                        .cmp(&b.delivery.group_id_hint.as_ref().map(|id| id.as_slice()))
-                })
-        });
-        for item in &deliveries {
-            let id = item
-                .delivery
-                .message
-                .id
-                .as_slice()
-                .try_into()
-                .expect("validated Nostr event id");
-            if item.delivery.group_id_hint.is_some() {
-                self.remember_delivery(id);
-            }
-            self.pin_delivery(id, item.delivery.group_id_hint.as_ref());
-        }
-        self.releasing_items += deliveries.len();
-        self.releasing_bytes += deliveries
-            .iter()
-            .map(|item| item.delivery.message.payload.len())
-            .sum::<usize>();
-        self.wake_replay();
-        deliveries
-    }
-
-    /// Whether an unstarted hand-off must rejoin its group's buffer: the group
-    /// is no longer ready, or an arrival there must be sorted in first.
-    /// Frames a fence holds stay where they are, and a fence that began after
-    /// the hand-off does not call it back: it goes on as late input.
-    fn draining_rejoins(&self, delivery: &TransportDelivery) -> bool {
-        delivery.group_id_hint.as_ref().is_some_and(|id| {
-            self.groups.get(id).is_some_and(|group| {
-                !self.group_ready(group) || group.events.values().any(|event| !group.holds(event))
-            })
-        })
-    }
-
-    fn restore_draining(&mut self, deliveries: VecDeque<DrainingDelivery>) {
-        for item in deliveries {
-            let delivery = item.delivery;
-            let bytes = delivery.message.payload.len();
-            self.releasing_items -= 1;
-            self.releasing_bytes -= bytes;
-            let Some(group_id) = delivery.group_id_hint.as_ref() else {
-                self.buffered_items += 1;
-                self.buffered_bytes += bytes;
-                self.outbox.push_back(DrainingDelivery {
-                    delivery,
-                    live_seq: item.live_seq,
-                });
-                continue;
-            };
+        self.buffered_items -= deliveries.len();
+        self.buffered_bytes -= bytes;
+        for delivery in &deliveries {
             let id = delivery
                 .message
                 .id
                 .as_slice()
                 .try_into()
-                .expect("validated draining event id");
-            let group = self.groups.entry(group_id.clone()).or_default();
-            group.restored.insert(id);
-            if group.ready_history.insert(id)
-                && group.buffer_copy(id, delivery, true, ReplayFrameOrigin::Remote, item.live_seq)
-            {
-                self.buffered_items += 1;
-                self.buffered_bytes += bytes;
-            }
+                .expect("validated Nostr event id");
+            self.pin_delivery(id, None);
         }
+        self.releasing_items += deliveries.len();
+        self.releasing_bytes += bytes;
         self.wake_replay();
+        deliveries
     }
 
     fn remove_subscription(&mut self, id: &str) {
@@ -4863,9 +4692,8 @@ impl AccountReplayCoverage {
         self.stored.remove(id);
         self.endpoint_deadlines.remove(id);
         self.request_groups.remove(id);
-        self.groups.retain(|_, group| {
-            !group.routes.is_empty() || !group.events.is_empty() || group.placements != 0
-        });
+        self.groups
+            .retain(|_, group| !group.routes.is_empty() || !group.events.is_empty());
         self.settle_replayed();
         if native {
             self.change_sources();
@@ -4951,12 +4779,6 @@ impl AccountReplayCoverage {
         self.retain_supplements();
         self.unplaced
             .retain(|id, _| self.native_ids.contains_key(id));
-        let mut placements = HashMap::<GroupId, usize>::new();
-        for groups in self.unplaced.values() {
-            for group in groups {
-                *placements.entry(group.clone()).or_default() += 1;
-            }
-        }
         let mut ended_live_tails = Vec::new();
         for (id, relays) in &mut self.endpoint_deadlines {
             for (&relay, endpoint) in relays {
@@ -4976,7 +4798,7 @@ impl AccountReplayCoverage {
                 *replay = RelayReplay::Incomplete;
             }
         }
-        for (id, group) in &mut self.groups {
+        for group in self.groups.values_mut() {
             for stream in group.streams.values_mut() {
                 stream.phase = ReplayAdmission::Abandoned;
                 stream.claims.clear();
@@ -4984,8 +4806,6 @@ impl AccountReplayCoverage {
             group.events.clear();
             group.live.clear();
             group.ready_history.clear();
-            group.restored.clear();
-            group.placements = placements.get(id).copied().unwrap_or(0);
         }
         self.outbox.clear();
         self.deadlines.clear();
@@ -5074,9 +4894,7 @@ impl AccountReplayCoverage {
             };
             stream.deadline = deadline;
             stream.serial = serial;
-            if let Some(ingress) = &self.ingress {
-                ingress.invalidate_group(&group_id);
-            }
+            self.ingress.invalidate_group(&group_id);
             self.drop_claims(&group_id, redundant);
             if restart == ReplayStart::Connection {
                 self.deadlines
@@ -6098,11 +5916,12 @@ impl AdapterState {
             account_id.clone(),
             self.replay_losses.clone(),
             self.source_clock.clone(),
+            self.replay_ingresses
+                .entry(account_id.clone())
+                .or_default()
+                .clone(),
         );
         coverage.ended_live_tails = ended_live_tails;
-        if let Some(ingress) = self.replay_ingresses.get(account_id) {
-            coverage.attach_ingress(ingress.clone());
-        }
         coverage.fencing = self.replay_fencing.contains(account_id);
         self.account_replay_coverage
             .insert(account_id.clone(), coverage);
@@ -7047,6 +6866,10 @@ impl AccountReplayCoverage {
     }
 }
 
+#[cfg(all(test, feature = "sdk"))]
+#[path = "../tests/support/group_receive.rs"]
+mod group_receive;
+
 #[cfg(test)]
 mod batch_tests {
     use super::*;
@@ -7295,7 +7118,8 @@ mod batch_tests {
         let batch =
             pack_group_batches(&account, &routes, SubscriptionAttempt::INITIAL, 0).remove(0);
         let losses = Arc::new(ReplayLosses::default());
-        let mut coverage = AccountReplayCoverage::new(account, losses.clone(), Arc::default());
+        let mut coverage =
+            AccountReplayCoverage::new(account, losses.clone(), Arc::default(), Arc::default());
         let id = coverage.add_replay_batch(&batch, connections);
         (coverage, id, losses)
     }
@@ -7401,7 +7225,6 @@ mod batch_tests {
         let group = GroupId::new(vec![0; 16]);
         coverage.pin_delivery([7; 32], Some(&group));
         assert!(coverage.admission_pending());
-        assert!(!coverage.request_admitted(&id, Some(RelayIndex(1))));
         assert!(coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
         coverage.ack_placement(&MessageId::new(vec![7; 32]));
         coverage.restart_request(&id, RelayIndex(1), ReplayStart::Gap);
@@ -8375,8 +8198,12 @@ mod batch_tests {
         let account = MemberId::new(vec![0xA1; 32]);
         let clock = Arc::default();
         let losses = Arc::new(ReplayLosses::default());
-        let mut first =
-            AccountReplayCoverage::new(account.clone(), losses.clone(), Arc::clone(&clock));
+        let mut first = AccountReplayCoverage::new(
+            account.clone(),
+            losses.clone(),
+            Arc::clone(&clock),
+            Arc::default(),
+        );
         let generation = first.wire_generation;
         first.pin_delivery([7; 32], None);
         assert!(first.admission_pending());
@@ -8390,7 +8217,7 @@ mod batch_tests {
             "placement announces same-generation progress"
         );
         drop(first);
-        let next = AccountReplayCoverage::new(account, losses, clock);
+        let next = AccountReplayCoverage::new(account, losses, clock, Arc::default());
         assert!(next.wire_generation > generation);
     }
 

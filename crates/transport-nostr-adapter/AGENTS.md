@@ -123,8 +123,10 @@ for reconnect/backoff and relay status mechanics.
   connection, not a REQ: it can stay true until the adapter processes notifications already queued for that relay
   (a `CLOSED` on a connection that stays open, or a boundary handled after the next connection opened, which records
   that newer connection). That delay is the accepted limit; anything it does not bound is a bug.
+- Group messages leave only through the account's `ReplayIngress`; `receive()` hands out inbox messages. Never add a
+  second way out: order, fences and cursor pins hold only while one lane owns every copy.
 - Stage each group's complete replay range before timestamp/id-ordered release. Keep
-  live arrivals behind the draining batch. Every replacement REQ establishes its own current-peer boundary,
+  live arrivals behind the leased batch. Every replacement REQ establishes its own current-peer boundary,
   including equivalent or narrower repacks; never inherit another REQ's ready floor. In-deadline peers fence
   payload release until EOSE or their finite lease settles. Verified raw SDK group (`RawGroup`) and kind-1059
   inbox (`RawInbox`) copies feed admission on `RelayMessage::Event`; deduplicated `ClientNotification::Event`
@@ -153,8 +155,8 @@ for reconnect/backoff and relay status mechanics.
   REQ, at most once a second. It says only that the relay serves live requests: it is no evidence
   of history, coverage or completeness, and CLOSED, NOTICE and one-shot fetches never move it.
 - Bound pending replay by `REPLAY_BUFFER_MAX_ITEMS` and `REPLAY_BUFFER_MAX_BYTES`, with one additional
-  draining batch; include inbox and ready-delivery backpressure. A per-account supervisor owns draining tasks;
-  atomically install ready-channel placements under the admission lock, without a cancellation gap.
+  draining batch of inbox messages; include inbox and leased-batch backpressure. A per-account supervisor owns
+  draining tasks; atomically install ready-channel placements under the admission lock, without a cancellation gap.
   Notification-worker cancellation must not orphan accepted work. Account retirement cancels it and retains
   unresolved loss. Keep released live-copy dedup bounded by the item allowance; historical refetch bypasses it.
   Discard a source's partial interrupted or lost history instead of releasing its newer suffix, and retain its
@@ -168,8 +170,8 @@ for reconnect/backoff and relay status mechanics.
   consumes evidence. `ack_replay_delivery` follows actual pinned queue/spill placement or recorded loss, never
   merely adapter enqueue.
 - A fence (`src/replay_fence.rs`) holds one group's live frames from its point on, never the account: held frames count
-  neither in `admission_pending` nor against request placement or stream admission, and every release path
-  (`GroupReplay::release`, native ingress, both `stage_delivery` fast paths) lets out only what lies below the point.
+  neither in `admission_pending` nor against request placement or stream admission, and `GroupReplay::release` lets
+  out only what lies below the point.
   Nothing arms until `enable_replay_fencing`. Then a live EOSE whose count is non-empty holds the REQ's
   groups from its `since` until a `fence_replay` plan whose ticket saw that count as admitted answers it. An arming
   belongs to its own count: `ReplayEndpoint::count_id` moves whenever a live count is installed or ends, and only an
@@ -192,10 +194,8 @@ for reconnect/backoff and relay status mechanics.
   `ready_history` with no claiming source is still charged at once. Frames for groups its REQs
   no longer route, history copies whose group is still routed but that no fresh REQ asks for again (a different
   relay, or a later `since`), and frames past the buffer bounds become replay loss at once. A fence holds only what is still in the replay
-  buffer: never call back a frame already handed off (a queued or borrowed native batch, a draining hand-off); it goes
-  on as late input, as at expiry, and the range stays owed. A hand-off that rejoins the buffer keeps its placement pin
-  until its next hand-off; while a fence holds it there, that pin is exempt (`held_pins`), but a pin on a copy still out
-  never is. Held frames stay under the replay buffer bounds, so overflow is loss. `placed()`
+  buffer: never call back a frame already handed off (a queued or borrowed native batch); it goes on as late input, as
+  at expiry, and the range stays owed. Held frames stay under the replay buffer bounds, so overflow is loss. `placed()`
   stays strict; only the recorder's `placed_apart_from_fences` passes held frames, and `fence_held_since` caps the
   plane's cursor seal at the oldest held frame its restart floor does not cover. With fencing off, every changed
   predicate reduces to its old form.
@@ -383,8 +383,8 @@ inbound bytes, so it cannot replace the third-chunk cancellation test's receipt 
 
 Keep the native ingress public-registration and local-publication tests at the adapter boundary; the app's real-MLS
 local-publication journey separately owns plaintext and durable message preservation. Pausing an in-process fixture's
-Tokio clock must preserve its production replay leases and bounds. The signature/delivery proofs at the 32k replay
-bound run in nextest's `adapter-replay-bounds` group; do not reduce those bounds to cut their CPU cost.
+Tokio clock must preserve its production replay leases and bounds. `oversized_replay_is_withheld` checks signatures and
+delivery at the real 32k replay bound; do not reduce that bound to cut its CPU cost.
 
 ```sh
 cargo test -p transport-nostr-adapter

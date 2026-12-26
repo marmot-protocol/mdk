@@ -14,7 +14,7 @@ use cgka_traits::app_components::{
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::{
     GroupId, MemberId, TransportAccountActivation, TransportAdapter, TransportAdapterError,
-    TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
+    TransportDelivery, TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
     TransportEndpointReceipt, TransportGroupSubscription, TransportGroupSync, TransportMessage,
     TransportPublishReport, TransportPublishRequest, TransportPublishTarget,
 };
@@ -26,9 +26,11 @@ use sha2::{Digest, Sha256};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use tempfile::TempDir;
 use transport_nostr_adapter::{
-    NostrPublishOutcome, NostrRelayClient, NostrRelayEvent, NostrTransportAdapter,
+    NostrPublishOutcome, NostrRelayClient, NostrRelayEvent, NostrTransportAdapter, ReplayBatchTake,
 };
-use transport_nostr_peeler::{NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent};
+use transport_nostr_peeler::{
+    KIND_MARMOT_GROUP_MESSAGE, NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent,
+};
 
 pub struct NostrStackHarness {
     _dir: TempDir,
@@ -360,6 +362,7 @@ impl NostrStackHarness {
         subscription_id: impl Into<String>,
         event: NostrTransportEvent,
     ) -> Vec<(MemberId, IngestEffects)> {
+        let group_message = event.kind == KIND_MARMOT_GROUP_MESSAGE;
         let delivered = self
             .adapter
             .handle_relay_event(NostrRelayEvent {
@@ -372,19 +375,60 @@ impl NostrStackHarness {
         if delivered == 0 {
             return Vec::new();
         }
+        assert_eq!(delivered, recipients.len(), "another account got the event");
 
         let mut effects = Vec::with_capacity(delivered);
-        for _ in 0..delivered {
-            let delivery = self.adapter.receive().await.unwrap().unwrap();
-            let recipient = recipients
-                .iter_mut()
-                .find(|recipient| recipient.account_id == delivery.account_id)
-                .expect("relay event delivered to an unexpected account");
-            let account_id = recipient.account_id.clone();
+        for recipient in recipients.iter_mut() {
+            let delivery = if group_message {
+                self.receive_group(&recipient.account_id).await
+            } else {
+                self.adapter.receive().await.unwrap()
+            };
+            let Some(delivery) = delivery else { continue };
+            assert_eq!(delivery.account_id, recipient.account_id);
             let ingest = recipient.session.ingest(delivery.message).await.unwrap();
-            effects.push((account_id, ingest));
+            effects.push((recipient.account_id.clone(), ingest));
         }
         effects
+    }
+
+    /// Hand `recipient` a group event the way history recovery does. A second
+    /// copy comes only this way: live, an account gets each group message once.
+    pub async fn recover_event_to_session(
+        &self,
+        recipient: &mut StackClient,
+        event: NostrTransportEvent,
+    ) -> Option<IngestEffects> {
+        let delivery = self
+            .adapter
+            .reconciled_deliveries(
+                &recipient.account_id,
+                NostrRelayEvent {
+                    endpoint: self.group_endpoint.clone(),
+                    subscription_id: None,
+                    event,
+                },
+            )
+            .await
+            .unwrap()
+            .pop()?;
+        Some(recipient.session.ingest(delivery.message).await.unwrap())
+    }
+
+    /// The group message that is ready for `account`, taken and acknowledged
+    /// as its worker does.
+    async fn receive_group(&self, account: &MemberId) -> Option<TransportDelivery> {
+        let mut ingress = self
+            .adapter
+            .open_replay_ingress(account, Vec::new())
+            .await
+            .unwrap();
+        let ReplayBatchTake::Ready(mut batch) = ingress.take_batch(None).await else {
+            return None;
+        };
+        let delivery = batch.delivery().cloned();
+        batch.acknowledge().await;
+        delivery
     }
 
     pub fn group_endpoint(&self) -> TransportEndpoint {

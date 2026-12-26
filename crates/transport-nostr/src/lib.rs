@@ -4587,7 +4587,7 @@ impl MarmotRelayPlaneAccountAdapter {
             .await;
     }
 
-    /// Register ordered native input before activation. Retained group spill
+    /// Open the consumer of the account's group messages. Retained group spill
     /// joins the recovered range before the owner decrypts any of its frames.
     #[doc(hidden)]
     pub async fn open_replay_ingress(
@@ -5036,6 +5036,8 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
         verdicts.into_iter().flatten().collect()
     }
 
+    /// The account's next inbox message. Group messages leave through
+    /// `open_replay_ingress`.
     async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
         match self.receive_account_delivery().await? {
             Some(AccountDeliveryReceive::Delivery(delivery)) => Ok(Some(*delivery)),

@@ -18,7 +18,7 @@ use transport_nostr_peeler::NOSTR_SOURCE;
 
 use super::test_support::*;
 use super::tests::{
-    frozen, group_activation, group_request, loopback_plane, sdk_account_adapter,
+    frozen, group_activation, group_request, loopback_plane, receive_group, sdk_account_adapter,
     signed_group_event,
 };
 use super::*;
@@ -329,20 +329,30 @@ async fn cancellation_during_local_fanout_keeps_the_success() {
         handle.abort();
         let _ = handle.await;
     }
+    // An inbox message waits for room in the queue the plane's router reads.
+    let mut welcome = group_event("welcome", &fixture.transport_group_id);
+    welcome.kind = KIND_NIP59_GIFT_WRAP;
+    welcome.tags = vec![vec!["p".into(), hex::encode(fixture.account_id.as_slice())]];
+    welcome.id = welcome.computed_id();
+    let mut request = fixture.request(1);
+    request.message = welcome.to_transport_message().expect("event maps");
+    request.target = TransportPublishTarget::Inbox {
+        recipient: fixture.account_id.clone(),
+        endpoints: vec![fixture.endpoint.clone()],
+    };
     for _ in 0..SHARED_DELIVERY_BUFFER {
         let delivered = fixture
             .plane
             .inner
             .transport
             .adapter
-            .deliver_local_publish(&fixture.message, std::slice::from_ref(&fixture.endpoint))
+            .deliver_local_publish(&request.message, std::slice::from_ref(&fixture.endpoint))
             .await
             .expect("filler delivery");
         assert_eq!(delivered, 1);
     }
     fixture.client.set_script(PublishScript::Accept);
     let adapter = fixture.adapter.clone();
-    let request = fixture.request(1);
     let task = tokio::spawn(async move { adapter.publish(request).await });
     timeout(Duration::from_secs(2), async {
         loop {
@@ -410,10 +420,13 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     assert_eq!(counts(&plane).await, (1, 1, 0, 0));
 
-    // Queue a distinct sentinel publish on the same FIFO delivery path: if the
-    // overlapping publish queued a duplicate copy, it arrives ahead of it.
+    // Publish a later sentinel: an account reads its group messages in time
+    // order, so a duplicate copy of the first one would arrive ahead of it.
     let sentinel = MessageId::new(vec![0x55; 32]);
-    let sentinel_message = group_event("sentinel", &transport_group_id)
+    let mut sentinel_event = group_event("sentinel", &transport_group_id);
+    sentinel_event.created_at += 1;
+    sentinel_event.id = sentinel_event.computed_id();
+    let sentinel_message = sentinel_event
         .to_transport_message()
         .expect("sentinel event maps");
     client.set_script(PublishScript::Outcome(NostrPublishOutcome {
@@ -432,19 +445,15 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
         .expect("sentinel publish");
 
     for (adapter, account_id) in [(alice, alice_id), (bob, bob_id)] {
-        let delivery = timeout(Duration::from_secs(5), adapter.receive())
+        let delivery = timeout(Duration::from_secs(5), receive_group(&adapter))
             .await
-            .expect("local delivery")
-            .expect("receive")
-            .expect("delivery");
+            .expect("local delivery");
         assert_eq!(delivery.account_id, account_id);
         assert_eq!(delivery.group_id_hint, Some(group_id.clone()));
         assert_eq!(delivery.message.id, canonical);
-        let next = timeout(Duration::from_secs(5), adapter.receive())
+        let next = timeout(Duration::from_secs(5), receive_group(&adapter))
             .await
-            .expect("sentinel local delivery")
-            .expect("receive")
-            .expect("delivery");
+            .expect("sentinel local delivery");
         assert_eq!(
             next.message.id, sentinel,
             "overlapping endpoints must not queue a second delivery"
@@ -497,18 +506,19 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
     // A publish that asked for an acknowledgement and got an empty answer
     // reached no one, so no local subscriber gets it either: a local copy
     // would stand in for a relay's (mdk#2332). A zero-ack publish still
-    // loops back without receipts, so it is the first delivery Bob sees,
-    // proving none of the rejected, failed, or unanswered publishes delivered
-    // locally on the same FIFO channel.
+    // loops back without receipts. It is the latest of these messages and Bob
+    // reads them in time order, so it comes first only if none of the
+    // rejected, failed, or unanswered publishes delivered locally.
     let unanswered = fixture
         .publish(PublishScript::Empty, 1)
         .await
         .expect("empty outcome");
     assert!(!unanswered.met_required_acks());
     let mut zero_ack = fixture.request(0);
-    zero_ack.message = group_event("zero-ack", &fixture.transport_group_id)
-        .to_transport_message()
-        .expect("event maps");
+    let mut zero_ack_event = group_event("zero-ack", &fixture.transport_group_id);
+    zero_ack_event.created_at += 1;
+    zero_ack_event.id = zero_ack_event.computed_id();
+    zero_ack.message = zero_ack_event.to_transport_message().expect("event maps");
     assert_ne!(zero_ack.message.id, fixture.message.id);
     fixture.client.set_script(PublishScript::Empty);
     fixture
@@ -516,11 +526,9 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
         .publish(zero_ack.clone())
         .await
         .expect("zero-ack publish");
-    let delivery = timeout(Duration::from_secs(10), bob.receive())
+    let delivery = timeout(Duration::from_secs(10), receive_group(&bob))
         .await
-        .expect("local delivery")
-        .expect("receive")
-        .expect("delivery");
+        .expect("local delivery");
     assert_eq!(
         delivery.message.id, zero_ack.message.id,
         "rejected, failed, and unanswered publishes must not deliver locally"

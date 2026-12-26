@@ -11,6 +11,7 @@
 //!
 //! Output is aggregate counts only: no ids, keys, URLs or payloads.
 
+use crate::group_receive::{next_batch, open_ingress, receive_group};
 use crate::limit_relay;
 
 use std::borrow::Cow;
@@ -46,8 +47,8 @@ use transport_nostr_adapter::sweep::{
 };
 use transport_nostr_adapter::{
     GROUP_BATCH_ROUTES, NostrRelayClient, NostrSdkNotification, NostrSdkRelayClient,
-    NostrSubscription, NostrTransportAdapter, RELAY_REPLAY_PAGE_LIMIT, SubscriptionRouteKind,
-    dispatch_sdk_replay,
+    NostrSubscription, NostrTransportAdapter, RELAY_REPLAY_PAGE_LIMIT, ReplayBatchTake,
+    SubscriptionRouteKind, dispatch_sdk_replay,
 };
 
 const QUIET: Duration = Duration::from_millis(600);
@@ -284,26 +285,18 @@ fn groups(count: usize, endpoint: &str) -> Vec<TransportGroupSubscription> {
 
 /// Groups for which at least one delivery arrives within `wait`, stopping
 /// early once deliveries go quiet.
-async fn delivered_groups(
-    adapter: &NostrTransportAdapter,
-    expected: usize,
-    wait: Duration,
-) -> HashSet<Vec<u8>> {
+async fn delivered_groups(fx: &Fixture, expected: usize, wait: Duration) -> HashSet<Vec<u8>> {
     const IDLE: Duration = Duration::from_millis(1_500);
     let mut delivered = HashSet::new();
     let deadline = tokio::time::Instant::now() + wait;
     while delivered.len() < expected {
         let next = deadline.min(tokio::time::Instant::now() + IDLE);
-        match tokio::time::timeout_at(next, adapter.receive()).await {
-            Ok(Ok(Some(delivery))) => {
-                adapter
-                    .ack_replay_delivery(&delivery.account_id, &delivery.message.id)
-                    .await;
-                if let Some(group) = delivery.group_id_hint {
-                    delivered.insert(group.as_slice().to_vec());
-                }
-            }
-            _ => break,
+        let next_delivery = receive_group(&fx.adapter, &fx.account);
+        let Ok(delivery) = tokio::time::timeout_at(next, next_delivery).await else {
+            break;
+        };
+        if let Some(group) = delivery.group_id_hint {
+            delivered.insert(group.as_slice().to_vec());
         }
     }
     delivered
@@ -392,7 +385,7 @@ async fn a_thousand_groups_fit_in_a_few_reqs_and_every_group_delivers() {
     });
     let url = fx.limit.url();
     fx.activate_groups(&url, groups(G, &url)).await;
-    let delivered = delivered_groups(&fx.adapter, G, Duration::from_secs(20)).await;
+    let delivered = delivered_groups(&fx, G, Duration::from_secs(20)).await;
     let stats = fx.wait_quiet().await;
     let eose = fx.adapter.account_subscription_eose(&fx.account).await;
     eprintln!(
@@ -648,7 +641,7 @@ async fn activate_at_boundary(fx: &Fixture, group_count: usize) -> BoundaryRepor
     fx.store_group_events(group_count).await;
     let url = fx.limit.url();
     fx.activate_groups(&url, groups(group_count, &url)).await;
-    let delivered = delivered_groups(&fx.adapter, group_count, Duration::from_secs(10)).await;
+    let delivered = delivered_groups(fx, group_count, Duration::from_secs(10)).await;
     let settled_stats = fx.wait_quiet().await;
     let window_start = Instant::now();
     tokio::time::sleep(STORM_WINDOW).await;
@@ -1015,9 +1008,12 @@ async fn queued_eose_after_reconnect() {
         assert!(!coverage.complete());
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), fx.adapter.receive())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            receive_group(&fx.adapter, &fx.account)
+        )
+        .await
+        .is_err()
     );
 
     tokio::time::timeout_at(deadline, async {
@@ -1030,21 +1026,19 @@ async fn queued_eose_after_reconnect() {
                     };
                     fx.dispatch(notification).await;
                 }
-                delivery = fx.adapter.receive(), if received < expected.len() => {
-                    let delivery = delivery.unwrap().unwrap();
+                delivery = receive_group(&fx.adapter, &fx.account), if received < expected.len() => {
                     let (timestamp, id) = &expected[received];
                     assert_eq!(delivery.message.timestamp.0, *timestamp);
                     assert_eq!(delivery.message.id.as_slice(), id.as_slice());
                     assert_eq!(delivery.account_id, fx.account);
                     assert_eq!(delivery.group_id_hint.as_ref(), Some(&group.group_id));
-                    fx.adapter.ack_replay_delivery(&fx.account, &delivery.message.id).await;
                     received += 1;
                 }
             }
         }
     }).await.expect("new-generation history is admitted and placed in full before certification");
     assert!(
-        tokio::time::timeout(QUIET, fx.adapter.receive())
+        tokio::time::timeout(QUIET, receive_group(&fx.adapter, &fx.account))
             .await
             .is_err()
     );
@@ -1219,15 +1213,12 @@ async fn sdk_late_replay_proof(stored: usize) {
     if pending || loss.is_none() {
         let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
         while delivered.len() < expected.len() {
-            let Ok(delivery) = tokio::time::timeout_at(deadline, fx.adapter.receive()).await else {
+            let next_delivery = receive_group(&fx.adapter, &fx.account);
+            let Ok(delivery) = tokio::time::timeout_at(deadline, next_delivery).await else {
                 break;
             };
-            let delivery = delivery.unwrap().unwrap();
             assert_eq!(delivery.account_id, fx.account);
             assert_eq!(delivery.group_id_hint.as_ref(), Some(&group.group_id));
-            fx.adapter
-                .ack_replay_delivery(&fx.account, &delivery.message.id)
-                .await;
             delivered.push(delivery.message);
         }
     }
@@ -1291,7 +1282,7 @@ async fn sdk_late_replay_proof(stored: usize) {
         );
     }
     assert!(
-        tokio::time::timeout(QUIET, fx.adapter.receive())
+        tokio::time::timeout(QUIET, receive_group(&fx.adapter, &fx.account))
             .await
             .is_err(),
         "no SDK cache copy bypasses late-source admission"
@@ -2362,11 +2353,11 @@ enum OrderedReplay {
     Sync,
 }
 
-/// A newest-first relay reply larger than the delivery queue must become one
-/// ascending replay that live input cannot overtake. Ties exercise the
-/// event-id secondary key. The relay does not clamp, so the reply is whole,
-/// but at this size it may have been clamped: it ends delegated, and the
-/// adapter fetches no older pages of its own.
+/// A long newest-first relay reply must become one ascending replay that live
+/// input cannot overtake. Ties exercise the event-id secondary key. The relay
+/// does not clamp, so the reply is whole, but at this size it may have been
+/// clamped: it ends delegated, and the adapter fetches no older pages of its
+/// own.
 async fn assert_replay_before_live(mode: OrderedReplay) {
     const STORED: usize = 2_200;
     const START: u64 = 1_700_000_000;
@@ -2403,13 +2394,13 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
     }
 
     let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
-    let first = tokio::time::timeout_at(deadline, fx.adapter.receive())
-        .await
-        .expect("replay starts within the deadline")
-        .unwrap()
-        .unwrap();
-    // History exceeds the delivery queue: while this consumer is stopped,
-    // release must block and the post-EOSE live notification cannot overtake it.
+    let mut ingress = open_ingress(&fx.adapter, &fx.account).await;
+    let history =
+        tokio::time::timeout_at(deadline, next_batch(&fx.adapter, &fx.account, &mut ingress))
+            .await
+            .expect("replay starts within the deadline");
+    // While the consumer holds the history without placing any of it, the
+    // post-EOSE live notification cannot overtake it.
     let live_timestamp = START + STORED as u64;
     let live = timed_event(&keys, "live during replay release", live_timestamp);
     let mut observed = fx.sdk.client().notifications();
@@ -2420,35 +2411,36 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
                 break;
             }
         }
-    }).await.expect("the SDK receives the actual live marker while replay is backpressured");
+    }).await.expect("the SDK receives the actual live marker while the consumer stands still");
     assert!(
         fx.adapter.take_replay_status(&fx.account).await.pending,
         "history must remain pending until the consumer places and ACKs it"
     );
     expected.push((live_timestamp, live.id.to_bytes()));
-    let mut delivery = first;
-    for (position, (timestamp, id)) in expected.into_iter().enumerate() {
-        if position != 0 {
-            delivery = tokio::time::timeout_at(deadline, fx.adapter.receive())
-                .await
-                .expect("all history and the live tail arrive within the deadline")
-                .unwrap()
-                .unwrap();
+    drop(history);
+    let mut position = 0;
+    while position < expected.len() {
+        let next = next_batch(&fx.adapter, &fx.account, &mut ingress);
+        let mut batch = tokio::time::timeout_at(deadline, next)
+            .await
+            .expect("all history and the live tail arrive within the deadline");
+        while let Some(delivery) = batch.delivery() {
+            let (timestamp, id) = &expected[position];
+            assert_eq!(
+                delivery.message.timestamp.0, *timestamp,
+                "position {position}"
+            );
+            assert!(
+                delivery.message.id.as_slice() == id,
+                "unexpected event or event-id tie order at position {position}"
+            );
+            assert!(delivery.account_id == fx.account);
+            assert!(delivery.group_id_hint.as_ref() == Some(&group.group_id));
+            batch.acknowledge().await;
+            position += 1;
         }
-        assert_eq!(
-            delivery.message.timestamp.0, timestamp,
-            "position {position}"
-        );
-        assert!(
-            delivery.message.id == cgka_traits::MessageId::new(id.to_vec()),
-            "unexpected event or event-id tie order at position {position}"
-        );
-        assert!(delivery.account_id == fx.account);
-        assert!(delivery.group_id_hint.as_ref() == Some(&group.group_id));
-        fx.adapter
-            .ack_replay_delivery(&fx.account, &delivery.message.id)
-            .await;
     }
+    drop(ingress);
     tokio::time::timeout_at(deadline, async {
         while fx.adapter.take_replay_status(&fx.account).await.pending {
             tokio::task::yield_now().await;
@@ -2471,7 +2463,7 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
     );
     assert_eq!(stats.neg_opens, 0, "replay does not require NIP-77");
     assert!(
-        tokio::time::timeout(QUIET, fx.adapter.receive())
+        tokio::time::timeout(QUIET, receive_group(&fx.adapter, &fx.account))
             .await
             .is_err()
     );
@@ -2493,20 +2485,20 @@ async fn synced_replay_is_ordered() {
 /// between pages is not completion, and a saturated range may finish incomplete.
 async fn distinct_deliveries(fx: &Fixture, wait: Duration) -> usize {
     const IDLE: Duration = Duration::from_millis(1_500);
+    let mut ingress = open_ingress(&fx.adapter, &fx.account).await;
     let mut changes = fx.adapter.replay_changes(&fx.account).await.unwrap();
     let mut seen = HashSet::new();
     tokio::time::timeout(wait, async {
         loop {
             changes.borrow_and_update();
+            while let ReplayBatchTake::Ready(mut batch) = ingress.take_batch(None).await {
+                while let Some(delivery) = batch.delivery() {
+                    seen.insert(delivery.message.id.clone());
+                    batch.acknowledge().await;
+                }
+            }
             let pending = fx.adapter.take_replay_status(&fx.account).await.pending;
             tokio::select! {
-                delivery = fx.adapter.receive() => {
-                    let delivery = delivery.unwrap().expect("the replay receiver stays open");
-                    fx.adapter
-                        .ack_replay_delivery(&delivery.account_id, &delivery.message.id)
-                        .await;
-                    seen.insert(delivery.message.id);
-                }
                 changed = changes.changed() => {
                     changed.expect("the account remains active while replaying");
                 }
@@ -2659,10 +2651,8 @@ async fn a_group_sync_resends_only_the_changed_family() {
             .iter()
             .all(|req| !initial.contains(req.subscription_id.as_str()))
     );
-    let delivery = tokio::time::timeout(SETTLE_TIMEOUT, fx.adapter.receive())
+    let delivery = tokio::time::timeout(SETTLE_TIMEOUT, receive_group(&fx.adapter, &fx.account))
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
     assert!(delivery.group_id_hint == Some(group_id(ROUTES)));
     assert!(delivery.message.id.as_slice() == event.id.as_bytes());
@@ -2716,11 +2706,11 @@ async fn a_group_left_and_joined_again_gets_what_was_published_meanwhile() {
         .unwrap();
     publisher.send_event(&event).await.unwrap();
     // Anything a live filter would take in arrives in this window.
-    let meanwhile = delivered_groups(&fx.adapter, 1, Duration::from_secs(2)).await;
+    let meanwhile = delivered_groups(&fx, 1, Duration::from_secs(2)).await;
     assert!(meanwhile.is_empty(), "no live route wants group 0");
 
     fx.sync_groups(both).await;
-    let delivered = delivered_groups(&fx.adapter, 1, Duration::from_secs(10)).await;
+    let delivered = delivered_groups(&fx, 1, Duration::from_secs(10)).await;
     assert!(
         delivered.contains(group_id(0).as_slice()),
         "the re-added group's replay delivers the event"

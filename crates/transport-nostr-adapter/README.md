@@ -182,9 +182,10 @@ The recovery runner keeps unresolved windows as coverage-ledger debt. Borrowed
 Source membership, query windows and ordered epochs change its generation; ACKs do not.
 The generation remains distinct across account activation replacement.
 
-The app registers `ReplayIngress` before activation, including durable group spill rows as retained input.
-Every group frame then uses this lane, including local publication fanout, post-EOSE and untracked live tails; none enters the ordinary
-delivery queue. Each complete group range moves into a `ReplayBatch`, bypassing live-queue/spill alternation. The owner
+Group messages leave the adapter in one way: through the account's `ReplayIngress`. That covers stored history,
+post-EOSE and untracked live tails, and the local fanout of a publication. `receive()` hands out inbox messages only.
+The app opens the ingress before activation and gives it the durable group spill rows as retained input.
+Each complete group range moves into a `ReplayBatch`. The owner
 borrows the oldest frame through ordinary ingest and acknowledges it afterwards. Cancellation before ACK
 returns that frame and its suffix without copying ciphertext. A leased group holds its newer arrivals;
 other ready groups take turns. Retained spill input joins remote replay before any of that range decrypts,
@@ -194,8 +195,7 @@ batch returns its suffix for merging after the new range completes. `take_batch(
 that pending boundary from empty input. Same-account repacks preserve held live bodies. Ingest that already
 committed still ACKs its frame: revoking a loan cannot undo durable MLS progress. Spill settlement must succeed
 before its corresponding native ACK.
-Local fanout neither records relay history nor settles an outstanding source boundary. Inbox and legacy-only
-adapter consumers retain their ordinary delivery path.
+Local fanout neither records relay history nor settles an outstanding source boundary.
 
 The adapter starts no recovery IO of its own. Live REQs and the SDK registry stay unchanged; nothing restores a
 terminally refused REQ with a private fetch. SDK EOSE flags cannot bypass queued history.
@@ -209,8 +209,8 @@ Account retirement cancels accepted work and reports only ciphertext actually di
 Each account's pending ciphertext, including retained supplements, leased native batches, inbox and
 ready-delivery backpressure, is bounded by
 `REPLAY_BUFFER_MAX_ITEMS` (32,000 copies, 64 times the 500-event page limit) and
-`REPLAY_BUFFER_MAX_BYTES` (32 MiB of payload). Native leases stay charged until ACK. One serialized legacy
-delivery-channel draining batch can retain another batch's allowance concurrently. Each native ACK frees
+`REPLAY_BUFFER_MAX_BYTES` (32 MiB of payload). Native leases stay charged until ACK. The inbox messages on their
+way into the delivery queue can hold as much again. Each native ACK frees
 its frame's allowance for subsequent input. A separate 32,000-ID released-event window suppresses repeated
 live copies, not historical refetches.
 Delivery metadata, router-placement pins and the SDK notification queue are outside the payload cap; it does
@@ -225,9 +225,9 @@ through its synchronous cursor seal. Drop the status before awaiting again. `rep
 router without consuming evidence. Loss survives replacement until imported. Buffered and releasing ciphertext
 holds the cursor, but a dead relay alone does not: all-relay EOSE is a separate certificate. A history copy a
 replacement's REQ asks for again is owed instead of lost, and holds the cursor the same way, until the replacement
-delivers it; if the replacement stops replaying that range first, or is itself replaced, the original loss is charged. The router calls
-`ack_replay_delivery` only after installing its queue/spill pin or recording loss, closing the
-adapter-to-router gap. The account owner persists limited native admission only after pending bytes and
+delivers it; if the replacement stops replaying that range first, or is itself replaced, the original loss is charged.
+For an inbox message, the router calls `ack_replay_delivery` only after installing its queue/spill pin or recording
+loss, closing the adapter-to-router gap. The account owner persists limited native admission only after pending bytes and
 nondurable spill handoffs are clear, including every native batch ACK. A source whose range is already
 queued to the owner needs no additional acquisition while those bytes drain. Limited native admission never
 certifies exhaustive history or acknowledges queue/notification loss. Its cached permission must match the

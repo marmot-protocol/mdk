@@ -28,9 +28,8 @@
 //!   replay-buffer bounds and loss accounting remain independent. A fence left
 //!   holding nothing (no unanswered count, no owner point) ends at once.
 //! - **What already left.** A fence holds only what is still in the replay
-//!   buffer. A frame its group already handed off, to native ingress (queued
-//!   or borrowed) or to a draining batch without it, goes on as late input,
-//!   and the range stays owed.
+//!   buffer. A frame its group already handed off to the account's ingress,
+//!   queued or borrowed, goes on as late input, and the range stays owed.
 //! - **Replacement.** A fresh activation replaces the account's replay
 //!   coverage. The live frames its fences hold have no other copy, so they
 //!   move to the new coverage, held from the same point until the owner's
@@ -45,10 +44,9 @@
 //!   drops. A reconnect that asks for the same range again keeps the debt.
 //! - **One group.** A fence holds its own group's frames only. They count
 //!   neither in the account's pending admission nor against other groups'
-//!   placement, so other groups' live boundaries, tails and ingest go on. A
-//!   hand-off that rejoined the buffer keeps its placement pin, which a fence
-//!   that holds it there exempts in the same way. Held frames stay in the
-//!   replay buffer under its bounds: overflow is loss.
+//!   placement, so other groups' live boundaries, tails and ingest go on.
+//!   Held frames stay in the replay buffer under its bounds: overflow is
+//!   loss.
 
 use super::*;
 
@@ -128,7 +126,6 @@ impl GroupReplay {
             }
             self.live.clear();
             self.ready_history.clear();
-            self.restored.clear();
             return self.events.drain().collect();
         };
         let released = self
@@ -137,7 +134,7 @@ impl GroupReplay {
             .filter(|(_, event)| event.delivery.message.timestamp.0 < from)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
-        let released = released
+        released
             .into_iter()
             .map(|id| {
                 for stream in self.streams.values_mut() {
@@ -150,10 +147,7 @@ impl GroupReplay {
                     self.events.remove(&id).expect("released event is buffered"),
                 )
             })
-            .collect();
-        let events = &self.events;
-        self.restored.retain(|id| events.contains_key(id));
-        released
+            .collect()
     }
 }
 
@@ -183,45 +177,6 @@ impl AccountReplayCoverage {
                     .count()
             })
             .sum()
-    }
-
-    /// Placement pins a fence exempts in `group`: those of hand-offs that
-    /// rejoined its buffer and that it holds there. Such a frame is held, not
-    /// placed; a pin on a copy still out is never exempt.
-    pub(super) fn held_pins(&self, group_id: &GroupId, group: &GroupReplay) -> usize {
-        if group.held_from().is_none() {
-            return 0;
-        }
-        group
-            .restored
-            .iter()
-            .filter(|id| self.held_pin(group_id, group, id))
-            .count()
-    }
-
-    fn held_pin(&self, group_id: &GroupId, group: &GroupReplay, id: &[u8; 32]) -> bool {
-        group.restored.contains(id)
-            && group.holds_id(id)
-            && self
-                .unplaced
-                .get(id)
-                .is_some_and(|groups| groups.contains(group_id))
-    }
-
-    /// Whether a placement pin is pending: one a fence exempts is not.
-    pub(super) fn unplaced_pending(&self) -> bool {
-        if !self.fencing {
-            return !self.unplaced.is_empty();
-        }
-        self.unplaced.iter().any(|(id, groups)| {
-            groups.is_empty()
-                || groups.iter().any(|group_id| {
-                    !self
-                        .groups
-                        .get(group_id)
-                        .is_some_and(|group| self.held_pin(group_id, group, id))
-                })
-        })
     }
 
     /// Move the fence ticket, and tell the owner through the replay watch:
@@ -799,10 +754,7 @@ impl AccountReplayCoverage {
             || self.unplaced.contains_key(id)
             || self.released.contains(id)
             || self.native_ids.contains_key(id)
-            || self
-                .ingress
-                .as_ref()
-                .is_some_and(|ingress| ingress.retains(id))
+            || self.ingress.retains(id)
     }
 
     /// The owed copy `id` was just staged here: once this coverage has it,
@@ -916,7 +868,7 @@ mod tests {
     }
 
     /// One batch REQ for groups 0 and 1 on relays 1 and 2, with fencing as
-    /// given and no native ingress.
+    /// given.
     fn fenced_coverage(fencing: bool) -> (AccountReplayCoverage, String, Arc<ReplayLosses>) {
         let batch = pack_group_batches(
             &account(),
@@ -926,7 +878,8 @@ mod tests {
         )
         .remove(0);
         let losses = Arc::new(ReplayLosses::default());
-        let mut coverage = AccountReplayCoverage::new(account(), losses.clone(), Arc::default());
+        let mut coverage =
+            AccountReplayCoverage::new(account(), losses.clone(), Arc::default(), Arc::default());
         coverage.fencing = fencing;
         let id = coverage.add_replay_batch(&batch, &HashMap::new());
         (coverage, id, losses)
@@ -995,21 +948,14 @@ mod tests {
         coverage.record_eose(id, RelayIndex(2));
     }
 
-    /// What the next drain releases, as (group, created_at), oldest first.
+    /// What the account's consumer can take next, as (group, created_at),
+    /// oldest first. It takes and acknowledges all of it.
     fn released(coverage: &mut AccountReplayCoverage) -> Vec<(u8, u64)> {
-        let mut released = coverage
-            .take_ready_deliveries()
-            .into_iter()
-            .map(|item| group_time(item.delivery))
-            .collect::<Vec<_>>();
+        let taken = coverage.take_group_frames();
+        coverage.ack_group_frames(&taken);
+        let mut released = taken.into_iter().map(group_time).collect::<Vec<_>>();
         released.sort_unstable_by_key(|(group, at)| (*at, *group));
         released
-    }
-
-    fn sent(rx: &mut mpsc::Receiver<TransportDelivery>) -> Vec<(u8, u64)> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .map(group_time)
-            .collect()
     }
 
     fn plan(coverage: &AccountReplayCoverage, fences: &[(u8, u64)]) -> ReplayFencePlan {
@@ -1034,12 +980,12 @@ mod tests {
     #[tokio::test]
     async fn an_empty_count_holds_nothing() {
         let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         replay(&mut coverage, &id, &[], &tx);
         assert_eq!(held_from(&coverage, 0), None);
         assert_eq!(held_from(&coverage, 1), None);
         stage_live(&mut coverage, delivery(0, 500, 9, &id, 1), &tx);
-        assert_eq!(sent(&mut rx), vec![(0, 500)]);
+        assert_eq!(released(&mut coverage), vec![(0, 500)]);
     }
 
     /// Unless the owner enables fencing, a counted reply holds nothing: the
@@ -1083,7 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn a_counted_reply_holds_its_groups_until_the_owner_answers() {
         let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         replay(&mut coverage, &id, &[(0, 150), (0, 300)], &tx);
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert_eq!(held_from(&coverage, 1), Some(SINCE));
@@ -1100,12 +1046,7 @@ mod tests {
         assert_eq!(released(&mut coverage), vec![(0, 150)]);
         stage_live(&mut coverage, delivery(0, 400, 9, &id, 1), &tx);
         stage_live(&mut coverage, delivery(1, 400, 9, &id, 1), &tx);
-        assert_eq!(
-            sent(&mut rx),
-            vec![(1, 400)],
-            "the fast path holds a fenced frame"
-        );
-        assert!(released(&mut coverage).is_empty());
+        assert_eq!(released(&mut coverage), vec![(1, 400)]);
 
         coverage.apply_fence_plan(&plan(&coverage, &[(0, 350)]));
         assert_eq!(released(&mut coverage), vec![(0, 300)], "partial release");
@@ -1117,18 +1058,18 @@ mod tests {
     /// replay losses the coverage they sit in charges.
     fn held_live(groups: &[u8]) -> (AccountReplayCoverage, Arc<ReplayLosses>) {
         let (mut coverage, id, losses) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         replay(&mut coverage, &id, &[(0, 150)], &tx);
         coverage.apply_fence_plan(&plan(&coverage, &[(0, 200), (1, 200)]));
-        let placed = coverage.take_ready_deliveries();
-        assert_eq!(placed.len(), 1, "the frame before the fence goes out");
-        for item in &placed {
-            coverage.ack_placement(&item.delivery.message.id);
-        }
+        assert_eq!(
+            released(&mut coverage),
+            vec![(0, 150)],
+            "the frame before the fence goes out"
+        );
         for &group in groups {
             stage_live(&mut coverage, delivery(group, 400, 9, &id, 1), &tx);
         }
-        assert!(sent(&mut rx).is_empty(), "the fence holds them");
+        assert!(released(&mut coverage).is_empty(), "the fence holds them");
         (coverage, losses)
     }
 
@@ -1139,7 +1080,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_relay_that_never_sends_eose_fails_after_one_deadline() {
         let (mut coverage, id, losses) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
         coverage.record_eose(&id, RelayIndex(2));
         assert!(
@@ -1163,7 +1104,7 @@ mod tests {
         );
 
         stage_live(&mut coverage, delivery(0, 500, 9, &id, 1), &tx);
-        assert_eq!(sent(&mut rx), vec![(0, 500)]);
+        assert_eq!(released(&mut coverage), vec![(0, 500)]);
     }
 
     /// A fresh activation of an account whose coverage holds `held` with the
@@ -1235,9 +1176,12 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_activation_keeps_live_frames_waiting_for_admission() {
         let (mut coverage, id, losses) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         stage_live(&mut coverage, delivery(0, 400, 9, &id, 1), &tx);
-        assert!(sent(&mut rx).is_empty(), "its REQ has no EOSE yet");
+        assert!(
+            released(&mut coverage).is_empty(),
+            "its REQ has no EOSE yet"
+        );
         let mut state = replace((coverage, losses), &[0]);
         assert_eq!(pending_loss(&state.replay_losses), None);
         let coverage = state.account_replay_coverage.get_mut(&account()).unwrap();
@@ -1325,9 +1269,8 @@ mod tests {
             (RelayIndex(2), SINCE, lost),
             (RelayIndex(1), 200, lost),
         ] {
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, _rx) = mpsc::channel(8);
             let (mut state, fresh) = replaying_history_when_replaced(relay, fresh_since, &tx);
-            assert!(sent(&mut rx).is_empty(), "its REQ had no EOSE");
             assert_eq!(pending_loss(&state.replay_losses), lost);
             if lost.is_some() {
                 continue;
@@ -1336,16 +1279,11 @@ mod tests {
             coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &fresh, 1), &tx);
             coverage.record_eose(&fresh, RelayIndex(1));
             coverage.apply_fence_plan(&plan(coverage, &[]));
-            let placed = coverage.take_ready_deliveries();
-            for item in &placed {
-                coverage.ack_placement(&item.delivery.message.id);
-            }
-            let mut out = placed
-                .iter()
-                .map(|item| item.delivery.message.timestamp.0)
-                .collect::<Vec<_>>();
-            out.extend(sent(&mut rx).into_iter().map(|(_, at)| at));
-            assert_eq!(out, vec![150], "the fresh REQ replays it once");
+            assert_eq!(
+                released(coverage),
+                vec![(0, 150)],
+                "the fresh REQ replays it once"
+            );
             assert_eq!(pending_loss(&state.replay_losses), None);
             let coverage = &state.account_replay_coverage[&account()];
             assert!(!coverage.admission_pending(), "nothing is owed");
@@ -1545,7 +1483,8 @@ mod tests {
                 tokio::time::advance(REPLAY_WAIT_LIMIT).await;
                 coverage.expire_replay(tokio::time::Instant::now());
             }
-            let placed = coverage.take_ready_deliveries();
+            let mut placed = coverage.take_group_frames();
+            placed.sort_unstable_by_key(|frame| frame.message.timestamp);
             let expected = if intact {
                 SINCE..SINCE + events as u64
             } else {
@@ -1554,13 +1493,11 @@ mod tests {
             assert!(
                 placed
                     .iter()
-                    .map(|frame| frame.delivery.message.timestamp.0)
+                    .map(|frame| frame.message.timestamp.0)
                     .eq(expected),
                 "{reply:?}: released prefix",
             );
-            for frame in placed {
-                coverage.ack_placement(&frame.delivery.message.id);
-            }
+            coverage.ack_group_frames(&placed);
             assert_eq!(
                 coverage.snapshot().complete(),
                 matches!(reply, Reply::Short),
@@ -1706,8 +1643,11 @@ mod tests {
             let (tx, _rx) = mpsc::channel(8);
             replay(&mut coverage, &id, &[(0, 150)], &tx);
             coverage.apply_fence_plan(&plan(&coverage, &[]));
-            assert_eq!(released(&mut coverage), vec![(0, 150)]);
+            let out = coverage.take_group_frames();
+            assert_eq!(out.len(), 1);
+            // The relay replays 150 again while the consumer still has it.
             coverage.reconnect(RelayIndex(1), None);
+            coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
             coverage.stage_history(RelayIndex(1), delivery(0, 160, 2, &id, 1), &tx);
             coverage.record_eose(&id, RelayIndex(1));
             assert_eq!(held_from(&coverage, 0), Some(SINCE));
@@ -1725,7 +1665,7 @@ mod tests {
                     .unwrap()
                     .end_live_count();
             }
-            coverage.ack_placement(&delivery(0, 150, 1, &id, 1).message.id);
+            coverage.ack_group_frames(&out);
             if !immediate_prune {
                 assert!(coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
                 assert!(
@@ -1810,11 +1750,14 @@ mod tests {
     #[tokio::test]
     async fn a_fenced_group_leaves_other_groups_alone() {
         let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, _rx) = mpsc::channel(8);
         replay(&mut coverage, &id, &[(0, 150), (1, 160)], &tx);
         coverage.apply_fence_plan(&plan(&coverage, &[(0, 120)]));
-        assert_eq!(released(&mut coverage), vec![(1, 160)]);
-        coverage.ack_placement(&delivery(1, 160, 2, &id, 1).message.id);
+        let out = coverage.take_group_frames();
+        assert_eq!(out.len(), 1);
+        assert!(coverage.admission_pending(), "160 is still out");
+        assert!(!coverage.request_groups_placed(&id, true));
+        coverage.ack_group_frames(&out);
         assert!(!coverage.admission_pending(), "held frames are not pending");
         assert!(coverage.request_groups_placed(&id, true));
         assert!(
@@ -1827,7 +1770,7 @@ mod tests {
             "the cursor stops there"
         );
         stage_live(&mut coverage, delivery(1, 500, 9, &id, 1), &tx);
-        assert_eq!(sent(&mut rx), vec![(1, 500)]);
+        assert_eq!(released(&mut coverage), vec![(1, 500)]);
         assert_eq!(held_from(&coverage, 0), Some(120));
 
         coverage.apply_fence_plan(&plan(&coverage, &[]));
@@ -1851,85 +1794,6 @@ mod tests {
         coverage.apply_fence_plan(&stale);
         assert_eq!(held_from(&coverage, 0), Some(200));
         assert_eq!(released(&mut coverage), vec![(0, 150)]);
-    }
-
-    /// Without native ingress, a hand-off waiting for channel capacity
-    /// rejoins the buffer only for an arrival to sort in, never for frames a
-    /// fence holds behind it. A fence that moves below it does not call it
-    /// back: it already left, so it goes on as late input.
-    #[tokio::test]
-    async fn a_held_suffix_never_sends_a_hand_off_back() {
-        let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, _rx) = mpsc::channel(8);
-        replay(&mut coverage, &id, &[(0, 150), (0, 300)], &tx);
-        coverage.apply_fence_plan(&plan(&coverage, &[(0, 200)]));
-        assert_eq!(released(&mut coverage), vec![(0, 150)]);
-        let outgoing = delivery(0, 150, 1, &id, 1);
-        assert!(!coverage.draining_rejoins(&outgoing), "held 300 stays held");
-        coverage.apply_fence_plan(&plan(&coverage, &[(0, 120)]));
-        assert!(
-            !coverage.draining_rejoins(&outgoing),
-            "a fence below the hand-off does not recall it"
-        );
-    }
-
-    /// A hand-off that rejoins the buffer keeps its pin until its next
-    /// hand-off, but once a lower plan holds it there it is held, not placed:
-    /// the account's admission is not pending, and its request's boundaries
-    /// are admitted.
-    #[tokio::test]
-    async fn a_restored_hand_off_a_fence_covers_is_not_pending() {
-        let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, _rx) = mpsc::channel(8);
-        replay(&mut coverage, &id, &[(0, 150), (0, 300)], &tx);
-        coverage.apply_fence_plan(&plan(&coverage, &[(0, 200)]));
-        let outgoing = delivery(0, 150, 1, &id, 1);
-        assert_eq!(released(&mut coverage), vec![(0, 150)]);
-        // An arrival below the fence sorts in while 150 waits for capacity.
-        coverage.flushing = true;
-        stage_live(&mut coverage, delivery(0, 160, 9, &id, 1), &tx);
-        assert!(coverage.draining_rejoins(&outgoing));
-        coverage.restore_draining(VecDeque::from([DrainingDelivery {
-            delivery: outgoing,
-            live_seq: None,
-        }]));
-        coverage.flushing = false;
-        assert!(
-            !coverage.request_groups_placed(&id, true),
-            "pinned and unheld"
-        );
-
-        coverage.apply_fence_plan(&plan(&coverage, &[(0, 120)]));
-        assert_eq!(coverage.fence_held_items(), 3);
-        assert!(!coverage.admission_pending(), "held frames, not placements");
-        assert!(coverage.request_groups_placed(&id, true));
-        assert!(!coverage.request_groups_placed(&id, false));
-        // A new count's boundary is admitted past the held pin.
-        coverage.reconnect(RelayIndex(2), None);
-        coverage.record_eose(&id, RelayIndex(2));
-        assert!(coverage.endpoint_deadlines[&id][&RelayIndex(2)].boundary_admitted);
-        coverage.apply_fence_plan(&plan(&coverage, &[]));
-        assert_eq!(released(&mut coverage), vec![(0, 150), (0, 160), (0, 300)]);
-        assert_eq!(coverage.groups[&group_id(0)].placements, 3);
-    }
-
-    /// Only a hand-off that rejoined the buffer has its pin exempted: a held
-    /// history copy of a frame whose first copy is still out leaves that
-    /// copy's pin pending.
-    #[tokio::test]
-    async fn a_held_copy_leaves_a_pin_still_out_pending() {
-        let (mut coverage, id, _) = fenced_coverage(true);
-        let (tx, _rx) = mpsc::channel(8);
-        replay(&mut coverage, &id, &[(0, 150)], &tx);
-        coverage.apply_fence_plan(&plan(&coverage, &[]));
-        assert_eq!(released(&mut coverage), vec![(0, 150)]);
-        coverage.reconnect(RelayIndex(2), None);
-        coverage.stage_history(RelayIndex(2), delivery(0, 150, 1, &id, 1), &tx);
-        coverage.record_eose(&id, RelayIndex(2));
-        assert_eq!(held_from(&coverage, 0), Some(SINCE));
-        assert_eq!(coverage.fence_held_items(), 1);
-        assert!(coverage.admission_pending(), "the first copy is still out");
-        assert!(!coverage.request_groups_placed(&id, true));
     }
 
     /// Held frames stay inside the replay buffer's bounds: what does not fit
@@ -2053,18 +1917,15 @@ mod tests {
         );
     }
 
-    /// Live frames buffered in the same second keep their arrival order when
-    /// carried across an activation replacement (behind a fence) and when
-    /// released or restored on the non-ingress draining path.
+    /// Live frames a fence holds in the same second keep their arrival order
+    /// when a fresh activation carries them over and releases them.
     #[tokio::test]
     async fn carried_live_frames_preserve_same_second_arrival_order() {
         let (mut coverage, id, _) = fenced_coverage(true);
         let (tx, _rx) = mpsc::channel(8);
         replay(&mut coverage, &id, &[(0, 150)], &tx);
         coverage.apply_fence_plan(&plan(&coverage, &[(0, 200)]));
-        for item in coverage.take_ready_deliveries() {
-            coverage.ack_placement(&item.delivery.message.id);
-        }
+        assert_eq!(released(&mut coverage), vec![(0, 150)]);
 
         // Buffer three same-second live frames with descending event ids behind
         // the fence so hash-map order or id tie-breaking would scramble them.
@@ -2078,83 +1939,15 @@ mod tests {
         replay(&mut fresh, &fresh_id, &[], &tx);
         fresh.apply_fence_plan(&plan(&fresh, &[]));
 
-        let drained = fresh.take_ready_deliveries();
-        let seeds: Vec<u8> = drained
+        let seeds: Vec<u8> = fresh
+            .take_group_frames()
             .iter()
-            .map(|item| item.delivery.message.id.as_slice()[1])
+            .map(|frame| frame.message.id.as_slice()[1])
             .collect();
         assert_eq!(
             seeds,
             vec![0xF0, 0x80, 0x10],
             "carried live frames must preserve same-second arrival order after release"
-        );
-
-        // Restoring an unstarted draining suffix while a fourth same-second
-        // live frame arrives must keep all four in arrival order.
-        fresh.flushing = true;
-        stage_live(&mut fresh, delivery(0, 300, 0x05, &fresh_id, 1), &tx);
-        fresh.restore_draining(VecDeque::from(drained));
-        fresh.flushing = false;
-        let redrained = fresh.take_ready_deliveries();
-        let redrained_seeds: Vec<u8> = redrained
-            .iter()
-            .map(|item| item.delivery.message.id.as_slice()[1])
-            .collect();
-        assert_eq!(
-            redrained_seeds,
-            vec![0xF0, 0x80, 0x10, 0x05],
-            "restored draining live frames must preserve arrival order ahead of newer live input"
-        );
-    }
-
-    /// Backpressured untracked group frames queued in the non-ingress outbox
-    /// must keep their arrival order when a tracked live frame forces the
-    /// draining batch to rejoin the group buffer.
-    #[tokio::test]
-    async fn outbox_rejoin_preserves_same_second_untracked_order() {
-        let (mut coverage, id, _) = fenced_coverage(false);
-        let (tx, _rx) = mpsc::channel(1);
-        replay(&mut coverage, &id, &[], &tx);
-        // Fill the channel so untracked group deliveries queue in `outbox`.
-        tx.try_send(delivery(0, 100, 0x01, &id, 1)).unwrap();
-
-        coverage
-            .stage_delivery(
-                delivery(0, 300, 0xF0, "local-publish", 1),
-                None,
-                ReplayInput::Untracked,
-                &tx,
-            )
-            .unwrap();
-        coverage
-            .stage_delivery(
-                delivery(0, 300, 0x80, "local-publish", 1),
-                None,
-                ReplayInput::Untracked,
-                &tx,
-            )
-            .unwrap();
-
-        let drained = coverage.take_ready_deliveries();
-        assert_eq!(drained.len(), 2);
-
-        // A tracked live frame arrives while the drain waits for capacity,
-        // forcing the two outbox frames to rejoin `group.events`.
-        coverage.flushing = true;
-        stage_live(&mut coverage, delivery(0, 300, 0x10, &id, 1), &tx);
-        assert!(coverage.draining_rejoins(&drained[0].delivery));
-        coverage.restore_draining(VecDeque::from(drained));
-        coverage.flushing = false;
-
-        let redrained = coverage.take_ready_deliveries();
-        let seeds: Vec<u8> = redrained
-            .iter()
-            .map(|item| item.delivery.message.id.as_slice()[1])
-            .collect();
-        assert_eq!(
-            seeds,
-            vec![0xF0, 0x80, 0x10],
-            "outbox group frames must keep arrival order after rejoin ahead of later live input"
         );
     }
 }

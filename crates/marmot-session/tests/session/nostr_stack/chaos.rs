@@ -139,20 +139,16 @@ async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_
     let carol_late_commit = take_effect_for(&mut commit_deliveries, &carol_account_id);
     assert_transport_deferred(&carol_late_commit);
 
-    let mut replay_deliveries = stack
-        .deliver_event_to_sessions(
-            &mut [&mut bob, &mut carol],
-            stack.group_endpoint(),
-            "shared-commit-replay",
-            commit_event.event,
-        )
-        .await;
-    assert_eq!(replay_deliveries.len(), 2);
-
-    let bob_commit_replay = take_effect_for(&mut replay_deliveries, &bob_account_id);
+    let bob_commit_replay = stack
+        .recover_event_to_session(&mut bob, commit_event.event.clone())
+        .await
+        .expect("commit replay should route to Bob");
     assert_processed_commit_replay(&bob_commit_replay);
 
-    let carol_commit_replay = take_effect_for(&mut replay_deliveries, &carol_account_id);
+    let carol_commit_replay = stack
+        .recover_event_to_session(&mut carol, commit_event.event)
+        .await
+        .expect("commit replay should route to Carol");
     assert_already_seen(&carol_commit_replay);
 }
 
@@ -183,12 +179,7 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
     assert_eq!(bob.session.epoch(&group_id).unwrap(), EpochId(2));
 
     let bob_replay = stack
-        .deliver_event_to_session(
-            &mut bob,
-            stack.group_endpoint(),
-            "bob-commit-before-welcome-replay",
-            commit_event.event.clone(),
-        )
+        .recover_event_to_session(&mut bob, commit_event.event.clone())
         .await
         .expect("commit replay should route to Bob");
     assert_processed_commit_replay(&bob_replay);
@@ -212,23 +203,23 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
     );
 
     stack.sync_group(&carol, &group_id).await;
-    let bob_account_id = bob.account_id.clone();
     let carol_account_id = carol.account_id.clone();
-    let mut shared_replay = stack
+    let mut late_commit = stack
         .deliver_event_to_sessions(
             &mut [&mut bob, &mut carol],
             stack.group_endpoint(),
             "shared-commit-after-welcome",
-            commit_event.event,
+            commit_event.event.clone(),
         )
         .await;
-    assert_eq!(shared_replay.len(), 2);
-
-    let bob_shared_replay = take_effect_for(&mut shared_replay, &bob_account_id);
-    assert_processed_commit_replay(&bob_shared_replay);
-
-    let carol_late_commit = take_effect_for(&mut shared_replay, &carol_account_id);
+    let carol_late_commit = take_effect_for(&mut late_commit, &carol_account_id);
     assert_transport_deferred(&carol_late_commit);
+
+    let bob_shared_replay = stack
+        .recover_event_to_session(&mut bob, commit_event.event)
+        .await
+        .expect("commit replay should route to Bob");
+    assert_processed_commit_replay(&bob_shared_replay);
 }
 
 #[derive(Clone, Debug)]
@@ -418,20 +409,21 @@ async fn run_stack_chaos_scenario(scenario: &StackChaosScenario) -> StackChaosRe
                     .await;
                 run.observe_wrong_endpoint(step_index, step, outcome.is_some());
             }
-            DeliveryStep::Deliver { message_index } | DeliveryStep::Replay { message_index } => {
-                let action = if matches!(step, DeliveryStep::Replay { .. }) {
-                    run.observe_replay_before_first_delivery(step_index, message_index);
-                    "replay"
-                } else {
-                    "deliver"
-                };
+            DeliveryStep::Deliver { message_index } => {
                 let ingest = stack
                     .deliver_event_to_session(
                         &mut bob,
                         stack.group_endpoint(),
-                        format!("{action}-{step_index}"),
+                        format!("deliver-{step_index}"),
                         events[message_index].clone(),
                     )
+                    .await;
+                run.observe_delivery(step_index, step, message_index, ingest);
+            }
+            DeliveryStep::Replay { message_index } => {
+                run.observe_replay_before_first_delivery(step_index, message_index);
+                let ingest = stack
+                    .recover_event_to_session(&mut bob, events[message_index].clone())
                     .await;
                 run.observe_delivery(step_index, step, message_index, ingest);
             }

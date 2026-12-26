@@ -4683,7 +4683,8 @@ mod tests {
     }
 
     use super::*;
-    use crate::{NostrKeyPackagePublication, SubscriptionAttempt};
+    use crate::group_receive::{open_ingress, receive_group};
+    use crate::{NostrKeyPackagePublication, ReplayBatchTake, SubscriptionAttempt};
     use cgka_traits::engine::KeyPackage;
     use cgka_traits::{Timestamp, TransportAdapter};
     use futures::future::BoxFuture as BoxedFuture;
@@ -4704,6 +4705,15 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::{Duration, advance, timeout};
     use transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
+
+    /// Whether a group message is ready for the account now.
+    async fn group_message_ready(adapter: &NostrTransportAdapter, account: &MemberId) -> bool {
+        let mut ingress = open_ingress(adapter, account).await;
+        matches!(
+            ingress.take_batch(None).await,
+            ReplayBatchTake::Ready(batch) if batch.delivery().is_some()
+        )
+    }
 
     async fn registered_account() -> (NostrSdkRelayClient, MemberId, NostrSdkRelayClient) {
         let root = NostrSdkRelayClient::multi_account();
@@ -5333,7 +5343,7 @@ mod tests {
             .await
             .expect("the relay answers the live group REQ");
             assert!(!adapter.account_subscription_eose(&account).await.complete());
-            assert!(adapter.delivery_rx.lock().await.try_recv().is_err());
+            assert!(!group_message_ready(&adapter, &account).await);
             Self {
                 wire,
                 sdk,
@@ -5466,9 +5476,7 @@ mod tests {
                         break;
                     }
                     tokio::select! {
-                        delivery = self.adapter.receive() => {
-                            let delivery = delivery.unwrap().unwrap();
-                            self.adapter.ack_replay_delivery(&self.account, &delivery.message.id).await;
+                        delivery = receive_group(&self.adapter, &self.account) => {
                             received.push(delivery.message);
                         }
                         update = self.updates.next() => {
@@ -5774,7 +5782,7 @@ mod tests {
             "pre-reconnect EOSE cannot complete restored REQs"
         );
         assert!(
-            replay.adapter.delivery_rx.lock().await.try_recv().is_err(),
+            !group_message_ready(&replay.adapter, &replay.account).await,
             "pre-reconnect raw copies cannot re-enter admission"
         );
         assert_eq!(relay.stats().success(), 2);
@@ -7452,9 +7460,12 @@ mod tests {
             "SDK raw EOSE state is not adapter admission of the withheld range"
         );
         assert!(
-            timeout(Duration::from_millis(100), adapter.receive())
-                .await
-                .is_err(),
+            timeout(
+                Duration::from_millis(100),
+                receive_group(&adapter, &account_id)
+            )
+            .await
+            .is_err(),
             "withheld history is not released"
         );
         assert_eq!(
@@ -7752,7 +7763,7 @@ mod tests {
         let delivery = timeout(Duration::from_secs(10), async {
             loop {
                 let update = tokio::select! {
-                    delivery = adapter.receive() => break delivery.unwrap().unwrap(),
+                    delivery = receive_group(&adapter, &account) => break delivery,
                     update = notifications.next() => update.unwrap(),
                 };
                 let NotificationUpdate::Notification(notification) = update else {
@@ -7769,9 +7780,6 @@ mod tests {
         let dto = NostrTransportEvent::from_transport_message(&delivery.message).unwrap();
         assert_eq!(dto.content, event.content);
         assert_eq!(dto.created_at, event.created_at.as_secs());
-        adapter
-            .ack_replay_delivery(&account, &delivery.message.id)
-            .await;
         for notification in copies {
             dispatch_sdk_replay(notification, &adapter, Some(&account), &|reason| {
                 sdk.subscription_refusal(reason)
@@ -7922,7 +7930,7 @@ mod tests {
             .await
             .expect("the old REQ stages its stored event before EOSE");
             assert!(adapter.take_replay_status(&account).await.pending);
-            assert!(adapter.delivery_rx.lock().await.try_recv().is_err());
+            assert!(!group_message_ready(&adapter, &account).await);
             assert_eq!(
                 sdk.client.database().check_id(&event.id).await.unwrap(),
                 DatabaseEventStatus::Saved,
@@ -7948,7 +7956,7 @@ mod tests {
                 .await;
             }
             assert!(
-                adapter.delivery_rx.lock().await.try_recv().is_err(),
+                !group_message_ready(&adapter, &account).await,
                 "retired Event/raw/EOSE cannot release the cancelled partial replay"
             );
 
@@ -7989,7 +7997,7 @@ mod tests {
                                 ..
                             } if successor_subscription.as_deref() == Some(id.as_str()) => {
                                 assert!(adapter.take_replay_status(&account).await.pending);
-                                assert!(adapter.delivery_rx.lock().await.try_recv().is_err());
+                                assert!(!group_message_ready(&adapter, &account).await);
                                 replay_done = true;
                             }
                             _ => {}
@@ -8007,11 +8015,9 @@ mod tests {
             })
             .await
             .expect("the successor receives a raw copy despite SDK Event dedup");
-            let delivery = timeout(Duration::from_secs(5), adapter.receive())
+            let delivery = timeout(Duration::from_secs(5), receive_group(&adapter, &account))
                 .await
-                .expect("the successor releases the SDK-seen ciphertext")
-                .unwrap()
-                .unwrap();
+                .expect("the successor releases the SDK-seen ciphertext");
             assert_eq!(delivery.account_id, account);
             let expected = NostrTransportEvent::from_nostr_event(&event)
                 .unwrap()
@@ -8032,9 +8038,12 @@ mod tests {
                 .await;
             }
             assert!(
-                timeout(Duration::from_millis(100), adapter.receive())
-                    .await
-                    .is_err(),
+                timeout(
+                    Duration::from_millis(100),
+                    receive_group(&adapter, &account)
+                )
+                .await
+                .is_err(),
                 "the recovered ciphertext reaches the consumer exactly once"
             );
             sdk.client.shutdown().await;
