@@ -169,12 +169,7 @@ impl ReplayRequestView<'_> {
     pub fn placed(&self) -> bool {
         match &self.window.scope {
             ReplayScope::Inbox => {
-                self.coverage.inbox_placements == 0
-                    && !self
-                        .coverage
-                        .outbox
-                        .iter()
-                        .any(|item| item.delivery.group_id_hint.is_none())
+                self.coverage.inbox_placements == 0 && self.coverage.outbox.is_empty()
             }
             ReplayScope::Groups(_) => self.coverage.request_groups_placed(self.id, false),
         }
@@ -223,9 +218,9 @@ impl ReplayRequestView<'_> {
 
 impl AccountReplayCoverage {
     /// Every MLS group request `id` routes has reached durable placement and
-    /// ordinary native admission: nothing for those groups is buffered, queued
-    /// natively, pinned or waiting in the outbox, except, when `held_placed`,
-    /// frames a fence holds.
+    /// ordinary native admission: nothing for those groups is buffered or
+    /// waits for the account's consumer, except, when `held_placed`, frames a
+    /// fence holds.
     pub(super) fn request_groups_placed(&self, id: &str, held_placed: bool) -> bool {
         self.request_groups.get(id).is_some_and(|groups| {
             !groups.is_empty()
@@ -236,17 +231,7 @@ impl AccountReplayCoverage {
                                 .events
                                 .values()
                                 .all(|event| held_placed && group.holds(event))
-                            && group.placements
-                                == if held_placed {
-                                    self.held_pins(group_id, group)
-                                } else {
-                                    0
-                                }
-                            && !self.native_group_pending(group_id)
-                            && !self
-                                .outbox
-                                .iter()
-                                .any(|item| item.delivery.group_id_hint.as_ref() == Some(group_id))
+                            && !self.ingress.group_pending(group_id)
                     })
                 })
         })

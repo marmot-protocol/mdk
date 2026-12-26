@@ -9,8 +9,8 @@ publishes, and below [`marmot-app`](../marmot-app/README.md), which drives it pe
 - Runs the relay client the process's accounts share and a delivery queue per account, with a durable overflow tail
   (`delivery_spill.rs`) when an account's queue is full.
 - Forwards ordered relay notifications and actual loss to the right account and exposes guarded replay facts.
-- Hands complete historical group batches to the account owner's ordered admission path. Those batches do
-  not enter live-queue/spill alternation; unacknowledged frames keep holding the cursor.
+- Hands every group message to the account owner's ordered admission path, in complete batches. They do not
+  enter live-queue/spill alternation; unacknowledged frames keep holding the cursor.
 - Builds and caches each account's signer-bound publish client, so setup publishes and the account worker share one
   relay pool.
 - Counts each account's publishes, and keeps relay telemetry snapshots and the export rollup (`telemetry.rs`).

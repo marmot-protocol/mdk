@@ -19,10 +19,15 @@ use tokio::sync::{Barrier, Notify};
 use transport_nostr_adapter::{
     GROUP_BATCH_ROUTES, GroupBatchRoute, NostrNotificationLossFloor, NostrPublishOutcome,
     NostrRelayClient, NostrRelayEvent, NostrSubscription, NostrTransportAdapter,
-    RelayExportConsent, RelayIndex, SUBSCRIPTION_REFUSAL_REPORT_LIMIT, SubscriptionRefusal,
-    SubscriptionRefusalDisposition, SubscriptionRefusalReport, SubscriptionRouteKind,
+    RelayExportConsent, RelayIndex, ReplayBatchTake, ReplayIngress,
+    SUBSCRIPTION_REFUSAL_REPORT_LIMIT, SubscriptionRefusal, SubscriptionRefusalDisposition,
+    SubscriptionRefusalReport, SubscriptionRouteKind,
 };
-use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
+use transport_nostr_peeler::{
+    KIND_MARMOT_GROUP_MESSAGE, KIND_NIP59_GIFT_WRAP, NostrTransportEvent,
+};
+
+use crate::group_receive::{next_batch, open_ingress, receive_group};
 
 fn inbox_endpoint() -> TransportEndpoint {
     TransportEndpoint("wss://inbox.example".into())
@@ -827,11 +832,10 @@ async fn group_replay_fans_out() {
     adapter
         .handle_relay_eose(endpoint.clone(), bob_subscription_id.clone())
         .await;
-    let first = receive(&adapter).await;
-    let second = receive(&adapter).await;
-    let accounts = [first.account_id.clone(), second.account_id.clone()];
-    assert!(accounts.contains(&alice));
-    assert!(accounts.contains(&bob));
+    let first = receive_group(&adapter, &alice).await;
+    let second = receive_group(&adapter, &bob).await;
+    assert_eq!(first.account_id, alice);
+    assert_eq!(second.account_id, bob);
     assert_eq!(first.group_id_hint, Some(group_id.clone()));
     assert_eq!(second.group_id_hint, Some(group_id));
     assert_eq!(first.message.timestamp, Timestamp(1_700_000_010));
@@ -958,7 +962,7 @@ async fn subscribed_group_event_becomes_account_scoped_delivery() {
         .expect("relay event handled");
 
     assert_eq!(delivered, 1);
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
 
     assert_eq!(delivery.account_id, account_id);
     assert_eq!(delivery.group_id_hint, Some(group_id));
@@ -1005,7 +1009,7 @@ async fn stored_event_replayed_during_activation_subscribe_is_delivered() {
         1,
         "the stored event replayed during subscribe must route to the account"
     );
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.account_id, account_id);
     assert_eq!(delivery.group_id_hint, Some(group_id));
     assert_eq!(delivery.source.plane, TransportDeliveryPlane::Group);
@@ -1044,11 +1048,8 @@ async fn stored_events_replayed_during_group_sync_subscribe_are_delivered() {
         ))
         .await
         .expect("initial group sync succeeds");
-    let initial_delivery = receive(&adapter).await;
+    let initial_delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(initial_delivery.group_id_hint, Some(old_group_id.clone()));
-    adapter
-        .ack_replay_delivery(&account_id, &initial_delivery.message.id)
-        .await;
     relay.replayed_deliveries.store(0, Ordering::SeqCst);
     relay.replay_alongside_next_subscribe(relay_event(
         endpoint.clone(),
@@ -1068,7 +1069,10 @@ async fn stored_events_replayed_during_group_sync_subscribe_are_delivered() {
         ))
         .await
         .expect("replacement group sync succeeds");
-    let deliveries = [receive(&adapter).await, receive(&adapter).await];
+    let deliveries = [
+        receive_group(&adapter, &account_id).await,
+        receive_group(&adapter, &account_id).await,
+    ];
     let new_delivery = deliveries
         .iter()
         .find(|delivery| delivery.group_id_hint.as_ref() == Some(&new_group_id))
@@ -1093,11 +1097,6 @@ async fn stored_events_replayed_during_group_sync_subscribe_are_delivered() {
             transport_group_id: old_transport_group_id
         }
     );
-    for delivery in &deliveries {
-        adapter
-            .ack_replay_delivery(&account_id, &delivery.message.id)
-            .await;
-    }
     let coverage = adapter.account_subscription_eose(&account_id).await;
     assert_eq!((coverage.subscriptions, coverage.with_eose), (2, 1));
     let sync = adapter.relay_sync().await;
@@ -1128,7 +1127,7 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
         Some(Timestamp(1_700_000_000)),
     )
     .await;
-    let initial = receive(&adapter).await;
+    let initial = receive_group(&adapter, &account_id).await;
     assert_eq!(initial.account_id, account_id);
     assert_eq!(initial.group_id_hint, Some(group_id.clone()));
     assert_eq!(initial.source.endpoint, Some(endpoint.clone()));
@@ -1138,9 +1137,6 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
             hex::decode(group_event("30", &old_transport_group_id).id).unwrap()
         )
     );
-    adapter
-        .ack_replay_delivery(&account_id, &initial.message.id)
-        .await;
 
     adapter
         .sync_account_groups(sync_request(
@@ -1165,7 +1161,7 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
         new_transport_group_id.clone(),
     ]);
     for _ in 0..2 {
-        let delivery = receive(&adapter).await;
+        let delivery = receive_group(&adapter, &account_id).await;
         assert_eq!(delivery.account_id, account_id);
         assert_eq!(delivery.group_id_hint, Some(group_id.clone()));
         assert_eq!(delivery.source.plane, TransportDeliveryPlane::Group);
@@ -1181,9 +1177,6 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
                 hex::decode(group_event("30", transport_group_id).id).unwrap()
             )
         );
-        adapter
-            .ack_replay_delivery(&account_id, &delivery.message.id)
-            .await;
     }
     assert!(expected_routes.is_empty());
     let old_subscription_id = adapter
@@ -1205,6 +1198,7 @@ async fn reissued_live_subscription_keeps_synchronous_callbacks() {
     );
     expect_no_delivery(
         &adapter,
+        &account_id,
         "each synchronous route replay is delivered exactly once",
     )
     .await;
@@ -1291,7 +1285,7 @@ async fn failed_group_sync_rolls_back_staged_routes_and_telemetry() {
         failed_new_delivered, 0,
         "failed sync must not leave the staged route"
     );
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.group_id_hint, Some(group_id.clone()));
 
     relay.fail_subscribes.store(false, Ordering::SeqCst);
@@ -1315,7 +1309,7 @@ async fn failed_group_sync_rolls_back_staged_routes_and_telemetry() {
         .await
         .expect("relay event handled");
     assert_eq!(delivered, 1);
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.account_id, account_id);
     assert_eq!(delivery.group_id_hint, Some(group_id));
 }
@@ -1375,7 +1369,12 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
     );
     observe_copy(&adapter, &staged_event).await;
     assert_eq!(adapter.handle_relay_event(staged_event).await.unwrap(), 1);
-    expect_no_delivery(&adapter, "a staged replay cannot admit history before EOSE").await;
+    expect_no_delivery(
+        &adapter,
+        &account_id,
+        "a staged replay cannot admit history before EOSE",
+    )
+    .await;
 
     cancelled_sync.abort();
     assert!(cancelled_sync.await.unwrap_err().is_cancelled());
@@ -1390,6 +1389,7 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
     assert_eq!(adapter.relay_sync().await, relay_sync_before);
     expect_no_delivery(
         &adapter,
+        &account_id,
         "cancellation discards the abandoned route's staged history",
     )
     .await;
@@ -1407,10 +1407,8 @@ async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
             .unwrap(),
         1
     );
-    let kept = tokio::time::timeout(Duration::from_secs(1), adapter.receive())
+    let kept = tokio::time::timeout(Duration::from_secs(1), receive_group(&adapter, &account_id))
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
     assert_eq!(kept.group_id_hint, Some(old_group_id));
     assert_eq!(
@@ -1683,7 +1681,10 @@ async fn deduplicated_delivery_path_does_not_record_spread() {
 
     activate_replay(&adapter, &account, &group, None).await;
     assert_eq!(adapter.handle_relay_event(event("12")).await.unwrap(), 1);
-    assert_eq!(receive(&adapter).await.group_id_hint, Some(group.group_id));
+    assert_eq!(
+        receive_group(&adapter, &account).await.group_id_hint,
+        Some(group.group_id)
+    );
 
     let spread = adapter.delivery_spread().await;
     assert_eq!(spread.observed, 0, "delivery path must not feed spread");
@@ -1724,7 +1725,7 @@ async fn forged_event_id_fails_closed_before_ingest() {
         TransportAdapterError::InvalidInboundSignature
     ));
 
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account_id).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1768,7 +1769,7 @@ async fn unsigned_and_tampered_group_events_fail_before_ingest() {
             Err(TransportAdapterError::InvalidInboundSignature)
         ));
     }
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_eq!(adapter.metrics().await.inbound_events_delivered, 0);
 }
 
@@ -1777,7 +1778,7 @@ async fn non_exact_kind_445_shape_is_typed_invalid_encoding() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let mut event = group_event("extra-tag", &[0xC3; 32]);
     event.tags.push(vec!["e".into(), "11".repeat(32)]);
-    event = sign_group_event(event);
+    event = sign_event(event);
 
     let error = adapter
         .handle_relay_event(relay_event(group_endpoint(), "group-sub", event))
@@ -1788,7 +1789,7 @@ async fn non_exact_kind_445_shape_is_typed_invalid_encoding() {
         TransportAdapterError::InvalidInboundEncoding
     ));
 
-    assert_no_delivery(&adapter).await;
+    assert_eq!(adapter.metrics().await.inbound_events_delivered, 0);
 }
 
 #[tokio::test]
@@ -1873,7 +1874,7 @@ async fn synced_group_subscriptions_replace_old_routes() {
     .await;
     adapter
         .sync_account_groups(sync_request(
-            account_id,
+            account_id.clone(),
             vec![group_route(
                 new_group_id.clone(),
                 new_transport_group_id.clone(),
@@ -1886,6 +1887,7 @@ async fn synced_group_subscriptions_replace_old_routes() {
 
     assert_replaced_route(
         &adapter,
+        &account_id,
         endpoint,
         group_event("12", &old_transport_group_id),
         group_event("13", &new_transport_group_id),
@@ -1913,6 +1915,44 @@ async fn synced_group_subscriptions_replace_old_routes() {
             batch: 0,
         }]
     );
+}
+
+/// Leaving a group ends its route, not what the route already brought: a
+/// message still queued is handed out after, and nothing counts as lost.
+#[tokio::test(start_paused = true)]
+async fn leaving_a_group_keeps_its_queued_message() {
+    let (relay, adapter) = fake_relay();
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let group = standard_group(0xB2, 0xC3);
+    activate_with_inbox(&adapter, &account_id, vec![group.clone()], None).await;
+    let id = issued_group_id(&relay.take_issued_subscriptions(), &group.group_id);
+    adapter
+        .handle_relay_eose(group_endpoint(), id.clone())
+        .await;
+    let delivered = adapter
+        .handle_relay_event(relay_event(
+            group_endpoint(),
+            id,
+            group_event("12", &group.transport_group_id),
+        ))
+        .await
+        .expect("relay event handled");
+    assert_eq!(delivered, 1);
+    let mut ingress = open_ingress(&adapter, &account_id).await;
+    // Taken and given back, the message waits in the account's ingress.
+    drop(next_batch(&adapter, &account_id, &mut ingress).await);
+
+    adapter
+        .sync_account_groups(sync_request(account_id.clone(), Vec::new(), None))
+        .await
+        .expect("sync succeeds");
+
+    let left = take_groups(&mut ingress).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].group_id_hint, Some(group.group_id));
+    let status = adapter.take_replay_status(&account_id).await;
+    assert!(!status.pending);
+    assert!(status.loss.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1976,7 +2016,10 @@ async fn restart_with_retained_route_backfills_and_routes_delayed_old_event() {
         .await
         .expect("delayed prior-route event is accepted");
     assert_eq!(delivered, 1);
-    assert_eq!(receive(&adapter).await.group_id_hint, Some(group_id));
+    assert_eq!(
+        receive_group(&adapter, &account_id).await.group_id_hint,
+        Some(group_id)
+    );
 }
 
 #[tokio::test]
@@ -2788,10 +2831,7 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     let (a1, b1, b2) = (relay_route(1, A), relay_route(3, B), relay_route(4, B));
     activate_with_inbox(&adapter, &account_id, vec![a1.clone(), b1.clone()], None).await;
     for _ in 0..2 {
-        let delivery = receive(&adapter).await;
-        adapter
-            .ack_replay_delivery(&account_id, &delivery.message.id)
-            .await;
+        receive_group(&adapter, &account_id).await;
     }
     let a_batch = group_subscription_id(&adapter, &account_id, &a1).await;
     relay.replayed_deliveries.store(0, Ordering::SeqCst);
@@ -2822,13 +2862,12 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     // B's new batch serves its whole family from its own boundary, and
     // nothing else is served again.
     let mut delivered = HashSet::new();
-    while let Ok(delivery) =
-        tokio::time::timeout(Duration::from_millis(50), adapter.receive()).await
+    while let Ok(delivery) = tokio::time::timeout(
+        Duration::from_millis(50),
+        receive_group(&adapter, &account_id),
+    )
+    .await
     {
-        let delivery = delivery.unwrap().unwrap();
-        adapter
-            .ack_replay_delivery(&account_id, &delivery.message.id)
-            .await;
         delivered.insert((delivery.group_id_hint, delivery.source.subscription_id));
     }
     assert_eq!(
@@ -2878,7 +2917,7 @@ async fn sync_with_failed_unsubscribe_returns_ok_and_routes_reflect_intent() {
     relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
     adapter
         .sync_account_groups(sync_request(
-            account_id,
+            account_id.clone(),
             vec![group_route(
                 new_group_id.clone(),
                 new_transport_group_id.clone(),
@@ -2891,6 +2930,7 @@ async fn sync_with_failed_unsubscribe_returns_ok_and_routes_reflect_intent() {
 
     assert_replaced_route(
         &adapter,
+        &account_id,
         endpoint,
         group_event("21", &old_transport_group_id),
         group_event("22", &new_transport_group_id),
@@ -3037,7 +3077,10 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
         1
     );
     assert_eq!(
-        receive(&adapter).await.group_id_hint.as_ref(),
+        receive_group(&adapter, &account_id)
+            .await
+            .group_id_hint
+            .as_ref(),
         Some(&old_group_b.group_id)
     );
 
@@ -3090,7 +3133,7 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
     assert_eq!(old_a_delivered, 0, "removed route A must not deliver");
     assert_eq!(old_b_delivered, 0, "removed route B must not deliver");
     assert_eq!(new_delivered, 1);
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.group_id_hint, Some(new_group_id));
 
     let metrics = adapter.metrics().await;
@@ -3407,6 +3450,7 @@ async fn activating_existing_account_replaces_old_relay_state() {
     );
     assert_replaced_route(
         &adapter,
+        &account_id,
         endpoint,
         group_event("18", &old_transport_group_id),
         group_event("19", &new_transport_group_id),
@@ -3722,7 +3766,7 @@ async fn group_event_routes_despite_trailing_slash_mismatch() {
         delivered, 1,
         "event must route despite trailing-slash mismatch"
     );
-    let delivery = receive(&adapter).await;
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.account_id, account_id);
     assert_eq!(delivery.group_id_hint, Some(group_id));
     assert_eq!(delivery.source.plane, TransportDeliveryPlane::Group);
@@ -4045,6 +4089,7 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
     );
     expect_no_delivery(
         &adapter,
+        &account_id,
         "A's empty and duplicate EOSE cannot release B's observed history",
     )
     .await;
@@ -4087,11 +4132,8 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
     adapter
         .handle_relay_eose(group_a, repacked_group_id.clone())
         .await;
-    let delivery = adapter
-        .receive()
-        .await
-        .expect("delivery receive succeeds")
-        .expect("B's completed predecessor history survives repack");
+    // B's completed predecessor history survives the repack.
+    let delivery = receive_group(&adapter, &account_id).await;
     assert_eq!(delivery.account_id, account_id);
     assert_eq!(delivery.group_id_hint, Some(group.group_id.clone()));
     assert_eq!(delivery.message.id, stored_id);
@@ -4103,9 +4145,6 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
             transport_group_id: group.transport_group_id.clone()
         }
     );
-    adapter
-        .ack_replay_delivery(&account_id, &delivery.message.id)
-        .await;
     let progress = adapter.account_subscription_eose(&account_id).await;
     assert!(
         !progress.complete(),
@@ -4131,6 +4170,7 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
     );
     expect_no_delivery(
         &adapter,
+        &account_id,
         "repack preserves B's exact history without duplicate delivery",
     )
     .await;
@@ -4300,6 +4340,7 @@ async fn superseded_replay_is_dropped() {
     adapter.handle_relay_event(old_event).await.unwrap();
     expect_no_delivery(
         &adapter,
+        &account,
         "stored history is held until its replay range is known",
     )
     .await;
@@ -4308,18 +4349,21 @@ async fn superseded_replay_is_dropped() {
     let fresh = issued_group_id(&relay.take_issued_subscriptions(), &group.group_id);
     assert_ne!(old, fresh);
     adapter.handle_relay_eose(endpoint.clone(), old).await;
-    expect_no_delivery(&adapter, "a stale EOSE cannot release an abandoned buffer").await;
+    expect_no_delivery(
+        &adapter,
+        &account,
+        "a stale EOSE cannot release an abandoned buffer",
+    )
+    .await;
     let fresh_event = relay_event(endpoint.clone(), fresh.clone(), event.clone());
     observe_copy(&adapter, &fresh_event).await;
     adapter.handle_relay_event(fresh_event).await.unwrap();
     adapter.handle_relay_eose(endpoint, fresh).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     expire_admission().await;
-    let delivery = tokio::time::timeout(Duration::from_secs(1), adapter.receive())
+    let delivery = tokio::time::timeout(Duration::from_secs(1), receive_group(&adapter, &account))
         .await
-        .expect("the current attempt releases its own replay")
-        .unwrap()
-        .unwrap();
+        .expect("the current attempt releases its own replay");
     assert!(delivery.account_id == account);
     assert!(delivery.message.id == event.to_transport_message().unwrap().id);
     assert!(
@@ -4328,6 +4372,7 @@ async fn superseded_replay_is_dropped() {
     );
     expect_no_delivery(
         &adapter,
+        &account,
         "the abandoned attempt must not produce a duplicate",
     )
     .await;
@@ -4470,33 +4515,41 @@ fn subscription_since(subscription: &NostrSubscription) -> Option<Timestamp> {
 }
 
 /// Cancelling the public notification future cannot cancel its staged handoff.
+/// Inbox messages are the ones that wait for room in the shared queue.
 #[tokio::test(start_paused = true)]
 async fn cancelled_live_is_owned() {
     let (relay, adapter) = fake_relay();
     let account = MemberId::new(vec![0x64; 32]);
-    let group = sync_fixture_group(0x73);
-    let floor = 1_700_000_000;
-    activate_replay(&adapter, &account, &group, Some(Timestamp(floor))).await;
-    let id = issued_group_id(&relay.take_issued_subscriptions(), &group.group_id);
+    activate_with_inbox(&adapter, &account, vec![], None).await;
+    let id = relay.take_issued_subscriptions()[0].subscription_id();
     adapter
-        .handle_relay_eose(group.endpoints[0].clone(), id.clone())
+        .handle_relay_eose(inbox_endpoint(), id.clone())
         .await;
+    let inbox_copy = |index| {
+        let event = sign_event(NostrTransportEvent {
+            id: String::new(),
+            pubkey: "22".repeat(32),
+            created_at: 1_700_000_000 + index,
+            kind: KIND_NIP59_GIFT_WRAP,
+            tags: vec![vec!["p".into(), hex::encode(account.as_slice())]],
+            content: "gift wrap".into(),
+            sig: None,
+        });
+        relay_event(inbox_endpoint(), id.clone(), event)
+    };
 
     // Fill the adapter's 1,024-entry delivery queue without consuming it.
-    // Every body is live on a group whose original replay was admitted.
-    let queued = (0..1_024)
-        .map(|index| group_event_at("queued live body", &group, floor + index))
-        .collect::<Vec<_>>();
-    for event in &queued {
-        route_group_copy(&adapter, &group, &id, event).await;
+    let queued = (0..1_024u64).map(inbox_copy).collect::<Vec<_>>();
+    for copy in &queued {
+        observe_copy(&adapter, copy).await;
+        adapter.handle_relay_event(copy.clone()).await.unwrap();
     }
-    let cancelled = group_event_at("cancelled live handoff", &group, floor + 1_024);
-    let copy = relay_event(group.endpoints[0].clone(), id, cancelled.clone());
-    observe_copy(&adapter, &copy).await;
+    let cancelled = inbox_copy(1_024);
+    observe_copy(&adapter, &cancelled).await;
     // Give background owners a turn and replenish the task's cooperative
     // budget, so the next poll reaches handoff rather than a budget yield.
     tokio::task::yield_now().await;
-    let mut notification = Box::pin(adapter.handle_group_relay_copy(copy, None));
+    let mut notification = Box::pin(adapter.handle_relay_event(cancelled.clone()));
     let polled = poll_fn(|cx| Poll::Ready(notification.as_mut().poll(cx))).await;
     if let Poll::Ready(result) = polled {
         // An independent owner may accept the handoff without waiting for the
@@ -4505,10 +4558,15 @@ async fn cancelled_live_is_owned() {
     }
     drop(notification);
 
-    for event in queued.iter().chain(std::iter::once(&cancelled)) {
-        assert_group_delivery(&adapter, &account, event).await;
+    for copy in queued.iter().chain([&cancelled]) {
+        let delivery = receive(&adapter).await;
+        assert_eq!(delivery.account_id, account);
+        assert_eq!(delivery.message, copy.event.to_transport_message().unwrap());
+        adapter
+            .ack_replay_delivery(&account, &delivery.message.id)
+            .await;
     }
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
 }
 
@@ -4579,58 +4637,8 @@ async fn cancelled_epoch_keeps_owner_fence() {
         "the cut source waits for the recovery runner"
     );
     drop(status);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_suffix_reuses_budget() {
-    let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
-    let account = MemberId::new(vec![0x63; 32]);
-    let mut group = sync_fixture_group(0x71);
-    group.endpoints = (0..65)
-        .map(|index| TransportEndpoint(format!("wss://replay-{index}.example")))
-        .collect();
-    activate_replay(&adapter, &account, &group, None).await;
-    let id = group_subscription_id(&adapter, &account, &group).await;
-    let mut expected = Vec::new();
-    for index in 0..32_000u64 {
-        let event = group_event_at("stored", &group, GROUP_EVENT_TIME + index);
-        expected.push(event.to_transport_message().unwrap().id);
-        let event = relay_event(
-            group.endpoints[(index / 499) as usize].clone(),
-            id.clone(),
-            event,
-        );
-        observe_copy(&adapter, &event).await;
-        adapter.handle_relay_event(event).await.unwrap();
-    }
-    for endpoint in &group.endpoints {
-        adapter
-            .handle_relay_eose(endpoint.clone(), id.clone())
-            .await;
-    }
-    let first = tokio::time::timeout(Duration::from_secs(5), adapter.receive())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.message.id, expected[0]);
-
-    // The full historical batch is still blocked on its delivery channel.
-    // Its identifiers must not spend the pending live suffix's allowance.
-    let event = group_event_at("live suffix", &group, GROUP_EVENT_TIME + 32_000);
-    expected.push(event.to_transport_message().unwrap().id);
-    let event = relay_event(group.endpoints[0].clone(), id, event);
-    observe_copy(&adapter, &event).await;
-    adapter.handle_relay_event(event).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        for id in expected.into_iter().skip(1) {
-            assert_eq!(receive(&adapter).await.message.id, id);
-        }
-    })
-    .await
-    .expect("the exact full replay is followed by the live message");
 }
 
 #[tokio::test(start_paused = true)]
@@ -4664,10 +4672,13 @@ async fn overflow_keeps_live_order() {
             .handle_relay_eose(endpoint.clone(), id.clone())
             .await;
     }
-    assert_group_delivery(&adapter, &account, &expected[0]).await;
+    let mut ingress = open_ingress(&adapter, &account).await;
+    let ReplayBatchTake::Ready(history) = ingress.take_batch(None).await else {
+        panic!("the complete history is ready");
+    };
 
-    // The older batch is blocked on the adapter queue. Overflow only the live
-    // suffix, then verify the next live event cannot jump ahead of that batch.
+    // The account's consumer still holds the older batch. Overflow only the
+    // live suffix, then verify the next live event cannot jump ahead of it.
     let body = "x".repeat(3 * 1024 * 1024);
     let mut retained_live = Vec::new();
     let mut lost_live = false;
@@ -4685,15 +4696,14 @@ async fn overflow_keeps_live_order() {
     assert!(lost_live, "the live suffix crosses its payload allowance");
     let live = group_event_at("after overflow", &group, 1_700_004_000);
     route_group_copy(&adapter, &group, &id, &live).await;
-    for event in expected
-        .iter()
-        .skip(1)
-        .chain(retained_live.iter())
-        .chain(std::iter::once(&live))
-    {
-        assert_group_delivery(&adapter, &account, event).await;
+    drop(history);
+    let taken = take_groups(&mut ingress).await;
+    expected.extend(retained_live);
+    expected.push(live);
+    assert_eq!(taken.len(), expected.len());
+    for (delivery, event) in taken.iter().zip(&expected) {
+        assert_eq!(delivery.message, event.to_transport_message().unwrap());
     }
-    assert_no_delivery(&adapter).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4738,24 +4748,23 @@ async fn oversized_replay_is_withheld() {
         adapter
             .handle_relay_eose(small.endpoints[0].clone(), small_id)
             .await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !expected.is_empty() {
-                let delivery = receive(&adapter).await;
-                assert_eq!(delivery.account_id, account);
-                assert!(
-                    expected.remove(&delivery.message.id),
-                    "only completed owners may release their historical claims"
-                );
-                adapter
-                    .ack_replay_delivery(&account, &delivery.message.id)
-                    .await;
-            }
-        })
-        .await
-        .expect("all healthy source histories survive another source's overflow");
+        let mut ingress = open_ingress(&adapter, &account).await;
+        for delivery in take_groups(&mut ingress).await {
+            assert_eq!(delivery.account_id, account);
+            assert!(
+                expected.remove(&delivery.message.id),
+                "only completed owners may release their historical claims"
+            );
+        }
+        assert!(
+            expected.is_empty(),
+            "all healthy source histories survive another source's overflow"
+        );
+        drop(ingress);
         assert!(!adapter.account_subscription_eose(&account).await.complete());
         expect_no_delivery(
             &adapter,
+            &account,
             "an abandoned source cannot admit its newer partial suffix",
         )
         .await;
@@ -4795,10 +4804,10 @@ fn signed_group_event(
         content: format!("outer encrypted body {id_byte}"),
         sig: None,
     };
-    sign_group_event(event)
+    sign_event(event)
 }
 
-fn sign_group_event(event: NostrTransportEvent) -> NostrTransportEvent {
+fn sign_event(event: NostrTransportEvent) -> NostrTransportEvent {
     use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
     let keys = Keys::parse(&"11".repeat(32)).unwrap();
     let signed = EventBuilder::new(Kind::from_u16(event.kind as u16), event.content)
@@ -4829,8 +4838,21 @@ async fn receive(adapter: &NostrTransportAdapter) -> TransportDelivery {
         .expect("delivery available")
 }
 
+/// Takes and acknowledges every group message that is ready, in order.
+async fn take_groups(ingress: &mut ReplayIngress) -> Vec<TransportDelivery> {
+    let mut taken = Vec::new();
+    while let ReplayBatchTake::Ready(mut batch) = ingress.take_batch(None).await {
+        while let Some(delivery) = batch.delivery().cloned() {
+            taken.push(delivery);
+            batch.acknowledge().await;
+        }
+    }
+    taken
+}
+
 async fn assert_replaced_route(
     adapter: &NostrTransportAdapter,
+    account: &MemberId,
     endpoint: TransportEndpoint,
     old: NostrTransportEvent,
     new: NostrTransportEvent,
@@ -4846,7 +4868,8 @@ async fn assert_replaced_route(
         .expect("new relay event handled");
     assert_eq!(old_delivered, 0, "removed route must not deliver");
     assert_eq!(new_delivered, 1);
-    assert_eq!(receive(adapter).await.group_id_hint, Some(new_group_id));
+    let delivery = receive_group(adapter, account).await;
+    assert_eq!(delivery.group_id_hint, Some(new_group_id));
 }
 
 async fn observe_copy(adapter: &NostrTransportAdapter, copy: &NostrRelayEvent) {
@@ -5633,12 +5656,13 @@ async fn route_group_copy(
 
 async fn try_receive_settled(
     adapter: &NostrTransportAdapter,
-) -> Option<Result<Option<cgka_traits::TransportDelivery>, cgka_traits::TransportAdapterError>> {
+    account: &MemberId,
+) -> Option<TransportDelivery> {
     // All callers run under `#[tokio::test(start_paused = true)]`. Poll the
     // pinned receiver across yields first, then step virtual time up to 1s so
     // any timer-scheduled admission finishes without real-time waiting.
     tokio::time::advance(Duration::ZERO).await;
-    let receive = adapter.receive();
+    let receive = receive_group(adapter, account);
     tokio::pin!(receive);
     for _ in 0..64 {
         if let Poll::Ready(delivery) = poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx))).await {
@@ -5660,16 +5684,11 @@ async fn assert_group_delivery(
     account: &MemberId,
     event: &NostrTransportEvent,
 ) {
-    let delivery = try_receive_settled(adapter)
+    let delivery = try_receive_settled(adapter, account)
         .await
-        .expect("group event is admitted")
-        .unwrap()
-        .unwrap();
+        .expect("group event is admitted");
     assert_eq!(&delivery.account_id, account);
     assert_eq!(delivery.message, event.to_transport_message().unwrap());
-    adapter
-        .ack_replay_delivery(account, &delivery.message.id)
-        .await;
 }
 
 fn retained_delivery(
@@ -5696,7 +5715,7 @@ fn retained_delivery(
 async fn local_publish_joins_native_history_and_fans_out_once_per_account_route() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let native = MemberId::new(vec![0xE3; 32]);
-    let legacy = MemberId::new(vec![0xE4; 32]);
+    let other = MemberId::new(vec![0xE4; 32]);
     let mut group = sync_fixture_group(0xE5);
     group
         .endpoints
@@ -5708,7 +5727,7 @@ async fn local_publish_joins_native_history_and_fans_out_once_per_account_route(
         .await
         .unwrap();
     assert!(!ingress.is_closed());
-    for account in [&native, &legacy] {
+    for account in [&native, &other] {
         activate_replay(&adapter, account, &group, Some(Timestamp(floor))).await;
     }
     let id = group_subscription_id(&adapter, &native, &group).await;
@@ -5733,34 +5752,23 @@ async fn local_publish_joins_native_history_and_fans_out_once_per_account_route(
             .unwrap(),
         2
     );
-    let ordinary = receive(&adapter).await;
-    assert_eq!(ordinary.account_id, legacy);
-    assert_eq!(ordinary.group_id_hint, Some(group.group_id.clone()));
-    assert_eq!(ordinary.message, message);
-    assert_eq!(
-        ordinary.source.subscription_id.as_deref(),
-        Some("local-publish")
-    );
-    assert_eq!(ordinary.source.endpoint.as_ref(), Some(&group.endpoints[0]));
-    assert_eq!(ordinary.source.plane, TransportDeliveryPlane::Group);
-    assert_eq!(ordinary.source.transport.0, "nostr");
-    assert!(ordinary.source.wire.is_none());
     assert!(
         !adapter.account_subscription_eose(&native).await.complete(),
         "local fanout is no relay boundary"
     );
     assert!(matches!(
         ingress.take_batch(Some(&group.group_id)).await,
-        transport_nostr_adapter::ReplayBatchTake::Pending
+        ReplayBatchTake::Pending
     ));
-    for endpoint in &group.endpoints {
-        adapter
-            .handle_relay_eose(endpoint.clone(), id.clone())
-            .await;
+    let other_id = group_subscription_id(&adapter, &other, &group).await;
+    for id in [id, other_id] {
+        for endpoint in &group.endpoints {
+            adapter
+                .handle_relay_eose(endpoint.clone(), id.clone())
+                .await;
+        }
     }
-    let transport_nostr_adapter::ReplayBatchTake::Ready(mut batch) =
-        ingress.take_batch(Some(&group.group_id)).await
-    else {
+    let ReplayBatchTake::Ready(mut batch) = ingress.take_batch(Some(&group.group_id)).await else {
         panic!("EOSE admits the complete native range");
     };
     for event in [&retained, &historical, &local] {
@@ -5783,15 +5791,27 @@ async fn local_publish_joins_native_history_and_fans_out_once_per_account_route(
     drop(batch);
     assert!(matches!(
         ingress.take_batch(None).await,
-        transport_nostr_adapter::ReplayBatchTake::Empty
+        ReplayBatchTake::Empty
     ));
-    assert_no_delivery(&adapter).await;
+    let ordinary = receive_group(&adapter, &other).await;
+    assert_eq!(ordinary.account_id, other);
+    assert_eq!(ordinary.group_id_hint, Some(group.group_id.clone()));
+    assert_eq!(ordinary.message, message);
+    assert_eq!(
+        ordinary.source.subscription_id.as_deref(),
+        Some("local-publish")
+    );
+    assert_eq!(ordinary.source.endpoint.as_ref(), Some(&group.endpoints[0]));
+    assert_eq!(ordinary.source.plane, TransportDeliveryPlane::Group);
+    assert_eq!(ordinary.source.transport.0, "nostr");
+    assert!(ordinary.source.wire.is_none());
+    assert_no_delivery(&adapter, &other).await;
     assert_replay_idle(&adapter, &native).await;
     adapter.deactivate_account(&native).await.unwrap();
     assert!(ingress.is_closed());
     assert!(matches!(
         ingress.take_batch(None).await,
-        transport_nostr_adapter::ReplayBatchTake::Empty
+        ReplayBatchTake::Empty
     ));
 }
 
@@ -5815,19 +5835,26 @@ async fn replay_loss(
     panic!("discarded history reports loss");
 }
 
-async fn assert_no_delivery(adapter: &NostrTransportAdapter) {
+async fn assert_no_delivery(adapter: &NostrTransportAdapter, account: &MemberId) {
     expect_no_delivery(
         adapter,
+        account,
         "unavailable historical copies must not reach the consumer",
     )
     .await;
 }
 
-async fn expect_no_delivery(adapter: &NostrTransportAdapter, reason: &str) {
+/// Neither a group message for `account` nor any inbox message comes out.
+async fn expect_no_delivery(adapter: &NostrTransportAdapter, account: &MemberId, reason: &str) {
     // All callers run under `#[tokio::test(start_paused = true)]`. Advance
     // virtual time across a 25ms window in 1ms steps while polling the pinned
     // receiver so timer-scheduled or delayed deliveries still surface.
-    let receive = adapter.receive();
+    let receive = async {
+        tokio::select! {
+            _ = receive_group(adapter, account) => {}
+            _ = adapter.receive() => {}
+        }
+    };
     tokio::pin!(receive);
     for _ in 0..25 {
         tokio::time::advance(Duration::from_millis(1)).await;
@@ -5905,7 +5932,7 @@ async fn late_replay_keeps_proof(stored: usize) {
     for event in history.iter().rev() {
         route_group_copy(&adapter, &late, &id, event).await;
     }
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     adapter
         .handle_relay_eose(late.endpoints[0].clone(), id.clone())
         .await;
@@ -5915,15 +5942,11 @@ async fn late_replay_keeps_proof(stored: usize) {
         .collect::<Vec<_>>();
     let mut delivered = Vec::new();
     while delivered.len() < expected.len() {
-        let Some(delivery) = try_receive_settled(&adapter).await else {
+        let Some(delivery) = try_receive_settled(&adapter, &account).await else {
             break;
         };
-        let delivery = delivery.unwrap().unwrap();
         assert_eq!(delivery.account_id, account);
         assert_eq!(delivery.group_id_hint.as_ref(), Some(&group.group_id));
-        adapter
-            .ack_replay_delivery(&account, &delivery.message.id)
-            .await;
         delivered.push(delivery.message);
     }
     {
@@ -5945,11 +5968,11 @@ async fn late_replay_keeps_proof(stored: usize) {
         assert_eq!(adapter.subscription_synced(&id).await, Some(false));
         assert!(!adapter.account_subscription_eose(&account).await.complete());
     }
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     let live = group_event_at("live after late B's actual boundary", &group, floor + 2_000);
     route_group_copy(&adapter, &late, &id, &live).await;
     assert_group_delivery(&adapter, &account, &live).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -5982,7 +6005,7 @@ async fn refused_peer_releases_history() {
         .handle_relay_eose(group.endpoints[0].clone(), id.clone())
         .await;
     assert!(adapter.take_replay_status(&account).await.pending);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     adapter
         .handle_relay_closed(
             refused,
@@ -5999,7 +6022,7 @@ async fn refused_peer_releases_history() {
     assert!(coverage.settled());
     assert!(!coverage.complete());
     assert!(!adapter.take_replay_status(&account).await.pending);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
 }
 
 /// Receiver loss ends a source's admission without IO of the adapter's own.
@@ -6060,7 +6083,7 @@ async fn forced_replay_holds_history() {
     // still belongs to the cut historical owner, not the live queue.
     let history = group_event_at("stored after receiver loss", &group, floor + 1);
     route_group_copy(&adapter, &group, &id, &history).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     adapter
         .handle_relay_eose(group.endpoints[0].clone(), id.clone())
         .await;
@@ -6068,7 +6091,7 @@ async fn forced_replay_holds_history() {
     let live = group_event_at("live after actual EOSE", &group, floor + 2);
     route_group_copy(&adapter, &group, &id, &live).await;
     assert_group_delivery(&adapter, &account, &live).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_eq!(
         replay_loss(&adapter, &account).await,
         NostrNotificationLossFloor::Since(floor)
@@ -6092,7 +6115,7 @@ async fn full_overflow_drops_pages() {
         .handle_relay_eose(complete.endpoints[0].clone(), id.clone())
         .await;
     assert!(adapter.take_replay_status(&account).await.pending);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     // Cross the documented payload allowance, then continue the initial full page.
     let body = "x".repeat(3 * 1024 * 1024);
     for index in 1..transport_nostr_adapter::RELAY_REPLAY_PAGE_LIMIT {
@@ -6112,11 +6135,11 @@ async fn full_overflow_drops_pages() {
         .handle_relay_eose(group.endpoints[0].clone(), id.clone())
         .await;
     assert_group_delivery(&adapter, &account, &healthy).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     let live = group_event_at("raw live after initial overflow", &group, floor + 2_000);
     route_group_copy(&adapter, &group, &id, &live).await;
     assert_group_delivery(&adapter, &account, &live).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
     assert_eq!(
         adapter
@@ -6167,11 +6190,11 @@ async fn waiting_peer_fences_payload() {
         })
         .await
         .unwrap();
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     tokio::time::advance(Duration::from_secs(1)).await;
     let older = group_event_at("slow peer older prefix", &slow, floor + 1);
     route_group_copy(&adapter, &slow, &id, &older).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     adapter
         .handle_relay_eose(slow.endpoints[0].clone(), id)
         .await;
@@ -6198,7 +6221,7 @@ async fn empty_peer_expires_no_loss() {
     adapter
         .handle_relay_eose(group.endpoints[0].clone(), id)
         .await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     expire_admission().await;
     assert_group_delivery(&adapter, &account, &newer).await;
     assert_replay_idle(&adapter, &account).await;
@@ -6236,7 +6259,7 @@ async fn silent_route_expires() {
     let live = group_event_at("current live awaits retained scope", &current, floor + 700);
     route_group_copy(&adapter, &current, &current_id, &live).await;
     assert!(adapter.take_replay_status(&account).await.pending);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     expire_admission().await;
     assert!(
         adapter.take_replay_status(&account).await.loss.is_none(),
@@ -6244,7 +6267,7 @@ async fn silent_route_expires() {
     );
     assert_group_delivery(&adapter, &account, &history).await;
     assert_group_delivery(&adapter, &account, &live).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
     assert!(!adapter.account_subscription_eose(&account).await.complete());
     assert_eq!(
@@ -6265,7 +6288,7 @@ async fn silent_route_expires() {
         NostrNotificationLossFloor::Since(floor),
         "discarding an actual late stored copy does report loss"
     );
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
 }
 
@@ -6288,7 +6311,7 @@ async fn partial_peer_expires() {
     let live = group_event_at("completed peer live suffix", &group, floor + 200);
     route_group_copy(&adapter, &group, &id, &live).await;
     assert!(adapter.take_replay_status(&account).await.pending);
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     expire_admission().await;
     assert_eq!(
         replay_loss(&adapter, &account).await,
@@ -6296,7 +6319,7 @@ async fn partial_peer_expires() {
     );
     assert_group_delivery(&adapter, &account, &healthy).await;
     assert_group_delivery(&adapter, &account, &live).await;
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account).await;
     assert_replay_idle(&adapter, &account).await;
     let coverage = adapter.account_subscription_eose(&account).await;
     assert!(!coverage.complete());
@@ -6361,7 +6384,7 @@ async fn a_full_page_replay_is_delivered_without_completing_coverage() {
     for event in &stored {
         assert_group_delivery(&adapter, &account_id, event).await;
     }
-    assert_no_delivery(&adapter).await;
+    assert_no_delivery(&adapter, &account_id).await;
     let live = group_event_at("live after a full page", &group, 1_700_001_001);
     route_group_copy(&adapter, &group, &group_id, &live).await;
     assert_group_delivery(&adapter, &account_id, &live).await;

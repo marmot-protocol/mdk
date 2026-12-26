@@ -292,7 +292,7 @@ impl ReplayIngressState {
         (queue.items, queue.bytes)
     }
 
-    fn group_pending(&self, group: &GroupId) -> bool {
+    pub(super) fn group_pending(&self, group: &GroupId) -> bool {
         self.queue
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -546,9 +546,10 @@ impl Drop for ReplayBatch {
 }
 
 impl NostrTransportAdapter {
-    /// Register an account's ordered historical-input consumer before activation.
-    /// Retained group spill frames supplement source input; they never prove a
-    /// remote boundary. This does not issue network I/O or spend retry credit.
+    /// Open the consumer of an account's group messages, before or after the
+    /// account is activated. Retained group spill frames supplement source
+    /// input; they never prove a remote boundary. This does not issue network
+    /// I/O or spend retry credit.
     pub async fn open_replay_ingress(
         &self,
         account_id: &MemberId,
@@ -563,17 +564,12 @@ impl NostrTransportAdapter {
             }
         }
         let mut state = self.state.write().await;
-        let current = state.account_replay_coverage.get(account_id);
         let shared = state
             .replay_ingresses
-            .get(account_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                Arc::new(ReplayIngressState {
-                    wake: current.map_or_else(Arc::default, |coverage| coverage.wake.clone()),
-                    ..ReplayIngressState::default()
-                })
-            });
+            .entry(account_id.clone())
+            .or_default()
+            .clone();
+        let current = state.account_replay_coverage.get(account_id);
         shared.retain_closed();
         let mut existing = Vec::new();
         let (consumer, retained_ids) = {
@@ -669,9 +665,6 @@ impl NostrTransportAdapter {
             queue.retained.extend(retained);
             (consumer, incoming)
         };
-        state
-            .replay_ingresses
-            .insert(account_id.clone(), shared.clone());
         if let Some(coverage) = state.account_replay_coverage.get_mut(account_id) {
             for id in retained_ids {
                 if let Some(origin) = coverage.native_ids.get_mut(&id) {
@@ -688,7 +681,6 @@ impl NostrTransportAdapter {
                 event.retained = true;
                 event.owners += usize::from(fresh);
             }
-            coverage.attach_ingress(shared.clone());
             coverage.admit_retained();
             coverage.wake_replay();
         }
@@ -706,12 +698,8 @@ impl NostrTransportAdapter {
 
 impl AccountReplayCoverage {
     pub(super) fn owner_flushable(&self, id: &GroupId, group: &GroupReplay) -> bool {
-        let Some(ingress) = &self.ingress else {
-            return group.events.values().any(|event| !group.holds(event))
-                && self.group_ready(group);
-        };
         if group.held_from().is_some() {
-            return self.fenced_flushable(id, group, ingress);
+            return self.fenced_flushable(id, group);
         }
         let history = group
             .streams
@@ -723,10 +711,11 @@ impl AccountReplayCoverage {
         if !self.group_ready(group) {
             return false;
         }
-        if !ingress.group_pending(id) {
+        if !self.ingress.group_pending(id) {
             return !group.events.is_empty();
         }
-        if ingress.queued(id) && (history || group.events.values().any(|event| event.retained)) {
+        if self.ingress.queued(id) && (history || group.events.values().any(|event| event.retained))
+        {
             return true;
         }
         group.streams.values().any(|stream| {
@@ -740,12 +729,7 @@ impl AccountReplayCoverage {
     /// [`Self::owner_flushable`] for a group a fence holds: only what the
     /// fence lets go may move, by the same rules, and claims on what native
     /// ingress already owns are still dropped.
-    fn fenced_flushable(
-        &self,
-        id: &GroupId,
-        group: &GroupReplay,
-        ingress: &ReplayIngressState,
-    ) -> bool {
+    fn fenced_flushable(&self, id: &GroupId, group: &GroupReplay) -> bool {
         if !self.group_ready(group) {
             return false;
         }
@@ -761,30 +745,16 @@ impl AccountReplayCoverage {
         if !released {
             return native();
         }
-        if !ingress.group_pending(id) || (ingress.queued(id) && history) {
+        if !self.ingress.group_pending(id) || (self.ingress.queued(id) && history) {
             return true;
         }
         native()
     }
 
     pub(super) fn native_owned(&self, group: &GroupId, id: &[u8; 32]) -> bool {
-        self.native_ids.contains_key(id)
-            && self
-                .unplaced
-                .get(id)
-                .is_some_and(|groups| groups.contains(group))
-    }
-
-    pub(super) fn native_held(&self) -> (usize, usize) {
-        self.ingress
-            .as_ref()
-            .map_or((0, 0), |ingress| ingress.held())
-    }
-
-    pub(super) fn native_group_pending(&self, group: &GroupId) -> bool {
-        self.ingress
-            .as_ref()
-            .is_some_and(|ingress| ingress.group_pending(group))
+        self.unplaced
+            .get(id)
+            .is_some_and(|groups| groups.contains(group))
     }
 
     pub(super) fn attach_ingress(&mut self, ingress: Arc<ReplayIngressState>) {
@@ -794,15 +764,12 @@ impl AccountReplayCoverage {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .scope = Some(self.scope.clone());
-        self.ingress = Some(ingress);
+        self.ingress = ingress;
     }
 
     pub(super) fn admit_retained(&mut self) {
-        let Some(ingress) = self.ingress.clone() else {
-            return;
-        };
-        ingress.retain_closed();
-        for delivery in ingress.take_retained() {
+        self.ingress.retain_closed();
+        for delivery in self.ingress.take_retained() {
             let Some(group_id) = delivery.group_id_hint.as_ref() else {
                 continue;
             };
@@ -824,9 +791,7 @@ impl AccountReplayCoverage {
     }
 
     pub(super) fn queue_owner_batches(&mut self) {
-        let Some(ingress) = self.ingress.clone() else {
-            return;
-        };
+        let ingress = self.ingress.clone();
         let ready = self
             .groups
             .iter()
@@ -834,15 +799,13 @@ impl AccountReplayCoverage {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for group_id in ready {
-            let placed = &self.unplaced;
-            let native_ids = &self.native_ids;
+            let unplaced = &self.unplaced;
             let group = self.groups.get_mut(&group_id).expect("ready native group");
             for stream in group.streams.values_mut() {
                 stream.claims.retain(|id| {
-                    !(native_ids.contains_key(id)
-                        && placed
-                            .get(id)
-                            .is_some_and(|groups| groups.contains(&group_id)))
+                    !unplaced
+                        .get(id)
+                        .is_some_and(|groups| groups.contains(&group_id))
                 });
             }
             let (released, history) = if group.held_from().is_some() {
@@ -913,30 +876,21 @@ impl AccountReplayCoverage {
     pub(super) fn retain_native_scope(&mut self) {
         self.scope.store(false, Ordering::Release);
         self.retain_supplements();
-        if let Some(ingress) = &self.ingress {
-            ingress.retain_closed();
-        }
+        self.ingress.retain_closed();
     }
 
     pub(super) fn retain_supplements(&mut self) {
-        let Some(ingress) = &self.ingress else {
-            return;
-        };
         for group in self.groups.values_mut() {
             for (_, event) in group.events.drain() {
                 if event.retained {
-                    ingress.retain(event.delivery);
+                    self.ingress.retain(event.delivery);
                 }
             }
         }
     }
 
     pub(super) fn publish_native_progress(&self) {
-        if self
-            .ingress
-            .as_ref()
-            .is_some_and(|ingress| ingress.changed.swap(false, Ordering::AcqRel))
-        {
+        if self.ingress.changed.swap(false, Ordering::AcqRel) {
             self.changes.tx.send_replace(self.wire_generation);
         }
     }
@@ -959,6 +913,36 @@ fn fenced_release(group: &GroupReplay) -> (bool, bool) {
                 .any(|stream| stream.claims.contains(id));
     }
     (released, history)
+}
+
+#[cfg(test)]
+impl AccountReplayCoverage {
+    /// Queue every ready range and take it all, as the account's consumer
+    /// would. The groups stay borrowed until [`Self::ack_group_frames`].
+    pub(super) fn take_group_frames(&mut self) -> Vec<TransportDelivery> {
+        self.queue_owner_batches();
+        self.groups
+            .keys()
+            .filter_map(|group| self.ingress.take_queued(group))
+            .flat_map(|data| data.deliveries)
+            .map(|frame| frame.delivery)
+            .collect()
+    }
+
+    /// Acknowledge everything [`Self::take_group_frames`] took. As in
+    /// [`ReplayBatch::acknowledge`], a group's last frame releases the group.
+    pub(super) fn ack_group_frames(&mut self, taken: &[TransportDelivery]) {
+        for (index, frame) in taken.iter().enumerate() {
+            let group = frame.group_id_hint.as_ref().expect("a group frame");
+            let last = taken[index + 1..]
+                .iter()
+                .all(|later| later.group_id_hint.as_ref() != Some(group));
+            if last {
+                self.ingress.queue.lock().unwrap().groups.remove(group);
+            }
+            self.ack_placement(&frame.message.id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1052,8 +1036,8 @@ mod tests {
             account,
             state.replay_losses.clone(),
             state.source_clock.clone(),
+            shared,
         );
-        coverage.attach_ingress(shared);
         let id = add_source(&mut coverage, source);
         (coverage, id)
     }
@@ -1329,13 +1313,11 @@ mod tests {
         let (state, mut ingress, _) = fixture(&[]);
         let mut old = ready(&mut ingress).await;
         let mut fresh_copy = old.delivery().unwrap().clone();
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, _rx) = mpsc::channel(1);
         {
             let mut state = state.write().await;
             state.account_replay_coverage.remove(&ingress.account);
             let (mut fresh, new_req) = coverage(&state, ingress.shared.clone());
-            // This replacement has no native ingress and hands the copy to the router.
-            fresh.ingress = None;
             fresh_copy.source.subscription_id = Some(new_req.clone());
             fresh.record_eose(&new_req, RelayIndex(0));
             fresh
@@ -1346,21 +1328,17 @@ mod tests {
                 .insert(ingress.account.clone(), fresh);
         }
         assert!(old.delivery().is_none());
-        let placed = rx.try_recv().unwrap();
-        assert_eq!(placed.message.id, fresh_copy.message.id);
         old.acknowledge().await;
         drop(old);
-        let mut state = state.write().await;
-        let replacement = state
-            .account_replay_coverage
-            .get_mut(&ingress.account)
-            .unwrap();
+        let account = ingress.account.clone();
         assert!(
-            replacement.admission_pending(),
+            state.read().await.account_replay_coverage[&account].admission_pending(),
             "the new copy still needs placement"
         );
-        replacement.ack_placement(&placed.message.id);
-        assert!(!replacement.admission_pending());
+        let mut placed = ready(&mut ingress).await;
+        assert_eq!(placed.delivery().unwrap().message.id, fresh_copy.message.id);
+        acknowledge(&mut placed, &[10, 20]).await;
+        assert!(!state.read().await.account_replay_coverage[&account].admission_pending());
     }
 
     #[tokio::test]
@@ -1495,82 +1473,6 @@ mod tests {
         let mut merged = ready(&mut ingress).await;
         acknowledge(&mut merged, &[5, 10, 20]).await;
         assert!(no_loss(&state).await);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cached_live_restart_orders() {
-        let mut state = AdapterState::default();
-        let (mut coverage, id) = coverage(&state, Arc::default());
-        coverage.ingress = None;
-        let account = delivery(10, &id).account_id;
-        let (tx, mut rx) = mpsc::channel(1);
-        history(&mut coverage, &id, &[30, 20, 10], &tx);
-        coverage.record_eose(&id, RelayIndex(0));
-        coverage.flushing = true;
-        let cancellation = coverage.cancellation.clone();
-        let wake = coverage.wake.clone();
-        state
-            .account_replay_coverage
-            .insert(account.clone(), coverage);
-        let state = Arc::new(RwLock::new(state));
-        let supervisor = Arc::new(ReplaySupervisor {
-            state: Arc::downgrade(&state),
-            delivery_tx: tx.clone(),
-            account_id: account.clone(),
-            cancellation,
-            wake,
-        });
-        let drain = supervisor.clone();
-        let task = tokio::spawn(async move { drain.drain_deliveries().await });
-        loop {
-            if state.read().await.account_replay_coverage[&account].releasing_items == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        {
-            let mut guard = state.write().await;
-            let coverage = guard.account_replay_coverage.get_mut(&account).unwrap();
-            coverage
-                .restart_request(&id, RelayIndex(0), ReplayStart::Connection)
-                .unwrap();
-            let first = rx
-                .try_recv()
-                .expect("the first handoff preceded the restart");
-            assert_eq!(first.message.timestamp, Timestamp(10));
-            coverage.ack_placement(&first.message.id);
-            coverage.stage_history(RelayIndex(0), delivery(5, &id), &tx);
-        }
-        task.await.unwrap();
-        assert!(
-            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-            "a cached live suffix must not cross newly pending source metadata"
-        );
-        {
-            let mut guard = state.write().await;
-            let coverage = guard.account_replay_coverage.get_mut(&account).unwrap();
-            assert_eq!((coverage.buffered_items, coverage.releasing_items), (3, 0));
-            coverage.record_eose(&id, RelayIndex(0));
-        }
-        let drain = supervisor.clone();
-        let task = tokio::spawn(async move { drain.drain_deliveries().await });
-        for at in [5, 20, 30] {
-            let frame = rx.recv().await.unwrap();
-            assert_eq!(frame.message.timestamp, Timestamp(at));
-            state
-                .write()
-                .await
-                .account_replay_coverage
-                .get_mut(&account)
-                .unwrap()
-                .ack_placement(&frame.message.id);
-        }
-        task.await.unwrap();
-        let guard = state.read().await;
-        let coverage = &guard.account_replay_coverage[&account];
-        assert_eq!((coverage.buffered_items, coverage.releasing_items), (0, 0));
-        assert!(!coverage.admission_pending());
-        assert!(guard.replay_losses.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
