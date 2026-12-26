@@ -3617,7 +3617,9 @@ impl MarmotApp {
                     record_kinds[index]
                 )
             },
-        )?;
+        )
+        .into_iter()
+        .collect::<Result<(), _>>()?;
         let mut status = AccountRelayListStatus {
             complete: false,
             missing: Vec::new(),
@@ -4238,7 +4240,9 @@ impl MarmotApp {
             &requests,
             outcomes,
             |_| "relay acknowledged zero account relay-list events".to_owned(),
-        )?;
+        )
+        .into_iter()
+        .collect::<Result<(), _>>()?;
 
         // The signed replaceable events above are the authoritative effect of
         // this operation. Persist their declared state directly after every
@@ -4274,6 +4278,8 @@ impl MarmotApp {
         Ok(status)
     }
 
+    /// Completes a batch that was already sent, with one result per record in
+    /// order. An acknowledged record is completed even when another one fails.
     fn complete_published_batch(
         &self,
         mut completion: QuorumCancelledDelivery,
@@ -4285,26 +4291,23 @@ impl MarmotApp {
             >,
         >,
         no_ack: impl Fn(usize) -> String,
-    ) -> Result<(), AppError> {
-        // Every record was already sent. Complete the acknowledged ones even
-        // when another record fails, then report the first failure.
-        let mut failure = None;
-        for (index, (outcome, request)) in outcomes.into_iter().zip(requests).enumerate() {
-            match outcome {
+    ) -> Vec<Result<(), AppError>> {
+        let results = outcomes
+            .into_iter()
+            .zip(requests)
+            .enumerate()
+            .map(|(index, (outcome, request))| match outcome {
                 Ok(outcome) if !outcome.accepted.is_empty() => {
                     self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &outcome);
+                    Ok(())
                 }
-                Ok(_) => {
-                    failure.get_or_insert_with(|| AppError::Publish(no_ack(index)));
-                }
-                Err(error) => {
-                    failure.get_or_insert(error.into());
-                }
-            }
-        }
+                Ok(_) => Err(AppError::Publish(no_ack(index))),
+                Err(error) => Err(error.into()),
+            })
+            .collect();
         self.spawn_quorum_cancelled_delivery(completion);
-        failure.map_or(Ok(()), Err)
+        results
     }
 
     /// Validate caller-owned relay-list declarations without applying the dial
@@ -4480,10 +4483,11 @@ impl MarmotApp {
 
     /// Sign a replaceable identity record (kind 0, kind 3, relay lists) with a
     /// `created_at` strictly after the previous version authored for the same
-    /// account and kind. Relays keep the lower event id on a timestamp tie, so
-    /// a same-second older version delivered late by quorum completion could
-    /// otherwise replace a newer save. The floor is persisted before signing,
-    /// so it survives a restart even when the publication then fails.
+    /// account and kind, here or, as far as the directory knows, elsewhere.
+    /// Relays keep the lower event id on a timestamp tie, so a same-second
+    /// older version delivered late by quorum completion could otherwise
+    /// replace a newer save. The floor is persisted before signing, so it
+    /// survives a restart even when the publication then fails.
     pub(crate) async fn sign_replaceable_identity_event(
         &self,
         account_ref: &str,
@@ -4539,12 +4543,40 @@ impl MarmotApp {
         }
     }
 
+    /// `created_at` of the newest version of this record that the directory
+    /// holds, whichever device or app wrote it. One dated beyond the
+    /// directory's future limit does not count, as for every reader.
+    fn newest_seen_version(&self, account_id_hex: &str, kind: u64) -> Result<u64, AppError> {
+        let version_held: fn(UserDirectoryRecord) -> u64 = match kind {
+            // Follow lists are also held for accounts without an entry.
+            KIND_NOSTR_CONTACT_LIST => {
+                return Ok(self
+                    .directory()
+                    .latest_follow_list_created_at_for_account_id(account_id_hex)?);
+            }
+            KIND_NOSTR_METADATA => |entry| entry.profile.map_or(0, |profile| profile.created_at),
+            KIND_NIP65_RELAY_LIST => |entry| entry.relay_lists.nip65.created_at,
+            KIND_MARMOT_INBOX_RELAY_LIST => |entry| entry.relay_lists.inbox.created_at,
+            // The directory holds no other kind.
+            _ => return Ok(0),
+        };
+        let created_at = self
+            .directory()
+            .directory_entry_for_account_id(account_id_hex)?
+            .map_or(0, version_held);
+        let limit = self
+            .wall_now_seconds()
+            .saturating_add(self.inner.config.directory_max_future_skew.as_secs());
+        Ok(if created_at > limit { 0 } else { created_at })
+    }
+
     fn reserve_replaceable_identity_created_at_within(
         &self,
         account_ref: &str,
         event: &NostrTransportEvent,
         max_created_at: u64,
     ) -> Result<Result<u64, u64>, AppError> {
+        let seen = self.newest_seen_version(&event.pubkey, event.kind)?;
         let mut latest = self
             .inner
             .replaceable_identity_created_at
@@ -4552,7 +4584,7 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (event.pubkey.clone(), event.kind);
         let floor = self.read_replaceable_identity_floor_locked(&latest, account_ref, &key)?;
-        let created_at = event.created_at.max(floor.saturating_add(1));
+        let created_at = next_version_at(event.created_at, floor.max(seen));
         if created_at > max_created_at {
             return Ok(Err(created_at));
         }
@@ -11734,6 +11766,13 @@ fn unique_transport_endpoints(
         }
     }
     unique
+}
+
+/// When to date the version that replaces one from `replaces`: now, or the
+/// second after it if that is later. Relays keep the later version and, of two
+/// from the same second, the one with the lower event id, so a tie can lose.
+pub(crate) fn next_version_at(now: u64, replaces: u64) -> u64 {
+    now.max(replaces.saturating_add(1))
 }
 
 async fn sign_replaceable_identity_event_at(

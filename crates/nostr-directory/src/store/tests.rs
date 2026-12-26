@@ -717,6 +717,58 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
     plane.shutdown().await;
 }
 
+/// The newest contact list can be in any tier: the search graph has the one of
+/// an account that was never promoted, a promoted row can lag behind it, and
+/// another account of this device can have written a newer one to shared
+/// storage. One dated beyond the future limit counts nowhere.
+#[tokio::test]
+async fn the_newest_contact_list_date_is_read_from_every_tier() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = open_cache(&temp, 0x3e);
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let plane = MarmotRelayPlane::full_history();
+    let author = Keys::generate().public_key().to_hex();
+    let directory = Resources::new(&author, &cache, &shared).directory(&plane);
+    let latest = || {
+        directory
+            .latest_follow_list_created_at_for_account_id(&author)
+            .unwrap()
+    };
+    let write_search_graph = |created_at| {
+        let npub = crate::ids::npub_for_account_id(&author).unwrap();
+        cache
+            .remember_search_graph_follows(&author, &npub, &[], created_at, false)
+            .unwrap();
+    };
+    let write_shared = |created_at| {
+        let mut record = shared.public_directory_user(&author).unwrap().unwrap();
+        record.follows_created_at = created_at;
+        shared.put_public_directory_user(&record).unwrap();
+    };
+
+    assert_eq!(latest(), 0);
+    write_search_graph(100);
+    assert!(cache.entry(&author).unwrap().is_none());
+    assert_eq!(latest(), 100);
+
+    directory.remember_directory_user(&author).unwrap();
+    write_search_graph(200);
+    assert_eq!(
+        cache.entry(&author).unwrap().unwrap().follows_created_at,
+        100
+    );
+    assert_eq!(latest(), 200);
+
+    write_shared(300);
+    assert_eq!(latest(), 300);
+    write_shared(directory.directory_freshness().max_created_at + 60);
+    assert_eq!(latest(), 200);
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}
+
 /// Cached KeyPackages must respect recency and shared replacement/deletion
 /// barriers: older KeyPackages cannot overwrite newer ones, live kind-5
 /// deletions and newer malformed replacements clear cached `entry.key_package`

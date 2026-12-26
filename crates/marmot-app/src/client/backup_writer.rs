@@ -394,7 +394,7 @@ impl BackupPass {
             &self.account_id_hex,
             KIND_BACKUP_POINTER,
         )?;
-        let created_at = now.max(replaces.max(floor).saturating_add(1));
+        let created_at = crate::next_version_at(now, replaces.max(floor));
         if created_at > now.saturating_add(MAX_POINTER_FUTURE_SKEW_SECS) {
             return Err(pointer_skew_error(now, created_at, "pass"));
         }
@@ -1102,7 +1102,7 @@ impl AppClient {
             .as_nostr_signer();
         let endpoints = self.app.backup_pointer_endpoints(&summary.account_id_hex);
         let now = self.wall_now_seconds();
-        let created_at = now.max(replaces.saturating_add(1));
+        let created_at = crate::next_version_at(now, replaces);
         let max_created_at = now.saturating_add(MAX_POINTER_FUTURE_SKEW_SECS);
         let event = self
             .app

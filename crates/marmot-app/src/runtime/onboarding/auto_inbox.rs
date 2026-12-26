@@ -284,7 +284,6 @@ impl AccountSetup<'_> {
                 &signer,
                 tags,
                 String::new(),
-                unix_now_seconds(),
                 "onboarding inbox creation",
             )
             .await?
