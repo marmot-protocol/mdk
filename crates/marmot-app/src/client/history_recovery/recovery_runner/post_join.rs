@@ -37,7 +37,7 @@ impl AppClient {
         Box::pin(async move {
             let storage = self.app.account_storage(&self.state.label)?;
             let app = storage.app_storage();
-            let now = super::host::unix_now();
+            let now = self.wall_now_seconds();
             let routes = self.recovery_runner_routes_at(now)?;
             let mut waiting = HashSet::new();
             for group in self.state.groups.clone() {

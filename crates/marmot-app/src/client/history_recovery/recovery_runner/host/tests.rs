@@ -6907,4 +6907,54 @@ async fn paused_empty_withheld_eose_then_closed_preserves_settled_cutoff_without
     server_task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_runner_host_uses_injected_session_clock() {
+    let relay = published_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let clock = crate::ManualSessionClock::from_system_now();
+    let (_dir, app) = direct_app_on(url);
+    let app = app.with_session_clock_for_test(clock.clone());
+    let mut client = app.client("alice").await.unwrap();
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    clock.advance_secs(3_600);
+    let expected = clock.wall_secs();
+    assert_eq!(host.now_seconds(), expected);
+
+    let turn_host = host.clone();
+    let turn_now = tokio::spawn(async move {
+        turn_host
+            .turn(|turn| turn.now)
+            .await
+            .expect("turn was served")
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    assert_eq!(turn_now.await.unwrap(), expected);
+
+    let scoped_host = host.clone();
+    let scoped_now = tokio::spawn(async move {
+        scoped_host
+            .scoped_turn(std::collections::BTreeSet::new(), |turn| turn.now)
+            .await
+            .expect("scoped_turn was served")
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    assert_eq!(scoped_now.await.unwrap(), expected);
+
+    let debt_host = host.clone();
+    let debt_now = tokio::spawn(async move {
+        debt_host
+            .debt_turn(None, |turn, _| Ok(turn.now))
+            .await
+            .expect("debt_turn was served")
+            .expect("debt_turn ok")
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    assert_eq!(debt_now.await.unwrap(), expected);
+}
+
 mod rejoin;

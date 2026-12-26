@@ -223,6 +223,49 @@ fn subscription_rebuild_since_uses_trusted_past_cursor() {
     assert!(since < now, "since {since} must be in the past");
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn subscription_rebuild_since_uses_injected_wall_clock() {
+    struct FixedClock(std::sync::atomic::AtomicU64);
+    impl cgka_traits::WallClock for FixedClock {
+        fn now(&self) -> cgka_traits::Timestamp {
+            cgka_traits::Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst) * 1_000
+        }
+    }
+
+    let lookback = Duration::from_secs(30);
+    let plane = MarmotRelayPlane::with_subscription_rebuild_lookback(lookback);
+    let system_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ahead = system_now + 10_000;
+    let clock = Arc::new(FixedClock(std::sync::atomic::AtomicU64::new(ahead)));
+    plane.set_wall_clock_for_test(clock.clone());
+
+    // A cursor ahead of real system time but behind the injected clock is
+    // trusted rather than treated as corrupted.
+    let cursor = ahead - 100;
+    assert_eq!(
+        plane.subscription_rebuild_since(Some(cursor)),
+        Some(cgka_traits::Timestamp(cursor - lookback.as_secs())),
+        "cursor behind injected clock must yield cursor - lookback even when ahead of SystemTime"
+    );
+
+    // Moving the injected clock behind the same cursor makes it future/untrusted.
+    clock
+        .0
+        .store(cursor - 1_000, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        plane.subscription_rebuild_since(Some(cursor)).is_none(),
+        "cursor ahead of injected clock must be rejected as corrupted"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
     let plane = loopback_plane();

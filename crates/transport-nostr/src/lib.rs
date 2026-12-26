@@ -172,6 +172,8 @@ struct MarmotRelayPlaneInner {
     /// Each account's read-back REQs to each relay in the last hour, shared
     /// by every adapter for the account (mdk#2332).
     read_back_budget: read_back::ReadBackBudget,
+    #[cfg(feature = "test-support")]
+    wall_clock: std::sync::RwLock<Option<Arc<dyn cgka_traits::WallClock>>>,
 }
 
 /// The router and notification forwarders own clones of `transport` and each waits on a channel only `transport`
@@ -1732,6 +1734,8 @@ impl MarmotRelayPlane {
                 publish_clients: std::sync::Mutex::new(PublishClientRegistry::default()),
                 anonymous_publish_clients: std::sync::Mutex::new(HashMap::new()),
                 read_back_budget: read_back::ReadBackBudget::default(),
+                #[cfg(feature = "test-support")]
+                wall_clock: std::sync::RwLock::new(None),
             }),
         };
         this.spawn_router();
@@ -1961,6 +1965,42 @@ impl MarmotRelayPlane {
         self.inner.relay_safety.classify_endpoints(endpoints)
     }
 
+    /// Inject a test-only wall clock into the relay plane, its transport
+    /// adapter, and its SDK relay client.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_wall_clock_for_test(&self, clock: Arc<dyn cgka_traits::WallClock>) {
+        *self
+            .inner
+            .wall_clock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(clock.clone());
+        self.inner
+            .transport
+            .adapter
+            .set_wall_clock_for_test(clock.clone());
+        if let Some(sdk_relay_client) = &self.inner.transport.sdk_relay_client {
+            sdk_relay_client.set_wall_clock_for_test(clock);
+        }
+    }
+
+    fn wall_now_seconds(&self) -> u64 {
+        #[cfg(feature = "test-support")]
+        if let Some(clock) = self
+            .inner
+            .wall_clock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return clock.now().0;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
     pub fn subscription_rebuild_since(
         &self,
         last_transport_timestamp: Option<u64>,
@@ -1972,10 +2012,7 @@ impl MarmotRelayPlane {
         // so relays return no present-dated events and reception silently halts
         // forever (the cursor is persisted and monotonic, so it survives
         // restarts — mdk#182).
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = self.wall_now_seconds();
         // A cursor detectably in the future is corrupted, not authoritative.
         // Merely clamping it to wall-clock would yield `since = now - lookback`
         // and permanently skip any valid backlog older than the (short,

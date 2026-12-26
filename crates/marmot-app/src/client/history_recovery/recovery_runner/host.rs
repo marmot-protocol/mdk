@@ -17,7 +17,7 @@ use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cgka_traits::storage::StorageResult;
@@ -250,6 +250,8 @@ pub(crate) struct AccountRunnerHost {
     /// locks it on an async worker, so hold the lock only to read or replace
     /// the state, never across a ledger read.
     last_fenced: Arc<Mutex<Option<Arc<LastFenced>>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_session_clock: Option<crate::test_support::ManualSessionClock>,
 }
 
 impl AccountRunnerHost {
@@ -340,7 +342,7 @@ impl AccountRunnerHost {
         self.on_client(kind, move |client| {
             Box::pin(async move {
                 let app = runner_storage(client)?;
-                let now = unix_now();
+                let now = client.wall_now_seconds();
                 let block_in_place = client.runtime.block_in_place_on_multi_thread();
                 let maintenance_paused = paused.as_ref().is_some_and(|p| *p.borrow());
                 if housekeeping
@@ -596,7 +598,7 @@ impl RunnerHost for AccountRunnerHost {
                         |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
                     Some(turn(&WorkerTurn {
                         app: &app,
-                        now: unix_now(),
+                        now: client.wall_now_seconds(),
                         audit: &audit,
                     }))
                 })
@@ -628,7 +630,7 @@ impl RunnerHost for AccountRunnerHost {
                         |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
                     let value = turn(&WorkerTurn {
                         app: &app,
-                        now: unix_now(),
+                        now: client.wall_now_seconds(),
                         audit: &audit,
                     });
                     let after_data_version = app.data_version().ok();
@@ -865,7 +867,11 @@ impl RunnerHost for AccountRunnerHost {
     }
 
     fn now_seconds(&self) -> u64 {
-        unix_now()
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.test_session_clock {
+            return clock.wall_secs();
+        }
+        crate::unix_now_seconds()
     }
 
     fn relay_connections(&self) -> Option<watch::Receiver<BTreeMap<String, u64>>> {
@@ -977,12 +983,6 @@ fn runner_storage(client: &AppClient) -> Option<SqliteAppStorage> {
     }
 }
 
-pub(super) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
 /// Refunds the attempts a runner left unsettled when its owner lets go of
 /// it: after a stop, an abort, or a dropped in-place pass. Its owner serves no
 /// more of the runner's turns by then, so what is left will never settle. It
@@ -1001,8 +1001,11 @@ impl Drop for OpenAttemptRefund {
             return;
         }
         if let Some(storage) = self.app.open_account_storage(&self.label) {
-            self.open
-                .refund(&storage.app_storage(), &self.policy, unix_now());
+            self.open.refund(
+                &storage.app_storage(),
+                &self.policy,
+                self.app.wall_now_seconds(),
+            );
         }
     }
 }
@@ -1046,6 +1049,8 @@ impl AppClient {
             account_id,
             catching_up: self.routing.recovery_runner_catching_up(),
             last_fenced: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            test_session_clock: self.app.inner.test_session_clock.clone(),
         };
         let (runner, handle) = RecoveryRunner::waking_on_with_signals(
             Arc::new(host),

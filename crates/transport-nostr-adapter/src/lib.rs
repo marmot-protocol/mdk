@@ -200,6 +200,57 @@ fn unix_now_seconds() -> u64 {
         .as_secs()
 }
 
+/// Shared wall-clock source for replay and relay-client timestamps.
+/// Compiles to a zero-sized system-clock reader outside `test`/`test-support`.
+#[derive(Clone, Default)]
+pub(crate) struct WallClockSource {
+    #[cfg(any(test, feature = "test-support"))]
+    clock: Arc<std::sync::RwLock<Option<Arc<dyn cgka_traits::WallClock>>>>,
+}
+
+impl WallClockSource {
+    pub(crate) fn now_secs(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(secs) = self.override_secs() {
+            return secs;
+        }
+        unix_now_seconds()
+    }
+
+    #[cfg(feature = "sdk")]
+    pub(crate) fn override_secs(&self) -> Option<u64> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.clock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|clock| clock.now().0)
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            None
+        }
+    }
+
+    #[cfg(all(any(test, feature = "test-support"), not(feature = "sdk")))]
+    fn override_secs(&self) -> Option<u64> {
+        self.clock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|clock| clock.now().0)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set(&self, clock: Arc<dyn cgka_traits::WallClock>) {
+        *self
+            .clock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(clock);
+    }
+}
+
 /// Which account-activation attempt issued a subscription.
 ///
 /// A relay reports end-of-stored-events by subscription id and nothing else
@@ -1171,6 +1222,7 @@ pub struct NostrTransportAdapter {
     relay_client: Arc<dyn NostrRelayClient>,
     state: Arc<RwLock<AdapterState>>,
     replay_losses: Arc<ReplayLosses>,
+    wall_clock: WallClockSource,
     delivery_tx: mpsc::Sender<TransportDelivery>,
     delivery_rx: Arc<Mutex<mpsc::Receiver<TransportDelivery>>>,
     /// Serializes the subscription-lifecycle operations (activate / deactivate /
@@ -1208,8 +1260,10 @@ pub struct NostrTransportAdapter {
 impl NostrTransportAdapter {
     pub fn new(relay_client: Arc<dyn NostrRelayClient>) -> Self {
         let (delivery_tx, delivery_rx) = mpsc::channel(DELIVERY_BUFFER);
+        let wall_clock = WallClockSource::default();
         let state = AdapterState {
             relay_client: Some(relay_client.clone()),
+            wall_clock: wall_clock.clone(),
             ..AdapterState::default()
         };
         let replay_losses = state.replay_losses.clone();
@@ -1217,6 +1271,7 @@ impl NostrTransportAdapter {
             relay_client,
             state: Arc::new(RwLock::new(state)),
             replay_losses,
+            wall_clock,
             delivery_tx,
             delivery_rx: Arc::new(Mutex::new(delivery_rx)),
             subscription_lock: Arc::new(Mutex::new(())),
@@ -3149,6 +3204,14 @@ impl TransportAdapter for NostrTransportAdapter {
 }
 
 impl NostrTransportAdapter {
+    /// Inject a test-only wall clock used for replay `requested_at`,
+    /// `live_from`, and delivery `received_at` timestamps.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_wall_clock_for_test(&self, clock: Arc<dyn cgka_traits::WallClock>) {
+        self.wall_clock.set(clock);
+    }
+
     pub async fn deliver_local_publish(
         &self,
         message: &TransportMessage,
@@ -3156,7 +3219,7 @@ impl NostrTransportAdapter {
     ) -> Result<usize, TransportAdapterError> {
         let mut delivered = 0;
         let mut seen_routes = HashSet::new();
-        let received_at = Timestamp(unix_now_seconds());
+        let received_at = Timestamp(self.wall_clock.now_secs());
         for endpoint in endpoints {
             let routes = {
                 let state = self.state.read().await;
@@ -3386,6 +3449,7 @@ struct AccountReplayCoverage {
     /// History copies a replaced coverage dropped because this one's REQs
     /// ask for them again, owed until they come (see `replay_fence`).
     replayed: HashMap<[u8; 32], replay_fence::ReplayedCopy>,
+    wall_clock: WallClockSource,
 }
 
 impl Drop for AccountReplayCoverage {
@@ -3555,18 +3619,18 @@ impl ReplayEndpoint {
         }
     }
 
-    fn finish_recount(&mut self, reply: EoseReply) -> bool {
+    fn finish_recount(&mut self, reply: EoseReply, now: u64) -> bool {
         let ReplayReplySource::Recounting(tally) = self.reply_source else {
             return false;
         };
         self.reply_source = ReplayReplySource::Resent;
-        self.install_live_count(self.eose_count(tally, reply));
+        self.install_live_count(self.eose_count(tally, reply, now));
         true
     }
 
     /// What this serial's EOSE counted in `stored`, as a live count, with
     /// what the wire and the EOSE frame showed of the reply.
-    fn eose_count(&self, stored: ReplayTally, reply: EoseReply) -> ReplayLiveCount {
+    fn eose_count(&self, stored: ReplayTally, reply: EoseReply, now: u64) -> ReplayLiveCount {
         ReplayLiveCount {
             sent_nothing: reply.sent_nothing && stored.events == 0,
             withheld: reply.auth || (reply.more && stored.events == 0),
@@ -3574,7 +3638,7 @@ impl ReplayEndpoint {
             oldest: stored.oldest,
             requested_at: self.requested_at,
             live_from: if !matches!(self.reply_source, ReplayReplySource::Issued) {
-                self.requested_at.max(unix_now_seconds())
+                self.requested_at.max(now)
             } else {
                 self.requested_at
             },
@@ -4184,7 +4248,7 @@ impl AccountReplayCoverage {
         let deadline = tokio::time::Instant::now() + REPLAY_WAIT_LIMIT;
         // Coverage is added before the REQ goes out, so any query that
         // answers it runs after this.
-        let requested_at = unix_now_seconds();
+        let requested_at = self.wall_clock.now_secs();
         self.source_serial += 1;
         let serial = self.source_serial;
         let request: Arc<str> = Arc::from(id.as_str());
@@ -5131,6 +5195,7 @@ impl AccountReplayCoverage {
             self.settle_replayed();
             return;
         }
+        let now = self.wall_clock.now_secs();
         let Some(replay) = self.replay_mut(id, relay) else {
             return;
         };
@@ -5140,7 +5205,7 @@ impl AccountReplayCoverage {
                 .endpoint_deadlines
                 .get_mut(id)
                 .and_then(|relays| relays.get_mut(&relay))
-                .is_some_and(|endpoint| endpoint.finish_recount(reply))
+                .is_some_and(|endpoint| endpoint.finish_recount(reply, now))
             {
                 self.arm_fence(id, relay);
             }
@@ -5152,7 +5217,7 @@ impl AccountReplayCoverage {
             .and_then(|relays| relays.get_mut(&relay))
             .filter(|endpoint| !matches!(endpoint.reply_source, ReplayReplySource::Stopped))
         {
-            endpoint.install_live_count(endpoint.eose_count(stored, reply));
+            endpoint.install_live_count(endpoint.eose_count(stored, reply, now));
             self.arm_fence(id, relay);
         }
         let Some(replay) = self.replay_mut(id, relay) else {
@@ -5475,6 +5540,7 @@ struct AdapterState {
     relay_index: RelayIndexRegistry,
     telemetry: RelayDeliveryTelemetry,
     sync: RelaySyncTelemetry,
+    wall_clock: WallClockSource,
 }
 
 impl AdapterState {
@@ -5923,6 +5989,7 @@ impl AdapterState {
         );
         coverage.ended_live_tails = ended_live_tails;
         coverage.fencing = self.replay_fencing.contains(account_id);
+        coverage.wall_clock = self.wall_clock.clone();
         self.account_replay_coverage
             .insert(account_id.clone(), coverage);
         self.stage_replay_batches(account_id, subscriptions);
@@ -6174,7 +6241,7 @@ impl AdapterState {
         message: TransportMessage,
         account_id: Option<&MemberId>,
     ) -> Vec<TransportDelivery> {
-        let received_at = Timestamp(unix_now_seconds());
+        let received_at = Timestamp(self.wall_clock.now_secs());
         let mut routes = self.routes_for(&message, &relay_event.endpoint);
         if let Some(account_id) = account_id {
             routes.retain(|route| &route.account_id == account_id);

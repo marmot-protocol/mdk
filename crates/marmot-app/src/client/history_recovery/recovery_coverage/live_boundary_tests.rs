@@ -1605,3 +1605,84 @@ async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_
         "live tail must start past route_a's released second and never suppress its recovery"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_clock_drives_adapter_live_boundary_and_tail_in_both_directions() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (_dir, relay_client, app) = scripted_app(
+        vec![RELAY.into()],
+        crate::MarmotAppConfig::white_noise(),
+        None,
+    );
+    relay_client.vouch_sent_nothing.store(true, SeqCst);
+    let clock = crate::ManualSessionClock::from_system_now();
+    let behind = clock.wall_secs().saturating_sub(300);
+    clock.set_wall_ms(behind * 1_000);
+    let app = app.with_session_clock_for_test(clock.clone());
+
+    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    relay_client.connect_relays(&[RELAY]).await;
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+
+    // 1. Session clock behind system time: an empty admitted REQ must stamp
+    //    `requested_at` / `live_from` at `behind`, never recording future
+    //    `LiveBoundary` coverage past the frozen session clock.
+    await_admission(&mut client, true)
+        .await
+        .expect("initial inbox source reaches admission");
+    let tails_behind = client.live_tails(&app_storage, behind).await;
+    assert_eq!(
+        tails_behind.history_end(&INBOX, &relay()),
+        Some(behind - 1),
+        "live tail must start at the injected session clock when behind system time"
+    );
+    assert!(
+        app_storage
+            .recovery_coverage_covers(&INBOX, &[relay()], behind - 1, behind - 1)
+            .unwrap(),
+        "empty admitted REQ must cover through session_clock - 1"
+    );
+    assert!(
+        !app_storage
+            .recovery_coverage_covers(&INBOX, &[relay()], behind, behind)
+            .unwrap(),
+        "empty admitted REQ must not record future LiveBoundary coverage past session_clock"
+    );
+
+    // 2. Advance the session clock well past system time (+600s, i.e. +300s
+    //    ahead of real wall clock) and issue a fresh activation: the adapter's
+    //    new `requested_at` / `live_from` must follow the advanced clock so
+    //    the full simulated offline interval `[behind, ahead - 1]` stays
+    //    eligible for recovery rather than being capped at system time.
+    clock.advance_secs(600);
+    let ahead = clock.wall_secs();
+    assert_eq!(ahead, behind + 600);
+
+    super::scenario_tests::reactivate_client(&mut client).await;
+
+    let tails_ahead = client.live_tails(&app_storage, ahead).await;
+    assert_eq!(
+        tails_ahead.history_end(&INBOX, &relay()),
+        Some(ahead - 1),
+        "reopened live tail must start at the advanced session clock, leaving the full offline gap eligible for recovery"
+    );
+    assert_eq!(
+        tails_ahead.owed_until(&INBOX, &relay(), ahead),
+        ahead - 1,
+        "owed_until must reach ahead - 1 rather than being capped at real SystemTime"
+    );
+    assert!(
+        app_storage
+            .recovery_coverage_covers(&INBOX, &[relay()], ahead - 1, ahead - 1)
+            .unwrap(),
+        "reopened empty REQ must cover through ahead - 1"
+    );
+    assert!(
+        !app_storage
+            .recovery_coverage_covers(&INBOX, &[relay()], ahead, ahead)
+            .unwrap(),
+        "reopened empty REQ must not cover past ahead - 1"
+    );
+}

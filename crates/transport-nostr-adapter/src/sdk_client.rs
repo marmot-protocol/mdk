@@ -531,7 +531,18 @@ struct RelayFrontier {
 /// later than the `seen`th connection it counted. The SDK counts a connection,
 /// records its time, and only then sends REQs on it; reading the time before
 /// the count never pairs a later connection's time with a count of `seen`.
-fn connection_stamp(relay: &Relay, seen: usize) -> Option<u64> {
+fn connection_stamp(
+    relay: &Relay,
+    seen: usize,
+    wall_clock: &crate::WallClockSource,
+) -> Option<u64> {
+    // Under an injected test clock, `relay.stats().connected_at()` uses real
+    // system time and sampling the manual clock here would occur after the
+    // SDK may already have resent its REQ. Omit the stamp so `requested_at`
+    // keeps its pre-REQ lower bound and never overstates durable coverage.
+    if wall_clock.override_secs().is_some() {
+        return None;
+    }
     let stats = relay.stats();
     let connected_at = stats.connected_at().as_secs();
     (connected_at > 0 && stats.success() <= seen).then_some(connected_at)
@@ -614,6 +625,7 @@ struct SdkNotificationFrontier {
     /// Floors of this client's REQs, read at receiver lag. Never held across an await.
     subscription_floors: StdMutex<SubscriptionFloors>,
     owed: Arc<OwedSubscriptions>,
+    wall_clock: crate::WallClockSource,
     state: StdMutex<FrontierState>,
 }
 
@@ -885,7 +897,11 @@ impl Drop for SdkNotificationFrontier {
 }
 
 impl SdkNotificationFrontier {
-    fn new(owed: Arc<OwedSubscriptions>, liveness: Arc<watch::Sender<u64>>) -> Self {
+    fn new(
+        owed: Arc<OwedSubscriptions>,
+        liveness: Arc<watch::Sender<u64>>,
+        wall_clock: crate::WallClockSource,
+    ) -> Self {
         let (sender, receiver) = broadcast::channel(SDK_NOTIFICATION_CAPACITY);
         let reader = next_reader_epoch();
         Self {
@@ -899,6 +915,7 @@ impl SdkNotificationFrontier {
             }),
             subscription_floors: StdMutex::default(),
             owed,
+            wall_clock,
             state: StdMutex::new(FrontierState {
                 reader,
                 pending_skipped: 0,
@@ -947,7 +964,7 @@ impl SdkNotificationFrontier {
             });
         }
         entry.connections_seen = connections_seen;
-        entry.connected_at = connection_stamp(relay, connections_seen);
+        entry.connected_at = connection_stamp(relay, connections_seen, &self.wall_clock);
         self.observations.status(relay, monitor_id);
         self.cutover_locked(&mut state, skipped);
         true
@@ -1066,7 +1083,7 @@ impl SdkNotificationFrontier {
     /// `url` just served a live REQ. Published at most once a second, so a busy
     /// relay wakes no consumer per event.
     fn note_heard(&self, url: &RelayUrl) {
-        let now = crate::unix_now_seconds();
+        let now = self.wall_clock.now_secs();
         self.heard
             .send_if_modified(|heard| heard.insert(url.to_string(), now) != Some(now));
     }
@@ -1106,7 +1123,7 @@ impl SdkNotificationFrontier {
         let mut notifications = crate::with_gaps(relay.notifications());
         let connected = relay.status() == RelayStatus::Connected;
         let connected_at = connected
-            .then(|| connection_stamp(relay, connections_seen))
+            .then(|| connection_stamp(relay, connections_seen, &self.wall_clock))
             .flatten();
         let entry_relay = relay.clone();
         let relay = relay.clone();
@@ -1165,8 +1182,11 @@ impl SdkNotificationFrontier {
                                 entry.reason = ReplayRestart::Connection;
                                 entry.connected = true;
                                 entry.connections_seen += 1;
-                                entry.connected_at =
-                                    connection_stamp(&relay, entry.connections_seen);
+                                entry.connected_at = connection_stamp(
+                                    &relay,
+                                    entry.connections_seen,
+                                    &frontier.wall_clock,
+                                );
                                 let connection = entry.connection;
                                 frontier.connections.send_modify(|open| {
                                     open.insert(monitor_url.to_string(), connection);
@@ -1821,12 +1841,24 @@ pub async fn dispatch_sdk_replay(
 
 impl NostrSdkRelayClient {
     pub fn new(client: Client) -> Self {
-        Self::new_with_liveness(client, Arc::new(watch::channel(0).0))
+        Self::new_with_liveness(
+            client,
+            Arc::new(watch::channel(0).0),
+            crate::WallClockSource::default(),
+        )
     }
 
-    fn new_with_liveness(client: Client, liveness: Arc<watch::Sender<u64>>) -> Self {
+    fn new_with_liveness(
+        client: Client,
+        liveness: Arc<watch::Sender<u64>>,
+        wall_clock: crate::WallClockSource,
+    ) -> Self {
         let owed = Arc::new(OwedSubscriptions::default());
-        let frontier = Arc::new(SdkNotificationFrontier::new(owed.clone(), liveness));
+        let frontier = Arc::new(SdkNotificationFrontier::new(
+            owed.clone(),
+            liveness,
+            wall_clock,
+        ));
         Self {
             publish_relay_cache: Arc::new(PublishRelayCache {
                 client: client.clone(),
@@ -1855,6 +1887,16 @@ impl NostrSdkRelayClient {
             eose_hints: None,
             finite_requests: None,
         }
+    }
+
+    /// Inject a test-only wall clock used for `relays_heard` across this client
+    /// and its per-account contexts; reconnect `connected_at` stamps are
+    /// omitted while overridden so delayed monitor handling never raises
+    /// `requested_at` past an already-resent REQ.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_wall_clock_for_test(&self, clock: Arc<dyn cgka_traits::WallClock>) {
+        self.frontier.wall_clock.set(clock);
     }
 
     /// Multi-account transport root. Every account operation must resolve to
@@ -1937,9 +1979,12 @@ impl NostrSdkRelayClient {
         let builder = process_proxy::nostr_builder(Ok(proxy)).authenticator(
             nostr_sdk::authenticator::SignerAuthenticator::new(SdkSigner(signer.clone())),
         );
-        let context =
-            Self::from_builder_with_liveness(builder, self.frontier.observations.changes.clone())
-                .signed_as(account_id.clone(), signer);
+        let context = Self::from_builder_with_liveness(
+            builder,
+            self.frontier.observations.changes.clone(),
+            self.frontier.wall_clock.clone(),
+        )
+        .signed_as(account_id.clone(), signer);
         clients.insert(account_id, context.clone());
         self.frontier.observations.changed();
         Ok(context)
@@ -2015,12 +2060,17 @@ impl NostrSdkRelayClient {
     /// Preserves the builder's authenticator, database, transport, admission
     /// policy and gossip callback. Use [`Self::new`] for an already-built custom client.
     pub fn from_builder(builder: ClientBuilder) -> Self {
-        Self::from_builder_with_liveness(builder, Arc::new(watch::channel(0).0))
+        Self::from_builder_with_liveness(
+            builder,
+            Arc::new(watch::channel(0).0),
+            crate::WallClockSource::default(),
+        )
     }
 
     fn from_builder_with_liveness(
         builder: ClientBuilder,
         liveness: Arc<watch::Sender<u64>>,
+        wall_clock: crate::WallClockSource,
     ) -> Self {
         let gossip = builder.gossip.clone();
         let authenticator_available = builder.authenticator.is_some();
@@ -2035,8 +2085,11 @@ impl NostrSdkRelayClient {
             transport,
             observations: observer.clone(),
         };
-        let mut client =
-            Self::new_with_liveness(builder.websocket_transport(transport).build(), liveness);
+        let mut client = Self::new_with_liveness(
+            builder.websocket_transport(transport).build(),
+            liveness,
+            wall_clock,
+        );
         let _ = observer.set(Arc::downgrade(&client.frontier.observations));
         client.frontier.observations.state().transport_tap = true;
         client.publication = SdkPublication::OwnedRelay {
@@ -12212,5 +12265,204 @@ mod tests {
         waking_server.abort();
         healthy_server.abort();
         client.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn injected_wall_clock_drives_relays_heard_and_omits_reconnect_stamp_across_clock_advance()
+     {
+        struct AtomicClock(std::sync::atomic::AtomicU64);
+        impl cgka_traits::WallClock for AtomicClock {
+            fn now(&self) -> cgka_traits::Timestamp {
+                cgka_traits::Timestamp(self.0.load(Ordering::SeqCst))
+            }
+
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst) * 1_000
+            }
+        }
+
+        let mut replay = HeldReplay::new().await;
+        let system_now = crate::unix_now_seconds();
+        let initial_clock = system_now.saturating_sub(600);
+        let clock = Arc::new(AtomicClock(std::sync::atomic::AtomicU64::new(
+            initial_clock,
+        )));
+        replay.sdk.set_wall_clock_for_test(clock.clone());
+        replay.adapter.set_wall_clock_for_test(clock.clone());
+
+        let relay_url = RelayUrl::parse(&replay.wire.endpoint.0).unwrap();
+        let url = relay_url.to_string();
+        let heard = replay.sdk.relays_heard();
+
+        // 1. Live activity stamps `relays_heard` with the injected clock even
+        //    when it is 600s behind system time.
+        replay.sdk.frontier.note_heard(&relay_url);
+        assert_eq!(
+            heard.borrow().get(&url).copied(),
+            Some(initial_clock),
+            "relays_heard must follow the injected wall clock when behind system time"
+        );
+
+        // 2. Finish initial replay, then force a real reconnect and advance the
+        //    injected clock by +1,200s (+600s ahead of system time) before
+        //    dispatching the reconnect boundary. `connection_stamp` must omit
+        //    `connected_at` so delayed notification handling never raises
+        //    `requested_at` past the actual REQ resend.
+        let initial_epoch = match &replay.old_eose {
+            NostrSdkNotification::Payload { epoch, .. } => *epoch,
+            _ => unreachable!(),
+        };
+        let relay = replay.sdk.client.relay(relay_url).await.unwrap().unwrap();
+        let mut native = crate::with_gaps(relay.notifications());
+        replay.finish().await;
+
+        let before_reconnect = replay.adapter.take_replay_status(&replay.account).await;
+        let requested_before: Vec<u64> = before_reconnect
+            .sources()
+            .flat_map(|s| {
+                s.endpoints()
+                    .filter_map(|e| e.live_count().map(|c| c.requested_at))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            !requested_before.is_empty(),
+            "initial replay must establish live counts before reconnect"
+        );
+        drop(before_reconnect);
+
+        replay
+            .wire
+            .sender
+            .send(ReplayWireCmd::Disconnect)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    native.next().await,
+                    Some(NotificationUpdate::Notification(
+                        RelayNotification::RelayStatus {
+                            status: RelayStatus::Disconnected
+                        }
+                    ))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fixture disconnects websocket");
+
+        relay.disconnect();
+        relay.connect();
+
+        // Wait for the SDK to actually reconnect and resend before advancing
+        // the manual clock, simulating delayed frontier processing.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    native.next().await,
+                    Some(NotificationUpdate::Notification(
+                        RelayNotification::RelayStatus {
+                            status: RelayStatus::Connected
+                        }
+                    ))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fixture reconnects websocket");
+
+        let jumped_to = initial_clock + 1_200;
+        clock.0.store(jumped_to, Ordering::SeqCst);
+
+        let replacement = timeout(Duration::from_secs(5), async {
+            loop {
+                let NotificationUpdate::Notification(notification) =
+                    replay.updates.next().await.unwrap()
+                else {
+                    panic!("an ordinary reconnect does not lose the frontier");
+                };
+                if matches!(
+                    &notification,
+                    NostrSdkNotification::Replay {
+                        epoch,
+                        reason: ReplayRestart::Connection,
+                        ..
+                    } if epoch[1] > initial_epoch[1]
+                ) {
+                    break notification;
+                }
+            }
+        })
+        .await
+        .expect("reconnect emits a new connection boundary");
+
+        let NostrSdkNotification::Replay { connected_at, .. } = &replacement else {
+            unreachable!();
+        };
+        assert_eq!(
+            *connected_at, None,
+            "connection_stamp must omit connected_at under an injected clock so delayed handling cannot stamp past a resent REQ"
+        );
+
+        dispatch_sdk_replay(replacement, &replay.adapter, None, &|reason| {
+            replay.sdk.subscription_refusal(reason)
+        })
+        .await;
+
+        let mut restored_ids = Vec::new();
+        for _ in 0..2 {
+            restored_ids.push(
+                replay.wire.recv_kind("REQ").await[1]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        for sub_id in &restored_ids {
+            replay.wire.send(serde_json::json!(["EOSE", sub_id])).await;
+        }
+        let mut eoses_seen = 0usize;
+        timeout(Duration::from_secs(5), async {
+            while eoses_seen < restored_ids.len() {
+                if let Some(NotificationUpdate::Notification(notification)) =
+                    replay.updates.next().await
+                {
+                    if matches!(
+                        &notification,
+                        NostrSdkNotification::Payload {
+                            notification: ClientNotification::Message { message, .. },
+                            ..
+                        } if matches!(message.as_ref(), RelayMessage::EndOfStoredEvents { .. })
+                    ) {
+                        eoses_seen += 1;
+                    }
+                    dispatch_sdk_replay(notification, &replay.adapter, None, &|reason| {
+                        replay.sdk.subscription_refusal(reason)
+                    })
+                    .await;
+                }
+            }
+        })
+        .await
+        .expect("restored REQs reach EOSE");
+
+        let after_reconnect = replay.adapter.take_replay_status(&replay.account).await;
+        let requested_after: Vec<u64> = after_reconnect
+            .sources()
+            .flat_map(|s| {
+                s.endpoints()
+                    .filter_map(|e| e.live_count().map(|c| c.requested_at))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            requested_after, requested_before,
+            "delayed reconnect handling across a manual clock jump must not raise requested_at to {jumped_to}"
+        );
     }
 }
