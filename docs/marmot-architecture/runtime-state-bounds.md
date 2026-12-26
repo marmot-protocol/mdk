@@ -1,7 +1,7 @@
 ---
 title: "Long-lived runtime state — bounds and reclamation"
 created: 2026-07-02
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [marmot, architecture, runtime, daemon, memory]
 ---
 
@@ -116,7 +116,7 @@ only telemetry, a closed operation and timing metadata, never a client or storag
 | `group_pq_key_scans` | One row per group this device scanned. | Deleted with a group wipe or when the group's copy here ends. |
 | `peer_pq_key_alerts` | At most 1,024 rows (`PEER_PQ_KEY_ALERT_CAP`): one per peer account, key seen and group (or KeyPackage). | A group's alerts go when a scan finds the leaf gone or agreeing, when the group's copy here ends, and with a group wipe; an account's KeyPackage alerts go when a later selection of its KeyPackages conflicts no more; an account's alerts for a key go when the user confirms it. Past the cap the oldest go, dismissed ones first. |
 
-### `storage-sqlite` durable moderation (`src/timeline/reports.rs`, `src/timeline.rs`)
+### `storage-sqlite` durable moderation (`src/app/timeline/reports.rs`, `src/app/timeline.rs`)
 
 These are input-relative durable bounds, not fixed account-wide row or byte caps. Moderation evidence must remain
 stable under delayed delivery and convergence; ordinary chat expiry must not create a moderation history ledger.
@@ -202,7 +202,7 @@ the client, ending any link in progress.
 | `DevicePairing.last_view` | One `DeviceLinkSnapshot` of the link and prompts above | Replaced at the end of a drive whose view differs, which raises `DeviceLinkChanged`. |
 | `DevicePairing.activity` | One `DeviceLinkAttempt` per prompt above | Replaced before a drive's outbox flush and at its end when it differs, which raises `DeviceLinkActivityChanged`. |
 
-### `storage-sqlite` attachment acquisition (`src/attachment_acquisition.rs`)
+### `storage-sqlite` attachment acquisition (`src/app/attachment_acquisition.rs`)
 
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
@@ -258,7 +258,7 @@ When adding a map, task set, counter, or temp artifact to a long-lived process:
 No new long-lived runtime collection or database schema is introduced. These are
 local-access bounds, not convergence or recovery policy.
 
-### Account delivery spill (`transport-nostr/src/delivery_spill.rs`, `storage-sqlite/src/delivery_spill.rs`)
+### Account delivery spill (`transport-nostr/src/delivery_spill.rs`, `storage-sqlite/src/app/transport/delivery_spill.rs`)
 
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
@@ -267,7 +267,7 @@ local-access bounds, not convergence or recovery policy.
 | Worker read buffer | At most 32 spilled deliveries (`SPILL_READ_BATCH`) | Refilled only after the previous batch is consumed |
 | Per-account overflow coordination | One small entry per account registered in the process (`account_overflow_states`), shared by a spill writer that outlives its route and every later adapter for the account | Kept for the process lifetime, so a replacement always inherits the fence, wakeup and pending loss |
 
-### Account recovery durable loss evidence (`storage-sqlite/src/account_recovery/`)
+### Account recovery durable loss evidence (`storage-sqlite/src/app/account_recovery/`)
 
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
