@@ -491,9 +491,9 @@ pub(crate) fn install_network_policy_at(root: &Path) -> Result<(), AppError> {
 /// the CLI and its daemon, still install.
 pub(crate) fn install_network_policy_on_prepared_root(root: &Path) -> Result<(), AppError> {
     let _guard = persist_lock();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let lease = crate::MarmotRootRuntimeLease::try_acquire_shared(root);
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let lease = crate::MarmotRootRuntimeLease::try_acquire(root);
     let _lease = lease.map_err(|error| match error {
         AppError::RuntimeBusy => unavailable("a client or a reset holds this root"),
