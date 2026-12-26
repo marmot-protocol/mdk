@@ -2642,10 +2642,10 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
 }
 
 /// A tied relay list can name enough relays to push the recipient's routes
-/// past the admission limit. The tie only adds reads, so the remembered outbox
-/// is still read and its compatible package is used. While that outbox and
-/// the directory relays hold none, the outboxes left unread keep the lookup
-/// from reporting the recipient as having no KeyPackage.
+/// past the limit for one lookup. The remembered outbox is read before the
+/// tied ones, so its compatible package is used. While the relays read hold
+/// none, the outboxes left unread keep the lookup from reporting the recipient
+/// as having no KeyPackage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
@@ -2654,15 +2654,17 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
     let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
     // The first lookup remembers the list naming the old outbox.
     assert_incompatible(resolve().await);
-    let tied = (0..16)
-        .map(|relay| format!("wss://tied-{relay}.example"))
+    // These names sort before the remembered outbox, which must not lose its
+    // place to them.
+    let tied = (0..32)
+        .map(|relay| format!("wss://added-{relay}.example"))
         .collect::<Vec<_>>();
     tie_directory_relay_list(
         &fetcher,
         &bob,
         &tied.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let compatible = serve_on_tied_relay(&fetcher, &tied[0]);
+    let compatible = serve_on_tied_relay(&fetcher, &tied[31]);
     assert_incomplete_for(resolve().await, &bob);
     fetcher
         .events_by_endpoint
@@ -2677,12 +2679,11 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
     app.close_storage().unwrap();
 }
 
-/// A tied relay list can push the routes past the admission limit and still
-/// leave nothing unread: its only outbox is a directory relay, which recovery
-/// reads when the listed outboxes hold nothing. Every outbox either list names
-/// was then read, so the recipient has no KeyPackage.
+/// A tied relay list can push the routes past what one request admits and
+/// still leave nothing unread. Every outbox either list names was then read,
+/// so the recipient has no KeyPackage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tied_outbox_recovery_reads_leaves_absence_decided() {
+async fn a_tied_outbox_past_one_route_leaves_absence_decided() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
@@ -2690,8 +2691,8 @@ async fn a_tied_outbox_recovery_reads_leaves_absence_decided() {
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     }
-    // The first lookup remembers a list naming as many outboxes as one read
-    // admits.
+    // The first lookup remembers a list naming as many outboxes as one
+    // request admits.
     let listed = (0..16)
         .map(|relay| format!("wss://listed-{relay}.example"))
         .collect::<Vec<_>>();

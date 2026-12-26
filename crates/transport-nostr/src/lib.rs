@@ -97,7 +97,10 @@ pub use directory::{
 use directory::{
     DirectoryReadWait, VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache,
 };
-pub use safety::{RelaySafetyPolicy, canonical_relay, recovery_required_endpoints, same_relay};
+pub use safety::{
+    MAX_RELAY_ENDPOINTS_PER_ROUTE, RelaySafetyPolicy, canonical_relay, recovery_required_endpoints,
+    same_relay,
+};
 pub use telemetry::rollup_from_snapshots;
 
 // Re-exported so the in-tree `tests` module (which uses `super::*`) keeps

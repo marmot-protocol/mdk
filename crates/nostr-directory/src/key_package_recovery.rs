@@ -448,13 +448,14 @@ impl<R: DirectoryResources> Directory<R> {
 
     /// The safe routes among `searched`, and the supplementary routes
     /// recovery reads from `discovery` when those find no usable package.
-    pub(super) fn key_package_recovery_routes(
+    fn key_package_recovery_routes(
         &self,
         searched: &[TransportEndpoint],
         discovery: &[TransportEndpoint],
     ) -> (Vec<TransportEndpoint>, Vec<TransportEndpoint>) {
-        // Primary routes already crossed the maintained 16-endpoint admission
-        // gate. Recovery only adds eight distinct safe configured routes.
+        // A primary read past its relay limit is incomplete, which stops
+        // recovery before it proves deletions on these routes. Recovery only
+        // adds eight distinct safe configured routes.
         let searched = self.relay_plane.retain_safe_discovered_endpoints(
             searched.to_vec(),
             "KeyPackage recovery searched routes",

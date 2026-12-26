@@ -10089,7 +10089,7 @@ async fn member_inbox_is_resolved_on_discovered_outbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn account_outbox_route_cap_keeps_usable_first_hop_metadata() {
+async fn account_outboxes_past_one_route_are_read_in_full_routes() {
     let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let account_id = accounts[0].account_id_hex.clone();
     let outboxes = (0..17)
@@ -10124,7 +10124,7 @@ async fn account_outbox_route_cap_keeps_usable_first_hop_metadata() {
             vec![TransportEndpoint("wss://directory.example".into())],
         )
         .await
-        .expect("the outbox route cap must not discard complete first-hop metadata");
+        .expect("an outbox list longer than one route must resolve");
 
     assert_eq!(status.nip65.relays, outboxes);
     assert_eq!(status.inbox.relays, vec![inbox]);
@@ -10134,11 +10134,15 @@ async fn account_outbox_route_cap_keeps_usable_first_hop_metadata() {
         .unwrap()
         .expect("observed relay metadata must remain durable");
     assert_eq!(cached.relay_lists.inbox.relays, vec![inbox]);
-    assert_eq!(
-        fetcher.requests.lock().unwrap().len(),
-        1,
-        "the oversized discovered route must fail closed before a second dial"
-    );
+    let mut routes = fetcher
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.endpoints.len())
+        .collect::<Vec<_>>();
+    routes.sort();
+    assert_eq!(routes, vec![1, 1, 16]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10273,13 +10277,13 @@ async fn directory_relay_persistence_preserves_newer_signed_empty_lists() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn account_outbox_route_cap_without_inbox_remains_unknown() {
+async fn account_outboxes_past_the_read_limit_without_inbox_remain_unknown() {
     let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let id = &accounts[0].account_id_hex;
     *fetcher.events.lock().unwrap() = vec![NostrTransportEvent::new_unsigned(
         id.clone(),
         KIND_NIP65_RELAY_LIST,
-        (0..17)
+        (0..33)
             .map(|index| {
                 vec![
                     "r".into(),
@@ -10307,9 +10311,9 @@ async fn account_outbox_route_cap_without_inbox_remains_unknown() {
         .directory_entry_for_account_id(id)
         .unwrap()
         .unwrap();
-    assert_eq!(cached.relay_lists.nip65.relays.len(), 17);
+    assert_eq!(cached.relay_lists.nip65.relays.len(), 33);
     assert!(cached.relay_lists.inbox.relays.is_empty());
-    assert_eq!(fetcher.requests.lock().unwrap().len(), 1);
+    assert_eq!(fetcher.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10959,89 +10963,84 @@ async fn partial_invite_route_retry() {
     assert_eq!(client.group_mls_state(&group).unwrap(), before_fault);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_member_is_partial() {
-    for kind in [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST] {
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
-        let tag = if kind == KIND_NIP65_RELAY_LIST {
-            "r"
-        } else {
-            "relay"
-        };
-        for event in fetcher.events.lock().unwrap().iter_mut() {
-            if event.kind == kind && event.pubkey == accounts[1].account_id_hex {
-                event.tags = (0..17)
-                    .map(|index| vec![tag.into(), format!("wss://outbox-{index}.example")])
-                    .collect();
-            }
+async fn oversized_member_inbox_is_partial() {
+    let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    for event in fetcher.events.lock().unwrap().iter_mut() {
+        if event.kind == KIND_MARMOT_INBOX_RELAY_LIST && event.pubkey == accounts[1].account_id_hex
+        {
+            event.tags = (0..17)
+                .map(|index| vec!["relay".into(), format!("wss://inbox-{index}.example")])
+                .collect();
         }
-        app.directory()
-            .prewarm_group_member_key_packages(&[accounts[1].account_id_hex.as_str()])
-            .await
-            .expect_err("an inadmissible route is not ready for prewarm reuse");
-        let creator = app
-            .account_home()
-            .create_account("route-cap-creator")
-            .unwrap();
-        let mut client = app.client(&creator.label).await.unwrap();
-        let result = client
-            .create_group(
-                "partial route cap",
-                &[&accounts[0].account_id_hex, &accounts[1].account_id_hex],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            result.member_outcomes,
-            vec![
-                MemberResolutionOutcome {
-                    account_id_hex: accounts[0].account_id_hex.clone(),
-                    status: MemberResolutionStatus::Selected,
-                    selected_device_count: 1,
-                },
-                MemberResolutionOutcome {
-                    account_id_hex: accounts[1].account_id_hex.clone(),
-                    status: MemberResolutionStatus::Incomplete,
-                    selected_device_count: 0,
-                },
-            ]
-        );
-        let group = result.operation.unwrap();
-        let mut roster = client
-            .members(&group)
-            .unwrap()
-            .into_iter()
-            .map(|member| member.member_id_hex)
-            .collect::<Vec<_>>();
-        let mut expected = vec![creator.account_id_hex, accounts[0].account_id_hex.clone()];
-        roster.sort();
-        expected.sort();
-        assert_eq!(roster, expected);
-        for event in fetcher.events.lock().unwrap().iter_mut() {
-            if event.kind == kind && event.pubkey == accounts[1].account_id_hex {
-                event.tags = vec![vec![tag.into(), "wss://shared.example".into()]];
-                event.created_at += 1;
-            }
-        }
-        let retry = client
-            .invite_members(&group, &[accounts[1].account_id_hex.as_str()])
-            .await
-            .unwrap();
-        assert!(retry.operation.is_some());
-        assert_eq!(
-            retry.member_outcomes[0].status,
-            MemberResolutionStatus::Selected
-        );
-        expected.push(accounts[1].account_id_hex.clone());
-        expected.sort();
-        let mut roster = client
-            .members(&group)
-            .unwrap()
-            .into_iter()
-            .map(|member| member.member_id_hex)
-            .collect::<Vec<_>>();
-        roster.sort();
-        assert_eq!(roster, expected);
     }
+    app.directory()
+        .prewarm_group_member_key_packages(&[accounts[1].account_id_hex.as_str()])
+        .await
+        .expect_err("an inadmissible route is not ready for prewarm reuse");
+    let creator = app
+        .account_home()
+        .create_account("route-cap-creator")
+        .unwrap();
+    let mut client = app.client(&creator.label).await.unwrap();
+    let result = client
+        .create_group(
+            "partial route cap",
+            &[&accounts[0].account_id_hex, &accounts[1].account_id_hex],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.member_outcomes,
+        vec![
+            MemberResolutionOutcome {
+                account_id_hex: accounts[0].account_id_hex.clone(),
+                status: MemberResolutionStatus::Selected,
+                selected_device_count: 1,
+            },
+            MemberResolutionOutcome {
+                account_id_hex: accounts[1].account_id_hex.clone(),
+                status: MemberResolutionStatus::Incomplete,
+                selected_device_count: 0,
+            },
+        ]
+    );
+    let group = result.operation.unwrap();
+    let mut roster = client
+        .members(&group)
+        .unwrap()
+        .into_iter()
+        .map(|member| member.member_id_hex)
+        .collect::<Vec<_>>();
+    let mut expected = vec![creator.account_id_hex, accounts[0].account_id_hex.clone()];
+    roster.sort();
+    expected.sort();
+    assert_eq!(roster, expected);
+    for event in fetcher.events.lock().unwrap().iter_mut() {
+        if event.kind == KIND_MARMOT_INBOX_RELAY_LIST && event.pubkey == accounts[1].account_id_hex
+        {
+            event.tags = vec![vec!["relay".into(), "wss://shared.example".into()]];
+            event.created_at += 1;
+        }
+    }
+    let retry = client
+        .invite_members(&group, &[accounts[1].account_id_hex.as_str()])
+        .await
+        .unwrap();
+    assert!(retry.operation.is_some());
+    assert_eq!(
+        retry.member_outcomes[0].status,
+        MemberResolutionStatus::Selected
+    );
+    expected.push(accounts[1].account_id_hex.clone());
+    expected.sort();
+    let mut roster = client
+        .members(&group)
+        .unwrap()
+        .into_iter()
+        .map(|member| member.member_id_hex)
+        .collect::<Vec<_>>();
+    roster.sort();
+    assert_eq!(roster, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
