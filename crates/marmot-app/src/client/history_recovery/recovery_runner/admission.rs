@@ -641,6 +641,7 @@ impl<'t> Admission<'t> {
         Ok(routes)
     }
 
+    #[cfg(test)]
     pub(super) fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
         Ok(self.live_fences_snapshot()?.fences)
     }
@@ -1526,6 +1527,7 @@ fn bounded(mut fences: Vec<RecoveryCoverageRange>, per_unit: usize) -> Vec<Recov
 /// while the account breaker pauses the runner: a live frame opened ahead of
 /// its sender's owed messages can put them past the ratchet's out-of-order
 /// window, where no owner can open them.
+#[cfg(test)]
 pub(crate) fn live_fences(turn: &DebtTurn<'_>) -> StorageResult<Vec<LiveFence>> {
     Admission::new(turn).live_fences()
 }
