@@ -27,19 +27,25 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::Directory;
-use super::cache::{DirectoryCache, DirectorySearchGraphRecord, SEARCH_GRAPH_PROFILE_TTL_SECONDS};
+use super::cache::{
+    DirectorySearchGraphRecord, PROFILE_QUERY_BATCH_SIZE, SEARCH_GRAPH_PROFILE_TTL_SECONDS,
+};
 use super::config::HttpClientBuilder;
 use super::observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, ObservedUnit};
 use super::open_ranking::{RankedPubkey, search_ranked_pubkeys};
 use super::records::{
-    UserDirectoryRecord, UserDirectorySearchResult, latest_follow_list_from_records,
-    latest_fresh_profiles_from_records, profile_from_record, user_record_match,
+    UserDirectoryRecord, UserDirectorySearchResult, UserProfileMetadata,
+    latest_follow_list_from_records, latest_fresh_profiles_from_records, profile_from_record,
+    user_record_match,
 };
 use super::resources::DirectoryResources;
 use crate::error::DirectoryError;
 use crate::error::blocking_directory_task;
-use crate::ids::parse_account_id_hex;
-use crate::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, relay_list_state_from_event};
+use crate::ids::{npub_for_account_id, parse_account_id_hex};
+use crate::{
+    AccountRelayListStatus, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
+    relay_list_state_from_event,
+};
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
 use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
 
@@ -907,9 +913,7 @@ async fn cache_resolved_profiles<R: DirectoryResources + DirectoryObserver>(
     let directory = directory.clone();
     blocking_directory_task(move || {
         for cache in directory.resources.current_caches()? {
-            for record in &resolved {
-                cache.put_search_graph_record(record, now)?;
-            }
+            cache.put_search_graph_records(&resolved, now)?;
         }
         Ok(())
     })
@@ -920,64 +924,119 @@ async fn cache_resolved_profiles<R: DirectoryResources + DirectoryObserver>(
 /// still need a profile fetched. A cached record without a profile counts as
 /// needing one.
 ///
-/// Reads both tiers: the promoted directory for accounts the user has actually
-/// interacted with, then the un-promoted search graph for strangers an earlier
-/// search resolved. The second tier is what makes a repeat search warm; its
-/// profiles expire, so a hit here is fresh by construction.
+/// Reads both tiers in chunked batches: the promoted directory for accounts
+/// the user has actually interacted with (first account cache with a row wins,
+/// and shared storage replaces a missing or strictly older profile), then the
+/// un-promoted search graph for strangers an earlier search resolved. The
+/// second tier is what makes a repeat search warm; its profiles expire, so a
+/// hit here is fresh by construction.
 async fn partition_locally_known<R: DirectoryResources + DirectoryObserver>(
     directory: &Directory<R>,
     frontier: &[String],
     now: i64,
 ) -> Result<(Vec<UserDirectoryRecord>, Vec<String>), DirectoryError> {
+    if frontier.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let directory = directory.clone();
     let frontier = frontier.to_vec();
     blocking_directory_task(move || {
         let caches = directory.resources.current_caches()?;
         let shared_storage = directory.resources.shared_storage()?;
-        let local_accounts = directory.local_accounts_by_id()?;
-        let mut known = Vec::new();
-        let mut missing = Vec::new();
+
+        let mut unique_ids = frontier.clone();
+        unique_ids.sort();
+        unique_ids.dedup();
+
+        let mut promoted =
+            HashMap::<String, Option<UserProfileMetadata>>::with_capacity(unique_ids.len());
+        if let Some((first, rest)) = caches.split_first() {
+            promoted.extend(first.full_profiles_for_ids(&unique_ids)?);
+            if !rest.is_empty() {
+                let mut missing_promoted: Vec<String> = unique_ids
+                    .iter()
+                    .filter(|id| !promoted.contains_key(id.as_str()))
+                    .cloned()
+                    .collect();
+                for cache in rest {
+                    if missing_promoted.is_empty() {
+                        break;
+                    }
+                    promoted.extend(cache.full_profiles_for_ids(&missing_promoted)?);
+                    // The first cache row wins even when it contains no profile.
+                    missing_promoted.retain(|id| !promoted.contains_key(id));
+                }
+            }
+        }
+        for chunk in unique_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
+            for record in shared_storage.directory_profiles_for_ids(chunk)? {
+                let Some(json) = record.profile_json else {
+                    continue;
+                };
+                let candidate: UserProfileMetadata = serde_json::from_str(&json)?;
+                let slot = promoted.entry(record.account_id_hex).or_default();
+                // Match merge_directory_entries: account-cache ties win.
+                if slot
+                    .as_ref()
+                    .is_none_or(|current| candidate.created_at > current.created_at)
+                {
+                    *slot = Some(candidate);
+                }
+            }
+        }
+
+        let mut resolved = HashMap::<String, (String, String, UserProfileMetadata)>::with_capacity(
+            unique_ids.len(),
+        );
+        let mut unpromoted = Vec::new();
+        for id in &unique_ids {
+            match promoted.remove(id).flatten() {
+                Some(profile) => {
+                    let canonical = parse_account_id_hex(id)?;
+                    let npub = npub_for_account_id(&canonical)?;
+                    resolved.insert(id.clone(), (canonical, npub, profile));
+                }
+                None => unpromoted.push(id.clone()),
+            }
+        }
+
+        for cache in &caches {
+            if unpromoted.is_empty() {
+                break;
+            }
+            for (id, npub, profile) in cache.search_graph_profiles_for_ids(&unpromoted, now)? {
+                resolved.insert(id.clone(), (id, npub, profile));
+            }
+            unpromoted.retain(|id| !resolved.contains_key(id));
+        }
+
+        let all_unique = unique_ids.len() == frontier.len();
+        let mut known = Vec::with_capacity(resolved.len());
+        let mut missing = Vec::with_capacity(frontier.len().saturating_sub(resolved.len()));
         for account_id_hex in frontier {
-            let promoted = directory.directory_entry_for_account_id_with_handles(
-                &account_id_hex,
-                &caches,
-                &shared_storage,
-                &local_accounts,
-            )?;
-            let record = match promoted {
-                Some(record) if record.profile.is_some() => Some(record),
-                _ => search_graph_profile(&caches, &account_id_hex, now)?,
+            let entry = if all_unique {
+                resolved.remove(&account_id_hex)
+            } else {
+                resolved.get(&account_id_hex).cloned()
             };
-            match record {
-                Some(record) => known.push(record),
+            match entry {
+                Some((account_id_hex, npub, profile)) => known.push(UserDirectoryRecord {
+                    account_id_hex,
+                    npub,
+                    local_account: None,
+                    profile: Some(profile),
+                    follows: Vec::new(),
+                    follow_source_relays: Vec::new(),
+                    follows_created_at: 0,
+                    relay_lists: AccountRelayListStatus::empty(),
+                    key_package: None,
+                }),
                 None => missing.push(account_id_hex),
             }
         }
         Ok((known, missing))
     })
     .await
-}
-
-/// The first un-promoted search-graph record carrying an unexpired profile.
-///
-/// Reads the search graph directly rather than through
-/// [`DirectoryCache::search_record`]. That helper answers from the promoted
-/// directory first, and the only callers who reach here have already found a
-/// promoted row without a profile -- so going through it would hand the same
-/// profile-less row straight back and hide the cached profile behind it.
-fn search_graph_profile(
-    caches: &[DirectoryCache],
-    account_id_hex: &str,
-    now: i64,
-) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
-    for cache in caches {
-        if let Some(record) = cache.search_graph_record(account_id_hex, now)?
-            && record.profile.is_some()
-        {
-            return Ok(Some(record));
-        }
-    }
-    Ok(None)
 }
 
 /// Fetch `kind:0` profiles for one batch of pubkeys and shape the batch into
@@ -1145,21 +1204,37 @@ async fn partition_cached_follows<R: DirectoryResources + DirectoryObserver>(
     directory: &Directory<R>,
     frontier: &[String],
 ) -> Result<(Vec<Vec<String>>, Vec<String>), DirectoryError> {
+    if frontier.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let directory = directory.clone();
     let frontier = frontier.to_vec();
     blocking_directory_task(move || {
         let caches = directory.resources.current_caches()?;
-        let mut cached = Vec::new();
-        let mut unknown = Vec::new();
-        for account_id_hex in frontier {
-            let mut follows = None;
-            for cache in &caches {
-                if let Some(known) = cache.search_graph_follows(&account_id_hex)? {
-                    follows = Some(known);
-                    break;
-                }
+        let mut unique_ids = frontier.clone();
+        unique_ids.sort();
+        unique_ids.dedup();
+
+        let mut known_by_id = HashMap::<String, Vec<String>>::with_capacity(unique_ids.len());
+        let mut missing = unique_ids.clone();
+        for cache in &caches {
+            if missing.is_empty() {
+                break;
             }
-            match follows {
+            known_by_id.extend(cache.search_graph_follows_for_ids(&missing)?);
+            missing.retain(|id| !known_by_id.contains_key(id));
+        }
+
+        let all_unique = unique_ids.len() == frontier.len();
+        let mut cached = Vec::with_capacity(known_by_id.len());
+        let mut unknown = Vec::with_capacity(frontier.len().saturating_sub(known_by_id.len()));
+        for account_id_hex in frontier {
+            let entry = if all_unique {
+                known_by_id.remove(&account_id_hex)
+            } else {
+                known_by_id.get(&account_id_hex).cloned()
+            };
+            match entry {
                 Some(follows) => cached.push(follows),
                 None => unknown.push(account_id_hex),
             }
@@ -1995,5 +2070,364 @@ mod tests {
         sort_user_search_results(&mut results);
 
         assert_eq!(results[0].npub, "npub-higher-provider-rank");
+    }
+
+    #[tokio::test]
+    async fn search_partition_and_cache_batch_sqlite_work_and_match_precedence() {
+        use crate::cache::DirectoryCache;
+        use crate::records::public_directory_user_record;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct MultiCacheResources {
+            account: crate::DirectoryAccount,
+            caches: Vec<DirectoryCache>,
+            shared: storage_sqlite::SqliteSharedStorage,
+        }
+
+        impl DirectoryResources for MultiCacheResources {
+            fn local_accounts(&self) -> Result<Vec<crate::DirectoryAccount>, DirectoryError> {
+                Ok(vec![self.account.clone()])
+            }
+            fn account_id_for_label(&self, _: &str) -> Result<String, DirectoryError> {
+                Ok(self.account.account_id_hex.clone())
+            }
+            fn current_caches(&self) -> Result<Vec<DirectoryCache>, DirectoryError> {
+                Ok(self.caches.clone())
+            }
+            fn cache_for_account(
+                &self,
+                _: &crate::DirectoryAccount,
+            ) -> Result<DirectoryCache, DirectoryError> {
+                Ok(self.caches[0].clone())
+            }
+            fn shared_storage(
+                &self,
+            ) -> Result<storage_sqlite::SqliteSharedStorage, DirectoryError> {
+                Ok(self.shared.clone())
+            }
+            fn directory_entry_changed(&self, _: &str) {}
+            fn account_key_package_published(&self, _: &str) {}
+        }
+
+        struct NoopObservation;
+        impl DirectoryObservation for NoopObservation {
+            fn counts_only(self) -> Self {
+                self
+            }
+            fn count(&self, _: &str, _: ObservedUnit, _: u64) {}
+            fn directory_sample(&self, _: &str, _: &str, _: u64) {}
+            fn finish(self, _: &str) {}
+            fn discard(self) {}
+        }
+
+        impl DirectoryObserver for MultiCacheResources {
+            type Observation = NoopObservation;
+            fn begin(
+                &self,
+                _: ObservedFamily,
+                _: &'static str,
+                _: ObservedUnit,
+            ) -> Option<Self::Observation> {
+                None
+            }
+        }
+
+        let cache0 = crate::cache::fixture::in_memory().resources.cache;
+        let cache1 = crate::cache::fixture::in_memory().resources.cache;
+        let shared = storage_sqlite::SqliteSharedStorage::in_memory().unwrap();
+        let now = 1_700_000_000_i64;
+
+        let make_profile = |name: &str, created_at: u64| UserProfileMetadata {
+            name: Some(name.to_owned()),
+            created_at,
+            ..Default::default()
+        };
+        let make_promoted = |id: &str, profile: Option<UserProfileMetadata>| UserDirectoryRecord {
+            account_id_hex: id.to_owned(),
+            npub: npub_for_account_id_lossy(id),
+            local_account: None,
+            profile,
+            follows: Vec::new(),
+            follow_source_relays: Vec::new(),
+            follows_created_at: 0,
+            relay_lists: AccountRelayListStatus::empty(),
+            key_package: None,
+        };
+        let make_graph = |id: &str, name: &str, expiry: Option<u64>| DirectorySearchGraphRecord {
+            account_id_hex: id.to_owned(),
+            npub: npub_for_account_id_lossy(id),
+            profile: Some(make_profile(name, 10)),
+            follows: None,
+            metadata_updated_at: Some(10),
+            metadata_expires_at: expiry,
+        };
+
+        let id = |n: usize| format!("{n:064x}");
+        // 1: cache0 profile-less promoted row blocks cache1 promoted row, but shared fills it.
+        let id_null_cache0_shared = id(1);
+        cache0
+            .put(&make_promoted(&id_null_cache0_shared, None))
+            .unwrap();
+        cache1
+            .put(&make_promoted(
+                &id_null_cache0_shared,
+                Some(make_profile("cache1-blocked", 999)),
+            ))
+            .unwrap();
+        shared
+            .put_public_directory_user(
+                &public_directory_user_record(&make_promoted(
+                    &id_null_cache0_shared,
+                    Some(make_profile("shared-fills", 50)),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // 2: cache0 profile-less promoted row blocks cache1 promoted row; falls through to graph.
+        let id_null_cache0_graph = id(2);
+        cache0
+            .put(&make_promoted(&id_null_cache0_graph, None))
+            .unwrap();
+        cache1
+            .put(&make_promoted(
+                &id_null_cache0_graph,
+                Some(make_profile("cache1-promoted-blocked", 999)),
+            ))
+            .unwrap();
+        cache1
+            .put_search_graph_record(
+                &make_graph(
+                    &id_null_cache0_graph,
+                    "cache1-graph",
+                    Some((now + 60) as u64),
+                ),
+                now,
+            )
+            .unwrap();
+
+        // 3: equal created_at tie -> account cache wins over shared.
+        let id_tie = id(3);
+        cache0
+            .put(&make_promoted(
+                &id_tie,
+                Some(make_profile("cache0-tie", 200)),
+            ))
+            .unwrap();
+        shared
+            .put_public_directory_user(
+                &public_directory_user_record(&make_promoted(
+                    &id_tie,
+                    Some(make_profile("shared-tie", 200)),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // 4: strictly newer shared profile beats cache0.
+        let id_shared_newer = id(4);
+        cache0
+            .put(&make_promoted(
+                &id_shared_newer,
+                Some(make_profile("cache0-old", 200)),
+            ))
+            .unwrap();
+        shared
+            .put_public_directory_user(
+                &public_directory_user_record(&make_promoted(
+                    &id_shared_newer,
+                    Some(make_profile("shared-new", 201)),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // 5: cache0 expired search-graph profile falls through to cache1 unexpired search-graph.
+        let id_expired_fallback = id(5);
+        cache0
+            .put_search_graph_record(
+                &make_graph(&id_expired_fallback, "cache0-expired", Some(now as u64)),
+                now,
+            )
+            .unwrap();
+        cache1
+            .put_search_graph_record(
+                &make_graph(&id_expired_fallback, "cache1-fresh", Some((now + 1) as u64)),
+                now,
+            )
+            .unwrap();
+
+        // 6..=55: 50 additional promoted rows in cache0 to exercise batch query bounds.
+        for n in 6..=55 {
+            cache0
+                .put(&make_promoted(
+                    &id(n),
+                    Some(make_profile(&format!("bulk-{n}"), 100)),
+                ))
+                .unwrap();
+        }
+        let id_missing = id(99);
+
+        // Follow-list precedence:
+        // id(1): cache0 known-empty wins over cache1 populated.
+        // id(2): cache0 unknown (follows_known=0) falls through to cache1 populated.
+        // id(99): unknown everywhere.
+        let follow_target = id(500);
+        cache0
+            .remember_search_graph_follows(
+                &id_null_cache0_shared,
+                &npub_for_account_id_lossy(&id_null_cache0_shared),
+                &[],
+                10,
+                false,
+            )
+            .unwrap();
+        cache1
+            .remember_search_graph_follows(
+                &id_null_cache0_shared,
+                &npub_for_account_id_lossy(&id_null_cache0_shared),
+                std::slice::from_ref(&follow_target),
+                20,
+                false,
+            )
+            .unwrap();
+        cache1
+            .remember_search_graph_follows(
+                &id_null_cache0_graph,
+                &npub_for_account_id_lossy(&id_null_cache0_graph),
+                std::slice::from_ref(&follow_target),
+                30,
+                false,
+            )
+            .unwrap();
+
+        let resources = MultiCacheResources {
+            account: crate::DirectoryAccount {
+                account_id_hex: id(999),
+                label: "multi".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            caches: vec![cache0.clone(), cache1.clone()],
+            shared,
+        };
+        let directory = Directory::new(
+            resources,
+            crate::DirectoryConfig {
+                directory_relays: vec![],
+                default_relays: vec![],
+                discovery_indexers: vec![],
+                max_future_skew: Duration::from_secs(60),
+                open_ranking: None,
+                fallback_seeds: vec![],
+                http_builder: || Err("test HTTP builder unused"),
+                test_clock: None,
+            },
+            transport_nostr::MarmotRelayPlane::full_history(),
+            crate::DirectoryState::default(),
+        );
+
+        let selects = Arc::new(AtomicUsize::new(0));
+        let begins = Arc::new(AtomicUsize::new(0));
+        let install_trace = |cache: &DirectoryCache| {
+            let s = selects.clone();
+            let b = begins.clone();
+            cache
+                .lock()
+                .unwrap()
+                .trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(move |event: TraceEvent<'_>| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            if sql.starts_with("SELECT") {
+                                s.fetch_add(1, Ordering::SeqCst);
+                            } else if sql.starts_with("BEGIN") {
+                                b.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }),
+                )
+                .unwrap();
+        };
+        install_trace(&cache0);
+        install_trace(&cache1);
+
+        // Include duplicate id_tie to verify duplicate frontier entries preserve order.
+        let mut frontier = vec![
+            id_null_cache0_shared.clone(),
+            id_null_cache0_graph.clone(),
+            id_tie.clone(),
+            id_shared_newer.clone(),
+            id_expired_fallback.clone(),
+            id_missing.clone(),
+            id_tie.clone(),
+        ];
+        frontier.extend((6..=55).map(id));
+
+        let (known, missing) = partition_locally_known(&directory, &frontier, now)
+            .await
+            .unwrap();
+        let profile_selects = selects.swap(0, Ordering::SeqCst);
+        assert!(
+            profile_selects <= 4,
+            "expected <= 4 cache SELECTs across 57-account frontier, got {profile_selects}"
+        );
+        assert_eq!(missing, vec![id_missing.clone()]);
+        assert_eq!(known.len(), 56);
+        let name_at = |idx: usize| {
+            known[idx]
+                .profile
+                .as_ref()
+                .and_then(|p| p.name.as_deref())
+                .unwrap()
+        };
+        assert_eq!(name_at(0), "shared-fills");
+        assert_eq!(name_at(1), "cache1-graph");
+        assert_eq!(name_at(2), "cache0-tie");
+        assert_eq!(name_at(3), "shared-new");
+        assert_eq!(name_at(4), "cache1-fresh");
+        assert_eq!(name_at(5), "cache0-tie");
+
+        let (cached_follows, unknown_follows) = partition_cached_follows(&directory, &frontier)
+            .await
+            .unwrap();
+        let follow_selects = selects.swap(0, Ordering::SeqCst);
+        assert_eq!(
+            follow_selects, 2,
+            "expected 1 SELECT per cache for 57-account follow frontier"
+        );
+        assert_eq!(cached_follows[0], Vec::<String>::new());
+        assert_eq!(cached_follows[1], vec![follow_target.clone()]);
+        assert!(unknown_follows.contains(&id_missing));
+
+        let to_cache: Vec<UserDirectoryRecord> = (100..140)
+            .map(|n| make_promoted(&id(n), Some(make_profile(&format!("net-{n}"), 500))))
+            .chain(std::iter::once(make_promoted(&id(140), None)))
+            .collect();
+        begins.store(0, Ordering::SeqCst);
+        selects.store(0, Ordering::SeqCst);
+        cache_resolved_profiles(&directory, &to_cache, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            begins.swap(0, Ordering::SeqCst),
+            2,
+            "expected 1 SQLite transaction per cache for 40 cached profiles"
+        );
+        assert_eq!(
+            selects.swap(0, Ordering::SeqCst),
+            0,
+            "expected 0 SELECT probes during profile-only search-graph writes"
+        );
+
+        for cache in [&cache0, &cache1] {
+            cache
+                .lock()
+                .unwrap()
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+        }
     }
 }
