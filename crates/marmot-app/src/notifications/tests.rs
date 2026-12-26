@@ -3227,11 +3227,16 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
     ] {
         assert!(receive(&mut chat, kind, tags, content).is_none(), "{name}");
     }
-    assert_eq!(
-        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state).unwrap(),
-        None,
-        "a group-state notice is never a direct mention"
-    );
+    // A removal notice is not a direct mention, but losing access must still
+    // reach the user (mdk#4906); every other kind above stays dropped.
+    let removed_update =
+        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state)
+            .unwrap()
+            .expect("self-removal notifies under DirectMentionsOnly");
+    assert!(matches!(
+        removed_update.trigger,
+        NotificationTrigger::RemovedFromGroup
+    ));
     let update = receive(
         &mut chat,
         MARMOT_APP_EVENT_KIND_CHAT,
@@ -4020,6 +4025,84 @@ fn group_state_live_classification_respects_settings_and_mute() {
         ),
         "disabled local notifications must suppress membership notifications"
     );
+}
+
+/// mdk#4906: a `DirectMentionsOnly` chat must not swallow the notice that
+/// this account was removed from the group, while admin-change notices
+/// stay dropped there.
+#[test]
+fn removed_from_group_notice_passes_direct_mentions_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let account_label = "alice";
+    let local = app
+        .account_home()
+        .create_account(account_label)
+        .unwrap()
+        .account_id_hex;
+    let actor = "bb".repeat(32);
+    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
+    let group_id_hex = hex::encode(group_id.as_slice());
+
+    let mut resolver = NotificationResolver::default();
+    seed_group_state_resolver(
+        &app,
+        &mut resolver,
+        account_label,
+        &group_id_hex,
+        Some(&actor),
+        false,
+    );
+    app.set_chat_notification_mode(
+        account_label,
+        &group_id_hex,
+        crate::ChatNotificationMode::DirectMentionsOnly,
+    )
+    .unwrap();
+    // The resolver caches the chat filter on first use; drop that cache so
+    // the mode written above is the one this test actually exercises.
+    resolver
+        .chat_filters
+        .retain(|(label, _), _| label != account_label);
+
+    let removed = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
+        account_id_hex: local.clone(),
+        account_label: account_label.to_owned(),
+        event: group_state_event(
+            group_id.clone(),
+            Some(&actor),
+            cgka_traits::engine::GroupStateChange::MemberRemoved {
+                member: member_id_from_hex(&local),
+            },
+        ),
+    });
+    let update = notification_update_from_event_cached(&app, &mut resolver, &removed)
+        .unwrap()
+        .expect("self-removal must notify even in DirectMentionsOnly");
+    assert!(matches!(
+        update.trigger,
+        NotificationTrigger::RemovedFromGroup
+    ));
+
+    for change in [
+        cgka_traits::engine::GroupStateChange::AdminAdded {
+            member: member_id_from_hex(&local),
+        },
+        cgka_traits::engine::GroupStateChange::AdminRemoved {
+            member: member_id_from_hex(&local),
+        },
+    ] {
+        let event = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
+            account_id_hex: local.clone(),
+            account_label: account_label.to_owned(),
+            event: group_state_event(group_id.clone(), Some(&actor), change),
+        });
+        assert_eq!(
+            notification_update_from_event_cached(&app, &mut resolver, &event).unwrap(),
+            None,
+            "admin-change notices stay dropped under DirectMentionsOnly"
+        );
+    }
 }
 
 #[test]
