@@ -2347,7 +2347,6 @@ impl MarmotApp {
         //    signer rejection cannot leave a half-published repair.
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         let nostr_signer = signer.as_nostr_signer();
-        let mut publish_kinds: Vec<u64> = Vec::new();
         let mut requests: Vec<NostrEventPublishRequest> = Vec::new();
         for event_plan in [&planned.inbox_event, &planned.nip65_event]
             .into_iter()
@@ -2363,7 +2362,6 @@ impl MarmotApp {
             let signed = self
                 .sign_replaceable_identity_event_unadopted(label, nostr_signer.clone(), &unsigned)
                 .await?;
-            publish_kinds.push(event_plan.kind);
             requests.push(NostrEventPublishRequest {
                 endpoints: endpoints.clone(),
                 event: signed,
@@ -2409,7 +2407,12 @@ impl MarmotApp {
         // Process acknowledged relay outcomes BEFORE touching local directory
         // storage so a transient local storage read/write error never discards
         // externally confirmed publications.
-        let mut completion = QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
+        let results = self.complete_published_batch(
+            QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
+            &requests,
+            outcomes,
+            |_| "relay acknowledged zero relay-repair list events".to_owned(),
+        );
         let mut status = match self
             .directory()
             .account_relay_list_status_for_account_id(&account.account_id_hex)
@@ -2433,13 +2436,11 @@ impl MarmotApp {
         let mut inbox_error: Option<AppError> = None;
         let mut nip65_error: Option<AppError> = None;
 
-        for ((kind, request), outcome) in publish_kinds.into_iter().zip(requests).zip(outcomes) {
-            match outcome {
-                Ok(publish_outcome) if !publish_outcome.accepted.is_empty() => {
-                    self.record_acknowledged_relay_list_head(&request.event);
-                    completion.add(&request.event, &request.endpoints, &publish_outcome);
+        for (request, result) in requests.into_iter().zip(results) {
+            match result {
+                Ok(()) => {
                     if let Some(state) = relay_list_state_from_event(&request.event) {
-                        match kind {
+                        match request.event.kind {
                             KIND_MARMOT_INBOX_RELAY_LIST => {
                                 status.inbox = state;
                                 inbox_published = true;
@@ -2455,28 +2456,15 @@ impl MarmotApp {
                     }
                     confirmed_events.push(request.event);
                 }
-                Ok(_) => {
-                    let error = AppError::Publish(
-                        "relay acknowledged zero relay-repair list events".to_owned(),
-                    );
-                    if kind == KIND_MARMOT_INBOX_RELAY_LIST {
+                Err(error) => {
+                    if request.event.kind == KIND_MARMOT_INBOX_RELAY_LIST {
                         inbox_error = Some(error);
                     } else {
                         nip65_error = Some(error);
                     }
                 }
-                Err(error) => {
-                    let app_error = AppError::from(error);
-                    if kind == KIND_MARMOT_INBOX_RELAY_LIST {
-                        inbox_error = Some(app_error);
-                    } else {
-                        nip65_error = Some(app_error);
-                    }
-                }
             }
         }
-
-        self.spawn_quorum_cancelled_delivery(completion);
 
         // Rule 4 of multi-step-state-changes.md: zero confirmed publications is
         // always an error and leaves local directory state untouched.

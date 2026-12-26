@@ -3617,7 +3617,9 @@ impl MarmotApp {
                     record_kinds[index]
                 )
             },
-        )?;
+        )
+        .into_iter()
+        .collect::<Result<(), _>>()?;
         let mut status = AccountRelayListStatus {
             complete: false,
             missing: Vec::new(),
@@ -4238,7 +4240,9 @@ impl MarmotApp {
             &requests,
             outcomes,
             |_| "relay acknowledged zero account relay-list events".to_owned(),
-        )?;
+        )
+        .into_iter()
+        .collect::<Result<(), _>>()?;
 
         // The signed replaceable events above are the authoritative effect of
         // this operation. Persist their declared state directly after every
@@ -4274,6 +4278,8 @@ impl MarmotApp {
         Ok(status)
     }
 
+    /// Completes a batch that was already sent, with one result per record in
+    /// order. An acknowledged record is completed even when another one fails.
     fn complete_published_batch(
         &self,
         mut completion: QuorumCancelledDelivery,
@@ -4285,26 +4291,23 @@ impl MarmotApp {
             >,
         >,
         no_ack: impl Fn(usize) -> String,
-    ) -> Result<(), AppError> {
-        // Every record was already sent. Complete the acknowledged ones even
-        // when another record fails, then report the first failure.
-        let mut failure = None;
-        for (index, (outcome, request)) in outcomes.into_iter().zip(requests).enumerate() {
-            match outcome {
+    ) -> Vec<Result<(), AppError>> {
+        let results = outcomes
+            .into_iter()
+            .zip(requests)
+            .enumerate()
+            .map(|(index, (outcome, request))| match outcome {
                 Ok(outcome) if !outcome.accepted.is_empty() => {
                     self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &outcome);
+                    Ok(())
                 }
-                Ok(_) => {
-                    failure.get_or_insert_with(|| AppError::Publish(no_ack(index)));
-                }
-                Err(error) => {
-                    failure.get_or_insert(error.into());
-                }
-            }
-        }
+                Ok(_) => Err(AppError::Publish(no_ack(index))),
+                Err(error) => Err(error.into()),
+            })
+            .collect();
         self.spawn_quorum_cancelled_delivery(completion);
-        failure.map_or(Ok(()), Err)
+        results
     }
 
     /// Validate caller-owned relay-list declarations without applying the dial
