@@ -33,6 +33,8 @@ use storage_sqlite::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::MediaUploadRequest;
 use crate::groups::{
     GroupConfirmationProjection, add_group, fail_if_publish_failed, publish_failure_error,
     send_summary_from_effects, validate_group_profile,
@@ -56,8 +58,8 @@ use crate::{
     AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState, AppQuarantinedGroup,
     AppRoutingState, AppRuntime, AppTransportRouting, CanonicalCreatedGroup,
     GroupInviteDeclineResult, MarmotApp, MarmotRelayPlane, MarmotRelayPlaneAccountAdapter,
-    MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
-    PendingWelcomeDelivery, SelfMembership, SendSummary,
+    MediaAttachmentReference, MediaDownloadResult, MediaUploadResult, PendingWelcomeDelivery,
+    SelfMembership, SendSummary,
 };
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
@@ -3182,13 +3184,7 @@ impl AppClient {
     /// Any Welcome that misses its acknowledgement policy is reported through
     /// `WelcomeDeliveryPending` and remains listed by
     /// [`Self::pending_welcome_deliveries`] for explicit re-delivery.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn create_group(
         &mut self,
         name: &str,
@@ -3198,13 +3194,7 @@ impl AppClient {
             .await
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn create_group_with_initial_image(
         &mut self,
         name: &str,
@@ -3222,13 +3212,7 @@ impl AppClient {
         .await
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn create_group_with_options(
         &mut self,
         name: &str,
@@ -4544,13 +4528,7 @@ impl AppClient {
     /// `group_id`—refuse atomically rather than partially completing. Call
     /// [`Self::invite_members_with_plan`] for durable multi-batch execution,
     /// per-invitee failure reporting, and plan queueing.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn invite_members(
         &mut self,
         group_id: &GroupId,
@@ -4577,13 +4555,7 @@ impl AppClient {
     /// invite plan row (`plan: None`). Larger, size-constrained, mixed-limit,
     /// or queued invites persist a durable multi-batch plan (`plan: Some(...)`)
     /// queryable via [`Self::invite_plans`] and [`Self::invite_plan`].
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn invite_members_with_plan(
         &mut self,
         group_id: &GroupId,
@@ -6292,13 +6264,7 @@ impl AppClient {
         Ok(send_summary_from_effects(&effects))
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send(
         &mut self,
         group_id: &GroupId,
@@ -7283,13 +7249,7 @@ impl AppClient {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn react_to_message(
         &mut self,
         group_id: &GroupId,
@@ -7382,13 +7342,7 @@ impl AppClient {
         Ok(summary)
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn report_message(
         &mut self,
         group_id: &GroupId,
@@ -7409,13 +7363,7 @@ impl AppClient {
             .await?;
         Ok(summary)
     }
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn dismiss_reports(
         &mut self,
         group_id: &GroupId,
@@ -7438,13 +7386,7 @@ impl AppClient {
     /// own chat. Otherwise delete one's own target with kind 5. A non-admin
     /// targeting another account's known message receives an error before send.
     /// Older clients may retain content removed by kind 4891.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn delete_message(
         &mut self,
         group_id: &GroupId,
@@ -7528,13 +7470,7 @@ impl AppClient {
     /// revision (save transcoded upload bytes as a new draft revision before
     /// uploading). Durable outbox acceptance clears only that revision; a later
     /// delivery error does not restore the composer.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_message_draft(
         &mut self,
         group: &GroupId,
@@ -7687,13 +7623,7 @@ impl AppClient {
         Ok(pin)
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_media_attachments(
         &mut self,
         group_id: &GroupId,
@@ -7755,13 +7685,7 @@ impl AppClient {
 
     /// Stage every body in the media store, upload, then send. A body the
     /// disk cannot hold fails with the storage-full error before any upload.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn upload_media(
         &mut self,
         group_id: &GroupId,
@@ -7784,13 +7708,7 @@ impl AppClient {
     /// Cheap exclusive-client setup for an encrypted-media upload. The returned
     /// HTTP job must run without holding `&mut AppClient` so the account worker
     /// can keep polling inbound delivery.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn prepare_encrypted_media_upload(
         &mut self,
         group_id: &GroupId,
@@ -8113,13 +8031,7 @@ impl AppClient {
         Ok((result, None))
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn download_media(
         &mut self,
         group_id: &GroupId,
@@ -8468,13 +8380,7 @@ impl AppClient {
     /// and `content` pass through verbatim; kinds MDK owns (chat, reaction,
     /// edit, delete, agent, group system, push token, device group) are
     /// rejected so an app cannot forge protocol events.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "only tests and the test-support feature drive this direct client call"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_custom_event(
         &mut self,
         group_id: &GroupId,
