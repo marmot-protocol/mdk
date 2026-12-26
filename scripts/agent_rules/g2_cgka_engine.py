@@ -182,10 +182,11 @@ def _check_openmls_single_rev(root: Path) -> list[str]:
 def _check_no_pairwise_fork(root: Path) -> list[str]:
     violations = []
     for rel in repo_files(root, "crates/**/*.rs"):
-        raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+        path = root / rel
+        raw = path.read_text(encoding="utf-8", errors="replace")
         if "ForkRecover" not in raw or not PAIRWISE_FORK.search(raw):
             continue
-        for number, line in enumerate(raw.splitlines(), start=1):
+        for number, line in numbered_lines(path):
             match = PAIRWISE_FORK.search(_code(line))
             if match:
                 violations.append(

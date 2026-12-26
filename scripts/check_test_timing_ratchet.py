@@ -92,7 +92,7 @@ PAUSE_CALL = re.compile(r"(?:\btime\s*::\s*|(?<![\w.:]))pause\s*\(\s*\)")
 RESUME_CALL = re.compile(r"(?:\btime\s*::\s*|(?<![\w.:]))resume\s*\(\s*\)")
 THREAD_PATH = re.compile(r"\bthread\s*::\s*$")
 PATH_BEFORE = re.compile(r"::\s*$")
-USE_DECL = re.compile(r"use\s+[^;]*;")
+USE_DECL = re.compile(r"\buse\s+[^;]*;")
 BINDS_SLEEP = re.compile(r"\bsleep\b(?!\s*as\b)")
 THREAD_SLEEP_IMPORT = re.compile(r"\bthread\s*::\s*(?:sleep\b|\{[^}]*\bsleep\b)")
 
@@ -276,8 +276,6 @@ def sleep_imports(code: str, pairs: dict[int, int]) -> list[tuple[int, int, bool
         return []
     found = []
     for use in USE_DECL.finditer(code):
-        if not _at_word_start(code, use.start()):
-            continue
         text = use.group()
         if "sleep" in text and BINDS_SLEEP.search(text):
             scope = max(((start, end) for start, end in pairs.items() if start < use.start() < end),
@@ -369,17 +367,11 @@ def _test_items_cached(code: str) -> tuple[tuple[tuple[int, int], ...], frozense
     return tuple(ranges), frozenset(declarations)
 
 
-def test_items(code: str, pairs: dict[int, int]) -> tuple[list[tuple[int, int]], list[int]]:
-    """Ranges of test items (including attributes), and offsets of test-only `mod x;`."""
-    del pairs
-    ranges, declarations = _test_items_cached(code)
-    return list(ranges), list(declarations)
-
-
 def test_ranges(path: str, code: str, pairs: dict[int, int], test_only: bool = False) -> list[tuple[int, int]]:
+    del pairs
     if test_only or TEST_PATH.search(path):
         return [(0, len(code))]
-    return test_items(code, pairs)[0]
+    return list(_test_items_cached(code)[0])
 
 
 def is_short(method: str, amount: str) -> bool:
@@ -467,7 +459,13 @@ def child_modules(path: str, source: str, test_only: bool, production: bool = Fa
     children = set()
     for declaration in declarations:
         decl_start = declaration.start()
-        vis = VIS_BEFORE_MOD.search(code, max(0, decl_start - 64), decl_start)
+        vis_search_start = max(
+            code.rfind(";", 0, decl_start),
+            code.rfind("{", 0, decl_start),
+            code.rfind("}", 0, decl_start),
+            code.rfind("]", 0, decl_start),
+        ) + 1
+        vis = VIS_BEFORE_MOD.search(code, vis_search_start, decl_start)
         if vis:
             decl_start = vis.start()
         while decl_start in preceding:
