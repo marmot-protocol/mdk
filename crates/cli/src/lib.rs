@@ -887,7 +887,7 @@ async fn execute_inner(
 fn daemon_socket_for_client(cli: &Cli, home: &Path) -> Option<PathBuf> {
     let socket = daemon_socket_path_for_client(cli, home);
     let explicit_daemon_socket = cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
-    if explicit_daemon_socket || socket.exists() {
+    if explicit_daemon_socket || daemon::daemon_endpoint_available(&socket) {
         Some(socket)
     } else {
         None
@@ -1936,7 +1936,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn account_list_args(home: &Path, socket: Option<&Path>) -> Vec<OsString> {
         let mut args = vec![
             OsString::from("wn"),

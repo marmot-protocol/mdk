@@ -187,7 +187,7 @@ async fn write_pairing_offer(stream: &mut (impl AsyncWrite + Unpin), uri: String
 
 pub(crate) async fn handle_nip46_pair_connection(
     cli: Box<Cli>,
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
@@ -221,7 +221,7 @@ pub(crate) async fn handle_nip46_pair_connection(
         }),
     );
     tokio::pin!(pairing_fut);
-    let (mut read_half, mut write_half) = stream.split();
+    let (mut read_half, mut write_half) = tokio::io::split(&mut *stream);
     let mut eof_buf = [0_u8; 16];
     let result = loop {
         tokio::select! {
@@ -245,6 +245,7 @@ pub(crate) async fn handle_nip46_pair_connection(
             return Ok(());
         }
     }
+    drop((read_half, write_half));
     let cli_output = crate::command_output_result(cli.json, result);
     let _ = write_stream_response(
         stream,

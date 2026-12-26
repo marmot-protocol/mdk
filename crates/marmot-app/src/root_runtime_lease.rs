@@ -71,13 +71,13 @@ impl MarmotRootRuntimeLease {
     /// Admit a CLI command or daemon without excluding other CLI operations.
     /// This does not coordinate sessions between CLI processes; it prevents
     /// overlap with an exclusive root operation such as a reset.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn try_acquire_shared(root: impl AsRef<Path>) -> Result<Self, AppError> {
         Self::try_acquire_with(root.as_ref(), true)
     }
 
     fn try_acquire_with(root: &Path, shared: bool) -> Result<Self, AppError> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = shared;
         #[cfg(unix)]
         let prepared_root = fs_private::prepare_directory_path(
@@ -98,9 +98,14 @@ impl MarmotRootRuntimeLease {
             }
         };
         #[cfg(windows)]
-        let lease = fs_private::try_acquire_private_exclusive_file_lease(
-            &root.join(MARMOT_ROOT_RUNTIME_LOCK_FILE),
-        );
+        let lease = {
+            let lock_path = root.join(MARMOT_ROOT_RUNTIME_LOCK_FILE);
+            if shared {
+                fs_private::try_acquire_private_shared_file_lease(&lock_path)
+            } else {
+                fs_private::try_acquire_private_exclusive_file_lease(&lock_path)
+            }
+        };
 
         #[cfg(any(unix, windows))]
         match lease {

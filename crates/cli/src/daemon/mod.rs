@@ -14,7 +14,6 @@ use std::os::unix::process::CommandExt;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -33,6 +32,7 @@ mod protocol;
 mod responses;
 mod runtime_host;
 mod subscriptions;
+mod transport;
 
 pub use lifecycle::{default_log_path, default_pid_path, default_socket_path};
 pub use protocol::{
@@ -46,6 +46,7 @@ pub(crate) use protocol::*;
 pub(crate) use responses::*;
 pub(crate) use runtime_host::*;
 pub(crate) use subscriptions::*;
+pub(crate) use transport::*;
 
 const MAX_DAEMON_REQUEST_BYTES: usize = 1024 * 1024;
 /// Upper bound on how long the single accept loop will wait for an authorized
@@ -57,7 +58,9 @@ const DAEMON_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whole-frame deadline for daemon responses. A client that stops draining its
 /// socket must release its connection permit instead of pinning the worker.
 const DAEMON_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const DAEMON_SOCKET_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const DAEMON_SOCKET_MODE: u32 = 0o600;
 /// Cap on concurrently served daemon connections. The socket is same-UID
 /// local control, but a runaway or looping client must not be able to grow
@@ -153,10 +156,15 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .unwrap_or_else(|| default_log_path(root.as_path()));
     // Reject an unusable policy before clients can see a listening daemon.
     root.install_network_policy()?;
-    let socket_parent = socket
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let fallback_lease_dir = root.as_path().join("dev");
+    let socket_parent = if is_verbatim_windows_pipe(&socket) {
+        fallback_lease_dir.as_path()
+    } else {
+        socket
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
     let socket_directory = prepare_socket_dir(socket_parent, root.as_path())?;
     // Keep ownership through shutdown, not just bind. Never unlink the lock
     // file: competing starts have to lock the same inode.
@@ -169,9 +177,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
     // Bind via a 0700 staging dir so the socket is never reachable at
     // umask-default permissions, even under a caller-supplied `--socket`
     // whose parent dir the daemon does not own.
-    let listener = fs_private::bind_unix_listener_private(&socket, DAEMON_SOCKET_MODE)?;
-    listener.set_nonblocking(true)?;
-    let listener = UnixListener::from_std(listener)?;
+    let listener = DaemonListener::bind(&socket)?;
     write_pid_file(&pid_path)?;
     let defaults = DaemonDefaults {
         root,
@@ -203,7 +209,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
 /// runtime's start is cancel-safe, and `abort_all` shuts down whatever it had
 /// begun.
 async fn serve_daemon(
-    listener: UnixListener,
+    mut listener: DaemonListener,
     defaults: DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: SharedDaemonWorkers,
@@ -230,8 +236,8 @@ async fn serve_daemon(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(accepted) => accepted,
+                let stream = match accepted {
+                    Ok(stream) => stream,
                     Err(_) => {
                         // Accept failures such as temporary fd/resource
                         // pressure are listener-local events, not a reason to
@@ -294,6 +300,7 @@ async fn serve_daemon(
     }
     let mut workers = workers.lock().await;
     workers.abort_all().await;
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&defaults.socket);
     let _ = std::fs::remove_file(&defaults.pid_path);
     shutdown_result
@@ -324,7 +331,7 @@ fn connection_error(err: &dyn std::fmt::Display) -> CliOutput {
 }
 
 async fn handle_daemon_connection(
-    mut stream: UnixStream,
+    mut stream: DaemonStream,
     defaults: DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: SharedDaemonWorkers,
@@ -476,7 +483,7 @@ fn daemon_server_busy_frame() -> Vec<u8> {
     frame
 }
 
-async fn write_daemon_server_busy(mut stream: UnixStream) {
+async fn write_daemon_server_busy(mut stream: DaemonStream) {
     let _ = stream.write_all(&daemon_server_busy_frame()).await;
     let _ = stream.shutdown().await;
 }
@@ -502,7 +509,7 @@ async fn handle_execute_connection(
     mut cli: Box<Cli>,
     mut import_nsec: Option<crate::ImportNsec>,
     mut import_bunker: Option<crate::ImportBunkerUri>,
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
@@ -549,5 +556,5 @@ async fn handle_execute_connection(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -5,8 +5,8 @@
 
 use super::*;
 use cgka_traits::GroupId;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 #[tokio::test]
@@ -1613,7 +1613,7 @@ async fn serve_gated_daemon(
     workers.lock().await.runtime.start_gate = Some(gate.clone());
     let state = test_state(std::process::id(), 0, true);
     let server = tokio::spawn(serve_daemon(
-        listener,
+        DaemonListener::from_unix(listener),
         defaults.clone(),
         state,
         workers.clone(),

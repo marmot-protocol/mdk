@@ -8,7 +8,7 @@ fn require_runtime(
     runtime.ok_or_else(|| "app runtime is not running".to_owned())
 }
 
-async fn stream_result<T>(stream: &mut UnixStream, result: Result<T, String>) -> Option<T> {
+async fn stream_result<T>(stream: &mut DaemonStream, result: Result<T, String>) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(message) => {
@@ -20,7 +20,7 @@ async fn stream_result<T>(stream: &mut UnixStream, result: Result<T, String>) ->
 }
 
 async fn subscription_context<T>(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     cli: &Cli,
     runtime: Option<marmot_app::MarmotAppRuntime>,
@@ -38,7 +38,7 @@ async fn subscription_context<T>(
 }
 
 pub(crate) async fn handle_messages_subscription(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
@@ -109,7 +109,7 @@ pub(crate) async fn handle_messages_subscription(
 }
 
 pub(crate) async fn handle_timeline_messages_subscription(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
@@ -207,7 +207,7 @@ pub(crate) fn daemon_account(
 }
 
 pub(crate) async fn handle_chats_subscription(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
@@ -290,7 +290,7 @@ fn chat_list_projection_index(
 }
 
 pub(crate) async fn handle_group_state_subscription(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     defaults: &DaemonDefaults,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
@@ -350,7 +350,7 @@ pub(crate) async fn handle_group_state_subscription(
 }
 
 pub(crate) async fn handle_notifications_subscription(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     runtime: Option<marmot_app::MarmotAppRuntime>,
     cli: Cli,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
