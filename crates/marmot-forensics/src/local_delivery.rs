@@ -293,6 +293,13 @@ pub struct LocalAuditDelivery {
     state: State,
     fenced: bool,
     state_limit: u64,
+    /// Exact on-disk cursor bytes when `self.state` matches `state_path`, so
+    /// `refresh` can skip redundant JSON decode and validation when no
+    /// external writer modified the cursor.
+    last_disk_bytes: Option<Vec<u8>>,
+    /// Exact byte length of `encode_state(&self.state)` when known to match
+    /// the current in-memory state.
+    last_encoded_len: Option<u64>,
 }
 
 impl LocalAuditDelivery {
@@ -303,7 +310,24 @@ impl LocalAuditDelivery {
             state,
             fenced: false,
             state_limit: MAX_STATE_BYTES,
+            last_disk_bytes: None,
+            last_encoded_len: None,
         }
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.last_disk_bytes = None;
+        self.last_encoded_len = None;
+    }
+
+    fn shed_target(&self) -> u64 {
+        self.state_limit - self.state_limit / 8
+    }
+
+    fn fits_shed_target(&self) -> bool {
+        let target = self.shed_target();
+        self.last_encoded_len.is_some_and(|len| len <= target)
+            || max_encoded_state_bytes(&self.state) <= target
     }
 
     pub fn open(
@@ -334,18 +358,24 @@ impl LocalAuditDelivery {
         // Rename is the state commit point. A leftover staging file came from
         // an interrupted pre-commit write and can be discarded on restart.
         clear_staging(&state_path)?;
-        let state = if state_path.exists() {
-            load_state(&state_path, destination, name)?
+        let (state, last_disk_bytes) = if state_path.exists() {
+            let raw = read_private_file(&state_path)?;
+            let state = load_state_from_bytes(&raw, destination, name)?;
+            (state, Some(raw))
         } else {
-            State {
-                version: STATE_VERSION,
-                destination: destination.into(),
-                source: name.into(),
-                next_generation: 1,
-                ..State::default()
-            }
+            (
+                State {
+                    version: STATE_VERSION,
+                    destination: destination.into(),
+                    source: name.into(),
+                    next_generation: 1,
+                    ..State::default()
+                },
+                None,
+            )
         };
         let mut delivery = Self::from_state(active, state_path, state);
+        delivery.last_disk_bytes = last_disk_bytes;
         delivery.discover()?;
         if !delivery.state_path.exists() {
             delivery.publish()?;
@@ -441,6 +471,12 @@ impl LocalAuditDelivery {
             return Err(invalid("uncertain local state publication"));
         }
         self.refresh()?;
+        if after_discover.is_none()
+            && recheck_heads
+            && let Some(prepared) = self.try_prepare_known_sealed()?
+        {
+            return Ok(prepared);
+        }
         let old_gap_count = self.state.gaps.len();
         self.discover()?;
         if let Some(hook) = after_discover {
@@ -450,7 +486,18 @@ impl LocalAuditDelivery {
             return Ok(Preparation::Step(DeliveryStep::Gap));
         }
         let mut source_moved = false;
+        let active_name = self
+            .active
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let last_writer = self.last_writer();
         for index in 0..self.state.journals.len() {
+            let is_active = is_active_journal(
+                &self.state.journals[index],
+                active_name.as_deref(),
+                last_writer,
+            );
             let journal = &self.state.journals[index];
             if journal.missing
                 || journal.blocked.is_some()
@@ -458,11 +505,11 @@ impl LocalAuditDelivery {
                 // nothing left needs no open.
                 || (journal.prepared.is_none()
                     && journal.acknowledged >= journal.observed_len
-                    && !self.is_active(index))
+                    && !is_active)
             {
                 continue;
             }
-            let (mut file, len) = match self.open_journal(index)? {
+            let (file, len) = match self.open_journal(index)? {
                 Ok(source) => source,
                 Err(Unopened::Moved) => {
                     source_moved = true;
@@ -473,6 +520,7 @@ impl LocalAuditDelivery {
                     // its bytes changed (a rewrite within one change-time
                     // tick). Persist that discovery must read it before any
                     // later journal can end this pass, then rediscover once.
+                    self.invalidate_cache();
                     self.state.journals[index].change_time = 0;
                     self.publish()?;
                     if recheck_heads {
@@ -482,92 +530,9 @@ impl LocalAuditDelivery {
                     continue;
                 }
             };
-            self.state.journals[index].observed_len =
-                self.state.journals[index].observed_len.max(len);
-            if let Some(prepared) = &self.state.journals[index].prepared {
-                let (start, end) = (prepared.start, prepared.end);
-                let truncated = len < end;
-                if truncated {
-                    let journal = &mut self.state.journals[index];
-                    journal.observed_len = journal.observed_len.max(end);
-                } else {
-                    let bytes = read_range(&mut file, start, end)?;
-                    if digest(&bytes) == prepared.digest {
-                        let bodies = checked_bodies(&bytes)?;
-                        return Ok(Preparation::Batch(self.batch(index, prepared, bodies)));
-                    }
-                }
-                sync_source(&file)?;
-                self.record_gap(index, start, end, GapReason::ChangedPreparedRange)?;
-                if truncated {
-                    self.state.journals[index].blocked =
-                        Some("source truncated after prepared attempt".into());
-                    self.publish()?;
-                }
-                return Ok(Preparation::Step(DeliveryStep::Gap));
+            if let Some(prepared) = self.prepare_from_open_journal(index, file, len, is_active)? {
+                return Ok(prepared);
             }
-            let start = self.state.journals[index].acknowledged;
-            if start >= len {
-                continue;
-            }
-            file.seek(SeekFrom::Start(start))?;
-            let mut position = start;
-            let mut bodies = Vec::new();
-            let mut size = 0;
-            let mut hash = Sha256::new();
-            let max_records = self.state.journals[index]
-                .split_records
-                .map_or(MAX_RECORDS, |limit| {
-                    usize::from(limit).clamp(1, MAX_RECORDS)
-                });
-            while position < len && bodies.len() < max_records {
-                let line_start = position;
-                let (line, end, complete, oversized) = read_line(&mut file, position, len)?;
-                position = end;
-                let gap = if !complete {
-                    Some(GapReason::TornTail)
-                } else if oversized {
-                    Some(GapReason::OversizedLine)
-                } else if !valid_event(&line) {
-                    Some(GapReason::InvalidRecord)
-                } else {
-                    None
-                };
-                if let Some(reason) = gap {
-                    if !bodies.is_empty() {
-                        break;
-                    }
-                    if !complete && self.is_active(index) {
-                        return Ok(Preparation::Step(DeliveryStep::WaitingForWriter));
-                    }
-                    sync_source(&file)?;
-                    self.record_gap(index, line_start, end, reason)?;
-                    return Ok(Preparation::Step(DeliveryStep::Gap));
-                }
-                if size + line.len() > MAX_BATCH_BYTES {
-                    break;
-                }
-                size += line.len();
-                hash.update(&line);
-                bodies.push(line);
-            }
-            if bodies.is_empty() {
-                continue;
-            }
-            let end = start + size as u64;
-            // The recorder flushes but does not fsync. A local prepared claim
-            // must establish that boundary before publication and send.
-            sync_source(&file)?;
-            let prepared = Prepared {
-                start,
-                end,
-                digest: hex::encode(hash.finalize()),
-                records: bodies.len() as u16,
-            };
-            self.state.journals[index].prepared = Some(prepared);
-            self.publish()?;
-            let prepared = self.state.journals[index].prepared.as_ref().unwrap();
-            return Ok(Preparation::Batch(self.batch(index, prepared, bodies)));
         }
         if source_moved {
             Ok(Preparation::Step(DeliveryStep::Retryable))
@@ -576,6 +541,162 @@ impl LocalAuditDelivery {
         } else {
             Ok(Preparation::Step(DeliveryStep::Idle))
         }
+    }
+
+    /// Fast path for `prepare_once` when an already-adopted sealed segment is
+    /// next in generation order and still matches its recorded identity,
+    /// length, change time and head fingerprint. Skips the redundant
+    /// post-`open` directory scan (and per-batch directory rescans on a reused
+    /// `LocalAuditDelivery`), falling back to full discovery on any mismatch
+    /// or active-file work.
+    fn try_prepare_known_sealed(&mut self) -> io::Result<Option<Preparation>> {
+        if !self.fits_shed_target() {
+            return Ok(None);
+        }
+        let active_name = self.active.file_name().and_then(|n| n.to_str());
+        let last_writer = self.last_writer();
+        for index in 0..self.state.journals.len() {
+            let journal = &self.state.journals[index];
+            if journal.missing || journal.blocked.is_some() {
+                continue;
+            }
+            if is_active_journal(journal, active_name, last_writer) {
+                if journal.prepared.is_some()
+                    || journal.acknowledged < journal.observed_len
+                    || journal.change_time == 0
+                {
+                    return Ok(None);
+                }
+                // An earlier fully-acknowledged active journal can be skipped
+                // only after verifying it is unchanged on disk; any growth,
+                // rotation, or rewrite falls back to full discovery.
+                let Ok((_file, len, change_time)) = self.open_journal_with_change_time(index)?
+                else {
+                    return Ok(None);
+                };
+                if len != journal.observed_len || change_time != journal.change_time {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if journal.prepared.is_none() && journal.acknowledged >= journal.observed_len {
+                continue;
+            }
+            if journal.change_time == 0 {
+                return Ok(None);
+            }
+            let Ok((file, len, change_time)) = self.open_journal_with_change_time(index)? else {
+                return Ok(None);
+            };
+            if len != journal.observed_len || change_time != journal.change_time {
+                return Ok(None);
+            }
+            return self.prepare_from_open_journal(index, file, len, false);
+        }
+        Ok(None)
+    }
+
+    fn prepare_from_open_journal(
+        &mut self,
+        index: usize,
+        mut file: File,
+        len: u64,
+        is_active: bool,
+    ) -> io::Result<Option<Preparation>> {
+        if len > self.state.journals[index].observed_len {
+            self.invalidate_cache();
+            self.state.journals[index].observed_len = len;
+        }
+        if let Some(prepared) = &self.state.journals[index].prepared {
+            let (start, end) = (prepared.start, prepared.end);
+            let truncated = len < end;
+            if truncated {
+                self.invalidate_cache();
+                let journal = &mut self.state.journals[index];
+                journal.observed_len = journal.observed_len.max(end);
+            } else {
+                let bytes = read_range(&mut file, start, end)?;
+                if digest(&bytes) == prepared.digest {
+                    let bodies = checked_bodies(&bytes)?;
+                    return Ok(Some(Preparation::Batch(
+                        self.batch(index, prepared, bodies),
+                    )));
+                }
+            }
+            sync_source(&file)?;
+            if truncated {
+                self.invalidate_cache();
+                self.state.journals[index].blocked =
+                    Some("source truncated after prepared attempt".into());
+            }
+            self.record_gap(index, start, end, GapReason::ChangedPreparedRange)?;
+            return Ok(Some(Preparation::Step(DeliveryStep::Gap)));
+        }
+        let start = self.state.journals[index].acknowledged;
+        if start >= len {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut position = start;
+        let mut bodies = Vec::new();
+        let mut size = 0;
+        let mut hash = Sha256::new();
+        let max_records = self.state.journals[index]
+            .split_records
+            .map_or(MAX_RECORDS, |limit| {
+                usize::from(limit).clamp(1, MAX_RECORDS)
+            });
+        while position < len && bodies.len() < max_records {
+            let line_start = position;
+            let (line, end, complete, oversized) = read_line(&mut file, position, len)?;
+            position = end;
+            let gap = if !complete {
+                Some(GapReason::TornTail)
+            } else if oversized {
+                Some(GapReason::OversizedLine)
+            } else if !valid_event(&line) {
+                Some(GapReason::InvalidRecord)
+            } else {
+                None
+            };
+            if let Some(reason) = gap {
+                if !bodies.is_empty() {
+                    break;
+                }
+                if !complete && is_active {
+                    return Ok(Some(Preparation::Step(DeliveryStep::WaitingForWriter)));
+                }
+                sync_source(&file)?;
+                self.record_gap(index, line_start, end, reason)?;
+                return Ok(Some(Preparation::Step(DeliveryStep::Gap)));
+            }
+            if size + line.len() > MAX_BATCH_BYTES {
+                break;
+            }
+            size += line.len();
+            hash.update(&line);
+            bodies.push(line);
+        }
+        if bodies.is_empty() {
+            return Ok(None);
+        }
+        let end = start + size as u64;
+        // The recorder flushes but does not fsync. A local prepared claim
+        // must establish that boundary before publication and send.
+        sync_source(&file)?;
+        let prepared = Prepared {
+            start,
+            end,
+            digest: hex::encode(hash.finalize()),
+            records: bodies.len() as u16,
+        };
+        self.invalidate_cache();
+        self.state.journals[index].prepared = Some(prepared);
+        self.publish()?;
+        let prepared = self.state.journals[index].prepared.as_ref().unwrap();
+        Ok(Some(Preparation::Batch(
+            self.batch(index, prepared, bodies),
+        )))
     }
 
     fn batch(&self, index: usize, prepared: &Prepared, bodies: Vec<Vec<u8>>) -> DeliveryBatch {
@@ -619,6 +740,7 @@ impl LocalAuditDelivery {
         };
         match result {
             ReceiverResult::Complete => {
+                self.invalidate_cache();
                 let journal = &mut self.state.journals[index];
                 journal.acknowledged = token.end;
                 journal.prepared = None;
@@ -634,6 +756,7 @@ impl LocalAuditDelivery {
                 // The receiver refuses a whole batch for one bad record.
                 // Halve the batch until that record is alone, then skip only
                 // its range and keep later records flowing.
+                self.invalidate_cache();
                 let journal = &mut self.state.journals[index];
                 let records = journal.prepared.as_ref().map_or(0, |p| p.records);
                 if records == 1 {
@@ -654,6 +777,7 @@ impl LocalAuditDelivery {
                 Ok(DeliveryStep::Split)
             }
             ReceiverResult::Partial => {
+                self.invalidate_cache();
                 self.state.journals[index].blocked = Some(PARTIAL_RECEIVER_BLOCK.into());
                 self.publish()?;
                 Ok(DeliveryStep::Blocked)
@@ -663,7 +787,10 @@ impl LocalAuditDelivery {
 
     #[cfg(test)]
     fn run_once(&mut self, receiver: &mut impl TestAuditReceiver) -> io::Result<DeliveryStep> {
-        self.run_once_with_after_discover(receiver, || {})
+        match self.prepare_once()? {
+            Preparation::Batch(batch) => self.finish(&batch.token, receiver.send(&batch)),
+            Preparation::Step(step) => Ok(step),
+        }
     }
 
     #[cfg(test)]
@@ -685,6 +812,7 @@ impl LocalAuditDelivery {
         end: u64,
         reason: GapReason,
     ) -> io::Result<()> {
+        self.invalidate_cache();
         let gap = DeliveryGap {
             generation: self.state.journals[index].generation,
             segment: self.state.journals[index].segment.clone(),
@@ -696,18 +824,6 @@ impl LocalAuditDelivery {
         self.state.journals[index].acknowledged = end;
         self.state.journals[index].prepared = None;
         self.publish()
-    }
-
-    fn is_active(&self, index: usize) -> bool {
-        if self.active.file_name().and_then(|n| n.to_str())
-            == Some(self.state.journals[index].segment.as_str())
-        {
-            return true;
-        }
-        // A failed roll restore can leave the recorder appending to the last
-        // segment while the active path is absent. Wait for an explicit new
-        // active file before treating that segment's tail as sealed.
-        self.last_writer() == Some(self.state.journals[index].generation)
     }
 
     fn last_writer(&self) -> Option<u64> {
@@ -723,6 +839,15 @@ impl LocalAuditDelivery {
     }
 
     fn open_journal(&self, index: usize) -> io::Result<Result<(File, u64), Unopened>> {
+        Ok(self
+            .open_journal_with_change_time(index)?
+            .map(|(file, len, _)| (file, len)))
+    }
+
+    fn open_journal_with_change_time(
+        &self,
+        index: usize,
+    ) -> io::Result<Result<(File, u64, u64), Unopened>> {
         let j = &self.state.journals[index];
         let path = self
             .active
@@ -735,8 +860,7 @@ impl LocalAuditDelivery {
             }
             result => result?,
         };
-        let (device, inode) = file_identity(&file)?;
-        let len = file.metadata()?.len();
+        let (device, inode, len, change_time) = file_identity_and_metadata(&file)?;
         if device != j.device || inode != j.inode || len < j.fingerprint_len as u64 {
             return Ok(Err(Unopened::Moved));
         }
@@ -752,7 +876,7 @@ impl LocalAuditDelivery {
         if len < j.acknowledged {
             return Ok(Err(Unopened::Moved));
         }
-        Ok(Ok((file, len)))
+        Ok(Ok((file, len, change_time)))
     }
 
     fn discover(&mut self) -> io::Result<()> {
@@ -763,6 +887,11 @@ impl LocalAuditDelivery {
         &mut self,
         after_active_open: impl FnOnce(),
     ) -> io::Result<()> {
+        // Clear the disk/length caches up front so any mid-scan error leaves
+        // `self` forced to reload the committed cursor on the next `refresh`.
+        // Restore them only if discovery completes with zero state changes.
+        let saved_disk_bytes = self.last_disk_bytes.take();
+        let saved_encoded_len = self.last_encoded_len.take();
         // Hold the active inode before scanning segments. If the recorder rolls
         // between these operations, the held inode or its new segment name is
         // still observed, so a normal rename cannot create a missing gap.
@@ -778,43 +907,39 @@ impl LocalAuditDelivery {
             .strip_suffix(".jsonl")
             .ok_or_else(|| invalid("invalid recorder name"))?
             .to_owned();
+        let parent = self.active.parent().unwrap_or(Path::new("."));
+        let mut by_identity = std::collections::HashMap::with_capacity(self.state.journals.len());
+        for (index, j) in self.state.journals.iter().enumerate() {
+            if !j.missing {
+                by_identity.insert((j.device, j.inode), index);
+            }
+        }
         let mut scan = Scan {
-            by_identity: self
-                .state
-                .journals
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| !j.missing)
-                .map(|(index, j)| ((j.device, j.inode), index))
-                .collect(),
+            by_identity,
             seen: vec![false; self.state.journals.len()],
             changed: false,
         };
         // Sources are opened one at a time, and an idle sealed source not at
         // all: an account can retain thousands of segments.
-        let mut identities = std::collections::HashSet::new();
+        let segments = sealed_sources(parent, &stem)?;
+        let mut identities = std::collections::HashSet::with_capacity(segments.len() + 1);
         let mut lowest_index = None::<u32>;
-        for path in source_paths(&self.active)? {
-            if path == self.active {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| invalid("invalid source name"))?
-                .to_owned();
-            let index = sealed_index(&stem, &name);
-            if let Some(index) = index {
-                lowest_index = Some(lowest_index.map_or(index, |lowest| lowest.min(index)));
-            }
+        let mut path = parent.to_path_buf();
+        for (index, name) in segments {
+            lowest_index = Some(lowest_index.map_or(index, |lowest| lowest.min(index)));
+            path.push(&name);
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 // Gone since the listing: absent, as if never listed.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    path.pop();
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if let Some(identity) = metadata_identity(&metadata) {
                 if identities.contains(&identity) {
+                    path.pop();
                     continue;
                 }
                 let change_time = change_time_ns(&metadata);
@@ -822,10 +947,12 @@ impl LocalAuditDelivery {
                     Some(&known) if self.idle_sealed(known, &stem, &name, &metadata) => {
                         identities.insert(identity);
                         scan.seen[known] = true;
+                        path.pop();
                         continue;
                     }
-                    None if self.state.below_overflow_floor(index, change_time) => {
+                    None if self.state.below_overflow_floor(Some(index), change_time) => {
                         identities.insert(identity);
+                        path.pop();
                         continue;
                     }
                     _ => {}
@@ -833,11 +960,15 @@ impl LocalAuditDelivery {
             }
             let file = match open_source(&path) {
                 Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    path.pop();
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
+            path.pop();
             if identities.insert(file_identity(&file)?) {
-                self.observe(&mut scan, name, index, file)?;
+                self.observe(&mut scan, name, Some(index), file)?;
             }
         }
         if let Some(file) = active_file
@@ -870,9 +1001,14 @@ impl LocalAuditDelivery {
             self.state.overflow_floor_change_time = 0;
             changed = true;
         }
+        if !changed {
+            self.last_encoded_len = saved_encoded_len;
+        }
         changed |= self.shed_until_fits()?;
         if changed {
             self.publish()?;
+        } else {
+            self.last_disk_bytes = saved_disk_bytes;
         }
         Ok(())
     }
@@ -993,32 +1129,69 @@ impl LocalAuditDelivery {
     /// only at the end of discovery, when no caller holds a journal index,
     /// and leaves headroom for the pass's own gaps and prepared range.
     fn shed_until_fits(&mut self) -> io::Result<bool> {
-        let target = self.state_limit - self.state_limit / 8;
+        let target = self.shed_target();
+        if self.fits_shed_target() {
+            return Ok(false);
+        }
         let mut shed_any = false;
+        let writer = self.last_writer();
         loop {
-            if encode_state(&self.state)?.len() as u64 <= target {
+            let current_len = encoded_state_len(&self.state)?;
+            if current_len <= target {
+                self.last_encoded_len = Some(current_len);
                 return Ok(shed_any);
             }
             shed_any = true;
+            self.invalidate_cache();
             let stem = self
                 .state
                 .source
                 .strip_suffix(".jsonl")
                 .ok_or_else(|| invalid("invalid recorder name"))?;
-            let writer = self.last_writer();
             let candidate = |j: &Journal| {
                 if j.missing || j.prepared.is_some() || Some(j.generation) == writer {
                     return None;
                 }
                 sealed_index(stem, &j.segment)
             };
-            let mut candidates: Vec<u32> =
-                self.state.journals.iter().filter_map(candidate).collect();
+            let mut candidates: Vec<(u32, u64)> = self
+                .state
+                .journals
+                .iter()
+                .filter_map(|j| {
+                    let index = candidate(j)?;
+                    let saved = sealed_entry_encoded_len(
+                        j.generation,
+                        index,
+                        j.device,
+                        j.inode,
+                        j.observed_len,
+                        j.acknowledged == j.observed_len,
+                        j.change_time,
+                    );
+                    Some((index, saved))
+                })
+                .collect();
             if candidates.is_empty() {
                 return Err(invalid("delivery cursor exceeds size limit"));
             }
-            candidates.sort_unstable();
-            let floor = candidates[(candidates.len() / 8).max(1) - 1];
+            candidates.sort_unstable_by_key(|(index, _)| *index);
+            // Shed at least 1/8 of remaining candidates, or enough oldest
+            // segments to cover 7/8 of the measured byte excess so a large
+            // backlog converges in a few passes without overshooting.
+            let min_drop = (candidates.len() / 8).max(1);
+            let excess_goal = (current_len - target) * 7 / 8;
+            let mut saved = 0u64;
+            let mut drop_count = 0usize;
+            for &(_, entry_bytes) in &candidates {
+                drop_count += 1;
+                saved = saved.saturating_add(entry_bytes);
+                if saved >= excess_goal {
+                    break;
+                }
+            }
+            let drop_count = drop_count.max(min_drop).min(candidates.len());
+            let floor = candidates[drop_count - 1].0;
             let mut lost = Vec::new();
             let mut newest = self.state.overflow_floor_change_time;
             let now = std::time::SystemTime::now()
@@ -1046,9 +1219,12 @@ impl LocalAuditDelivery {
                 }
                 !shed
             });
-            // One gap per abandoned extent; the gap cap bounds their count.
-            for gap in lost {
-                append_gap(&mut self.state, gap);
+            // One gap per abandoned extent; `CursorOverflow` gaps carry
+            // `end: None` and never coalesce, so batch-extending and capping
+            // once matches per-gap `append_gap` without quadratic drains.
+            if !lost.is_empty() {
+                self.state.gaps.extend(lost);
+                self.state.cap_gaps();
             }
             self.state.overflow_floor = Some(self.state.overflow_floor.unwrap_or(0).max(floor));
             self.state.overflow_floor_change_time = newest;
@@ -1061,11 +1237,17 @@ impl LocalAuditDelivery {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| invalid("invalid recorder path"))?;
-        self.state = load_state(&self.state_path, &self.state.destination, name)?;
+        let raw = read_private_file(&self.state_path)?;
+        if self.last_disk_bytes.as_deref() == Some(raw.as_slice()) {
+            return Ok(());
+        }
+        self.state = load_state_from_bytes(&raw, &self.state.destination, name)?;
+        self.last_disk_bytes = Some(raw);
+        self.last_encoded_len = None;
         Ok(())
     }
 
-    fn publish_inner(&self) -> io::Result<()> {
+    fn publish_inner(&mut self) -> io::Result<()> {
         let temp = self.state_path.with_extension("json.tmp");
         let bytes = encode_state(&self.state)?;
         if bytes.len() as u64 > MAX_STATE_BYTES {
@@ -1077,11 +1259,26 @@ impl LocalAuditDelivery {
             file.sync_all()
         })() {
             let _ = fs::remove_file(&temp);
+            self.invalidate_cache();
             return Err(error);
         }
         drop(file);
-        commit_rename(&temp, &self.state_path)
+        if let Err(error) = commit_rename(&temp, &self.state_path) {
+            self.invalidate_cache();
+            return Err(error);
+        }
+        self.last_encoded_len = Some(bytes.len() as u64);
+        self.last_disk_bytes = Some(bytes);
+        Ok(())
     }
+}
+
+fn is_active_journal(
+    journal: &Journal,
+    active_name: Option<&str>,
+    last_writer: Option<u64>,
+) -> bool {
+    active_name == Some(journal.segment.as_str()) || last_writer == Some(journal.generation)
 }
 
 /// Why a journal's source could not be read this pass.
@@ -1191,8 +1388,8 @@ fn validate_state(state: &State, active_name: &str) -> io::Result<()> {
     {
         return Err(invalid("incompatible delivery cursor"));
     }
-    let mut generations = std::collections::HashSet::new();
-    let mut identities = std::collections::HashSet::new();
+    let mut generations = std::collections::HashSet::with_capacity(state.journals.len());
+    let mut identities = std::collections::HashSet::with_capacity(state.journals.len());
     let stem = active_name
         .strip_suffix(".jsonl")
         .ok_or_else(|| invalid("invalid recorder name"))?;
@@ -1238,6 +1435,23 @@ fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn sealed_sources(parent: &Path, stem: &str) -> io::Result<Vec<(u32, String)>> {
+    let mut segments = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(index) = sealed_index(stem, &name) {
+            segments.push((index, name));
+        }
+    }
+    // Numeric order: the recorder keeps counting past seg999999.
+    segments.sort_unstable_by_key(|(index, _)| *index);
+    Ok(segments)
+}
+
+#[cfg(test)]
 fn source_paths(active: &Path) -> io::Result<Vec<PathBuf>> {
     let parent = active.parent().unwrap_or(Path::new("."));
     let name = active
@@ -1247,23 +1461,10 @@ fn source_paths(active: &Path) -> io::Result<Vec<PathBuf>> {
     let stem = name
         .strip_suffix(".jsonl")
         .ok_or_else(|| invalid("invalid source path"))?;
-    let mut segments = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        let Some(filename) = filename.to_str() else {
-            continue;
-        };
-        if sealed_index(stem, filename).is_some() {
-            segments.push(entry.path());
-        }
-    }
-    // Numeric order: the recorder keeps counting past seg999999.
-    segments.sort_by_key(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| sealed_index(stem, name))
-    });
+    let mut segments: Vec<PathBuf> = sealed_sources(parent, stem)?
+        .into_iter()
+        .map(|(_, filename)| parent.join(filename))
+        .collect();
     if active.exists() {
         segments.push(active.to_owned());
     }
@@ -1308,8 +1509,13 @@ fn read_private_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn load_state(path: &Path, destination: &str, active_name: &str) -> io::Result<State> {
-    let state = decode_state(&read_private_file(path)?, active_name)?;
+    load_state_from_bytes(&read_private_file(path)?, destination, active_name)
+}
+
+fn load_state_from_bytes(bytes: &[u8], destination: &str, active_name: &str) -> io::Result<State> {
+    let state = decode_state(bytes, active_name)?;
     if state.destination != destination || state.source != active_name {
         return Err(invalid("incompatible delivery cursor"));
     }
@@ -1371,21 +1577,37 @@ fn decode_state(bytes: &[u8], fallback_source: &str) -> io::Result<State> {
     Ok(state)
 }
 
-/// The on-disk form: idle sealed sources leave the journal list for one
-/// compact row each, so retained history costs tens of bytes per file.
-fn encode_state(state: &State) -> io::Result<Vec<u8>> {
+#[derive(Serialize)]
+struct SealedEntryRef<'a>(u64, u32, u64, u64, u64, bool, u64, &'a str);
+
+#[derive(Serialize)]
+struct EncodedState<'a> {
+    version: u8,
+    destination: &'a str,
+    source: &'a str,
+    next_generation: u64,
+    journals: Vec<&'a Journal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sealed: Vec<SealedEntryRef<'a>>,
+    gaps: &'a [DeliveryGap],
+    #[serde(skip_serializing_if = "is_zero")]
+    dropped_gaps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overflow_floor: Option<u32>,
+    #[serde(skip_serializing_if = "is_zero")]
+    overflow_floor_change_time: u64,
+}
+
+fn build_encoded_state(state: &State) -> io::Result<EncodedState<'_>> {
     let stem = state
         .source
         .strip_suffix(".jsonl")
         .ok_or_else(|| invalid("invalid recorder name"))?;
-    let mut encoded = State {
-        journals: Vec::new(),
-        sealed: Vec::new(),
-        ..state.clone()
-    };
+    let mut journals = Vec::new();
+    let mut sealed = Vec::with_capacity(state.journals.len());
     for journal in &state.journals {
         match compact_index(stem, &state.source, journal) {
-            Some(index) => encoded.sealed.push(SealedEntry(
+            Some(index) => sealed.push(SealedEntryRef(
                 journal.generation,
                 index,
                 journal.device,
@@ -1393,12 +1615,113 @@ fn encode_state(state: &State) -> io::Result<Vec<u8>> {
                 journal.observed_len,
                 journal.acknowledged == journal.observed_len,
                 journal.change_time,
-                journal.fingerprint[..COMPACT_FINGERPRINT_HEX].to_owned(),
+                &journal.fingerprint[..COMPACT_FINGERPRINT_HEX],
             )),
-            None => encoded.journals.push(journal.clone()),
+            None => journals.push(journal),
         }
     }
-    serde_json::to_vec(&encoded).map_err(io::Error::other)
+    Ok(EncodedState {
+        version: state.version,
+        destination: &state.destination,
+        source: &state.source,
+        next_generation: state.next_generation,
+        journals,
+        sealed,
+        gaps: &state.gaps,
+        dropped_gaps: state.dropped_gaps,
+        overflow_floor: state.overflow_floor,
+        overflow_floor_change_time: state.overflow_floor_change_time,
+    })
+}
+
+/// The on-disk form: idle sealed sources leave the journal list for one
+/// compact row each, so retained history costs tens of bytes per file.
+fn encode_state(state: &State) -> io::Result<Vec<u8>> {
+    let encoded = build_encoded_state(state)?;
+    let capacity =
+        256 + encoded.sealed.len() * 80 + encoded.journals.len() * 320 + encoded.gaps.len() * 160;
+    let mut out = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut out, &encoded).map_err(io::Error::other)?;
+    Ok(out)
+}
+
+/// Exact serialized byte length of `encode_state(state)`, without allocating
+/// the output buffer.
+fn encoded_state_len(state: &State) -> io::Result<u64> {
+    struct ByteCounter(u64);
+
+    impl Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let encoded = build_encoded_state(state)?;
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &encoded).map_err(io::Error::other)?;
+    Ok(counter.0)
+}
+
+/// Conservative upper bound on `encode_state(state).len()`, used to skip
+/// serialization altogether when the cursor is well below its shedding target.
+fn max_encoded_state_bytes(state: &State) -> u64 {
+    let Some(stem) = state.source.strip_suffix(".jsonl") else {
+        return u64::MAX;
+    };
+    let mut total = 256u64
+        .saturating_add((state.destination.len() as u64).saturating_mul(6))
+        .saturating_add((state.source.len() as u64).saturating_mul(6));
+    for journal in &state.journals {
+        if compact_index(stem, &state.source, journal).is_some() {
+            total = total.saturating_add(144);
+        } else {
+            let blocked_len = journal.blocked.as_deref().map_or(0, str::len) as u64;
+            let row = 512u64
+                .saturating_add((journal.segment.len() as u64).saturating_mul(6))
+                .saturating_add((journal.fingerprint.len() as u64).saturating_mul(6))
+                .saturating_add(blocked_len.saturating_mul(6));
+            total = total.saturating_add(row);
+        }
+    }
+    for gap in &state.gaps {
+        let row = 160u64.saturating_add((gap.segment.len() as u64).saturating_mul(6));
+        total = total.saturating_add(row);
+    }
+    total
+}
+
+fn u64_decimal_len(value: u64) -> u64 {
+    if value == 0 {
+        1
+    } else {
+        u64::from(value.ilog10()) + 1
+    }
+}
+
+/// Lower bound on the serialized bytes removed when dropping one sealed entry.
+fn sealed_entry_encoded_len(
+    generation: u64,
+    index: u32,
+    device: u64,
+    inode: u64,
+    len: u64,
+    delivered: bool,
+    change_time: u64,
+) -> u64 {
+    u64_decimal_len(generation)
+        + u64_decimal_len(u64::from(index))
+        + u64_decimal_len(device)
+        + u64_decimal_len(inode)
+        + u64_decimal_len(len)
+        + if delivered { 4 } else { 5 }
+        + u64_decimal_len(change_time)
+        + COMPACT_FINGERPRINT_HEX as u64
+        + 11
 }
 
 /// A sealed source with nothing in flight: unread, or fully acknowledged.
@@ -1416,8 +1739,23 @@ fn compact_index(stem: &str, active_name: &str, journal: &Journal) -> Option<u32
     {
         return None;
     }
-    sealed_index(stem, &journal.segment)
-        .filter(|index| segment_name(stem, *index) == journal.segment)
+    canonical_sealed_index(stem, &journal.segment)
+}
+
+/// Index of a recorder segment name only when it round-trips identically
+/// through `segment_name` (6 digits, or >6 digits without a leading zero).
+fn canonical_sealed_index(stem: &str, name: &str) -> Option<u32> {
+    let digits = name
+        .strip_prefix(stem)?
+        .strip_prefix("-seg")?
+        .strip_suffix(".jsonl")?;
+    if digits.len() < 6
+        || (digits.len() > 6 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Index of a recorder segment name. The recorder pads to six digits and
@@ -1505,6 +1843,15 @@ fn sync_source(file: &File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     unsafe { File::from_raw_handle(handle.cast()) }.sync_all()
+}
+
+fn file_identity_and_metadata(file: &File) -> io::Result<(u64, u64, u64, u64)> {
+    let meta = file.metadata()?;
+    let (device, inode) = match metadata_identity(&meta) {
+        Some(identity) => identity,
+        None => file_identity(file)?,
+    };
+    Ok((device, inode, meta.len(), change_time_ns(&meta)))
 }
 
 #[cfg(unix)]
@@ -3153,7 +3500,11 @@ mod tests {
     fn acknowledged_daily_file_expiry_keeps_cursor_bounded_without_replays_or_false_gaps() {
         let (dir, active, state_dir, mut recorder) = setup();
         let (mut worker, mut sink) = open_drained(&active, &state_dir);
-        for index in 0..1000 {
+        // 100 daily rotations span >3x the 30-day retention window and exceed
+        // the ~63-entry threshold where even compact leaked rows would blow
+        // past the 4 KiB cap (and `journals.len() == 1` catches any leak on
+        // the very first day).
+        for index in 0..100 {
             let sealed = dir
                 .path()
                 .join(format!("audit-{TEST_ENGINE_ID}-v5-seg{index:06}.jsonl"));
@@ -3695,5 +4046,211 @@ mod tests {
         drain(&mut worker, &mut sink);
         assert_eq!(sink.batches.len(), count + 1);
         assert!(worker.gaps().is_empty());
+    }
+
+    #[test]
+    fn canonical_sealed_index_matches_segment_name_round_trip() {
+        let stem = format!("audit-{TEST_ENGINE_ID}-v5");
+        for suffix in [
+            "000000",
+            "000001",
+            "0000001",
+            "999999",
+            "1000000",
+            "01000000",
+            "4294967295",
+            "4294967296",
+            "00001",
+            "00000a",
+        ] {
+            let name = format!("{stem}-seg{suffix}.jsonl");
+            let expected =
+                sealed_index(&stem, &name).filter(|index| segment_name(&stem, *index) == name);
+            assert_eq!(canonical_sealed_index(&stem, &name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn encoded_state_len_and_upper_bound_match_encoded_bytes() {
+        let stem = format!("audit-{TEST_ENGINE_ID}-v5");
+        let source = format!("{stem}.jsonl");
+        let state = State {
+            version: STATE_VERSION,
+            destination: "receiver-\x01-\"quoted\"".into(),
+            source: source.clone(),
+            next_generation: u64::MAX,
+            journals: vec![
+                Journal {
+                    generation: 1,
+                    segment: segment_name(&stem, 1),
+                    device: u64::MAX,
+                    inode: u64::MAX,
+                    fingerprint: "a".repeat(64),
+                    fingerprint_len: FINGERPRINT_BYTES as u8,
+                    observed_len: u64::MAX,
+                    acknowledged: u64::MAX,
+                    change_time: u64::MAX,
+                    ..Journal::default()
+                },
+                Journal {
+                    generation: 2,
+                    segment: source.clone(),
+                    device: 7,
+                    inode: 9,
+                    fingerprint: "b".repeat(64),
+                    fingerprint_len: FINGERPRINT_BYTES as u8,
+                    observed_len: 1024,
+                    acknowledged: 512,
+                    prepared: Some(Prepared {
+                        start: 512,
+                        end: 1024,
+                        digest: "c".repeat(64),
+                        records: 12,
+                    }),
+                    blocked: Some("blocked\nwith\t\"escapes\"".into()),
+                    split_records: Some(4),
+                    split_until: Some(1024),
+                    change_time: 123_456_789,
+                    ..Journal::default()
+                },
+            ],
+            sealed: Vec::new(),
+            gaps: vec![DeliveryGap {
+                generation: 1,
+                segment: segment_name(&stem, 1),
+                start: u64::MAX - 1,
+                end: Some(u64::MAX),
+                reason: GapReason::ChangedPreparedRange,
+            }],
+            dropped_gaps: u64::MAX,
+            overflow_floor: Some(u32::MAX),
+            overflow_floor_change_time: u64::MAX,
+        };
+        let bytes = encode_state(&state).unwrap();
+        let counted = encoded_state_len(&state).unwrap();
+        let bound = max_encoded_state_bytes(&state);
+        assert_eq!(counted, bytes.len() as u64);
+        assert!(
+            counted <= bound,
+            "upper bound {bound} must cover actual length {counted}"
+        );
+    }
+
+    #[test]
+    fn fast_sealed_prepare_skips_discovery_and_falls_back_on_tamper_or_active_growth() {
+        let (_dir, active, state_dir, recorder) = setup();
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
+        let sealed = seal_segments(&recorder, &active, 1, 3);
+        // Adopt all three segments and drain the newly appended active row so
+        // `active` (generation 1) is acknowledged ahead of the sealed backlog.
+        worker.discover().unwrap();
+        let active_batch = prepared_batch(&mut worker);
+        assert_eq!(active_batch.segment, worker.state.source);
+        complete(&mut worker, &active_batch, DeliveryStep::Accepted);
+
+        // Create an unadopted seg4 on disk while seg1..seg3 are pending.
+        // Preparing seg1 via `prepare_once` must hit `try_prepare_known_sealed`
+        // and leave seg4 unadopted (proving full discovery was skipped).
+        let stem = active.file_stem().unwrap().to_str().unwrap();
+        let seg4 = active.with_file_name(segment_name(stem, 4));
+        fs::write(&seg4, fs::read(&sealed[0]).unwrap()).unwrap();
+
+        let seg1_batch = prepared_batch(&mut worker);
+        assert!(seg1_batch.segment.ends_with("-seg000001.jsonl"));
+        assert!(
+            !worker
+                .state
+                .journals
+                .iter()
+                .any(|j| j.segment.ends_with("-seg000004.jsonl")),
+            "fast path should skip directory discovery while delivering intact sealed segments"
+        );
+        // Replaying the prepared seg1 batch also stays on the fast path.
+        let seg1_replay = prepared_batch(&mut worker);
+        assert_eq!(seg1_replay, seg1_batch);
+        assert!(
+            !worker
+                .state
+                .journals
+                .iter()
+                .any(|j| j.segment.ends_with("-seg000004.jsonl"))
+        );
+        complete(&mut worker, &seg1_replay, DeliveryStep::Accepted);
+
+        // Append to `active` while seg2..seg3 are pending: fast path must
+        // notice `active` grew, fall back to discovery (adopting seg4 too),
+        // and deliver the new active row before moving on.
+        record(&recorder, "new-active-while-sealed-pending");
+        let active_growth = prepared_batch(&mut worker);
+        assert_eq!(active_growth.segment, worker.state.source);
+        assert!(
+            worker
+                .state
+                .journals
+                .iter()
+                .any(|j| j.segment.ends_with("-seg000004.jsonl"))
+        );
+        complete(&mut worker, &active_growth, DeliveryStep::Accepted);
+
+        // Tamper with seg2's head while restoring its recorded change time
+        // (simulating a rewrite within one clock tick).
+        let mut bytes = fs::read(&sealed[1]).unwrap();
+        bytes[1] = b'X';
+        fs::write(&sealed[1], &bytes).unwrap();
+        let meta = fs::metadata(&sealed[1]).unwrap();
+        let journal = worker
+            .state
+            .journals
+            .iter_mut()
+            .find(|j| j.segment.ends_with("-seg000002.jsonl"))
+            .unwrap();
+        journal.change_time = change_time_ns(&meta);
+        worker.publish().unwrap();
+
+        // Fast path detects the head mismatch, falls back to discovery,
+        // retires the tampered generation with a gap, and still delivers seg3 & seg4.
+        assert_step(&mut worker, DeliveryStep::Gap);
+        assert!(worker.gaps().iter().any(|gap| {
+            gap.reason == GapReason::MissingSource && gap.segment.ends_with("-seg000002.jsonl")
+        }));
+        drain(&mut worker, &mut sink);
+        assert!(
+            sink.batches
+                .iter()
+                .any(|batch| batch.segment.ends_with("-seg000003.jsonl"))
+        );
+        assert!(
+            sink.batches
+                .iter()
+                .any(|batch| batch.segment.ends_with("-seg000004.jsonl"))
+        );
+    }
+
+    #[test]
+    fn failed_discovery_invalidates_cache_so_retry_reloads_committed_cursor() {
+        let (_dir, active, state_dir, recorder) = setup();
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
+        let stem = active.file_stem().unwrap().to_str().unwrap().to_owned();
+        let seg1 = active.with_file_name(segment_name(&stem, 1));
+        let bad_seg2 = active.with_file_name(segment_name(&stem, 2));
+
+        // Rotate the acknowledged active file into seg1 and plant a directory
+        // at seg2 so discovery observes seg1's rename first, then fails when
+        // opening seg2 as a regular file.
+        drop(recorder);
+        fs::rename(&active, &seg1).unwrap();
+        fs::create_dir(&bad_seg2).unwrap();
+        assert!(worker.prepare_once().is_err());
+
+        // Remove the bad directory and the rotated active file before retry.
+        // Because the failed scan invalidated `last_disk_bytes`, `refresh`
+        // reloads the committed cursor (which still tracks `active`) and
+        // records the required `MissingSource` gap for the disappeared active.
+        fs::remove_dir(&bad_seg2).unwrap();
+        fs::remove_file(&seg1).unwrap();
+        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
+        assert_eq!(worker.gaps().len(), 1);
+        assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
+        assert_eq!(worker.gaps()[0].segment, worker.state.source);
     }
 }
