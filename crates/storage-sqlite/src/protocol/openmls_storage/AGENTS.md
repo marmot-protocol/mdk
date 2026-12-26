@@ -17,11 +17,11 @@ Map for the custom OpenMLS SQLite storage adapter.
 - Keep the large OpenMLS trait implementation isolated in `provider.rs`.
 - Add new labels in `labels.rs`; do not inline ad hoc byte strings in provider methods.
 - Keep group-scoped values tagged with `group_key` so snapshots and group delete can operate by group.
-- Value encoding: new writes use the v3 compact binary + blob-deduplicating codec behind
+- Value encoding: new writes (including KeyPackage rows) use the v3 compact binary + blob-deduplicating codec behind
   `VALUE_ENCODING_V3_PREFIX` (`0x00 0x03`); legacy v2 MessagePack (`0x00 0x02`) and serde_json rows keep decoding
-  indefinitely until their next write replaces them. KeyPackage labels stay serde_json because the engine parses
-  their raw bytes (`StoredKeyPackageBundle::value`). Schema migrations treat these blobs as opaque unless a deliberate
-  storage-format migration is being written.
+  indefinitely until their next write replaces them. `stored_key_package_bundles` decodes rows through the same value
+  codec and verifies lookup keys in one pass instead of exposing raw serialized bytes. Schema migrations treat these
+  blobs as opaque unless a deliberate storage-format migration is being written.
 
 - Construct the OpenMLS handle outside a transaction, before installing group-write accounting: its TEMP legacy-key
   triggers must survive every engine rollback and their creation must not count as a committed product write.

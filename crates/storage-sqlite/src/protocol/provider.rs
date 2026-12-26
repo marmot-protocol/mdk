@@ -8,6 +8,7 @@ use cgka_traits::storage::{
     StoredKeyPackageBundle,
 };
 use cgka_traits::types::Backend;
+use openmls_traits::storage::{CURRENT_VERSION, traits as openmls_storage_traits};
 
 impl StorageProvider for SqliteAccountStorage {
     type Mls = SqliteOpenMlsStorage;
@@ -204,8 +205,14 @@ pub(super) fn raise_pending_ref(
 }
 
 impl KeyPackageBundleStorage for SqliteAccountStorage {
-    fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
+    fn stored_key_package_bundles<B: openmls_storage_traits::KeyPackage<CURRENT_VERSION>>(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
         self.openmls.stored_key_package_bundles()
+    }
+
+    fn has_stored_key_package_bundles(&self) -> StorageResult<bool> {
+        self.openmls.has_stored_key_package_bundles()
     }
 
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {

@@ -7982,7 +7982,7 @@ impl MarmotApp {
             }
             Ok(None)
                 if (new_account_storage || setup_in_progress)
-                    && storage.stored_key_package_bundles()?.is_empty() =>
+                    && !storage.has_stored_key_package_bundles()? =>
             {
                 // Only a newly-created or durably journaled account setup can
                 // mint the first slot without migration evidence. Other
@@ -8041,7 +8041,7 @@ impl MarmotApp {
             && storage
                 .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
                 .is_none()
-            && storage.stored_key_package_bundles()?.is_empty())
+            && !storage.has_stored_key_package_bundles()?)
     }
 
     #[cfg(test)]

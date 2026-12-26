@@ -1863,8 +1863,13 @@ impl DisbandTombstoneStorage for FaultStorage {
 
 impl KeyPackageBundleStorage for FaultStorage {
     forward_key_package_keys!();
-    forward_sqlite! {
-        fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
+
+    fn stored_key_package_bundles<
+        B: openmls_traits::storage::traits::KeyPackage<{ openmls_traits::storage::CURRENT_VERSION }>,
+    >(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+        self.inner.stored_key_package_bundles()
     }
 }
 
@@ -2051,7 +2056,9 @@ fn lifecycle_retirement_deletes_an_expired_wire_bundle() {
     engine
         .stage_key_package_replacement(&mut state, Timestamp(10_000), 60, Vec::new())
         .unwrap();
-    let keep = storage.stored_key_package_bundles().unwrap();
+    let keep = storage
+        .stored_key_package_input_summaries_for_test()
+        .unwrap();
 
     let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
     let ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -2071,7 +2078,13 @@ fn lifecycle_retirement_deletes_an_expired_wire_bundle() {
     let expired = bundle.key_package();
     let reference = expired.hash_ref(provider.crypto()).unwrap();
     OpenMlsStorageProvider::write_key_package(storage.mls_storage(), &reference, &bundle).unwrap();
-    assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 2);
+    assert_eq!(
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        2
+    );
     let message: MlsMessageOut = expired.clone().into();
     let retired = cgka_traits::engine::KeyPackage::new(message.tls_serialize_detached().unwrap());
     assert!(matches!(
@@ -2082,7 +2095,12 @@ fn lifecycle_retirement_deletes_an_expired_wire_bundle() {
     engine
         .promote_key_package_lifecycle(&[retired], &state)
         .unwrap();
-    assert_eq!(storage.stored_key_package_bundles().unwrap(), keep);
+    assert_eq!(
+        storage
+            .stored_key_package_input_summaries_for_test()
+            .unwrap(),
+        keep
+    );
     assert_eq!(
         storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
@@ -2135,7 +2153,7 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
     );
 
     assert!(
-        handle.stored_key_package_bundles().unwrap().is_empty(),
+        !handle.has_stored_key_package_bundles().unwrap(),
         "a failed lifecycle-intent write must not orphan private init-key material"
     );
     assert!(
@@ -2158,7 +2176,9 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &state)
         .unwrap();
     let old_state = state.clone();
-    let old_bundles = handle.stored_key_package_bundles().unwrap();
+    let old_bundles = handle
+        .stored_key_package_input_summaries_for_test()
+        .unwrap();
     lifecycle_fault.arm(1);
     let error = engine
         .stage_key_package_replacement(&mut state, Timestamp(10_001), 60, Vec::new())
@@ -2174,7 +2194,12 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
             .unwrap(),
         Some(old_state.clone())
     );
-    assert_eq!(handle.stored_key_package_bundles().unwrap(), old_bundles);
+    assert_eq!(
+        handle
+            .stored_key_package_input_summaries_for_test()
+            .unwrap(),
+        old_bundles
+    );
     engine
         .stage_key_package_replacement(&mut state, Timestamp(10_001), 60, Vec::new())
         .unwrap();
@@ -2186,7 +2211,13 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         state.retained_private_material[0].awaiting_confirmed_replacement,
         "no replacement is confirmed yet, so the superseded bundle's grace has not started"
     );
-    assert_eq!(handle.stored_key_package_bundles().unwrap().len(), 2);
+    assert_eq!(
+        handle
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

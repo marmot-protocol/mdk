@@ -600,7 +600,6 @@ struct FlakyGroupRecordStorage {
     fail_mark_disband_tombstone_announced: Arc<AtomicBool>,
     fail_list_queued_outbound_intents: Arc<AtomicBool>,
     fail_disband_request: Arc<AtomicBool>,
-    close_after_key_package_scan: Arc<AtomicBool>,
     fail_private_key_package_list: Arc<AtomicBool>,
     before_key_package_scan: Arc<Mutex<Option<ForeignWrite>>>,
     sqlite_reads: Arc<AtomicBool>,
@@ -626,7 +625,6 @@ impl FlakyGroupRecordStorage {
             fail_mark_disband_tombstone_announced: Arc::new(AtomicBool::new(false)),
             fail_list_queued_outbound_intents: Arc::new(AtomicBool::new(false)),
             fail_disband_request: Arc::new(AtomicBool::new(false)),
-            close_after_key_package_scan: Arc::new(AtomicBool::new(false)),
             fail_private_key_package_list: Arc::new(AtomicBool::new(false)),
             before_key_package_scan: Arc::new(Mutex::new(None)),
             sqlite_reads: Arc::new(AtomicBool::new(false)),
@@ -666,13 +664,6 @@ impl FlakyGroupRecordStorage {
     fn set_fail_private_key_package_list(&self, fail: bool) {
         self.fail_private_key_package_list
             .store(fail, Ordering::SeqCst);
-    }
-
-    /// Close the database once the next KeyPackage scan has read its rows,
-    /// so the lookups that follow it fail.
-    fn close_after_next_key_package_scan(&self) {
-        self.close_after_key_package_scan
-            .store(true, Ordering::SeqCst);
     }
 
     fn set_fail_get_group(&self, fail: bool) {
@@ -970,19 +961,16 @@ impl DisbandTombstoneStorage for FlakyGroupRecordStorage {
 impl KeyPackageBundleStorage for FlakyGroupRecordStorage {
     forward_key_package_keys!();
 
-    fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
+    fn stored_key_package_bundles<
+        B: openmls_traits::storage::traits::KeyPackage<{ openmls_traits::storage::CURRENT_VERSION }>,
+    >(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
         let write = self.before_key_package_scan.lock().unwrap().take();
         if let Some(write) = write {
             write();
         }
-        let bundles = self.inner.stored_key_package_bundles()?;
-        if self
-            .close_after_key_package_scan
-            .swap(false, Ordering::SeqCst)
-        {
-            self.inner.close()?;
-        }
-        Ok(bundles)
+        self.inner.stored_key_package_bundles()
     }
 }
 
@@ -1228,19 +1216,21 @@ fn build_current_engine<S: StorageProvider + 'static>(storage: S, name: &[u8]) -
         .expect("build current-profile engine")
 }
 
-/// The ownership read proves each stored bundle by looking it up by its
-/// reference. When that lookup fails (here the database closes between the
-/// scan and the lookup, as a terminal close can), the read fails with the
-/// storage error: an empty answer would report this device's own KeyPackage
-/// as not owned (mdk#3273).
+/// The ownership read fails with the storage error when the KeyPackage scan
+/// fails (here the database closes after listing private records and before
+/// scanning stored bundles, as a terminal close can): an empty answer would
+/// report this device's own KeyPackage as not owned (mdk#3273).
 #[test]
-fn a_failed_key_package_lookup_fails_the_ownership_read() {
+fn a_failed_key_package_scan_fails_the_ownership_read() {
     let storage = FlakyGroupRecordStorage::in_memory();
     let mut engine = build_current_engine(storage.clone(), b"alice-owned-key-packages");
     engine.fresh_key_package().expect("key package");
     assert_eq!(engine.durably_owned_key_packages().unwrap().len(), 1);
 
-    storage.close_after_next_key_package_scan();
+    let close_handle = storage.inner.clone();
+    storage.before_next_key_package_scan(move || {
+        close_handle.close().unwrap();
+    });
     let failed = engine.durably_owned_key_packages();
     assert!(
         matches!(failed, Err(EngineError::Storage(StorageError::Closed(_)))),
@@ -1272,7 +1262,13 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
     });
     assert_eq!(engine.durably_owned_key_packages().unwrap(), owned);
 
-    assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 2);
+    assert_eq!(
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(engine.durably_owned_key_packages().unwrap(), owned);
 }
 

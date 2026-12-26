@@ -902,8 +902,13 @@ impl DisbandTombstoneStorage for FaultStorage {
 
 impl KeyPackageBundleStorage for FaultStorage {
     forward_key_package_keys!();
-    forward_sqlite! {
-        fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
+
+    fn stored_key_package_bundles<
+        B: openmls_traits::storage::traits::KeyPackage<{ openmls_traits::storage::CURRENT_VERSION }>,
+    >(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+        self.inner.stored_key_package_bundles()
     }
 }
 

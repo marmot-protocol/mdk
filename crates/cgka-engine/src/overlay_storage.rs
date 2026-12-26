@@ -3395,17 +3395,113 @@ impl<S: StorageProvider> DeviceGroupWelcomeStorage for OverlayStorage<'_, S> {
     }
 }
 
+const OVERLAY_KP_STORAGE_KEY_PREFIX: &[u8] = b"mdk.overlay.kp.v1:";
+
+fn overlay_kp_storage_key(key_json: &[u8]) -> Vec<u8> {
+    let mut storage_key = Vec::with_capacity(OVERLAY_KP_STORAGE_KEY_PREFIX.len() + key_json.len());
+    storage_key.extend_from_slice(OVERLAY_KP_STORAGE_KEY_PREFIX);
+    storage_key.extend_from_slice(key_json);
+    storage_key
+}
+
+fn canonical_overlay_kp_ref(key_json: &[u8]) -> Option<Vec<u8>> {
+    let hash_ref = serde_json::from_slice::<openmls::prelude::KeyPackageRef>(key_json).ok()?;
+    let canonical = serde_json::to_vec(&hash_ref).ok()?;
+    (canonical.as_slice() == key_json).then(|| hash_ref.as_slice().to_vec())
+}
+
+/// Zero-allocation KeyPackage entity probe used by
+/// `OverlayStorage::has_stored_key_package_bundles` when checking remaining
+/// base rows after overlay deletes/tombstones without constructing a
+/// `KeyPackageBundle`.
+#[derive(Serialize)]
+struct KeyPackagePresenceProbe;
+
+impl<'de> serde::Deserialize<'de> for KeyPackagePresenceProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
+impl openmls_traits::storage::Entity<CURRENT_VERSION> for KeyPackagePresenceProbe {}
+impl openmls_traits::storage::traits::KeyPackage<CURRENT_VERSION> for KeyPackagePresenceProbe {}
+
 impl<S: StorageProvider> KeyPackageBundleStorage for OverlayStorage<'_, S> {
-    fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
+    fn stored_key_package_bundles<
+        B: openmls_traits::storage::traits::KeyPackage<CURRENT_VERSION>,
+    >(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
         let deleted = self.lock_marmot().deleted_kp_bundles.clone();
-        let mut out = self.base.stored_key_package_bundles()?;
+        let mut overlay_kps: Vec<(Vec<u8>, Option<SecretBytes>)> = self
+            .mls
+            .lock_state()
+            .account_values
+            .iter()
+            .filter(|((slot, _), _)| *slot == AccountValueSlot::KeyPackage)
+            .map(|((_, key_json), val)| (key_json.clone(), val.clone()))
+            .collect();
+        overlay_kps.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = self.base.stored_key_package_bundles::<B>()?;
         if !deleted.is_empty() {
             out.retain(|b| !deleted.contains(&b.storage_key));
+        }
+        for (key_json, opt_bytes) in overlay_kps {
+            let raw_ref = canonical_overlay_kp_ref(&key_json);
+            if let Some(ref raw) = raw_ref {
+                out.retain(|b| b.lookup_key_package_ref.as_deref() != Some(raw.as_slice()));
+            }
+            if let Some(bytes) = opt_bytes {
+                let bundle = OverlayMlsStorage::<S::Mls>::decode_val::<
+                    B,
+                    <S::Mls as OpenMlsStorageProvider<CURRENT_VERSION>>::Error,
+                >(bytes.as_slice())
+                .ok();
+                out.push(StoredKeyPackageBundle {
+                    storage_key: overlay_kp_storage_key(&key_json),
+                    bundle,
+                    lookup_key_package_ref: raw_ref,
+                });
+            }
         }
         Ok(out)
     }
 
+    fn has_stored_key_package_bundles(&self) -> StorageResult<bool> {
+        let has_deletes = !self.lock_marmot().deleted_kp_bundles.is_empty();
+        let mut has_overlay_entries = false;
+        let mut has_live_overlay_entry = false;
+        for ((slot, _), val) in &self.mls.lock_state().account_values {
+            if *slot == AccountValueSlot::KeyPackage {
+                has_overlay_entries = true;
+                if val.is_some() {
+                    has_live_overlay_entry = true;
+                    break;
+                }
+            }
+        }
+        if has_live_overlay_entry {
+            return Ok(true);
+        }
+        if !has_deletes && !has_overlay_entries {
+            return self.base.has_stored_key_package_bundles();
+        }
+        Ok(!self
+            .stored_key_package_bundles::<KeyPackagePresenceProbe>()?
+            .is_empty())
+    }
+
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
+        if let Some(key_json) = storage_key.strip_prefix(OVERLAY_KP_STORAGE_KEY_PREFIX) {
+            self.mls
+                .lock_state()
+                .account_values
+                .insert((AccountValueSlot::KeyPackage, key_json.to_vec()), None);
+            self.mls.bump_gen();
+            return Ok(());
+        }
         self.lock_marmot()
             .deleted_kp_bundles
             .insert(storage_key.to_vec());
@@ -3995,5 +4091,124 @@ mod tests {
                 .unwrap(),
             &tree_b
         ));
+    }
+
+    #[test]
+    fn overlay_storage_key_package_bundles_reflect_overlay_writes_tombstones_and_deletes() {
+        use openmls::prelude::KeyPackageBundle;
+
+        let base = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let engine = crate::distributed_convergence::tests::test_engine_with_storage(base.clone());
+        let kp_base = engine
+            .build_fresh_key_package_for_ciphersuite(&base, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let kp_overlay = engine
+            .build_fresh_key_package_for_ciphersuite(&base, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let base_ref_bytes = hex::decode(
+            crate::key_package::key_package_metadata(&kp_base)
+                .unwrap()
+                .key_package_ref_hex,
+        )
+        .unwrap();
+        let overlay_ref_bytes = hex::decode(
+            crate::key_package::key_package_metadata(&kp_overlay)
+                .unwrap()
+                .key_package_ref_hex,
+        )
+        .unwrap();
+        let base_ref = crate::reinit::key_package_ref_from_slice(&base_ref_bytes).unwrap();
+        let overlay_ref = crate::reinit::key_package_ref_from_slice(&overlay_ref_bytes).unwrap();
+        let overlay_bundle: KeyPackageBundle =
+            OpenMlsStorageProvider::key_package(base.mls_storage(), &overlay_ref)
+                .unwrap()
+                .unwrap();
+        OpenMlsStorageProvider::delete_key_package(base.mls_storage(), &overlay_ref).unwrap();
+
+        let overlay = OverlayStorage::new(&base);
+        assert!(overlay.has_stored_key_package_bundles().unwrap());
+        let initial = overlay
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            initial[0].lookup_key_package_ref.as_deref(),
+            Some(base_ref.as_slice())
+        );
+
+        // Writing a KeyPackage through OverlayMlsStorage makes it visible in
+        // `stored_key_package_bundles` with a verified `lookup_key_package_ref`
+        // without touching the base database.
+        OpenMlsStorageProvider::write_key_package(
+            overlay.mls_storage(),
+            &overlay_ref,
+            &overlay_bundle,
+        )
+        .unwrap();
+        let after_write = overlay
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap();
+        assert_eq!(after_write.len(), 2);
+        let overlay_row = after_write
+            .iter()
+            .find(|row| row.lookup_key_package_ref.as_deref() == Some(overlay_ref.as_slice()))
+            .expect("overlay write must be enumerated");
+        assert!(overlay_row.bundle.is_some());
+        assert_eq!(
+            base.stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Deleting the overlay bundle by storage key removes it from both
+        // enumeration and OpenMLS point lookup.
+        overlay
+            .delete_stored_key_package_bundle(&overlay_row.storage_key)
+            .unwrap();
+        assert_eq!(
+            overlay
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            OpenMlsStorageProvider::key_package::<_, KeyPackageBundle>(
+                overlay.mls_storage(),
+                &overlay_ref,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Tombstoning the base bundle through OverlayMlsStorage::delete_key_package
+        // hides it from enumeration and `has_stored_key_package_bundles` while
+        // keeping the base database untouched.
+        OpenMlsStorageProvider::delete_key_package(overlay.mls_storage(), &base_ref).unwrap();
+        assert!(!overlay.has_stored_key_package_bundles().unwrap());
+        assert!(
+            overlay
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(base.has_stored_key_package_bundles().unwrap());
+
+        // Deleting a base bundle directly by its storage key on a fresh overlay
+        // hides it from enumeration and `has_stored_key_package_bundles` without
+        // mutating the base database.
+        let fresh_overlay = OverlayStorage::new(&base);
+        fresh_overlay
+            .delete_stored_key_package_bundle(&initial[0].storage_key)
+            .unwrap();
+        assert!(!fresh_overlay.has_stored_key_package_bundles().unwrap());
+        assert!(
+            fresh_overlay
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(base.has_stored_key_package_bundles().unwrap());
     }
 }

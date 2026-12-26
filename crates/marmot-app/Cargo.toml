@@ -32,6 +32,7 @@ test-support = [
     "marmot-observability/test-support",
     "marmot-session/test-support",
     "nostr-sdk/local-relay",
+    "storage-sqlite/test-support",
     "transport-nostr/test-support",
 ]
 

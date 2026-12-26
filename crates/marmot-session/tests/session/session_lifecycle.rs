@@ -225,7 +225,10 @@ async fn session_runs_on_a_host_opened_connection_the_host_can_close() {
 
     session.fresh_key_package().await.unwrap();
     assert_eq!(
-        storage.stored_key_package_bundles().unwrap().len(),
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
         1,
         "the session writes through the host's connection"
     );
@@ -273,14 +276,14 @@ async fn default_session_cutover_retires_legacy_key_packages_on_every_open() {
     drop(current);
 
     let storage = SqliteAccountStorage::open_encrypted(&database_path, &key).unwrap();
-    assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+    assert!(!storage.has_stored_key_package_bundles().unwrap());
     drop(storage);
 
     let reopened = AccountDeviceSession::open(current_config()).unwrap();
     assert_eq!(reopened.new_protocol_profile(), ProtocolProfile::Current);
     drop(reopened);
     let storage = SqliteAccountStorage::open_encrypted(&database_path, &key).unwrap();
-    assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+    assert!(!storage.has_stored_key_package_bundles().unwrap());
 }
 
 fn open_session(

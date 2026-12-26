@@ -232,6 +232,8 @@ pub use protocol::handle::SqliteAccountStorage;
 )]
 pub use protocol::handle::SqliteStorage;
 pub use protocol::openmls_storage::SqliteOpenMlsStorageError;
+#[cfg(any(test, feature = "test-support"))]
+pub use protocol::openmls_storage::StoredKeyPackageInputSummary;
 pub use protocol::storage::group_recovery::{
     GroupRecoveryPhase, GroupRecoveryRecord, GroupRecoveryRole,
     MAX_GROUP_RECOVERY_COORDINATOR_JOBS, MAX_GROUP_RECOVERY_COORDINATOR_JOBS_PER_GROUP,

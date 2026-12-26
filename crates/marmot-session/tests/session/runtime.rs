@@ -1965,7 +1965,7 @@ async fn publication_without_durable_slot_authority_fails_before_bundle_generati
     drop(runtime);
 
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+    assert!(!storage.has_stored_key_package_bundles().unwrap());
     assert!(
         storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
@@ -2089,7 +2089,9 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
     drop(runtime);
 
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let bundles = storage.stored_key_package_bundles().unwrap();
+    let bundles = storage
+        .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+        .unwrap();
     assert_eq!(bundles.len(), 1);
     storage
         .delete_stored_key_package_bundle(&bundles[0].storage_key)
@@ -2757,7 +2759,7 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     let bundle_count = || {
         SqliteAccountStorage::open_encrypted(&database, &key)
             .unwrap()
-            .stored_key_package_bundles()
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
             .unwrap()
             .len()
     };

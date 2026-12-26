@@ -980,45 +980,71 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct TestKeyPackageRef(Vec<u8>);
-
-    impl Key<CURRENT_VERSION> for TestKeyPackageRef {}
-    impl traits::HashReference<CURRENT_VERSION> for TestKeyPackageRef {}
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct TestKeyPackage(Vec<u8>);
 
     impl Entity<CURRENT_VERSION> for TestKeyPackage {}
     impl traits::KeyPackage<CURRENT_VERSION> for TestKeyPackage {}
 
-    /// The engine retires stored KeyPackage bundles by parsing them as JSON
-    /// and deletes every one it cannot parse, so these rows must stay JSON
-    /// while other labels move to MessagePack, and a deletion by storage key
-    /// must remove that bundle's private material and no other.
+    /// Newly written KeyPackage rows use binary v3 encoding (`0x00 0x03`),
+    /// `stored_key_package_bundles` decodes them through the OpenMLS value
+    /// codec, and deletion by storage key removes that bundle's private
+    /// material and no other.
     #[test]
-    fn key_package_bundles_stay_json_and_delete_by_storage_key() {
+    fn key_package_bundles_use_v3_encoding_and_delete_by_storage_key() {
         use cgka_traits::storage::KeyPackageBundleStorage;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mls = &store.openmls;
-        let (kept, retired) = (TestKeyPackageRef(vec![1]), TestKeyPackageRef(vec![2]));
+        assert!(!store.has_stored_key_package_bundles().unwrap());
+        let (kept, retired) = (key_package_ref(0x01), key_package_ref(0x02));
         mls.write_key_package(&kept, &TestKeyPackage(vec![7]))
             .unwrap();
         mls.write_key_package(&retired, &TestKeyPackage(vec![8]))
             .unwrap();
+        assert!(store.has_stored_key_package_bundles().unwrap());
 
-        let bundles = store.stored_key_package_bundles().unwrap();
-        let decode = |value: &[u8]| serde_json::from_slice::<TestKeyPackage>(value).unwrap();
+        // Pin that every newly written KeyPackage row on disk uses binary v3.
+        let raw_values: Vec<Vec<u8>> = store
+            .lock()
+            .unwrap()
+            .prepare("SELECT value FROM openmls_values WHERE label = ?1")
+            .unwrap()
+            .query_map([KEY_PACKAGE_LABEL.as_bytes()], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(raw_values.len(), 2);
+        assert!(
+            raw_values
+                .iter()
+                .all(|raw| raw.starts_with(&VALUE_ENCODING_V3_PREFIX)),
+            "new KeyPackage writes must use binary v3 encoding"
+        );
+
+        let bundles = store
+            .stored_key_package_bundles::<TestKeyPackage>()
+            .unwrap();
         let mut decoded = bundles
             .iter()
-            .map(|bundle| decode(&bundle.value))
+            .map(|bundle| {
+                (
+                    bundle.bundle.clone().unwrap(),
+                    bundle.lookup_key_package_ref.clone(),
+                )
+            })
             .collect::<Vec<_>>();
-        decoded.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(decoded, [TestKeyPackage(vec![7]), TestKeyPackage(vec![8])]);
+        decoded.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        assert_eq!(
+            decoded,
+            [
+                (TestKeyPackage(vec![7]), Some(kept.as_slice().to_vec())),
+                (TestKeyPackage(vec![8]), Some(retired.as_slice().to_vec())),
+            ]
+        );
 
         let retired_bundle = bundles
             .iter()
-            .find(|bundle| decode(&bundle.value) == TestKeyPackage(vec![8]))
+            .find(|bundle| bundle.bundle.as_ref() == Some(&TestKeyPackage(vec![8])))
             .unwrap();
         store
             .delete_stored_key_package_bundle(&retired_bundle.storage_key)
@@ -1030,6 +1056,298 @@ mod tests {
         assert_eq!(
             mls.key_package::<_, TestKeyPackage>(&kept).unwrap(),
             Some(TestKeyPackage(vec![7]))
+        );
+    }
+
+    /// Legacy JSON and v2 MessagePack KeyPackage rows coexist seamlessly with
+    /// newly written binary v3 rows across encrypted-database reopen/restart,
+    /// legacy storage keys are verified unless shadowed by a current-format
+    /// row (valid or corrupt), and corrupt rows yield `bundle: None` while
+    /// operational SQLite errors propagate as `Err`.
+    #[test]
+    fn key_package_bundles_decode_mixed_encodings_shadow_legacy_keys_and_isolate_corruption() {
+        use cgka_traits::storage::KeyPackageBundleStorage;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("kp-v3-migration.db");
+        let db_key = crate::SqlCipherKey::raw([0x55; 32]);
+
+        let ref_v3 = key_package_ref(0x11);
+        let ref_json_current = key_package_ref(0x22);
+        let ref_json_legacy_key = key_package_ref(0x33);
+        let ref_v2 = key_package_ref(0x44);
+        let ref_shadowed_valid = key_package_ref(0x55);
+        let ref_shadowed_corrupt = key_package_ref(0x66);
+        let ref_shadowed_wrong_label = key_package_ref(0x67);
+        let ref_non_canonical_json_key = key_package_ref(0x77);
+
+        let insert_raw = |store: &SqliteAccountStorage, storage_key: &[u8], value: &[u8]| {
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO openmls_values
+                        (provider_version, label, storage_key, group_key, value)
+                     VALUES (?1, ?2, ?3, NULL, ?4)",
+                    rusqlite::params![
+                        CURRENT_VERSION,
+                        KEY_PACKAGE_LABEL.as_bytes(),
+                        storage_key,
+                        value
+                    ],
+                )
+                .unwrap();
+        };
+
+        {
+            let store = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+            // 1. Fresh v3 row via OpenMLS write_key_package.
+            store
+                .openmls
+                .write_key_package(&ref_v3, &TestKeyPackage(vec![1]))
+                .unwrap();
+
+            // 2. Legacy JSON row under current storage key.
+            let key_json_current = build_key(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_json_current).unwrap(),
+            );
+            insert_raw(
+                &store,
+                &key_json_current,
+                &serde_json::to_vec(&TestKeyPackage(vec![2])).unwrap(),
+            );
+
+            // 3. Legacy JSON row under legacy concatenated storage key.
+            let key_json_legacy = build_key_legacy(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_json_legacy_key).unwrap(),
+            );
+            insert_raw(
+                &store,
+                &key_json_legacy,
+                &serde_json::to_vec(&TestKeyPackage(vec![3])).unwrap(),
+            );
+
+            // 4. Legacy v2 MessagePack row under current storage key.
+            let key_v2 = build_key(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_v2).unwrap(),
+            );
+            let mut v2_bytes = VALUE_ENCODING_V2_PREFIX.to_vec();
+            rmp_serde::encode::write(&mut v2_bytes, &TestKeyPackage(vec![4])).unwrap();
+            insert_raw(&store, &key_v2, &v2_bytes);
+
+            // 5. Shadowed legacy-key row: current key holds valid v3 row,
+            //    legacy key holds an older JSON row for the same ref.
+            store
+                .openmls
+                .write_key_package(&ref_shadowed_valid, &TestKeyPackage(vec![50]))
+                .unwrap();
+            let shadowed_legacy_key = build_key_legacy(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_shadowed_valid).unwrap(),
+            );
+            insert_raw(
+                &store,
+                &shadowed_legacy_key,
+                &serde_json::to_vec(&TestKeyPackage(vec![5])).unwrap(),
+            );
+
+            // 6. Shadowed legacy-key row where the current key is CORRUPT:
+            //    OpenMLS point lookup hits the corrupt current row and fails,
+            //    so the legacy row must NOT claim `lookup_key_package_ref`.
+            let shadowed_corrupt_current = build_key(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_shadowed_corrupt).unwrap(),
+            );
+            let shadowed_corrupt_legacy = build_key_legacy(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_shadowed_corrupt).unwrap(),
+            );
+            insert_raw(
+                &store,
+                &shadowed_corrupt_current,
+                &corrupt_current_encoding_value(),
+            );
+            insert_raw(
+                &store,
+                &shadowed_corrupt_legacy,
+                &serde_json::to_vec(&TestKeyPackage(vec![6])).unwrap(),
+            );
+
+            // 6b. Shadowed legacy-key row where the current key is occupied by
+            //     a corrupt row carrying a DIFFERENT label: OpenMLS point lookup
+            //     selects by `(provider_version, storage_key)` regardless of
+            //     label and fails on the wrong-label row, so the legacy row must
+            //     NOT claim `lookup_key_package_ref`.
+            let shadowed_wrong_label_current = build_key(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_shadowed_wrong_label).unwrap(),
+            );
+            let shadowed_wrong_label_legacy = build_key_legacy(
+                KEY_PACKAGE_LABEL.as_bytes(),
+                &serde_json::to_vec(&ref_shadowed_wrong_label).unwrap(),
+            );
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO openmls_values
+                        (provider_version, label, storage_key, group_key, value)
+                     VALUES (?1, ?2, ?3, NULL, ?4)",
+                    rusqlite::params![
+                        CURRENT_VERSION,
+                        b"WrongLabel".as_slice(),
+                        &shadowed_wrong_label_current,
+                        &corrupt_current_encoding_value(),
+                    ],
+                )
+                .unwrap();
+            insert_raw(
+                &store,
+                &shadowed_wrong_label_legacy,
+                &serde_json::to_vec(&TestKeyPackage(vec![67])).unwrap(),
+            );
+
+            // 7. Non-canonical JSON spacing in storage_key: OpenMLS serializes
+            //    compact JSON and will never resolve this key.
+            let mut spaced_key_json = b" ".to_vec();
+            spaced_key_json
+                .extend_from_slice(&serde_json::to_vec(&ref_non_canonical_json_key).unwrap());
+            let non_canonical_key = build_key(KEY_PACKAGE_LABEL.as_bytes(), &spaced_key_json);
+            insert_raw(
+                &store,
+                &non_canonical_key,
+                &serde_json::to_vec(&TestKeyPackage(vec![7])).unwrap(),
+            );
+
+            // 8. Corrupt JSON and v2 rows under arbitrary keys.
+            insert_raw(&store, b"corrupt-json-key", b"{not-json");
+            insert_raw(&store, b"corrupt-v2-key", &corrupt_v2_encoding_value());
+
+            store.close().unwrap();
+        }
+
+        // Reopen encrypted database and verify every row decodes and classifies
+        // identically to OpenMLS point lookups.
+        let reopened = SqliteAccountStorage::open_encrypted(&db_path, &db_key).unwrap();
+        assert!(reopened.has_stored_key_package_bundles().unwrap());
+
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_v3)
+                .unwrap(),
+            Some(TestKeyPackage(vec![1]))
+        );
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_json_current)
+                .unwrap(),
+            Some(TestKeyPackage(vec![2]))
+        );
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_json_legacy_key)
+                .unwrap(),
+            Some(TestKeyPackage(vec![3]))
+        );
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_v2)
+                .unwrap(),
+            Some(TestKeyPackage(vec![4]))
+        );
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_shadowed_valid)
+                .unwrap(),
+            Some(TestKeyPackage(vec![50]))
+        );
+        assert!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_shadowed_corrupt)
+                .unwrap_err()
+                .is_undecodable_value()
+        );
+        assert!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_shadowed_wrong_label)
+                .unwrap_err()
+                .is_undecodable_value()
+        );
+        assert_eq!(
+            reopened
+                .openmls
+                .key_package::<_, TestKeyPackage>(&ref_non_canonical_json_key)
+                .unwrap(),
+            None
+        );
+
+        let bundles = reopened
+            .stored_key_package_bundles::<TestKeyPackage>()
+            .unwrap();
+        assert_eq!(bundles.len(), 12);
+
+        let find_by_val = |v: u8| {
+            bundles
+                .iter()
+                .find(|row| row.bundle.as_ref() == Some(&TestKeyPackage(vec![v])))
+                .expect("expected bundle")
+        };
+        assert_eq!(
+            find_by_val(1).lookup_key_package_ref.as_deref(),
+            Some(ref_v3.as_slice())
+        );
+        assert_eq!(
+            find_by_val(2).lookup_key_package_ref.as_deref(),
+            Some(ref_json_current.as_slice())
+        );
+        assert_eq!(
+            find_by_val(3).lookup_key_package_ref.as_deref(),
+            Some(ref_json_legacy_key.as_slice())
+        );
+        assert_eq!(
+            find_by_val(4).lookup_key_package_ref.as_deref(),
+            Some(ref_v2.as_slice())
+        );
+        assert_eq!(
+            find_by_val(50).lookup_key_package_ref.as_deref(),
+            Some(ref_shadowed_valid.as_slice())
+        );
+        assert_eq!(find_by_val(5).lookup_key_package_ref, None);
+        assert_eq!(find_by_val(6).lookup_key_package_ref, None);
+        assert_eq!(find_by_val(67).lookup_key_package_ref, None);
+        assert_eq!(find_by_val(7).lookup_key_package_ref, None);
+
+        let undecodable_count = bundles.iter().filter(|row| row.bundle.is_none()).count();
+        assert_eq!(undecodable_count, 3);
+
+        // An operational SQLite read failure (TEXT stored where BLOB is
+        // expected) must propagate as Err rather than being treated as an
+        // undecodable row.
+        reopened
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO openmls_values
+                    (provider_version, label, storage_key, group_key, value)
+                 VALUES (?1, ?2, x'deadbeef', NULL, 'not-a-blob')",
+                rusqlite::params![CURRENT_VERSION, KEY_PACKAGE_LABEL.as_bytes()],
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .stored_key_package_bundles::<TestKeyPackage>()
+                .is_err()
         );
     }
 
@@ -1209,7 +1527,13 @@ mod tests {
             store.put_welcome_wrap_key(&key_b).unwrap();
 
             // `stored_key_package_bundles()` only returns KEY_PACKAGE_LABEL rows.
-            assert_eq!(store.stored_key_package_bundles().unwrap().len(), 2);
+            assert_eq!(
+                store
+                    .stored_key_package_bundles::<TestKeyPackage>()
+                    .unwrap()
+                    .len(),
+                2
+            );
             assert_eq!(store.list_welcome_wrap_keys().unwrap().len(), 2);
             assert_eq!(store.local_welcome_wrap_keys().unwrap().len(), 2);
             store.close().unwrap();
@@ -1281,7 +1605,9 @@ mod tests {
         );
 
         // Path 2: Bundle pruning deletes kp_ref_b by storage_key -> wrap key B deleted atomically.
-        let bundles = reopened.stored_key_package_bundles().unwrap();
+        let bundles = reopened
+            .stored_key_package_bundles::<TestKeyPackage>()
+            .unwrap();
         assert_eq!(bundles.len(), 1);
         reject_wrap_delete(&kp_ref_b);
         let err = reopened
@@ -1297,7 +1623,13 @@ mod tests {
         reopened
             .delete_stored_key_package_bundle(&bundles[0].storage_key)
             .unwrap();
-        assert!(reopened.stored_key_package_bundles().unwrap().is_empty());
+        assert!(
+            reopened
+                .stored_key_package_bundles::<TestKeyPackage>()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!reopened.has_stored_key_package_bundles().unwrap());
         assert!(
             lookup(&kp_ref_b).is_none(),
             "delete_stored_key_package_bundle must atomically remove companion wrap_sk"
@@ -1467,6 +1799,12 @@ mod tests {
         assert!(bundle(&ref_sibling).is_some());
         assert!(wrap(&ref_published).is_some());
         assert_eq!(store.list_welcome_wrap_keys().unwrap().len(), 2);
-        assert_eq!(store.stored_key_package_bundles().unwrap().len(), 3);
+        assert_eq!(
+            store
+                .stored_key_package_bundles::<TestKeyPackage>()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }

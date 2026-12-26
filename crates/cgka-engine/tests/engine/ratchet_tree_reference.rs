@@ -879,7 +879,10 @@ fn sibling_welcome_v4_codec_prefetch_hold_and_join() {
     };
     assert_eq!(laptop.issued_private_key_packages().unwrap().len(), 1);
     assert_eq!(
-        laptop_storage.stored_key_package_bundles().unwrap().len(),
+        laptop_storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
         1
     );
 
@@ -946,7 +949,10 @@ fn sibling_welcome_v4_codec_prefetch_hold_and_join() {
     ));
     assert_eq!(laptop.issued_private_key_packages().unwrap().len(), 1);
     assert_eq!(
-        laptop_storage.stored_key_package_bundles().unwrap().len(),
+        laptop_storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
         1
     );
 }

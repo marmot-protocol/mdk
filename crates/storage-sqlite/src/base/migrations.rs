@@ -556,6 +556,8 @@ register_migrations! {
     mod migration_0267_mobile_push_gossip_resilience;
     #[path = "migrations/0268_chat_notification_modes.rs"]
     mod migration_0268_chat_notification_modes;
+    #[path = "migrations/0269_openmls_key_packages_v3.rs"]
+    mod migration_0269_openmls_key_packages_v3;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -3987,6 +3989,32 @@ mod tests {
                 StorageError::UnsupportedSchemaVersion {
                     found: 263,
                     latest_supported: 262
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(applied_migrations_from_connection(&conn), before_ledger);
+    }
+
+    #[test]
+    fn migration_269_gates_v3_openmls_key_packages_against_older_binaries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        run_through(&mut conn, 269).unwrap();
+
+        let pre_v3_kp = migrations_through(268);
+        assert_eq!(pre_v3_kp.last().unwrap().version, 268);
+
+        let before_ledger = applied_migrations_from_connection(&conn);
+        let error = run(&mut conn, pre_v3_kp).expect_err(
+            "a build ending at migration 268 must refuse a database with v3 openmls KeyPackage rows",
+        );
+        assert!(
+            matches!(
+                error,
+                StorageError::UnsupportedSchemaVersion {
+                    found: 269,
+                    latest_supported: 268
                 }
             ),
             "{error:?}"

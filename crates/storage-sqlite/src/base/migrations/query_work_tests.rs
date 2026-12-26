@@ -355,14 +355,12 @@ fn replay_query_work() {
         );
 
         let packages = measured(&store, "key package enumeration", 50, || {
-            store.stored_key_package_bundles().unwrap()
+            store
+                .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+                .unwrap()
         });
         assert_eq!(packages.len(), 4);
-        assert!(
-            packages
-                .iter()
-                .all(|package| package.value.as_slice() == [0])
-        );
+        assert!(packages.iter().all(|package| package.bundle.is_none()));
 
         // Each deleted row also runs its group-write, KeyPackage-write, and
         // OpenMLS write-epoch triggers (mdk#3273).
@@ -439,7 +437,13 @@ fn openmls_index_scope() {
         )
         .unwrap();
     }
-    assert_eq!(store.stored_key_package_bundles().unwrap().len(), 4);
+    assert_eq!(
+        store
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        4
+    );
     store.openmls.clear_proposal_queue::<openmls::group::GroupId,
         openmls::ciphersuite::hash_ref::ProposalRef>(
             &openmls::group::GroupId::from_slice(&[0xaa])).unwrap();

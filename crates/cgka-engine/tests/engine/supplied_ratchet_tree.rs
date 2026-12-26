@@ -436,7 +436,10 @@ fn assert_refusal_marks_only_delivery_and_preserves_kp(
         "WelcomeContentId must NEVER be marked on any refusal (R4)"
     );
     assert_eq!(
-        storage.stored_key_package_bundles().unwrap().len(),
+        storage
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap()
+            .len(),
         expected_kp_count,
         "local KeyPackage must stay intact after refusal"
     );
@@ -881,7 +884,10 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
     // with the same device signature key.
     let _ = commit_treeless_removal(&alice, &alice_storage, &gid, &bob_sig_key);
     let bob_kp2 = bob.fresh_key_package().unwrap();
-    let kp_count = bob_storage.stored_key_package_bundles().unwrap().len();
+    let kp_count = bob_storage
+        .stored_key_package_bundles::<KeyPackageBundle>()
+        .unwrap()
+        .len();
     let readd = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp2.bytes(), None);
     let bob_id = bob.self_id();
     let mut seals = WelcomeSeals::default();
@@ -1003,7 +1009,10 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
     let private_kp_record = &issued[0];
     let private_ref = key_package_ref_of_bytes(&private_kp_record.key_package);
     assert_eq!(private_ref.as_slice(), private_kp_record.key_package_ref);
-    let bundles_before = bob_sec_storage.stored_key_package_bundles().unwrap().len();
+    let bundles_before = bob_sec_storage
+        .stored_key_package_bundles::<KeyPackageBundle>()
+        .unwrap()
+        .len();
     assert!(
         OpenMlsStorageProvider::key_package::<KeyPackageRef, KeyPackageBundle>(
             bob_sec_storage.mls_storage(),
@@ -1101,7 +1110,10 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
             "{tag}: issued private KeyPackage record must survive refusal"
         );
         assert_eq!(
-            bob_sec_storage.stored_key_package_bundles().unwrap().len(),
+            bob_sec_storage
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .len(),
             bundles_before,
             "{tag}: OpenMLS KeyPackage bundle count must stay intact after rollback"
         );

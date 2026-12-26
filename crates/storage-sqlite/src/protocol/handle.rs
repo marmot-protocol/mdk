@@ -283,6 +283,16 @@ impl SqliteAccountStorage {
         Ok(self.lock()?.total_changes())
     }
 
+    /// Summaries of every stored OpenMLS KeyPackage row for test oracles that
+    /// verify read-state caching without calling into the engine's ownership
+    /// logic. Test support only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stored_key_package_input_summaries_for_test(
+        &self,
+    ) -> StorageResult<Vec<crate::StoredKeyPackageInputSummary>> {
+        self.openmls.stored_key_package_input_summaries()
+    }
+
     pub(crate) fn lock(&self) -> StorageResult<ConnectionGuard<'_>> {
         self.connection.lock()
     }
