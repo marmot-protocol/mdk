@@ -1302,6 +1302,7 @@ impl SpawnedRunner {
     }
 
     /// Wake it, steer it, or wait for one pass of it, off the worker.
+    #[cfg(test)]
     pub(crate) fn handle(&self) -> &RecoveryRunnerHandle {
         &self.handle
     }

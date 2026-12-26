@@ -47,13 +47,6 @@
 //! await, a quantum or a wake.
 //!
 //! Logs carry aggregates only: no route, relay, group or account identity.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "parts of the runner are reachable only from its tests"
-    )
-)]
 
 mod admission;
 pub(crate) mod audit;
@@ -98,6 +91,7 @@ pub(crate) use tails::LiveTailRead;
 
 /// Shared empty route set for non-survey `DebtTurn`s (such as per-lane begin
 /// turns and repair window verdicts) that do not inspect held live frames.
+#[cfg(test)]
 pub(super) static EMPTY_ROUTES: BTreeSet<TransportReconciliationRoute> = BTreeSet::new();
 
 use crate::AppError;
@@ -426,10 +420,13 @@ fn preempted_by_transport_stop<H: RunnerHost + ?Sized>(
 
 /// One quantum's result. Not `Debug`: it carries its unit.
 pub(crate) struct QuantumSummary {
+    #[cfg(test)]
     pub(crate) key: UnitKey,
+    #[cfg(test)]
     pub(crate) best_effort: bool,
     pub(crate) outcome: RecoveryUnitOutcome,
     /// A re-check quantum rather than debt.
+    #[cfg(test)]
     pub(crate) recheck: bool,
     /// Units settled in this step (`1` for single/fallback, `k` for a proven
     /// multi-`#h` quiet-sweep batch).
@@ -466,12 +463,14 @@ static LATE_FINDINGS: AtomicU64 = AtomicU64::new(0);
 
 /// The runners' aggregate counts since the process started, across its
 /// accounts. Counts only, privacy-safe. The breaker's audit row carries them.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecoveryRunnerCounts {
     pub(crate) account_pauses: u64,
     pub(crate) late_findings: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn recovery_runner_counts() -> RecoveryRunnerCounts {
     RecoveryRunnerCounts {
         account_pauses: ACCOUNT_PAUSES.load(Ordering::Relaxed),
@@ -712,6 +711,7 @@ pub(crate) enum RepairEnd {
 /// One explicit request a spawned runner owes a caller, served between its
 /// own steps.
 enum Request {
+    #[cfg(test)]
     Pass {
         bound: PassBound,
         reply: oneshot::Sender<PassReport>,
@@ -729,11 +729,16 @@ const PASS_REQUESTS: usize = 4;
 /// it.
 #[derive(Clone)]
 pub(crate) struct RecoveryRunnerHandle {
-    wake: watch::Sender<u64>,
-    hints: watch::Sender<PriorityHints>,
+    /// Keeps the runner's `wake` watch channel open while the handle lives;
+    /// tests also wake it via [`Self::bump`].
+    _wake: watch::Sender<u64>,
+    /// Keeps the runner's `hints` watch channel open while the handle lives;
+    /// tests also steer it via [`Self::set_hints`].
+    _hints: watch::Sender<PriorityHints>,
     #[cfg(test)]
     paused: Option<watch::Sender<bool>>,
     passes: mpsc::Sender<Request>,
+    #[cfg(test)]
     signals: Arc<Signals>,
     cancel: CancellationToken,
 }
@@ -741,19 +746,22 @@ pub(crate) struct RecoveryRunnerHandle {
 impl RecoveryRunnerHandle {
     /// Explicit external wake: renews background windows and wakes the runner
     /// to re-read the ledger. Coalesces.
+    #[cfg(test)]
     pub(crate) fn bump(&self) {
         self.signals.renew_windows.fetch_add(1, Ordering::Release);
         self.wake_only();
     }
 
+    #[cfg(test)]
     fn wake_only(&self) {
-        self.wake
+        self._wake
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
     /// Replace the priority hints and wake the runner.
+    #[cfg(test)]
     pub(crate) fn set_hints(&self, hints: PriorityHints) {
-        self.hints.send_replace(hints);
+        self._hints.send_replace(hints);
     }
 
     /// Pause or resume background recovery sweeps, periodic re-checks, epoch-gap
@@ -776,6 +784,7 @@ impl RecoveryRunnerHandle {
     /// The relay plane reconnected `relay`: its cooldown ends, its caps are
     /// read again, and the next selection reads fresh tails. Only `relay`'s
     /// own background windows renew (in `record_reconnected_relay`).
+    #[cfg(test)]
     pub(crate) fn relay_reconnected(&self, relay: &str) {
         self.signals
             .reconnected
@@ -820,6 +829,7 @@ impl RecoveryRunnerHandle {
     /// preempted attempts as `Unanswered`) before the pass begins. `None` once
     /// the runner has stopped. Never await this on the account worker: the pass
     /// runs worker turns.
+    #[cfg(test)]
     pub(crate) async fn run_pass(&self, budget: Duration) -> Option<PassReport> {
         let (reply, report) = oneshot::channel();
         let bound = PassBound::within(budget);
@@ -847,6 +857,7 @@ impl RecoveryRunnerHandle {
 
     /// Events re-checks have found inside ranges already covered, since the
     /// runner was built. An aggregate count, privacy-safe.
+    #[cfg(test)]
     pub(crate) fn late_findings(&self) -> u64 {
         self.signals.late_findings.load(Ordering::Relaxed)
     }
@@ -966,7 +977,7 @@ enum LaneResult {
         primary: QuantumSummary,
         settled: Vec<SettledUnit>,
     },
-    Raced(Candidate),
+    Raced(Box<Candidate>),
     Idle,
     Stopped,
 }
@@ -1058,7 +1069,7 @@ impl LaneOutcome {
     }
 
     fn raced(meta: LaneMeta, candidate: Candidate) -> Self {
-        Self::new(meta, LaneResult::Raced(candidate))
+        Self::new(meta, LaneResult::Raced(Box::new(candidate)))
     }
 
     fn ran_units(
@@ -1076,9 +1087,12 @@ impl LaneOutcome {
             .filter(|unit| unit.outcome == RecoveryUnitOutcome::Advanced)
             .count() as u32;
         let summary = QuantumSummary {
+            #[cfg(test)]
             key: first.candidate.key.clone(),
+            #[cfg(test)]
             best_effort: first.candidate.best_effort,
             outcome: first.outcome,
+            #[cfg(test)]
             recheck: first.candidate.recheck,
             quanta,
             advanced,
@@ -2439,12 +2453,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             #[cfg(test)]
             paused_idle,
         ));
+        #[cfg(test)]
+        let handle_signals = signals.clone();
         let cancel = CancellationToken::new();
         let runner = Self {
             host,
             policy,
             credits,
-            signals: signals.clone(),
+            signals,
             windows: BTreeMap::new(),
             windows_uncover_mark: None,
             wake: wake.subscribe(),
@@ -2478,12 +2494,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             paused_held_frame_demand: false,
         };
         let handle = RecoveryRunnerHandle {
-            wake,
-            hints: hints_tx,
+            _wake: wake,
+            _hints: hints_tx,
             #[cfg(test)]
             paused: None,
             passes: passes_tx,
-            signals,
+            #[cfg(test)]
+            signals: handle_signals,
             cancel,
         };
         (runner, handle)
@@ -3347,6 +3364,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// One caller's explicit request on the spawned task.
     async fn serve(&mut self, request: Request) {
         match request {
+            #[cfg(test)]
             Request::Pass { bound, reply } => {
                 let _ = reply.send(self.run_pass_within(&bound).await);
             }
@@ -3371,6 +3389,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     }
 
     /// One step: admit, then select, caps, credit, begin, quantum, stage, settle.
+    #[cfg(test)]
     pub(crate) async fn step(&mut self) -> Step {
         self.step_within(None, true).await
     }
