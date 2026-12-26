@@ -75,6 +75,21 @@ pub fn try_acquire_private_exclusive_file_lease(
 pub fn try_acquire_private_exclusive_file_lease(
     path: &Path,
 ) -> io::Result<PrivateExclusiveFileLease> {
+    try_acquire_private_file_lease_windows(path, false)
+}
+
+/// Windows shared-lease counterpart: `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY`
+/// (shared readers coexist; an exclusive holder excludes both modes).
+#[cfg(windows)]
+pub fn try_acquire_private_shared_file_lease(path: &Path) -> io::Result<PrivateExclusiveFileLease> {
+    try_acquire_private_file_lease_windows(path, true)
+}
+
+#[cfg(windows)]
+fn try_acquire_private_file_lease_windows(
+    path: &Path,
+    shared: bool,
+) -> io::Result<PrivateExclusiveFileLease> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
@@ -117,7 +132,11 @@ pub fn try_acquire_private_exclusive_file_lease(
         offset_high: 0,
         event: std::ptr::null_mut(),
     };
-    let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+    let flags = if shared {
+        LOCKFILE_FAIL_IMMEDIATELY
+    } else {
+        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+    };
     // SAFETY: the handle is owned by `file` and outlives the call; the
     // OVERLAPPED is zeroed (offset 0) and the handle is synchronous.
     let locked = unsafe {

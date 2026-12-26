@@ -7,7 +7,9 @@
 //!   when it already starts with `\\.\pipe\`), rejecting remote network clients
 //!   via `reject_remote_clients(true)`.
 
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
 
 #[cfg(unix)]
@@ -51,8 +53,7 @@ mod windows_ipc {
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
-    use nostr::hashes::Hash as _;
-    use nostr::hashes::sha256;
+    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
@@ -75,7 +76,7 @@ mod windows_ipc {
         }
         let absolute = std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf());
         let normalized = absolute.to_string_lossy().to_ascii_lowercase();
-        let digest = sha256::Hash::hash(normalized.as_bytes()).to_string();
+        let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
         format!(r"\\.\pipe\wn-{}", &digest[..32])
     }
 
