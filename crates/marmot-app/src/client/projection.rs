@@ -737,22 +737,22 @@ impl AppClient {
                 changed = true;
                 continue;
             }
-            let Some(projected_group) = self.state.groups.get_mut(&group_id) else {
-                continue;
-            };
             let Ok(group) = self.runtime.group_record(&group_id) else {
                 continue;
             };
-            let previous_count = projected_group.member_count;
-            let previous_direct = projected_group.direct_member_ids_hex.clone();
-            let previous_presentation = projected_group.presentation_member_ids_hex.clone();
-            projected_group.member_count =
-                u64::try_from(crate::groups::member_account_count(&group.members)).ok();
-            projected_group.set_direct_member_ids_from_roster(&group.members);
-            if projected_group.member_count != previous_count
-                || projected_group.direct_member_ids_hex != previous_direct
-                || projected_group.presentation_member_ids_hex != previous_presentation
-            {
+            // Rebuild all engine-owned fields (admin policy, profile, image,
+            // retention, routing, roster counts) from MLS rather than only
+            // member counts so a failed save or concurrent open cannot persist
+            // stale admin lists or metadata on reopen (mdk#4993).
+            let Ok(projection) = self.event_group_projection(&group_id, Some(&group)) else {
+                continue;
+            };
+            let Some(projected_group) = self.state.groups.get_mut(&group_id) else {
+                continue;
+            };
+            let previous = projected_group.clone();
+            projected_group.refresh_from_group(&projection);
+            if *projected_group != previous {
                 self.mark_group_projection_dirty_hex(group_id_hex);
                 changed = true;
             }
@@ -3246,6 +3246,153 @@ mod deleted_event_scrub_tests {
                 .unwrap()
                 .is_some(),
             "active-epoch media secret must remain available until epoch leaves active window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_live_engine_groups_tests {
+    use super::super::fixture;
+    use crate::AccountHome;
+    use crate::tests::remember_test_member_inbox;
+
+    /// Regression for #4993: reopening after a stale stored group record (e.g.
+    /// from a failed trailing projection save or concurrent open) must refresh
+    /// engine-owned fields — including the admin list — from MLS even when
+    /// member count also changed, while preserving local flags like `archived`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_live_engine_groups_repairs_stale_admin_list_after_member_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "wss://reconcile-admin-member.example";
+        let (app, _relay, _alice_account) = fixture::app(&dir, url);
+        let home = AccountHome::open(dir.path());
+        let bob = home.create_account("bob").unwrap();
+        let carol = home.create_account("carol").unwrap();
+        for peer in [&bob, &carol] {
+            app.client(&peer.label)
+                .await
+                .unwrap()
+                .publish_key_package()
+                .await
+                .unwrap();
+            remember_test_member_inbox(&app, &peer.account_id_hex, url);
+        }
+
+        let mut alice = app.client("alice").await.unwrap();
+        let group_id = alice
+            .create_group("Admin Repair", &[bob.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_hex = hex::encode(group_id.as_slice());
+
+        // Capture the earlier record (only Alice is admin, 2 members) with a
+        // local-only `archived = true` flag that reopen must preserve.
+        app.set_group_archived("alice", &group_hex, true).unwrap();
+        let mut stale_state = alice.state.clone();
+        stale_state
+            .groups
+            .get_mut(&group_id)
+            .expect("projected group")
+            .archived = true;
+
+        // Promote Bob to admin and add Carol so both admin_keys_hex and
+        // member_count advance in MLS.
+        alice
+            .promote_admin(&group_id, &bob.account_id_hex)
+            .await
+            .unwrap();
+        alice
+            .invite_members(&group_id, &[carol.account_id_hex.as_str()])
+            .await
+            .unwrap();
+        drop(alice);
+
+        // Restore the earlier stored record in storage to reproduce #4993.
+        app.save_state(&stale_state).unwrap();
+        assert!(
+            !app.group("alice", &group_hex)
+                .unwrap()
+                .unwrap()
+                .admin_policy
+                .admins
+                .contains(&bob.account_id_hex),
+            "precondition: stored record holds the old admin list"
+        );
+
+        let mut reopened = app.client("alice").await.unwrap();
+        let persisted = app.group("alice", &group_hex).unwrap().unwrap();
+        assert!(
+            persisted.admin_policy.admins.contains(&bob.account_id_hex),
+            "reopen must refresh admin_policy.admins from MLS after a member change"
+        );
+        assert_eq!(persisted.member_count, Some(3));
+        assert!(
+            persisted.archived,
+            "reopen must preserve local-only archived flag"
+        );
+        assert!(
+            !reopened.reconcile_live_engine_groups().unwrap(),
+            "a second reconciliation with no MLS drift must not mark the group dirty"
+        );
+    }
+
+    /// Regression for #4993: reopening must also repair a stale admin list and
+    /// profile metadata when member count did not change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_live_engine_groups_repairs_stale_admin_list_with_unchanged_member_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "wss://reconcile-admin-same-count.example";
+        let (app, _relay, _alice_account) = fixture::app(&dir, url);
+        let home = AccountHome::open(dir.path());
+        let bob = home.create_account("bob").unwrap();
+        app.client(&bob.label)
+            .await
+            .unwrap()
+            .publish_key_package()
+            .await
+            .unwrap();
+        remember_test_member_inbox(&app, &bob.account_id_hex, url);
+
+        let mut alice = app.client("alice").await.unwrap();
+        let group_id = alice
+            .create_group("Initial Name", &[bob.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_hex = hex::encode(group_id.as_slice());
+        let stale_state = alice.state.clone();
+
+        // Promote Bob and rename the group without changing member_count.
+        alice
+            .promote_admin(&group_id, &bob.account_id_hex)
+            .await
+            .unwrap();
+        alice
+            .update_group_profile(&group_id, Some("Updated Name"), Some("New description"))
+            .await
+            .unwrap();
+        drop(alice);
+
+        app.save_state(&stale_state).unwrap();
+        let stale = app.group("alice", &group_hex).unwrap().unwrap();
+        assert!(!stale.admin_policy.admins.contains(&bob.account_id_hex));
+        assert_eq!(stale.profile.name, "Initial Name");
+
+        let mut reopened = app.client("alice").await.unwrap();
+        let persisted = app.group("alice", &group_hex).unwrap().unwrap();
+        assert!(
+            persisted.admin_policy.admins.contains(&bob.account_id_hex),
+            "reopen must refresh admin_policy.admins from MLS even when member_count is unchanged"
+        );
+        assert_eq!(persisted.profile.name, "Updated Name");
+        assert_eq!(persisted.profile.description, "New description");
+        assert_eq!(persisted.member_count, Some(2));
+        assert!(
+            !reopened.reconcile_live_engine_groups().unwrap(),
+            "a second reconciliation with no MLS drift must not mark the group dirty"
         );
     }
 }
