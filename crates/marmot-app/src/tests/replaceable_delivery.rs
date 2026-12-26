@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
+use transport_nostr::DirectoryRelayEventRecord;
 use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{MemberResolutionDirectoryFetcher, ScriptedPushRelayClient};
 use crate::{
@@ -447,6 +449,63 @@ async fn repeated_bootstrap_caches_the_authored_profile_timestamp() {
         cached.created_at, authored,
         "bootstrap must cache the signed kind-0 timestamp so a reopen floor stays ahead"
     );
+}
+
+/// The version a save replaces may come from another device or app whose clock
+/// runs ahead. Relays keep the later version, so a save dated by this device's
+/// clock alone would lose to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_is_dated_after_the_version_another_device_wrote() {
+    let (_directory, app, relay, label) = quorum_app();
+    let account = app.account_home().account(&label).unwrap();
+    let signer = app
+        .account_signer_for_summary(&account)
+        .unwrap()
+        .as_nostr_signer();
+    let ahead = crate::unix_now_seconds() + 60;
+    let lists_fast = |tag: &str| vec![vec![tag.to_owned(), FAST.to_owned()]];
+    let records = [
+        (KIND_NOSTR_METADATA, Vec::new(), r#"{"name":"Elsewhere"}"#),
+        (KIND_NOSTR_CONTACT_LIST, Vec::new(), ""),
+        (KIND_NIP65_RELAY_LIST, lists_fast("r"), ""),
+        (KIND_MARMOT_INBOX_RELAY_LIST, lists_fast("relay"), ""),
+    ];
+    for (kind, tags, content) in records.clone() {
+        let event = NostrTransportEvent::new_unsigned_at(
+            account.account_id_hex.clone(),
+            kind,
+            tags,
+            content.to_owned(),
+            ahead,
+        );
+        let event =
+            transport_nostr_adapter::sign_transport_event_for_publish(signer.clone(), &event)
+                .await
+                .unwrap();
+        app.directory()
+            .ingest_directory_relay_event(DirectoryRelayEventRecord {
+                endpoints: vec![endpoint(FAST)],
+                event,
+            })
+            .unwrap();
+    }
+
+    app.publish_user_profile(&label, named_profile("Here"), two_relay_bootstrap())
+        .await
+        .unwrap();
+    app.publish_account_follow_list(&label, &["22".repeat(32).as_str()], two_relay_bootstrap())
+        .await
+        .unwrap();
+    app.publish_account_relay_lists(&label, two_relay_bootstrap())
+        .await
+        .unwrap();
+
+    let losing = records
+        .map(|(kind, ..)| (kind, newest_authored(&relay, kind)))
+        .into_iter()
+        .filter(|(_, created_at)| *created_at <= ahead)
+        .collect::<Vec<_>>();
+    assert_eq!(losing, [], "saves not dated after the version from {ahead}");
 }
 
 fn newest_authored(relay: &ScriptedPushRelayClient, kind: u64) -> u64 {

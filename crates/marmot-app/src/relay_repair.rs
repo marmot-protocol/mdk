@@ -2349,31 +2349,16 @@ impl MarmotApp {
         let nostr_signer = signer.as_nostr_signer();
         let mut publish_kinds: Vec<u64> = Vec::new();
         let mut requests: Vec<NostrEventPublishRequest> = Vec::new();
-        for (event_plan, base_created_at) in [
-            (
-                planned.inbox_event.as_ref(),
-                planned.proposal.base_inbox_created_at,
-            ),
-            (
-                planned.nip65_event.as_ref(),
-                planned.proposal.base_nip65_created_at,
-            ),
-        ] {
-            let Some(event_plan) = event_plan else {
-                continue;
-            };
-            // Ensure the replacement event strictly supersedes the cached base
-            // event's `created_at` (for example when another device authored it
-            // with slight forward clock skew within REPAIR_FUTURE_CLOCK_SKEW_SECS)
-            // as well as this device's local monotonic floor.
-            let min_created_at =
-                crate::unix_now_seconds().max(base_created_at.unwrap_or(0).saturating_add(1));
+        for event_plan in [&planned.inbox_event, &planned.nip65_event]
+            .into_iter()
+            .flatten()
+        {
             let unsigned = NostrTransportEvent::new_unsigned_at(
                 account.account_id_hex.clone(),
                 event_plan.kind,
                 event_plan.tags.clone(),
                 event_plan.content.clone(),
-                min_created_at,
+                crate::unix_now_seconds(),
             );
             let signed = self
                 .sign_replaceable_identity_event_unadopted(label, nostr_signer.clone(), &unsigned)

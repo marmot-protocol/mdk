@@ -4480,10 +4480,11 @@ impl MarmotApp {
 
     /// Sign a replaceable identity record (kind 0, kind 3, relay lists) with a
     /// `created_at` strictly after the previous version authored for the same
-    /// account and kind. Relays keep the lower event id on a timestamp tie, so
-    /// a same-second older version delivered late by quorum completion could
-    /// otherwise replace a newer save. The floor is persisted before signing,
-    /// so it survives a restart even when the publication then fails.
+    /// account and kind, here or, as far as the directory knows, elsewhere.
+    /// Relays keep the lower event id on a timestamp tie, so a same-second
+    /// older version delivered late by quorum completion could otherwise
+    /// replace a newer save. The floor is persisted before signing, so it
+    /// survives a restart even when the publication then fails.
     pub(crate) async fn sign_replaceable_identity_event(
         &self,
         account_ref: &str,
@@ -4539,12 +4540,36 @@ impl MarmotApp {
         }
     }
 
+    /// `created_at` of the newest version of this record that the directory
+    /// holds, whichever device or app wrote it. One dated beyond the
+    /// directory's future limit does not count, as for every reader.
+    fn newest_seen_version(&self, account_id_hex: &str, kind: u64) -> Result<u64, AppError> {
+        let Some(entry) = self
+            .directory()
+            .directory_entry_for_account_id(account_id_hex)?
+        else {
+            return Ok(0);
+        };
+        let created_at = match kind {
+            KIND_NOSTR_METADATA => entry.profile.map_or(0, |profile| profile.created_at),
+            KIND_NOSTR_CONTACT_LIST => entry.follows_created_at,
+            KIND_NIP65_RELAY_LIST => entry.relay_lists.nip65.created_at,
+            KIND_MARMOT_INBOX_RELAY_LIST => entry.relay_lists.inbox.created_at,
+            _ => 0,
+        };
+        let limit = self
+            .wall_now_seconds()
+            .saturating_add(self.inner.config.directory_max_future_skew.as_secs());
+        Ok(if created_at > limit { 0 } else { created_at })
+    }
+
     fn reserve_replaceable_identity_created_at_within(
         &self,
         account_ref: &str,
         event: &NostrTransportEvent,
         max_created_at: u64,
     ) -> Result<Result<u64, u64>, AppError> {
+        let seen = self.newest_seen_version(&event.pubkey, event.kind)?;
         let mut latest = self
             .inner
             .replaceable_identity_created_at
@@ -4552,7 +4577,7 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (event.pubkey.clone(), event.kind);
         let floor = self.read_replaceable_identity_floor_locked(&latest, account_ref, &key)?;
-        let created_at = event.created_at.max(floor.saturating_add(1));
+        let created_at = event.created_at.max(floor.max(seen).saturating_add(1));
         if created_at > max_created_at {
             return Ok(Err(created_at));
         }
