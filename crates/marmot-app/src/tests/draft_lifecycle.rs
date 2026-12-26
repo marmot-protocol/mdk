@@ -66,11 +66,14 @@ async fn draft_send_acceptance_is_durable_before_relay_io_and_survives_cancellat
     relay.block_next_publish();
     let mut sending =
         Box::pin(client.send_message_draft(&group, selected.revision.clone(), vec![]));
-    tokio::select! {
-        _=relay.wait_for_blocked_publish()=>{},
-        result=&mut sending=>panic!("send completed before relay barrier: {result:?}"),
-        _=tokio::time::sleep(Duration::from_secs(10))=>panic!("send did not reach relay barrier"),
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = relay.wait_for_blocked_publish() => {},
+            result = &mut sending => panic!("send completed before relay barrier: {result:?}"),
+        }
+    })
+    .await
+    .expect("send did not reach relay barrier");
     assert!(
         app.selected_message_draft("alice", &hex)
             .unwrap()
