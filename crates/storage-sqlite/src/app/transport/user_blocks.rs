@@ -470,7 +470,8 @@ mod tests {
         use std::time::Duration;
 
         thread_local! {
-            static BUSY_OBSERVED: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+            static BUSY_GATE: Cell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+                const { Cell::new(None) };
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("account.sqlite");
@@ -486,19 +487,19 @@ mod tests {
             )
             .unwrap();
         let (busy_tx, busy_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let writer = store.clone();
         let worker = std::thread::spawn(move || {
-            BUSY_OBSERVED.set(Some(busy_tx));
+            BUSY_GATE.set(Some((busy_tx, release_rx)));
             writer
                 .lock()
                 .unwrap()
                 .busy_handler(Some(|attempt| {
-                    BUSY_OBSERVED.with(|signal| {
-                        if let Some(signal) = signal.take() {
-                            let _ = signal.send(());
-                        }
-                    });
-                    std::thread::sleep(Duration::from_millis(5));
+                    if let Some((observed, release)) = BUSY_GATE.with(Cell::take) {
+                        let _ = observed.send(());
+                        return release.recv_timeout(Duration::from_secs(5)).is_ok();
+                    }
+                    std::thread::yield_now();
                     attempt < 1_000
                 }))
                 .unwrap();
@@ -518,6 +519,7 @@ mod tests {
         // it. A deferred adoption never waits: it fails before this times out.
         let observed = busy_rx.recv_timeout(Duration::from_secs(5));
         let committed = engine.lock().unwrap().execute_batch("COMMIT");
+        let _ = release_tx.send(());
         let adopted = worker.join().unwrap();
         committed.unwrap();
         assert!(matches!(adopted, Ok(true)), "{adopted:?}");

@@ -348,12 +348,6 @@
     "crates/storage-sqlite/src/app/attachment_acquisition/tests/outgoing_files.rs": {
       "sleep": 2
     },
-    "crates/storage-sqlite/src/app/storage_compaction_tests.rs": {
-      "sleep": 1
-    },
-    "crates/storage-sqlite/src/app/transport/user_blocks.rs": {
-      "sleep": 1
-    },
     "crates/storage-sqlite/src/base/migrations.rs": {
       "sleep": 2
     },
