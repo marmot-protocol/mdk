@@ -175,18 +175,19 @@ fn a_close_stops_a_compaction_that_has_not_started_copying() {
     fixture.fill_and_delete();
     let before = fixture.space();
     let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let app = fixture.store.app_storage();
     let compacting = std::thread::spawn(move || {
-        let probe = app.clone();
         app.compact_database_pausing_for_test(&|| {
             let _ = paused_tx.send(());
-            while !probe.is_closing_for_test() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("main thread must begin close and release compaction");
         })
     });
     paused_rx.recv().unwrap();
     fixture.store.closer().begin_close();
+    release_tx.send(()).unwrap();
     let closing = std::time::Instant::now();
     // The interrupted `VACUUM`, not the earlier closing check, must still
     // classify as `StorageError::Closed`.
