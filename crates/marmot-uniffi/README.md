@@ -2312,7 +2312,8 @@ each key the user confirms since; an alert names a peer later seen with another 
 be someone holding the peer's signing key, a contact who lost their key, or another of the contact's devices that does
 not hold its account's key yet, so ask the user to check with them:
 
-- `KeyPackage`: the KeyPackage was not used to invite; an account left with none reports `InvalidKeyPackage`.
+- `KeyPackage`: the KeyPackage was not used to invite; an account left with none reports `InvalidKeyPackage`. A
+  KeyPackage with no key raises no alert while another of the account's is used.
 - `Welcome`: `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed; the
   invite stays pending.
 - `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf, or with the
