@@ -5664,6 +5664,7 @@ impl MarmotApp {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_push_registration_share_for_group(
         &self,
         account_ref: &str,

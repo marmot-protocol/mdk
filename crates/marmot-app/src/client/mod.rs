@@ -5618,9 +5618,13 @@ impl AppClient {
                         group_id,
                         removed_registration.as_ref(),
                     );
-                    let _ = self
-                        .retry_pending_push_registration_shares_best_effort()
-                        .await;
+                    if !self.push_gossip_held()
+                        && !self
+                            .retry_pending_push_registration_shares_best_effort()
+                            .await
+                    {
+                        self.push_registration_share_queued = false;
+                    }
                 }
                 return Err(err);
             }

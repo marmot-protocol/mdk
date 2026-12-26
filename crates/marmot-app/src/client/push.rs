@@ -2264,8 +2264,18 @@ impl AppClient {
         group_id: &GroupId,
     ) -> Result<Option<crate::PushRegistration>, AppError> {
         let registration = self.queue_current_push_registration_removal_for_group(group_id)?;
-        self.drain_existing_push_registration_removals_for_group(group_id)
-            .await?;
+        if let Err(err) = self
+            .drain_existing_push_registration_removals_for_group(group_id)
+            .await
+        {
+            // A publish that reported failure may still have reached a relay,
+            // and the queued removal will also go out on the next retry while
+            // this device is still a member. Queue a compensating share without
+            // attempting another immediate publish against the failing relay
+            // (mdk#4994).
+            self.compensate_group_push_registration_removal(group_id, registration.as_ref());
+            return Err(err);
+        }
         Ok(registration)
     }
 
@@ -2282,13 +2292,17 @@ impl AppClient {
         if !had_pending_removal {
             return Ok(());
         }
-        let _ = self.share_push_registration().await?;
+        if let Err(err) = self.share_push_registration().await {
+            self.push_registration_share_queued = true;
+            return Err(err);
+        }
         let remains_pending = self
             .app
             .pending_push_registration_removals(&self.state.label)?
             .iter()
             .any(|(pending_group_id, _)| pending_group_id == &group_id_hex);
         if remains_pending {
+            self.push_registration_share_queued = true;
             return Err(AppError::Transport(
                 cgka_traits::TransportAdapterError::Publish(
                     "push registration removal remains pending".to_owned(),
@@ -2299,24 +2313,28 @@ impl AppClient {
     }
 
     pub(crate) fn compensate_group_push_registration_removal(
-        &self,
+        &mut self,
         group_id: &GroupId,
         registration: Option<&crate::PushRegistration>,
     ) {
-        let Some(registration) = registration else {
+        if registration.is_none() {
             return;
-        };
+        }
         let group_id_hex = hex::encode(group_id.as_slice());
-        if let Err(err) = self.app.queue_push_registration_share_for_group(
-            &self.state.label,
-            &group_id_hex,
-            registration,
-        ) {
-            push_warning(
-                "compensate_group_push_registration_removal",
-                &err,
-                "push token gossip compensation queue failed",
-            );
+        match self
+            .app
+            .queue_current_push_registration_share_for_group(&self.state.label, &group_id_hex)
+        {
+            Ok(queued) => {
+                self.push_registration_share_queued |= queued;
+            }
+            Err(err) => {
+                push_warning(
+                    "compensate_group_push_registration_removal",
+                    &err,
+                    "push token gossip compensation queue failed",
+                );
+            }
         }
     }
 

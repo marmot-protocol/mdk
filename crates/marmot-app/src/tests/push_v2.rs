@@ -2840,3 +2840,129 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_leave_push_removal_requeues_share_and_keeps_push_wakes_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (sk, pk) = derive_test_xwing_keypair(0x54);
+    let raw_token = "v2-token-failed-leave";
+
+    let group = alice
+        .client
+        .create_group("Failed Leave Push", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, raw_token, &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+
+    // Baseline: Alice's message wakes Bob via kind 446.
+    let from = relay.published_events.lock().unwrap().len();
+    alice.client.send(&group, b"before leave").await.unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&sk, &pk)]),
+        vec![(PushPlatform::Fcm, raw_token.as_bytes().to_vec())]
+    );
+    bob.deliver(&relay).await;
+    let _ = bob.client.take_queued_push_registration_share();
+
+    // Relay refuses publishes: Bob's leave fails during token removal.
+    relay.script([false]);
+    let leave_err = bob.client.leave_group(&group).await.unwrap_err();
+    assert!(
+        leave_err
+            .to_string()
+            .contains("push registration removal remains pending"),
+        "expected removal drain failure, got {leave_err}"
+    );
+    assert_eq!(
+        app.group("bob", &group_hex)
+            .unwrap()
+            .unwrap()
+            .self_membership,
+        SelfMembership::Member
+    );
+    assert!(
+        bob.client.take_queued_push_registration_share(),
+        "failed leave must arm worker push retry for the queued compensation"
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![group_hex.clone()],
+        "failed leave must queue a compensating push share"
+    );
+
+    // Publishing works again: normal retry drains both the removal and the
+    // compensating share, leaving Bob's token active for future wakes.
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await,
+        "retry should drain all pending push registration work"
+    );
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let from = relay.published_events.lock().unwrap().len();
+    alice
+        .client
+        .send(&group, b"after failed leave")
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&sk, &pk)]),
+        vec![(PushPlatform::Fcm, raw_token.as_bytes().to_vec())],
+        "Alice's message after a failed leave must still wake Bob"
+    );
+
+    // A subsequent successful leave still removes Bob's token.
+    bob.deliver(&relay).await;
+    bob.client.leave_group(&group).await.unwrap();
+    alice.deliver(&relay).await;
+    assert!(
+        app.active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+}
