@@ -1476,6 +1476,10 @@ pub struct AppClient {
     /// accepted invitation released one, so the account worker arms its push
     /// retry timer.
     pub(super) push_registration_share_queued: bool,
+    /// Groups where a failed leave's compensating push-token share failed to
+    /// persist; held removals will not drain until this write succeeds or the
+    /// group departs (mdk#4994).
+    pub(super) pending_push_removal_compensations: std::collections::HashSet<String>,
     /// Groups grown by an own command whose push-token share failed to queue;
     /// the account worker retries them.
     pub(super) pending_member_add_push_shares: std::collections::HashSet<GroupId>,
@@ -5673,6 +5677,8 @@ impl AppClient {
     /// Clear in-memory push gossip caches and clocks for a group whose
     /// durable push gossip/repair state was retired, left, removed, or reset.
     pub(crate) fn forget_push_gossip_memory_for_group(&mut self, group_id: &GroupId) {
+        self.pending_push_removal_compensations
+            .remove(&hex::encode(group_id.as_slice()));
         self.push_repairs.forget_group(group_id);
         self.push_fetch_clock.forget_group(group_id);
         self.accepted_push_announces.remove(group_id);
