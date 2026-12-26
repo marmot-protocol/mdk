@@ -187,8 +187,8 @@ post-settle reorg; forking *at* the tip is a forward advance and is not counted.
 
 Like all telemetry here it is **diagnostic only and must never feed convergence or branch selection**, and the snapshot
 (`EngineMetricsSnapshot`) carries only counts and millisecond/commit buckets — no group ids, epochs, branch ids, or
-member ids in any emitted form. Because it is engine-side it is not an adapter metric; it joins the export path through
-the relay-plane rollup and ships to Grafana over the same OTLP exporter as the relay metrics.
+member ids in any emitted form. Because it is engine-side it is not an adapter metric, and the OTLP exporter does not
+send it.
 
 ### Open questions
 
@@ -196,7 +196,7 @@ the relay-plane rollup and ships to Grafana over the same OTLP exporter as the r
   `Resolving` (before the app was told anything) is normal convergence, not a tuning signal. The classifier gates on
   "the superseded branch was observed in a `Settled` pass," which the per-group record tracks.
 - **Denominator choice.** `reorgs / settles` is the natural rate, but `reorgs / canonical-advances` or a per-unit-time
-  rate may read better on a dashboard; the raw counters are exported so the operating choice stays open.
+  rate may read better on a dashboard; the snapshot carries the raw counters so the operating choice stays open.
 - **Restart semantics.** The per-group last-applied record is in-memory; after a restart the first settle re-establishes
   it and is not classified as a reorg. That under-counts slightly across restarts and is acceptable for a tuning signal.
 

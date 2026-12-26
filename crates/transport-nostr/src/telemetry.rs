@@ -103,18 +103,6 @@ pub struct RelayTelemetryRollup {
     /// read-back.
     #[serde(default)]
     pub read_back_found: u64,
-    /// Optional engine-side reorg metrics, folded in once the parallel
-    /// `observed_reorg_rate` workstream lands. `None` until then.
-    pub engine: Option<EngineReorgMetrics>,
-}
-
-impl RelayTelemetryRollup {
-    /// Derived `observed_reorg_rate = post_settle_reorgs / settles` from the
-    /// folded-in engine metrics, if present and non-empty.
-    pub fn observed_reorg_rate(&self) -> Option<f64> {
-        let engine = self.engine.as_ref()?;
-        (engine.settles > 0).then(|| engine.post_settle_reorgs as f64 / engine.settles as f64)
-    }
 }
 
 /// One relay's export-ready record, keyed by opaque device-local index.
@@ -152,25 +140,6 @@ impl RelayRollupEntry {
     }
 }
 
-/// Engine-side relay-tuning metrics folded into the export rollup.
-///
-/// Owned by the engine (the parallel `observed_reorg_rate` workstream), not the
-/// adapter. This is the seam: [`crate::MarmotRelayPlane::telemetry_rollup`] accepts it
-/// as an optional input and the exporter ships it over the same OTLP path.
-/// `None` until the engine metric lands. Shapes mirror `relay-delivery-telemetry.md`
-/// "Validation: post-settle reorg rate"; the engine session may extend it
-/// (for example with `reorg_rewind_depth`) without disturbing the seam.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct EngineReorgMetrics {
-    /// Settle episodes, summed across groups (denominator).
-    pub settles: u64,
-    /// Settles later superseded by a diverging branch (numerator).
-    pub post_settle_reorgs: u64,
-    /// Local time from a superseded settle to the reorg, in milliseconds — the
-    /// extra quiescence that would have avoided each reorg.
-    pub reorg_lateness_ms: DurationHistogramSnapshot,
-}
-
 /// Reshape the adapter snapshots into the export-ready rollup. Pure so the
 /// aggregation is unit-testable without a live relay plane.
 pub fn rollup_from_snapshots(
@@ -178,7 +147,6 @@ pub fn rollup_from_snapshots(
     sync: RelaySyncSnapshot,
     metrics: NostrAdapterMetrics,
     health: RelayPlaneHealth,
-    engine: Option<EngineReorgMetrics>,
 ) -> RelayTelemetryRollup {
     let mut indices: Vec<u32> = spread
         .per_relay
@@ -238,6 +206,5 @@ pub fn rollup_from_snapshots(
         group_syncs_failed: metrics.group_syncs_failed as u64,
         read_back_requests: metrics.read_back_requests as u64,
         read_back_found: metrics.read_back_found as u64,
-        engine,
     }
 }

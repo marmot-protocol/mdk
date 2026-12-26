@@ -139,7 +139,7 @@ async fn account_publish_classifies_against_met_required_acks() {
         .expect("admitted publish");
     assert!(admitted.met_required_acks());
     assert_eq!(counts(&fixture.plane).await, (1, 1, 0, 0));
-    let rollup = fixture.plane.telemetry_rollup(None).await;
+    let rollup = fixture.plane.telemetry_rollup().await;
     assert_eq!(
         (
             rollup.publish_attempts,

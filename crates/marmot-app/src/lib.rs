@@ -513,10 +513,9 @@ pub use storage_sqlite::{
 #[cfg(test)]
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
 pub use transport_nostr::{
-    EngineReorgMetrics, MarmotRelayPlane, MarmotRelayPlaneAccountAdapter,
-    RelayEndpointClassification, RelayEndpointPolicy, RelayLiveness, RelayLivenessStatus,
-    RelayPlaneHealth, RelayRollupEntry, RelayTelemetryRollup, RelayTelemetrySnapshot,
-    retired_relay_hosts,
+    MarmotRelayPlane, MarmotRelayPlaneAccountAdapter, RelayEndpointClassification,
+    RelayEndpointPolicy, RelayLiveness, RelayLivenessStatus, RelayPlaneHealth, RelayRollupEntry,
+    RelayTelemetryRollup, RelayTelemetrySnapshot, retired_relay_hosts,
 };
 #[cfg(test)]
 use transport_nostr_adapter::parse_nip65_relay_set;

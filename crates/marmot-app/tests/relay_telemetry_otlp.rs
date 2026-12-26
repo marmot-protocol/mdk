@@ -190,10 +190,7 @@ async fn export_once_pushes_otlp_metrics_over_http() {
         )
         .expect("opted-in exporter is constructed");
 
-        let count = exporter
-            .export_once(None)
-            .await
-            .expect("export push succeeds");
+        let count = exporter.export_once().await.expect("export push succeeds");
         assert!(count > 0, "population metrics are always present");
 
         let captured = tokio::time::timeout(Duration::from_secs(5), rx)
@@ -238,7 +235,7 @@ async fn export_retries_transient_collector_failures_within_interval() {
     .expect("opted-in exporter is constructed");
 
     let count = exporter
-        .export_once_with_retries(None)
+        .export_once_with_retries()
         .await
         .expect("retry eventually succeeds");
     assert!(count > 0, "population metrics are always present");
@@ -380,7 +377,7 @@ async fn relay_telemetry_host_safety_redirect_never_reaches_target() {
         consent_permit(),
     )
     .unwrap();
-    let result = exporter.export_once(None).await;
+    let result = exporter.export_once().await;
     server.await.unwrap();
     let received = tokio::time::timeout(Duration::from_millis(150), &mut rx).await;
     redirect_server.abort();
@@ -416,10 +413,8 @@ async fn relay_telemetry_host_safety_stalled_push_keeps_export_window_deadline()
     .unwrap();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let (received, result) = tokio::join!(
-            captured_metrics(rx),
-            exporter.export_once_with_retries(None)
-        );
+        let (received, result) =
+            tokio::join!(captured_metrics(rx), exporter.export_once_with_retries());
         assert_eq!(received.authorization.as_deref(), Some("Bearer test-token"));
         received.assert_protobuf();
         result
