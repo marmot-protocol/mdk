@@ -3810,7 +3810,14 @@ mod tests {
         // The OpenMLS adapter shares the same connection and must report the
         // same terminal state rather than panicking on a missing connection.
         assert!(matches!(
-            store.openmls.stored_key_package_bundles().err(),
+            store
+                .openmls
+                .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+                .err(),
+            Some(StorageError::Closed(_))
+        ));
+        assert!(matches!(
+            store.openmls.has_stored_key_package_bundles().err(),
             Some(StorageError::Closed(_))
         ));
         // And a real storage operation, not just the raw lock.

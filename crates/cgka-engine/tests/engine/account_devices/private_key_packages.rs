@@ -45,7 +45,11 @@ fn issued_records(device: &Device) -> Vec<cgka_traits::storage::IssuedPrivateKey
 }
 
 fn stored_keys(device: &Device) -> usize {
-    device.storage.stored_key_package_bundles().unwrap().len()
+    device
+        .storage
+        .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+        .unwrap()
+        .len()
 }
 
 fn private_key_packages(device: &Device) -> Vec<KeyPackage> {

@@ -209,9 +209,9 @@ pub fn durably_owned_key_packages_with_validity<S: StorageProvider>(
 
 /// The owned list with every bundle's lifetime judged at the system-clock
 /// reading `checked_at`, which OpenMLS's own checks may not share. Its reads
-/// (the issued private KeyPackages, the stored bundles and each bundle's
-/// lookup by reference) share one read snapshot, so a write on another
-/// connection lands wholly before or wholly after the list (mdk#3273).
+/// (the issued private KeyPackages and the stored bundles) share one read
+/// snapshot, so a write on another connection lands wholly before or wholly
+/// after the list (mdk#3273).
 fn owned_key_packages_judged_at<S: StorageProvider>(
     storage: &S,
     protocol_profile: ProtocolProfile,
@@ -235,8 +235,8 @@ fn owned_key_packages_in_snapshot<S: StorageProvider>(
     let mut clock_moved = false;
     let mut seen_references = std::collections::BTreeSet::new();
     let mut skipped = 0_usize;
-    for stored in storage.stored_key_package_bundles()? {
-        let Ok(bundle) = serde_json::from_slice::<KeyPackageBundle>(&stored.value) else {
+    for stored in storage.stored_key_package_bundles::<KeyPackageBundle>()? {
+        let Some(bundle) = stored.bundle else {
             skipped += 1;
             skipped_undecodable = true;
             continue;
@@ -249,28 +249,7 @@ fn owned_key_packages_in_snapshot<S: StorageProvider>(
         if private.contains(reference.as_slice()) {
             continue;
         }
-        let persisted_bundle = match OpenMlsStorageProvider::key_package::<_, KeyPackageBundle>(
-            storage.mls_storage(),
-            &reference,
-        ) {
-            Ok(Some(bundle)) => bundle,
-            Ok(None) => {
-                skipped += 1;
-                continue;
-            }
-            // A failed read is no fact about this bundle: answering without it
-            // would report a KeyPackage this device owns as not owned. Only a
-            // stored value that does not decode is skipped, as a corrupt row.
-            Err(error) => match storage.mls_storage_failure(&error) {
-                Some(failure) => return Err(EngineError::Storage(failure)),
-                None => {
-                    skipped += 1;
-                    skipped_undecodable = true;
-                    continue;
-                }
-            },
-        };
-        if persisted_bundle.key_package() != bundle.key_package() {
+        if stored.lookup_key_package_ref.as_deref() != Some(reference.as_slice()) {
             skipped += 1;
             continue;
         }
@@ -910,14 +889,11 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<KeyPackageRetirementReport, EngineError> {
         self.storage.with_transaction(|storage| {
             let mut report = KeyPackageRetirementReport::default();
-            for stored in storage.stored_key_package_bundles()? {
-                let bundle = match serde_json::from_slice::<KeyPackageBundle>(&stored.value) {
-                    Ok(bundle) => bundle,
-                    Err(_) => {
-                        storage.delete_stored_key_package_bundle(&stored.storage_key)?;
-                        report.invalid_retired += 1;
-                        continue;
-                    }
+            for stored in storage.stored_key_package_bundles::<KeyPackageBundle>()? {
+                let Some(bundle) = stored.bundle else {
+                    storage.delete_stored_key_package_bundle(&stored.storage_key)?;
+                    report.invalid_retired += 1;
+                    continue;
                 };
                 match crate::account_identity_proof::validate_leaf_account_identity_proof(
                     bundle.key_package().leaf_node(),
@@ -1771,14 +1747,23 @@ mod tests {
             .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
             .unwrap();
         let lifetime = key_package_metadata(&generated).unwrap();
-        let stored = storage.stored_key_package_bundles().unwrap();
-        let mut value: serde_json::Value = serde_json::from_slice(&stored[0].value).unwrap();
+        let stored = storage
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::to_value(stored[0].bundle.as_ref().unwrap()).unwrap();
         assert_eq!(set_leaf_source(&mut value, &serde_json::json!("Update")), 1);
         let rejected: KeyPackageBundle = serde_json::from_value(value).unwrap();
         let reference = validation_crypto::hash_ref(rejected.key_package()).unwrap();
         OpenMlsStorageProvider::write_key_package(storage.mls_storage(), &reference, &rejected)
             .unwrap();
-        assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 2);
+        assert_eq!(
+            storage
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .len(),
+            2
+        );
 
         let owned = owned_key_packages_judged_at(
             &storage,
@@ -2315,7 +2300,13 @@ mod tests {
                 "expected {fault}, got {error:?}"
             );
             assert!(engine.durably_owned_key_packages().unwrap().is_empty());
-            assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+            assert!(!storage.has_stored_key_package_bundles().unwrap());
+            assert!(
+                storage
+                    .stored_key_package_bundles::<KeyPackageBundle>()
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(storage.list_welcome_wrap_keys().unwrap().is_empty());
         };
 
@@ -2346,9 +2337,210 @@ mod tests {
             .unwrap();
         let reference = key_package_ref(&decode_key_package(&issued).unwrap()).unwrap();
         assert_eq!(engine.durably_owned_key_packages().unwrap(), [issued]);
-        assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 1);
+        assert!(storage.has_stored_key_package_bundles().unwrap());
+        assert_eq!(
+            storage
+                .stored_key_package_bundles::<KeyPackageBundle>()
+                .unwrap()
+                .len(),
+            1
+        );
         let wraps = storage.list_welcome_wrap_keys().unwrap();
         assert_eq!(wraps.len(), 1);
         assert_eq!(wraps[0].key_package_ref, reference.as_slice());
+    }
+
+    #[test]
+    fn owned_key_packages_reads_v3_and_legacy_json_and_rejects_miskeyed_or_shadowed_rows() {
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+
+        let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let engine =
+            crate::distributed_convergence::tests::test_engine_with_storage(storage.clone());
+
+        // 1. Fresh KeyPackage written in binary v3.
+        let v3_kp = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+
+        // 2. Generate a second bundle, then rewrite its row as legacy JSON
+        //    under its current storage key to simulate an upgraded database.
+        let json_kp = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let json_ref = validation_crypto::hash_ref(&decode_key_package(&json_kp).unwrap()).unwrap();
+        let json_bundle: KeyPackageBundle =
+            OpenMlsStorageProvider::key_package(storage.mls_storage(), &json_ref)
+                .unwrap()
+                .unwrap();
+        let json_row_key = storage
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.lookup_key_package_ref.as_deref() == Some(json_ref.as_slice()))
+            .unwrap()
+            .storage_key;
+        let json_hex = hex::encode(serde_json::to_vec(&json_bundle).unwrap());
+        storage
+            .execute_batch_for_test(&format!(
+                "UPDATE openmls_values SET value = X'{json_hex}' WHERE storage_key = X'{}';",
+                hex::encode(&json_row_key)
+            ))
+            .unwrap();
+
+        // 3. Generate a third bundle, move it to a legacy-format storage key
+        //    (JSON value), and verify it is owned until shadowed.
+        let legacy_key_kp = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let legacy_ref =
+            validation_crypto::hash_ref(&decode_key_package(&legacy_key_kp).unwrap()).unwrap();
+        let legacy_bundle: KeyPackageBundle =
+            OpenMlsStorageProvider::key_package(storage.mls_storage(), &legacy_ref)
+                .unwrap()
+                .unwrap();
+        OpenMlsStorageProvider::delete_key_package(storage.mls_storage(), &legacy_ref).unwrap();
+        let mut legacy_storage_key = b"KeyPackage".to_vec();
+        legacy_storage_key.extend_from_slice(&serde_json::to_vec(&legacy_ref).unwrap());
+        legacy_storage_key
+            .extend_from_slice(&openmls_traits::storage::CURRENT_VERSION.to_be_bytes());
+        storage
+            .execute_batch_for_test(&format!(
+                "INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value)
+                 VALUES (1, CAST('KeyPackage' AS BLOB), X'{}', NULL, X'{}');",
+                hex::encode(&legacy_storage_key),
+                hex::encode(serde_json::to_vec(&legacy_bundle).unwrap()),
+            ))
+            .unwrap();
+
+        // 4. Generate a fourth bundle and store it under a mismatched key
+        //    (arbitrary key): must NOT be reported as owned.
+        let miskeyed_kp = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let miskeyed_ref =
+            validation_crypto::hash_ref(&decode_key_package(&miskeyed_kp).unwrap()).unwrap();
+        let miskeyed_bundle: KeyPackageBundle =
+            OpenMlsStorageProvider::key_package(storage.mls_storage(), &miskeyed_ref)
+                .unwrap()
+                .unwrap();
+        OpenMlsStorageProvider::delete_key_package(storage.mls_storage(), &miskeyed_ref).unwrap();
+        storage
+            .execute_batch_for_test(&format!(
+                "INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value)
+                 VALUES (1, CAST('KeyPackage' AS BLOB), X'deadbeef', NULL, X'{}');",
+                hex::encode(serde_json::to_vec(&miskeyed_bundle).unwrap()),
+            ))
+            .unwrap();
+
+        let owned = owned_key_packages_judged_at(
+            &storage,
+            engine.new_protocol_profile,
+            lifetime_clock_now(),
+        )
+        .unwrap();
+        assert_eq!(owned.key_packages.len(), 3);
+        assert!(owned.key_packages.contains(&v3_kp));
+        assert!(owned.key_packages.contains(&json_kp));
+        assert!(owned.key_packages.contains(&legacy_key_kp));
+        assert!(!owned.key_packages.contains(&miskeyed_kp));
+        assert!(!owned.skipped_undecodable);
+
+        // 5. Shadow the legacy-key row with a corrupt v3 current-key row for
+        //    the same ref: OpenMLS point lookup fails on the corrupt current
+        //    row, so ownership must drop `legacy_key_kp` and mark
+        //    `skipped_undecodable`.
+        let key_json = serde_json::to_vec(&legacy_ref).unwrap();
+        let mut current_key = b"mdk.openmls.value-key.v1".to_vec();
+        current_key.extend_from_slice(&(b"KeyPackage".len() as u64).to_be_bytes());
+        current_key.extend_from_slice(b"KeyPackage");
+        current_key.extend_from_slice(&(key_json.len() as u64).to_be_bytes());
+        current_key.extend_from_slice(&key_json);
+        current_key.extend_from_slice(&openmls_traits::storage::CURRENT_VERSION.to_be_bytes());
+        storage
+            .execute_batch_for_test(&format!(
+                "INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value)
+                 VALUES (1, CAST('KeyPackage' AS BLOB), X'{}', NULL, X'0003ff');",
+                hex::encode(&current_key),
+            ))
+            .unwrap();
+
+        let shadowed = owned_key_packages_judged_at(
+            &storage,
+            engine.new_protocol_profile,
+            lifetime_clock_now(),
+        )
+        .unwrap();
+        assert_eq!(shadowed.key_packages.len(), 2);
+        assert!(shadowed.key_packages.contains(&v3_kp));
+        assert!(shadowed.key_packages.contains(&json_kp));
+        assert!(!shadowed.key_packages.contains(&legacy_key_kp));
+        assert!(shadowed.skipped_undecodable);
+    }
+
+    #[test]
+    fn retire_non_current_key_packages_handles_v3_legacy_json_and_corrupt_rows() {
+        use crate::EngineBuilder;
+        use crate::engine::test_support::{PassthroughPeeler, SeedProofSigner, signing_key};
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+        use std::sync::Arc;
+
+        let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+
+        // One legacy-profile bundle (written in binary v3) that must be retired.
+        let mut legacy_engine =
+            crate::distributed_convergence::tests::test_engine_with_storage(storage.clone());
+        let _legacy_kp = legacy_engine.do_fresh_key_package().unwrap();
+
+        // One fresh current-profile bundle (binary v3) and one rewritten as
+        // legacy JSON; both must be retained.
+        let sk = signing_key(b"retire-kp-mixed");
+        let id = sk.verifying_key().to_bytes().to_vec();
+        let mut engine = EngineBuilder::new(storage.clone())
+            .identity(id)
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(sk)))
+            .peeler(Box::new(PassthroughPeeler))
+            .build()
+            .unwrap();
+        let v3_kp = engine.do_fresh_key_package().unwrap();
+        let json_kp = engine.do_fresh_key_package().unwrap();
+        let json_ref = validation_crypto::hash_ref(&decode_key_package(&json_kp).unwrap()).unwrap();
+        let json_bundle: KeyPackageBundle =
+            OpenMlsStorageProvider::key_package(storage.mls_storage(), &json_ref)
+                .unwrap()
+                .unwrap();
+        let json_row_key = storage
+            .stored_key_package_bundles::<KeyPackageBundle>()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.lookup_key_package_ref.as_deref() == Some(json_ref.as_slice()))
+            .unwrap()
+            .storage_key;
+        storage
+            .execute_batch_for_test(&format!(
+                "UPDATE openmls_values SET value = X'{}' WHERE storage_key = X'{}';",
+                hex::encode(serde_json::to_vec(&json_bundle).unwrap()),
+                hex::encode(&json_row_key),
+            ))
+            .unwrap();
+
+        // Corrupt rows in v3, v2, and JSON encodings must all be retired.
+        storage
+            .execute_batch_for_test(
+                "INSERT INTO openmls_values (provider_version, label, storage_key, group_key, value) VALUES
+                 (1, CAST('KeyPackage' AS BLOB), X'aa01', NULL, X'0003ff'),
+                 (1, CAST('KeyPackage' AS BLOB), X'aa02', NULL, X'0002c1'),
+                 (1, CAST('KeyPackage' AS BLOB), X'aa03', NULL, CAST('{broken' AS BLOB));",
+            )
+            .unwrap();
+
+        let report = engine.retire_non_current_key_packages().unwrap();
+        assert_eq!(report.current_retained, 2);
+        assert_eq!(report.legacy_retired, 1);
+        assert_eq!(report.invalid_retired, 3);
+        let owned = engine.durably_owned_key_packages().unwrap();
+        assert_eq!(owned.len(), 2);
+        assert!(owned.contains(&v3_kp));
+        assert!(owned.contains(&json_kp));
     }
 }

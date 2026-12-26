@@ -2754,19 +2754,37 @@ fn strict_cutover_retires_all_legacy_key_package_bundles_idempotently() {
     let mut current =
         build_profile_client_on_storage(b"retirement", storage.clone(), ProtocolProfile::Current);
     current.fresh_key_package().unwrap();
-    assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 3);
+    assert_eq!(
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        3
+    );
 
     let first = current.retire_non_current_key_packages().unwrap();
     assert_eq!(first.legacy_retired, 2);
     assert_eq!(first.invalid_retired, 0);
     assert_eq!(first.current_retained, 1);
-    assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 1);
+    assert_eq!(
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let second = current.retire_non_current_key_packages().unwrap();
     assert_eq!(second.legacy_retired, 0);
     assert_eq!(second.invalid_retired, 0);
     assert_eq!(second.current_retained, 1);
-    assert_eq!(storage.stored_key_package_bundles().unwrap().len(), 1);
+    assert_eq!(
+        storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// mdk#2628 D40: a legacy create holds its Welcomes with its pending commit,
@@ -2887,7 +2905,10 @@ fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_state()
         .expect_err("current client must reject a legacy Welcome even before retirement");
     assert!(matches!(profile_error, EngineError::InvalidWelcome));
     assert_eq!(
-        bob_storage.stored_key_package_bundles().unwrap().len(),
+        bob_storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
         1,
         "profile rejection must roll back OpenMLS KeyPackage consumption"
     );
@@ -2898,7 +2919,7 @@ fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_state()
 
     let retirement = current_bob.retire_non_current_key_packages().unwrap();
     assert_eq!(retirement.legacy_retired, 1);
-    assert!(bob_storage.stored_key_package_bundles().unwrap().is_empty());
+    assert!(!bob_storage.has_stored_key_package_bundles().unwrap());
 
     let replay_error = join_raw(&mut current_bob, replay)
         .expect_err("cached/replayed legacy Welcome must remain terminal");
@@ -4964,7 +4985,10 @@ fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles() {
                     "{profile:?}: rejected Disbanded Welcome must persist no group"
                 );
                 assert_eq!(
-                    bob_storage.stored_key_package_bundles().unwrap().len(),
+                    bob_storage
+                        .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+                        .unwrap()
+                        .len(),
                     1,
                     "{profile:?}: rejected Disbanded Welcome must preserve invitee KeyPackage"
                 );

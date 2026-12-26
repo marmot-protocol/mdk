@@ -396,10 +396,10 @@ fn has_live_key_package(app: &MarmotApp, label: &str, kp: &KeyPackage) -> bool {
     let validated = validated_key_package(&crypto, kp);
     let kp_ref: KeyPackageRef = validated.hash_ref(&crypto).unwrap();
     storage
-        .stored_key_package_bundles()
+        .stored_key_package_bundles::<KeyPackageBundle>()
         .unwrap()
         .into_iter()
-        .filter_map(|stored| serde_json::from_slice::<KeyPackageBundle>(&stored.value).ok())
+        .filter_map(|stored| stored.bundle)
         .any(|bundle| bundle.key_package().hash_ref(&crypto).ok().as_ref() == Some(&kp_ref))
 }
 

@@ -584,12 +584,10 @@ fn has_live_key_package(app: &MarmotApp, label: &str, kp_ref: &[u8]) -> bool {
     let storage = app.account_storage(label).unwrap();
     let crypto = new_crypto();
     storage
-        .stored_key_package_bundles()
+        .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
         .unwrap()
         .into_iter()
-        .filter_map(|stored| {
-            serde_json::from_slice::<openmls::prelude::KeyPackageBundle>(&stored.value).ok()
-        })
+        .filter_map(|stored| stored.bundle)
         .any(|bundle| {
             bundle
                 .key_package()
@@ -2411,7 +2409,13 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
             })
             .unwrap();
     }
-    assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 3);
+    assert_eq!(
+        wl_storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        3
+    );
 
     let runtime = wl_app.runtime();
     runtime.start().await.unwrap();
@@ -2434,12 +2438,11 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
 
     let has_bundle = |target_ref: &[u8]| -> bool {
         wl_storage
-            .stored_key_package_bundles()
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
             .unwrap()
             .into_iter()
             .any(|row| {
-                serde_json::from_slice::<openmls::prelude::KeyPackageBundle>(&row.value)
-                    .ok()
+                row.bundle
                     .and_then(|b| b.key_package().hash_ref(&wl_crypto).ok())
                     .is_some_and(|r| r.as_slice() == target_ref)
             })
@@ -2470,7 +2473,13 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
     assert!(has_bundle(&ref_pub));
     // `has_bundle` decodes rows, so it cannot tell a deleted row from an
     // unreadable one; the count pins that `ref_a`'s row is gone.
-    assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 2);
+    assert_eq!(
+        wl_storage
+            .stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 const PQ_SUITE_ID: u16 = 0x0020;

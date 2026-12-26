@@ -426,6 +426,7 @@ macro_rules! forward_disband_tombstones {
 macro_rules! forward_key_package_keys {
     () => {
         forward_sqlite! {
+            fn has_stored_key_package_bundles(&self) -> StorageResult<bool>;
             fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()>;
             fn put_welcome_wrap_key(
                 &self,

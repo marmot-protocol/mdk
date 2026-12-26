@@ -25,7 +25,7 @@ use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// The last migration `baseline.sql` covers.
-pub(crate) const BASELINE_VERSION: i64 = 268;
+pub(crate) const BASELINE_VERSION: i64 = 269;
 
 /// A value a fresh database draws for itself while migrating. A migration that
 /// adds one needs an entry in [`RENEWED_PER_DATABASE`]; `cross::migrated_template`'s

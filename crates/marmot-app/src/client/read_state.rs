@@ -2652,7 +2652,7 @@ pub(crate) mod oracle {
     use std::collections::BTreeSet;
 
     use cgka_traits::StorageError;
-    use cgka_traits::storage::StoredKeyPackageBundle;
+    use storage_sqlite::StoredKeyPackageInputSummary;
 
     use super::*;
 
@@ -2836,17 +2836,18 @@ pub(crate) mod oracle {
         true
     }
 
-    /// What the owned KeyPackage list is a function of, read raw: the stored
-    /// bundle rows, which the build's by-reference lookups read too; the refs
-    /// of the private KeyPackages issued to siblings, which it leaves out;
-    /// and the protocol profile. With the system-clock reading taken before
-    /// them.
+    /// What the owned KeyPackage list is a function of, read from storage
+    /// without invoking the engine's ownership rules: each stored bundle row's
+    /// key, value digest, and decoded lifetime (decoded through storage's
+    /// shared OpenMLS value codec); the refs of private KeyPackages issued to
+    /// siblings, which the list leaves out; and the protocol profile. With the
+    /// system-clock reading taken before them.
     pub(crate) struct KeyPackageInputs {
         pub(crate) taken_at: Timestamp,
-        rows: Vec<StoredKeyPackageBundle>,
+        rows: Vec<StoredKeyPackageInputSummary>,
         private_refs: BTreeSet<Vec<u8>>,
         profile: ProtocolProfile,
-        /// [`Self::first_bound`], decoded at its first use.
+        /// [`Self::first_bound`], computed at its first use.
         first_bound: OnceCell<LifetimeBound>,
     }
 
@@ -2863,7 +2864,7 @@ pub(crate) mod oracle {
 
     impl KeyPackageInputs {
         pub(crate) fn read(client: &AppClient) -> Result<Self, StorageError> {
-            use cgka_traits::storage::{KeyPackageBundleStorage as _, StorageProvider as _};
+            use cgka_traits::storage::StorageProvider as _;
 
             let taken_at = system_clock_now();
             let storage = &client.engine_storage;
@@ -2877,7 +2878,7 @@ pub(crate) mod oracle {
             };
             Ok(Self {
                 taken_at,
-                rows: storage.stored_key_package_bundles()?,
+                rows: storage.stored_key_package_input_summaries_for_test()?,
                 private_refs,
                 profile: client.runtime.new_protocol_profile(),
                 first_bound: OnceCell::new(),
@@ -2901,57 +2902,26 @@ pub(crate) mod oracle {
         }
 
         /// The soonest `not_before` or `not_after` after this reading of any
-        /// stored bundle, read from the serialized rows without OpenMLS or
-        /// the engine's rule: a bound of a bundle the list leaves out for
-        /// another reason counts too.
+        /// stored bundle, read directly from storage without invoking the
+        /// engine's ownership rules: a bound of a bundle the list leaves out
+        /// for another reason counts too.
         pub(crate) fn first_bound(&self) -> LifetimeBound {
             *self.first_bound.get_or_init(|| {
                 let mut first: Option<u64> = None;
                 for row in &self.rows {
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&row.value) else {
+                    let Some((not_before, not_after)) = row.lifetime else {
                         return LifetimeBound::Unknown;
                     };
-                    let mut found = false;
-                    lifetimes(&value, &mut |not_before, not_after| {
-                        found = true;
-                        for bound in [not_before, not_after] {
-                            if bound > self.taken_at.0 {
-                                first = Some(first.map_or(bound, |first| first.min(bound)));
-                            }
+                    for bound in [not_before, not_after] {
+                        if bound > self.taken_at.0 {
+                            first = Some(first.map_or(bound, |first| first.min(bound)));
                         }
-                    });
-                    if !found {
-                        return LifetimeBound::Unknown;
                     }
                 }
                 first.map_or(LifetimeBound::Never, |bound| {
                     LifetimeBound::At(Timestamp(bound))
                 })
             })
-        }
-    }
-
-    /// Call `found` with every object in `value` that has integer
-    /// `not_before` and `not_after` fields, as an OpenMLS `Lifetime` does.
-    fn lifetimes(value: &serde_json::Value, found: &mut dyn FnMut(u64, u64)) {
-        match value {
-            serde_json::Value::Object(fields) => {
-                if let (Some(not_before), Some(not_after)) = (
-                    fields.get("not_before").and_then(serde_json::Value::as_u64),
-                    fields.get("not_after").and_then(serde_json::Value::as_u64),
-                ) {
-                    found(not_before, not_after);
-                }
-                for field in fields.values() {
-                    lifetimes(field, found);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    lifetimes(item, found);
-                }
-            }
-            _ => {}
         }
     }
 

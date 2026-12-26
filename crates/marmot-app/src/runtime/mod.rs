@@ -8729,7 +8729,7 @@ impl AccountManager {
         if storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .is_some()
-            || !storage.stored_key_package_bundles()?.is_empty()
+            || storage.has_stored_key_package_bundles()?
         {
             return Err(AppError::AccountSetupKeyPackageRecoveryAvailable);
         }

@@ -16,34 +16,6 @@ use serde::{Serialize, Serializer};
 /// rows stay readable indefinitely until their next write replaces them.
 pub(super) const VALUE_ENCODING_V2_PREFIX: [u8; 2] = [0x00, 0x02];
 
-/// Labels whose raw row bytes leave this crate and are parsed by the engine
-/// as serde_json (`cgka_engine::key_package` reads stored bundles through
-/// `StoredKeyPackageBundle::value`). Those stay JSON until that seam carries
-/// decoded values.
-const fn label_stays_json(label: OpenMlsValueLabel) -> bool {
-    label.is_key_package()
-}
-
-fn encode_public<T: Serialize + ?Sized>(
-    label: OpenMlsValueLabel,
-    value: &T,
-) -> Result<Vec<u8>, SqliteOpenMlsStorageError> {
-    if label_stays_json(label) {
-        return Ok(serde_json::to_vec(value)?);
-    }
-    value_codec_v3::encode_public(value)
-}
-
-fn encode_secret<T: Serialize + ?Sized>(
-    label: OpenMlsValueLabel,
-    value: &T,
-) -> Result<SensitiveBytes, SqliteOpenMlsStorageError> {
-    if label_stays_json(label) {
-        return Ok(serialize_sensitive_json(value)?);
-    }
-    value_codec_v3::encode_secret(value)
-}
-
 pub(in crate::protocol::openmls_storage) fn decode<T: DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, SqliteOpenMlsStorageError> {
@@ -141,8 +113,12 @@ fn serialize_buffer<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<SerializedBuffer, SqliteOpenMlsStorageError> {
     match label.sensitivity() {
-        ValueSensitivity::Public => Ok(SerializedBuffer::Public(encode_public(label, value)?)),
-        ValueSensitivity::Secret => Ok(SerializedBuffer::Secret(encode_secret(label, value)?)),
+        ValueSensitivity::Public => Ok(SerializedBuffer::Public(value_codec_v3::encode_public(
+            value,
+        )?)),
+        ValueSensitivity::Secret => Ok(SerializedBuffer::Secret(value_codec_v3::encode_secret(
+            value,
+        )?)),
     }
 }
 
@@ -162,14 +138,10 @@ impl SerializedList {
         }
     }
 
-    fn push<T: Serialize + ?Sized>(
-        &mut self,
-        label: OpenMlsValueLabel,
-        value: &T,
-    ) -> Result<(), SqliteOpenMlsStorageError> {
+    fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SqliteOpenMlsStorageError> {
         match self {
-            Self::Public(values) => values.push(encode_public(label, value)?),
-            Self::Secret(values) => values.push(encode_secret(label, value)?),
+            Self::Public(values) => values.push(value_codec_v3::encode_public(value)?),
+            Self::Secret(values) => values.push(value_codec_v3::encode_secret(value)?),
         }
         Ok(())
     }
@@ -482,9 +454,7 @@ impl SqliteOpenMlsStorage {
         group_key: Option<Vec<u8>>,
         value: &T,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        self.mutate_list(label, key, group_key.as_deref(), |list| {
-            list.push(label, value)
-        })
+        self.mutate_list(label, key, group_key.as_deref(), |list| list.push(value))
     }
 
     pub(in crate::protocol::openmls_storage) fn remove_entity<T: Entity<CURRENT_VERSION>>(
@@ -1113,15 +1083,11 @@ mod tests {
     #[test]
     fn list_push_appends_elements_in_the_current_encoding() {
         let mut public = SerializedList::Public(Vec::new());
-        public
-            .push(OpenMlsValueLabel::test_public(b"P"), &TestEntity(7))
-            .unwrap();
+        public.push(&TestEntity(7)).unwrap();
         assert!(matches!(public, SerializedList::Public(values) if values == [[0, 3, 0, 7]]));
 
         let mut secret = SerializedList::Secret(Vec::new());
-        secret
-            .push(OpenMlsValueLabel::test_secret(b"S"), &TestEntity(8))
-            .unwrap();
+        secret.push(&TestEntity(8)).unwrap();
         assert!(matches!(
             secret,
             SerializedList::Secret(values) if values.len() == 1 && values[0].as_slice() == [0, 3, 0, 8]
@@ -1148,13 +1114,13 @@ mod tests {
         assert!(v2.as_slice().starts_with(&VALUE_ENCODING_V2_PREFIX));
         assert_eq!(decode::<Blob>(v2.as_slice()).unwrap(), blob);
 
-        let current = encode_public(label, &blob).unwrap();
+        let current = value_codec_v3::encode_public(&blob).unwrap();
         assert!(current.starts_with(&VALUE_ENCODING_V3_PREFIX));
         assert_eq!(decode::<Blob>(&current).unwrap(), blob);
         assert!(current.len() < v2.as_slice().len());
         assert!(v2.as_slice().len() < json.len());
 
-        let secret = encode_secret(OpenMlsValueLabel::test_secret(b"Blob"), &blob).unwrap();
+        let secret = value_codec_v3::encode_secret(&blob).unwrap();
         assert_eq!(secret.as_slice(), current.as_slice());
         assert!(decode::<Blob>(b"\x00\x03\xff").is_err());
         assert!(decode::<Blob>(b"\x00\x02\xff").is_err());

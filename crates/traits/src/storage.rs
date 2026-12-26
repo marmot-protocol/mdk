@@ -25,7 +25,9 @@ use crate::ratchet_tree_reference::{
 use crate::transport_adapter::OutboundFanout;
 use crate::types::{Backend, EpochId, GroupId, MemberId, MessageId};
 use crate::welcome::PendingWelcome;
-use openmls_traits::storage::{CURRENT_VERSION, StorageProvider as OpenMlsStorageProvider};
+use openmls_traits::storage::{
+    CURRENT_VERSION, StorageProvider as OpenMlsStorageProvider, traits as openmls_storage_traits,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1431,19 +1433,29 @@ pub trait DeviceGroupWelcomeStorage {
 
 // ── KeyPackageBundleStorage ────────────────────────────────────────────────
 
-/// Account-device-local enumeration of persisted OpenMLS KeyPackage bundles.
+/// Account-device-local enumeration of a persisted OpenMLS KeyPackage row.
 ///
 /// OpenMLS exposes point lookup and deletion by KeyPackage reference, but no
-/// enumeration API. A strict protocol-profile cutover must nevertheless find
-/// and retire every legacy bundle, including unpublished bundles for which the
-/// application has no public-event cache entry. Storage therefore exposes the
-/// serialized OpenMLS entities as opaque bytes; the engine owns their schema,
-/// profile classification, and deletion.
+/// enumeration API. A strict protocol-profile cutover and durability ownership
+/// scan must nevertheless find every persisted row, including unpublished or
+/// corrupt bundles. Storage therefore decodes each row through its own OpenMLS
+/// value codec (rather than exposing raw serialized bytes), separating
+/// undecodable rows (`bundle: None`) from operational storage failures (`Err`).
+///
+/// `lookup_key_package_ref` records the raw `KeyPackageRef` bytes that
+/// OpenMLS's point lookup (`OpenMlsStorageProvider::key_package`) resolves to
+/// this exact row, allowing callers to prove key ownership in a single pass
+/// without re-reading or re-deserializing the bundle.
 #[derive(Clone, PartialEq, Eq)]
-pub struct StoredKeyPackageBundle {
+pub struct StoredKeyPackageBundle<B> {
     pub storage_key: Vec<u8>,
-    /// Serialized `KeyPackageBundle`, including its private init and leaf keys.
-    pub value: Zeroizing<Vec<u8>>,
+    /// Decoded KeyPackage bundle, or `None` when the stored row could not be
+    /// decoded in any supported encoding.
+    pub bundle: Option<B>,
+    /// Raw `KeyPackageRef` bytes that OpenMLS's point lookup resolves to this
+    /// exact row, or `None` when the row's storage key is non-canonical or is
+    /// shadowed by a current-format row for the same reference.
+    pub lookup_key_package_ref: Option<Vec<u8>>,
 }
 
 struct RedactedValue;
@@ -1454,18 +1466,44 @@ impl fmt::Debug for RedactedValue {
     }
 }
 
-impl fmt::Debug for StoredKeyPackageBundle {
+struct UndecodableValue;
+
+impl fmt::Debug for UndecodableValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StoredKeyPackageBundle")
-            .field("storage_key", &self.storage_key)
-            .field("value", &RedactedValue)
-            .finish()
+        formatter.write_str("<undecodable>")
+    }
+}
+
+impl<B> fmt::Debug for StoredKeyPackageBundle<B> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = formatter.debug_struct("StoredKeyPackageBundle");
+        s.field("storage_key", &self.storage_key)
+            .field("lookup_key_package_ref", &self.lookup_key_package_ref);
+        if self.bundle.is_some() {
+            s.field("bundle", &RedactedValue);
+        } else {
+            s.field("bundle", &UndecodableValue);
+        }
+        s.finish()
     }
 }
 
 pub trait KeyPackageBundleStorage {
-    fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
+    /// Enumerate every persisted OpenMLS KeyPackage row, decoding each row
+    /// through the backend's OpenMLS value codec.
+    ///
+    /// Corrupt or undecodable rows are returned with `bundle: None` rather
+    /// than failing the scan; operational storage errors propagate as `Err`.
+    fn stored_key_package_bundles<B: openmls_storage_traits::KeyPackage<CURRENT_VERSION>>(
+        &self,
+    ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>>;
+
+    /// Whether any OpenMLS KeyPackage row is currently stored.
+    ///
+    /// Storage backends such as SQLite answer this directly from row presence
+    /// without decoding bundle payloads.
+    fn has_stored_key_package_bundles(&self) -> StorageResult<bool>;
+
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()>;
 
     fn put_welcome_wrap_key(&self, _key: &crate::peeler::LocalWelcomeWrapKey) -> StorageResult<()> {
@@ -2537,15 +2575,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_key_package_debug_redacts_serialized_private_key_material() {
+    fn stored_key_package_debug_redacts_decoded_private_key_material() {
         let bundle = StoredKeyPackageBundle {
             storage_key: b"public-storage-key".to_vec(),
-            value: Zeroizing::new(vec![222, 173, 190, 239]),
+            bundle: Some(vec![222u8, 173, 190, 239]),
+            lookup_key_package_ref: Some(vec![1, 2, 3, 4]),
         };
         let debug = format!("{bundle:?}");
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("222, 173, 190, 239"));
+
+        let undecodable: StoredKeyPackageBundle<Vec<u8>> = StoredKeyPackageBundle {
+            storage_key: b"corrupt-storage-key".to_vec(),
+            bundle: None,
+            lookup_key_package_ref: None,
+        };
+        let undecodable_debug = format!("{undecodable:?}");
+        assert!(undecodable_debug.contains("<undecodable>"));
+        assert!(!undecodable_debug.contains("[REDACTED]"));
     }
 
     #[test]
