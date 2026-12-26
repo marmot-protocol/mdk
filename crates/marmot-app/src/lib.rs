@@ -3090,7 +3090,6 @@ impl MarmotApp {
             pending_push_leaf_reconciliations: Default::default(),
             pending_push_v2_leaf_reconciliations: Default::default(),
             push_registration_share_queued: false,
-            pending_push_removal_compensations: Default::default(),
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
             push_announce_timing: Default::default(),
@@ -5706,21 +5705,22 @@ impl MarmotApp {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn queue_push_registration_share_for_group(
+    pub(crate) fn queue_pre_departure_push_registration_removal(
         &self,
         account_ref: &str,
         group_id_hex: &str,
-        registration: &PushRegistration,
-    ) -> Result<bool, AppError> {
-        Ok(self
-            .app_storage_for(account_ref)?
-            .queue_push_registration_share_for_group(
+    ) -> Result<Option<(String, i64)>, AppError> {
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        Ok(storage
+            .queue_pre_departure_push_registration_removal(
+                &account.label,
                 group_id_hex,
-                &registration.token_fingerprint,
-                registration.updated_at_ms,
                 self.wall_now_ms(),
-            )?)
+            )?
+            .and_then(|(registration, compensation_queued)| {
+                compensation_queued
+                    .then_some((registration.token_fingerprint, registration.updated_at_ms))
+            }))
     }
 
     /// Queue the current registration for one joined group again; see

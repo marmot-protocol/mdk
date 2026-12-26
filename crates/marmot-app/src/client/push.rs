@@ -254,6 +254,16 @@ enum PushGossipGate {
     Void,
 }
 
+/// Identity of the compensating push share atomically queued alongside a
+/// pre-departure removal so successful sign-out leaves that return before
+/// `SelfMembership::Left` can clear it and refresh `last_shared_at_ms` when
+/// another group's share completed during the drain.
+pub(crate) struct PendingPushRemovalCompensation {
+    pub(crate) token_fingerprint: String,
+    pub(crate) registration_updated_at_ms: i64,
+    pub(crate) drained_other_share: bool,
+}
+
 struct PushRemovalTarget<'a> {
     platform: notifications::PushPlatform,
     token_fingerprint: &'a str,
@@ -777,19 +787,25 @@ impl AppClient {
     pub(crate) async fn share_push_registration(
         &mut self,
     ) -> Result<notifications::PushRegistrationShareOutcome, AppError> {
-        self.retry_pending_push_removal_compensations();
+        self.share_push_registration_inner(None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn share_push_registration_inner(
+        &mut self,
+        skip_share_group: Option<&str>,
+    ) -> Result<(notifications::PushRegistrationShareOutcome, bool), AppError> {
         let account = self.app.account_home().account(&self.state.label)?;
         let settings = self.app.notification_settings(&account.label)?;
         let registration = self.app.stored_push_registration(&account.label)?;
         let pending_removals = self
             .app
             .pending_push_registration_removals(&account.label)?;
-        if registration.is_none()
-            && pending_removals.is_empty()
-            && self.pending_push_removal_compensations.is_empty()
-        {
-            return Ok(notifications::PushRegistrationShareOutcome::from_counts(
-                0, 0, 0, 0,
+        if registration.is_none() && pending_removals.is_empty() {
+            return Ok((
+                notifications::PushRegistrationShareOutcome::from_counts(0, 0, 0, 0),
+                false,
             ));
         }
         let pending_share_groups_before_removals: HashSet<String> = if !pending_removals.is_empty()
@@ -815,16 +831,6 @@ impl AppClient {
         for (removal_idx, (group_id_hex, retired_registration)) in
             pending_removals.iter().enumerate()
         {
-            if self
-                .pending_push_removal_compensations
-                .contains(group_id_hex)
-            {
-                // Keep a failed leave's removal held until its compensating
-                // share persists in storage; publishing the removal alone
-                // would silence notifications for a member who never left
-                // (mdk#4994).
-                continue;
-            }
             attempted_groups.insert(group_id_hex.clone());
             self.app.mark_push_registration_removal_attempted(
                 &account.label,
@@ -1111,22 +1117,44 @@ impl AppClient {
             }
         }
 
-        let mut pending_share_groups = Vec::new();
+        let mut had_pending_share_groups = false;
+        let mut completed_published_share = false;
         if settings.native_push_enabled
             && let Some(registration) = &registration
         {
-            pending_share_groups = self.app.pending_push_registration_shares(
+            let pending_share_groups = self.app.pending_push_registration_shares(
                 &account.label,
                 &registration.registration.token_fingerprint,
                 registration.registration.updated_at_ms,
             )?;
+            had_pending_share_groups = !pending_share_groups.is_empty();
             let server_kem = self.app.push_server_kem_config(
                 &account.label,
                 &registration.registration.server_pubkey_hex,
             )?;
             'groups: for group_id_hex in &pending_share_groups {
-                // The queue reads the saved row; a re-invite can be newer.
-                if self.invitation_unanswered(group_id_hex) {
+                // Skip the departing group's pre-departure compensating share
+                // while draining its removal, and unanswered invitations.
+                if skip_share_group == Some(group_id_hex.as_str())
+                    || self.invitation_unanswered(group_id_hex)
+                {
+                    continue;
+                }
+                if hex::decode(group_id_hex).ok().is_some_and(|bytes| {
+                    self.runtime
+                        .leave_in_progress(&GroupId::new(bytes))
+                        .unwrap_or(false)
+                }) {
+                    // A durable LeaveRequest is already recorded in the engine
+                    // (for example, after a crash before departure cleanup ran).
+                    // Retire the stale share so push retry neither resurrects
+                    // the token nor spins indefinitely while the leave is pending.
+                    let _ = self.app.complete_push_registration_share(
+                        &account.label,
+                        group_id_hex,
+                        &registration.registration.token_fingerprint,
+                        registration.registration.updated_at_ms,
+                    )?;
                     continue;
                 }
                 attempted_groups.insert(group_id_hex.clone());
@@ -1347,12 +1375,15 @@ impl AppClient {
                     &registration.registration.token_fingerprint,
                     registration.registration.updated_at_ms,
                 )?;
+                completed_published_share = true;
             }
         }
 
         // Shares carry records only. An announce one of them owed goes out
         // through `send_push_announce`, the one path that builds announces.
-        if !pending_share_groups.is_empty() {
+        // Skip announces during a pre-departure removal drain so nothing extra
+        // publishes to the departing group.
+        if skip_share_group.is_none() && had_pending_share_groups {
             self.send_due_push_announces().await;
         }
         let remaining_share_groups = if let Some(registration) = &registration {
@@ -1365,7 +1396,7 @@ impl AppClient {
             Vec::new()
         };
         if remaining_share_groups.is_empty()
-            && !pending_share_groups.is_empty()
+            && completed_published_share
             && let Some(registration) = &registration
         {
             let _ = self.app.mark_push_registration_shared(
@@ -1382,16 +1413,19 @@ impl AppClient {
             .map(|(group_id_hex, _)| group_id_hex);
         let pending_groups = remaining_share_groups
             .into_iter()
+            .filter(|group_id_hex| skip_share_group != Some(group_id_hex.as_str()))
             .chain(remaining_removal_groups)
-            .chain(self.pending_push_removal_compensations.iter().cloned())
             .collect::<HashSet<_>>();
         let failed_groups = attempted_groups.intersection(&pending_groups).count();
         let succeeded_groups = attempted_groups.len().saturating_sub(failed_groups);
-        Ok(notifications::PushRegistrationShareOutcome::from_counts(
-            attempted_groups.len(),
-            succeeded_groups,
-            failed_groups,
-            pending_groups.len(),
+        Ok((
+            notifications::PushRegistrationShareOutcome::from_counts(
+                attempted_groups.len(),
+                succeeded_groups,
+                failed_groups,
+                pending_groups.len(),
+            ),
+            completed_published_share,
         ))
     }
 
@@ -1449,9 +1483,6 @@ impl AppClient {
     pub(crate) fn has_pending_push_registration_work(&self) -> bool {
         if self.push_gossip_held() {
             return false;
-        }
-        if !self.pending_push_removal_compensations.is_empty() {
-            return true;
         }
         match self
             .app
@@ -1545,50 +1576,16 @@ impl AppClient {
             });
     }
 
-    /// Retry queueing compensating push-token shares whose earlier SQLite
-    /// write failed after an aborted departure (mdk#4994).
-    pub(crate) fn retry_pending_push_removal_compensations(&mut self) {
-        if self.pending_push_removal_compensations.is_empty() {
-            return;
-        }
-        let groups: Vec<_> = self
-            .pending_push_removal_compensations
-            .iter()
-            .cloned()
-            .collect();
-        for group_id_hex in groups {
-            match self
-                .app
-                .queue_current_push_registration_share_for_group(&self.state.label, &group_id_hex)
-            {
-                Ok(queued) => {
-                    self.pending_push_removal_compensations
-                        .remove(&group_id_hex);
-                    self.push_registration_share_queued |= queued;
-                }
-                Err(err) => {
-                    push_warning(
-                        "retry_pending_push_removal_compensations",
-                        &err,
-                        "push token gossip compensation queue retry failed",
-                    );
-                }
-            }
-        }
-    }
-
     /// Queue the shares owed for member adds whose earlier queue write failed,
     /// and record the snapshots owed for own adds whose earlier write failed.
     pub(crate) fn retry_pending_member_add_push_shares(&mut self) {
         if self.pending_member_add_push_shares.is_empty()
             && self.pending_own_add_push_snapshots.is_empty()
-            && self.pending_push_removal_compensations.is_empty()
         {
             return;
         }
         // The retries write push rows on the worker's turn (mdk#3805).
         self.open_read_state_unit();
-        self.retry_pending_push_removal_compensations();
         self.retry_pending_own_add_push_snapshots();
         let groups: Vec<_> = self
             .pending_member_add_push_shares
@@ -2296,7 +2293,7 @@ impl AppClient {
     }
 
     pub(crate) fn queue_current_push_registration_removal_for_group(
-        &mut self,
+        &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::PushRegistration>, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -2307,8 +2304,6 @@ impl AppClient {
                 &group_id_hex,
                 registration,
             )?;
-            self.pending_push_removal_compensations
-                .remove(&group_id_hex);
         }
         Ok(registration)
     }
@@ -2316,40 +2311,192 @@ impl AppClient {
     pub(crate) async fn drain_push_registration_removal_before_departure(
         &mut self,
         group_id: &GroupId,
-    ) -> Result<Option<crate::PushRegistration>, AppError> {
-        let registration = self.queue_current_push_registration_removal_for_group(group_id)?;
-        if let Err(err) = self
-            .drain_existing_push_registration_removals_for_group(group_id)
-            .await
-        {
-            // A publish that reported failure may still have reached a relay,
-            // and the queued removal will also go out on the next retry while
-            // this device is still a member. Queue a compensating share without
-            // attempting another immediate publish against the failing relay
-            // (mdk#4994).
-            self.compensate_group_push_registration_removal(group_id, registration.as_ref());
-            return Err(err);
+    ) -> Result<Option<PendingPushRemovalCompensation>, AppError> {
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let mut compensation = self
+            .app
+            .queue_pre_departure_push_registration_removal(&self.state.label, &group_id_hex)?
+            .map(|(token_fingerprint, registration_updated_at_ms)| {
+                PendingPushRemovalCompensation {
+                    token_fingerprint,
+                    registration_updated_at_ms,
+                    drained_other_share: false,
+                }
+            });
+        // Skip publishing the compensating share for the departing group while
+        // draining its pre-departure removal so only the removal publishes
+        // during the leave attempt. If the drain fails or the process crashes,
+        // the compensating share is already durably committed in SQLite.
+        let drained_other_share = self
+            .drain_existing_push_registration_removals_for_group_inner(
+                group_id,
+                Some(group_id_hex.as_str()),
+            )
+            .await?;
+        if let Some(comp) = compensation.as_mut() {
+            comp.drained_other_share = drained_other_share;
         }
-        Ok(registration)
+        Ok(compensation)
     }
 
     pub(crate) async fn drain_existing_push_registration_removals_for_group(
         &mut self,
         group_id: &GroupId,
     ) -> Result<(), AppError> {
+        let _ = self
+            .drain_existing_push_registration_removals_for_group_inner(group_id, None)
+            .await?;
+        Ok(())
+    }
+
+    fn has_pending_push_share_restoring_own_removal(
+        &self,
+        group_id: &GroupId,
+        group_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        if self.invitation_unanswered(group_id_hex)
+            || self.runtime.leave_in_progress(group_id).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let account = self.app.account_home().account(&self.state.label)?;
+        if !self
+            .app
+            .notification_settings(&account.label)?
+            .native_push_enabled
+        {
+            return Ok(false);
+        }
+        let Some(reg) = self.app.push_registration(&account.label)? else {
+            return Ok(false);
+        };
+        if !self
+            .app
+            .pending_push_registration_shares(
+                &account.label,
+                &reg.token_fingerprint,
+                reg.updated_at_ms,
+            )?
+            .iter()
+            .any(|pending| pending == group_id_hex)
+        {
+            return Ok(false);
+        }
+        let updated_at_ms_u64 = u64::try_from(reg.updated_at_ms.max(0)).unwrap_or(0);
+        let v2_tombstones: Vec<_> = self
+            .app
+            .active_group_push_token_tombstones_v2(&account.label, group_id_hex)?
+            .into_iter()
+            .filter(|tomb| {
+                tomb.removal.member_id_hex == account.account_id_hex
+                    && tomb.removal.platform == reg.platform
+                    && tomb.removal.server_pubkey_hex == reg.server_pubkey_hex
+                    && tomb.removal.owner_ts >= updated_at_ms_u64
+            })
+            .collect();
+        let storage = self.app.account_storage(&account.label)?;
+        let platform_byte = reg.platform.platform_byte();
+        let v1_tombstones: Vec<_> = storage
+            .app_storage()
+            .group_push_token_tombstones(group_id_hex)?
+            .into_iter()
+            .filter(|tomb| {
+                tomb.member_id_hex == account.account_id_hex
+                    && tomb.platform == platform_byte
+                    && tomb.server_pubkey_hex == reg.server_pubkey_hex
+                    && tomb.owner_ts >= reg.updated_at_ms
+            })
+            .collect();
+        if v2_tombstones.is_empty() && v1_tombstones.is_empty() {
+            return Ok(false);
+        }
+        let ctx = match self.runtime.group_push_v2_context(group_id) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                let app_err = AppError::from(err);
+                if matches!(
+                    app_err.as_engine_error(),
+                    Some(cgka_traits::EngineError::UnknownGroup(_))
+                ) {
+                    return Ok(false);
+                }
+                return Err(app_err);
+            }
+        };
+        let policy = self.push_group_policy(&ctx);
+        if policy == PushGroupPolicy::V2Only
+            && (ctx.own_leaf_instance_id.is_none()
+                || self
+                    .app
+                    .push_server_kem_config(&account.label, &reg.server_pubkey_hex)?
+                    .is_none())
+        {
+            return Ok(false);
+        }
+        let own_binding = PushV2LeafBinding::own(&account.account_id_hex, &ctx);
+        let has_own_v2_tombstone = own_binding
+            .as_ref()
+            .is_some_and(|own| v2_tombstones.iter().any(|tomb| own.holds_tombstone(tomb)));
+        let has_own_v1_tombstone = policy == PushGroupPolicy::Coexistence
+            && v1_tombstones
+                .iter()
+                .any(|tomb| tomb.leaf_index == ctx.own_leaf_index);
+        if !has_own_v2_tombstone && !has_own_v1_tombstone {
+            return Ok(false);
+        }
+        let has_own_live_v2 = match own_binding.as_ref() {
+            Some(own) => self
+                .app
+                .active_group_push_tokens_v2(&account.label, group_id_hex)?
+                .iter()
+                .any(|stored| {
+                    own.holds_token(stored)
+                        && stored.record.platform == reg.platform
+                        && stored.record.server_pubkey_hex == reg.server_pubkey_hex
+                }),
+            None => false,
+        };
+        let has_own_live_v1 = if policy == PushGroupPolicy::Coexistence {
+            self.app
+                .group_push_tokens(&account.label, group_id_hex)?
+                .iter()
+                .any(|t| {
+                    t.member_id_hex == account.account_id_hex
+                        && t.leaf_index == ctx.own_leaf_index
+                        && t.platform == reg.platform
+                        && t.server_pubkey_hex == reg.server_pubkey_hex
+                })
+        } else {
+            false
+        };
+        Ok(!has_own_live_v2 && !has_own_live_v1)
+    }
+
+    async fn drain_existing_push_registration_removals_for_group_inner(
+        &mut self,
+        group_id: &GroupId,
+        skip_share_group: Option<&str>,
+    ) -> Result<bool, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
         let had_pending_removal = self
             .app
             .pending_push_registration_removals(&self.state.label)?
             .iter()
             .any(|(pending_group_id, _)| pending_group_id == &group_id_hex);
-        if !had_pending_removal {
-            return Ok(());
+        let check_share = skip_share_group.is_none();
+        let had_restoring_share = check_share
+            && self.has_pending_push_share_restoring_own_removal(group_id, &group_id_hex)?;
+        if !had_pending_removal && !had_restoring_share {
+            return Ok(false);
         }
-        if let Err(err) = self.share_push_registration().await {
-            self.push_registration_share_queued = true;
-            return Err(err);
-        }
+        let (_, completed_published_share) =
+            match self.share_push_registration_inner(skip_share_group).await {
+                Ok(result) => result,
+                Err(err) => {
+                    self.push_registration_share_queued = true;
+                    return Err(err);
+                }
+            };
         let remains_pending = self
             .app
             .pending_push_registration_removals(&self.state.label)?
@@ -2363,37 +2510,17 @@ impl AppClient {
                 ),
             ));
         }
-        Ok(())
-    }
-
-    pub(crate) fn compensate_group_push_registration_removal(
-        &mut self,
-        group_id: &GroupId,
-        registration: Option<&crate::PushRegistration>,
-    ) {
-        if registration.is_none() {
-            return;
-        }
-        let group_id_hex = hex::encode(group_id.as_slice());
-        match self
-            .app
-            .queue_current_push_registration_share_for_group(&self.state.label, &group_id_hex)
+        if check_share
+            && self.has_pending_push_share_restoring_own_removal(group_id, &group_id_hex)?
         {
-            Ok(queued) => {
-                self.pending_push_removal_compensations
-                    .remove(&group_id_hex);
-                self.push_registration_share_queued |= queued;
-            }
-            Err(err) => {
-                self.pending_push_removal_compensations.insert(group_id_hex);
-                self.push_registration_share_queued = true;
-                push_warning(
-                    "compensate_group_push_registration_removal",
-                    &err,
-                    "push token gossip compensation queue failed",
-                );
-            }
+            self.push_registration_share_queued = true;
+            return Err(AppError::Transport(
+                cgka_traits::TransportAdapterError::Publish(
+                    "push registration share remains pending".to_owned(),
+                ),
+            ));
         }
+        Ok(completed_published_share)
     }
 
     pub(crate) async fn remove_push_registration(

@@ -1476,10 +1476,6 @@ pub struct AppClient {
     /// accepted invitation released one, so the account worker arms its push
     /// retry timer.
     pub(super) push_registration_share_queued: bool,
-    /// Groups where a failed leave's compensating push-token share failed to
-    /// persist; held removals will not drain until this write succeeds or the
-    /// group departs (mdk#4994).
-    pub(super) pending_push_removal_compensations: std::collections::HashSet<String>,
     /// Groups grown by an own command whose push-token share failed to queue;
     /// the account worker retries them.
     pub(super) pending_member_add_push_shares: std::collections::HashSet<GroupId>,
@@ -5043,6 +5039,17 @@ impl AppClient {
     /// next account open finishes it.
     pub fn cancel_leave(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         let group_id = &self.resolve_existing_group(group_id)?;
+        if self
+            .runtime
+            .leave_in_progress(group_id)
+            .map_err(marmot_session::SessionError::from)?
+            && self.app.queue_current_push_registration_share_for_group(
+                &self.state.label,
+                &hex::encode(group_id.as_slice()),
+            )?
+        {
+            self.push_registration_share_queued = true;
+        }
         self.runtime.cancel_leave(group_id)?;
         self.pending_convergence_groups.insert(group_id.clone());
         self.reconcile_canonical_self_membership(group_id)?;
@@ -5385,8 +5392,9 @@ impl AppClient {
                         return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
                     }
                     // A local wipe removes this group's transport route. Any already-durable
-                    // removal must publish first; retaining it after the route disappears
-                    // would preserve bytes on disk without preserving liveness.
+                    // removal, and any pending share that restores a token retired by this
+                    // device's own removal, must publish first; ordinary pending shares are
+                    // wiped without blocking local deletion.
                     self.drain_existing_push_registration_removals_for_group(group_id)
                         .await?;
                     let group_id_hex = hex::encode(group_id.as_slice());
@@ -5564,12 +5572,13 @@ impl AppClient {
         }
 
         // Once the MLS leave commits we can no longer author an in-group token
-        // removal. Drain that durable intent first; if the leave later fails,
-        // queue the current registration update as compensation. A device
-        // removed while it signs out sends only its SelfRemove (mdk#2628 D67).
+        // removal. Atomically queue the removal and compensating share, then
+        // drain only the removal first; if the leave later fails, the
+        // compensating share is already durable in storage. A device removed
+        // while it signs out sends only its SelfRemove (mdk#2628 D67).
         let sign_out_step = self.sign_out_step_permit()?;
         let removed_while_signing_out = sign_out_step.held();
-        let removed_registration = if removed_while_signing_out {
+        let pre_departure_compensation = if removed_while_signing_out {
             None
         } else {
             self.drain_push_registration_removal_before_departure(group_id)
@@ -5617,17 +5626,23 @@ impl AppClient {
         {
             Ok(effects) => effects,
             Err(err) => {
-                if !removed_while_signing_out {
-                    self.compensate_group_push_registration_removal(
-                        group_id,
-                        removed_registration.as_ref(),
-                    );
-                    if !self.push_gossip_held()
-                        && !self
+                if let Some(comp) = pre_departure_compensation.as_ref() {
+                    if self.runtime.leave_in_progress(group_id).unwrap_or(false) {
+                        // The engine durably recorded the departure before the
+                        // publish failed; clear the compensating share so retry
+                        // neither spins nor resurrects the token while leaving.
+                        self.finish_pre_departure_push_share_best_effort(
+                            &hex::encode(group_id.as_slice()),
+                            comp,
+                            true,
+                            false,
+                        );
+                    } else if self.push_gossip_held()
+                        || self
                             .retry_pending_push_registration_shares_best_effort()
                             .await
                     {
-                        self.push_registration_share_queued = false;
+                        self.push_registration_share_queued = true;
                     }
                 }
                 return Err(err);
@@ -5645,7 +5660,16 @@ impl AppClient {
         }
         self.remember_published_reports(&effects);
         self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        let group_id_hex = hex::encode(group_id.as_slice());
         if queued_for_sign_out {
+            if let Some(comp) = pre_departure_compensation.as_ref() {
+                self.finish_pre_departure_push_share_best_effort(
+                    &group_id_hex,
+                    comp,
+                    true,
+                    comp.drained_other_share,
+                );
+            }
             return Ok(summary);
         }
         // A local leave / decline is a voluntary departure, recorded as `Left`
@@ -5666,19 +5690,69 @@ impl AppClient {
         if !matches!(reason, AccountLeaveReason::SignOutAsAdmin) {
             self.app.set_group_self_membership(
                 &self.state.label,
-                &hex::encode(group_id.as_slice()),
+                &group_id_hex,
                 SelfMembership::Left,
             )?;
             self.forget_push_gossip_memory_for_group(group_id);
+            if let Some(comp) = pre_departure_compensation.as_ref()
+                && comp.drained_other_share
+            {
+                self.finish_pre_departure_push_share_best_effort(&group_id_hex, comp, false, true);
+            }
+        } else if let Some(comp) = pre_departure_compensation.as_ref() {
+            self.finish_pre_departure_push_share_best_effort(
+                &group_id_hex,
+                comp,
+                true,
+                comp.drained_other_share,
+            );
         }
         Ok(summary)
+    }
+
+    fn finish_pre_departure_push_share_best_effort(
+        &self,
+        group_id_hex: &str,
+        comp: &push::PendingPushRemovalCompensation,
+        clear_share: bool,
+        mark_shared: bool,
+    ) {
+        if clear_share
+            && let Err(err) = self.app.complete_push_registration_share(
+                &self.state.label,
+                group_id_hex,
+                &comp.token_fingerprint,
+                comp.registration_updated_at_ms,
+            )
+        {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "leave_group_with_audit_context",
+                error_kind = err.privacy_safe_kind(),
+                "clearing compensating push share after departure failed",
+            );
+            return;
+        }
+        if mark_shared
+            && let Err(err) = self.app.mark_push_registration_shared(
+                &self.state.label,
+                &comp.token_fingerprint,
+                comp.registration_updated_at_ms,
+                self.wall_now_ms(),
+            )
+        {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "leave_group_with_audit_context",
+                error_kind = err.privacy_safe_kind(),
+                "marking push registration shared after departure failed",
+            );
+        }
     }
 
     /// Clear in-memory push gossip caches and clocks for a group whose
     /// durable push gossip/repair state was retired, left, removed, or reset.
     pub(crate) fn forget_push_gossip_memory_for_group(&mut self, group_id: &GroupId) {
-        self.pending_push_removal_compensations
-            .remove(&hex::encode(group_id.as_slice()));
         self.push_repairs.forget_group(group_id);
         self.push_fetch_clock.forget_group(group_id);
         self.accepted_push_announces.remove(group_id);

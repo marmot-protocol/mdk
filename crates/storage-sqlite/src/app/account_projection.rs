@@ -3450,51 +3450,63 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Requeue the current registration for one still-joined group. This is the
-    /// compensation path when a departure fails after its removal published.
-    pub fn queue_push_registration_share_for_group(
+    /// Atomically queue a pre-departure push registration removal for
+    /// `group_id_hex` and, when `native_push_enabled = 1` and the group is a
+    /// live non-reinitialized member, queue the compensating share of
+    /// `account_label`'s current registration in the same SQLite transaction.
+    ///
+    /// Returns `Ok(Some((registration, compensation_queued)))` when an active
+    /// registration row exists for `account_label`, or `Ok(None)` when none is
+    /// stored. When `compensation_queued` is `false` (for example, native push
+    /// is disabled or the group is already departed or reinitialized), any
+    /// stale pending share for `group_id_hex` is deleted in the same
+    /// transaction so no undrainable share remains.
+    pub fn queue_pre_departure_push_registration_removal(
         &self,
+        account_label: &str,
         group_id_hex: &str,
-        token_fingerprint: &str,
-        registration_updated_at_ms: i64,
         queued_at_ms: i64,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<Option<(AccountPushRegistration, bool)>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let inserted = conn
-                .execute_cached(
-                    "INSERT INTO pending_push_registration_shares (
-                    group_id_hex, token_fingerprint, registration_updated_at_ms,
-                    queued_at_ms, last_attempted_at_ms
-                 )
-                 SELECT group_id_hex, ?2, ?3, ?4, NULL
-                 FROM account_groups
-                 WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
-                 ON CONFLICT(group_id_hex) DO UPDATE SET
-                    token_fingerprint = excluded.token_fingerprint,
-                    registration_updated_at_ms = excluded.registration_updated_at_ms,
-                    queued_at_ms = excluded.queued_at_ms,
-                    last_attempted_at_ms = NULL",
-                    params![
-                        group_id_hex.as_ref(),
-                        token_fingerprint,
-                        registration_updated_at_ms,
-                        queued_at_ms,
-                    ],
+            let Some(stored) = conn
+                .query_row_cached(
+                    "SELECT account_label, account_id_hex, platform, token_fingerprint,
+                            token_bytes, server_pubkey_hex, relay_hint, created_at_ms,
+                            updated_at_ms, last_shared_at_ms
+                     FROM push_registration
+                     WHERE account_label = ?1",
+                    params![account_label],
+                    stored_push_registration_from_row,
                 )
+                .optional()
                 .storage()?
-                > 0;
-            if inserted {
+            else {
+                return Ok(None);
+            };
+            insert_push_registration_removal_with_conn(
+                &conn,
+                &group_id_hex,
+                &stored.registration,
+                queued_at_ms,
+            )?;
+            let compensation_queued = queue_push_registration_share_for_group_inner_tx(
+                &conn,
+                Some(account_label),
+                group_id_hex.as_ref(),
+                queued_at_ms,
+                false,
+            )?;
+            if !compensation_queued {
                 conn.execute_cached(
-                    "UPDATE push_registration
-                     SET last_shared_at_ms = NULL
-                     WHERE token_fingerprint = ?1 AND updated_at_ms = ?2",
-                    params![token_fingerprint, registration_updated_at_ms],
+                    "DELETE FROM pending_push_registration_shares
+                     WHERE group_id_hex = ?1",
+                    params![group_id_hex.as_ref()],
                 )
                 .storage()?;
             }
-            Ok(inserted)
+            Ok(Some((stored.registration, compensation_queued)))
         })
     }
 
@@ -6429,6 +6441,22 @@ pub(crate) fn queue_push_registration_share_for_group_tx(
     group_id_hex: &str,
     queued_at_ms: i64,
 ) -> StorageResult<bool> {
+    queue_push_registration_share_for_group_inner_tx(
+        conn,
+        account_label,
+        group_id_hex,
+        queued_at_ms,
+        true,
+    )
+}
+
+fn queue_push_registration_share_for_group_inner_tx(
+    conn: &Connection,
+    account_label: Option<&str>,
+    group_id_hex: &str,
+    queued_at_ms: i64,
+    clear_last_shared: bool,
+) -> StorageResult<bool> {
     let queued = conn
         .execute_cached(
             "INSERT INTO pending_push_registration_shares (
@@ -6456,7 +6484,7 @@ pub(crate) fn queue_push_registration_share_for_group_tx(
         )
         .storage()?
         > 0;
-    if queued {
+    if queued && clear_last_shared {
         conn.execute_cached(
             "UPDATE push_registration SET last_shared_at_ms = NULL
              WHERE ?1 IS NULL OR account_label = ?1",

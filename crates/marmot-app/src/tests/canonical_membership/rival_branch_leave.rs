@@ -551,3 +551,156 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
         assert!(fork.admin(blocked, blocked));
     });
 }
+
+#[test]
+fn cancel_leave_while_member_queues_push_share_before_clearing_leave_request() {
+    run_composed_app_runtime_test("rival-branch-cancel-leave-push-order", || async {
+        let mut fork = Fork::new().await;
+        // Bob joined via Welcome; one self-update stamps `LeafNode[0x8013]` so
+        // v2 push sharing completes for both co-admins.
+        fork.clients[1]
+            .runtime
+            .send_host_change_with_audit_context(
+                cgka_traits::engine::SendIntent::SelfUpdate {
+                    group_id: fork.group.clone(),
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        for index in 0..3 {
+            let client = &mut fork.clients[index];
+            deliver_new(client, &fork.relay, &mut fork.cursors[index]).await;
+            fork.advance(index).await;
+        }
+        let group_hex = hex::encode(fork.group.as_slice());
+        let server_hex = nostr::prelude::Keys::generate().public_key().to_hex();
+        let (_sk, pk) = crate::tests::push_v2::derive_test_xwing_keypair(0x5b);
+        let mut registrations = Vec::new();
+        for index in [0, 1] {
+            fork.app
+                .set_native_push_enabled(LABELS[index], true)
+                .unwrap();
+            let reg = fork.clients[index]
+                .upsert_and_share_push_registration_v2(
+                    PushPlatform::Fcm,
+                    &format!("token-{index}"),
+                    &server_hex,
+                    Some(&pk),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reg.share.status, PushRegistrationShareStatus::Complete);
+            registrations.push(reg.registration);
+        }
+        for index in 0..3 {
+            let client = &mut fork.clients[index];
+            deliver_new(client, &fork.relay, &mut fork.cursors[index]).await;
+            fork.advance(index).await;
+        }
+
+        let source = fork.epoch(0);
+        let mut leaves = Vec::new();
+        for index in [0, 1] {
+            let start = fork.published();
+            fork.clients[index]
+                .self_demote_admin(&fork.group)
+                .await
+                .unwrap();
+            // Record the leave via the engine path (leaving `self_membership`
+            // as `Member`, as on a crash before `Left` is written or a
+            // `SignOutAsAdmin` leave) and retire the stale compensating share.
+            let comp = fork.clients[index]
+                .drain_push_registration_removal_before_departure(&fork.group)
+                .await
+                .unwrap();
+            assert!(comp.is_some());
+            let _ = fork.clients[index]
+                .runtime
+                .send_host_change_with_audit_context(
+                    cgka_traits::engine::SendIntent::Leave {
+                        group_id: fork.group.clone(),
+                    },
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !fork.clients[index]
+                    .retry_pending_push_registration_shares_best_effort()
+                    .await
+            );
+            assert_eq!(fork.epoch(index), source + 1);
+            leaves.push(fork.published_since(start));
+        }
+        deliver_events(&mut fork.clients[0], &leaves[1]).await;
+        deliver_events(&mut fork.clients[1], &leaves[0]).await;
+        fork.settle(&[0, 1]).await;
+        let blocked = match (fork.admin(0, 0), fork.admin(0, 1)) {
+            (true, false) => 0,
+            (false, true) => 1,
+            admins => panic!("exactly one step-down stands; admins {admins:?}"),
+        };
+        assert_eq!(
+            fork.record(blocked).self_membership,
+            SelfMembership::Member,
+            "membership stayed Member before cancellation"
+        );
+        assert!(fork.record(blocked).leave_blocked);
+        // Any share re-queued by epoch reconciliation during branch settlement
+        // is retired while the leave remains in progress.
+        assert!(
+            !fork.clients[blocked]
+                .retry_pending_push_registration_shares_best_effort()
+                .await
+        );
+        assert!(
+            fork.app
+                .pending_push_registration_shares(
+                    LABELS[blocked],
+                    &registrations[blocked].token_fingerprint,
+                    registrations[blocked].updated_at_ms,
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // Inject a SQLite write failure on `pending_push_registration_shares`:
+        // `cancel_leave` must fail BEFORE clearing the durable LeaveRequest.
+        let conn = account_connection(&fork.app, LABELS[blocked]);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_cancel_leave_share BEFORE INSERT ON pending_push_registration_shares
+             BEGIN SELECT RAISE(FAIL, 'injected cancel_leave share write failure'); END;",
+        )
+        .unwrap();
+        let err = fork.clients[blocked].cancel_leave(&fork.group).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected cancel_leave share write failure"),
+            "expected share write failure, got {err}"
+        );
+        assert!(
+            fork.leaving(blocked),
+            "LeaveRequest must remain durable when queueing the share fails"
+        );
+
+        // Removing the fault lets retry succeed with the share durably pending.
+        conn.execute_batch("DROP TRIGGER fail_cancel_leave_share")
+            .unwrap();
+        let _ = fork.clients[blocked].take_queued_push_registration_share();
+        fork.clients[blocked].cancel_leave(&fork.group).unwrap();
+        assert!(!fork.leaving(blocked));
+        assert!(fork.clients[blocked].take_queued_push_registration_share());
+        assert_eq!(
+            fork.app
+                .pending_push_registration_shares(
+                    LABELS[blocked],
+                    &registrations[blocked].token_fingerprint,
+                    registrations[blocked].updated_at_ms,
+                )
+                .unwrap(),
+            vec![group_hex]
+        );
+    });
+}
