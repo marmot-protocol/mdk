@@ -40,24 +40,6 @@ enum AppDataCommitPurpose {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) fn validate_own_commit_profile(
-        &self,
-        group: &MlsGroup,
-        staged: &openmls::group::StagedCommit,
-    ) -> Result<(), EngineError> {
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged,
-            group,
-            self.identity.self_id(),
-            group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            group,
-            staged,
-            group.own_leaf_index(),
-        )
-    }
-
     pub(crate) fn finish_component_commit(
         &mut self,
         group_id: &GroupId,

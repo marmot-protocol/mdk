@@ -175,7 +175,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `engine/mip03_guards.rs`
   - **Owns:** Ordinary commit/proposal admission and admin policy guards, own SelfRemove echo filtering,
-    admin-not-last and admin-self-remove. Direct target-side auto-committer decision proof remains a gap.
+    admin-not-last and admin-self-remove, and that a send refuses an own commit the other members' replay would
+    refuse, while a departure refused that way holds up no other send. Direct target-side auto-committer decision
+    proof remains a gap.
 
 - **File:** `engine/publish_lifecycle.rs`
   - **Owns:** Explicit publish-before-apply lifecycle for local group evolution

@@ -146,14 +146,7 @@ impl<S: StorageProvider> Engine<S> {
                 .into(),
             )
         })?;
-        let own_id = self.identity.self_id();
-        crate::commit_class::authorize_own_staged_commit(group, group_id, own_id, staged)?;
-        if matches!(kind, EvolutionCommit::Upgrade) {
-            crate::app_components::validate_app_component_integrity_for_staged_commit(
-                group, group_id, staged,
-            )?;
-        }
-        self.validate_own_commit_profile(group, staged)?;
+        self.validate_own_commit(group, group_id, staged)?;
         let bytes = commit
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;

@@ -1189,15 +1189,6 @@ impl<S: StorageProvider> Engine<S> {
                             "found_device_group",
                             include_ratchet_tree,
                         )?;
-                    let staged = mls_group.pending_commit().ok_or_else(|| {
-                        EngineError::Backend("founding add produced no pending commit".into())
-                    })?;
-                    crate::commit_class::authorize_own_staged_commit(
-                        &mls_group,
-                        &group_id,
-                        self.identity.self_id(),
-                        staged,
-                    )?;
                     welcome_out.ok_or_else(|| {
                         EngineError::Backend("founding add produced no Welcome".into())
                     })?
@@ -1241,21 +1232,10 @@ impl<S: StorageProvider> Engine<S> {
                     })?
                 }
             };
-            let own_leaf_index = mls_group.own_leaf_index();
             let staged = mls_group.pending_commit().ok_or_else(|| {
                 EngineError::Backend("founding add produced no pending commit".into())
             })?;
-            crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                &mls_group,
-                staged,
-                own_leaf_index,
-            )?;
-            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                staged,
-                &mls_group,
-                self.identity.self_id(),
-                mls_group.ciphersuite(),
-            )?;
+            self.validate_own_commit(&mls_group, &group_id, staged)?;
             Some(crate::welcome_split::SplitWelcome::from_mls_message(
                 &welcome_out,
             )?)

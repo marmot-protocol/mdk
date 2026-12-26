@@ -1368,8 +1368,7 @@ pub(crate) fn validate_staged_commit_account_identity_proofs(
     group: &MlsGroup,
     committer: &MemberId,
     ciphersuite: Ciphersuite,
-) -> Result<Vec<MemberId>, EngineError> {
-    let mut added = Vec::new();
+) -> Result<(), EngineError> {
     let (profile, parent_proofs) = required_account_proofs_of_group_extensions(group.extensions())?;
     let (resulting_profile, resulting_proofs) =
         required_account_proofs_of_group_extensions(staged.group_context().extensions())?;
@@ -1396,7 +1395,7 @@ pub(crate) fn validate_staged_commit_account_identity_proofs(
             ProofScope::Shared,
             "Add proposal",
         )?;
-        added.push(crate::identity::validated_member_id_of_leaf(leaf)?);
+        crate::identity::validated_member_id_of_leaf(leaf)?;
     }
 
     for update in staged.update_proposals() {
@@ -1427,7 +1426,7 @@ pub(crate) fn validate_staged_commit_account_identity_proofs(
         )?;
     }
 
-    Ok(added)
+    Ok(())
 }
 
 /// Validate the account identity carried by a standalone Add or Update before

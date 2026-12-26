@@ -128,50 +128,6 @@ impl<S: StorageProvider> Engine<S> {
         pending_ref
     }
 
-    pub(crate) fn validate_staged_removal(
-        &self,
-        mls_group: &MlsGroup,
-        group_id: &GroupId,
-        staged_commit: &openmls::prelude::StagedCommit,
-    ) -> Result<(), EngineError> {
-        crate::commit_class::authorize_own_staged_commit(
-            mls_group,
-            group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-            mls_group,
-            group_id,
-            staged_commit,
-        )?;
-        self.validate_staged_membership(mls_group, group_id, staged_commit)
-    }
-
-    pub(crate) fn validate_staged_membership(
-        &self,
-        mls_group: &MlsGroup,
-        group_id: &GroupId,
-        staged_commit: &openmls::prelude::StagedCommit,
-    ) -> Result<(), EngineError> {
-        crate::app_components::validate_app_component_integrity_for_staged_commit(
-            mls_group,
-            group_id,
-            staged_commit,
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            mls_group,
-            staged_commit,
-            mls_group.own_leaf_index(),
-        )
-    }
-
     pub(crate) fn do_send_ready(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
         self.do_send_ready_with_reissue_attempts(intent, 0)
     }
@@ -700,7 +656,6 @@ impl<S: StorageProvider> Engine<S> {
                     Some(ratchet_tree_mode),
                 )?
             };
-            let own_leaf_index = mls_group.own_leaf_index();
             let staged_commit = mls_group
                 .pending_commit()
                 .ok_or_else(|| EngineError::Backend("invite produced no pending commit".into()))?;
@@ -715,35 +670,7 @@ impl<S: StorageProvider> Engine<S> {
                     "external ratchet tree commit includes an Add without 0xf2e1 support".into(),
                 ));
             }
-            crate::commit_class::authorize_own_staged_commit(
-                &mls_group,
-                &group_id,
-                self.identity.self_id(),
-                staged_commit,
-            )?;
-            crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                &mls_group,
-                staged_commit,
-                own_leaf_index,
-            )?;
-            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                staged_commit,
-                &mls_group,
-                self.identity.self_id(),
-                mls_group.ciphersuite(),
-            )?;
-            if admin_update.is_some() || !recovery_sources.is_empty() {
-                crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-                    &mls_group,
-                    &group_id,
-                    staged_commit,
-                )?;
-                crate::app_components::validate_app_component_integrity_for_staged_commit(
-                    &mls_group,
-                    &group_id,
-                    staged_commit,
-                )?;
-            }
+            self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
 
             let commit_bytes = commit_out
                 .tls_serialize_detached()
@@ -1357,7 +1284,7 @@ impl<S: StorageProvider> Engine<S> {
             let staged_commit = mls_group
                 .pending_commit()
                 .ok_or_else(|| EngineError::Backend("remove produced no pending commit".into()))?;
-            self.validate_staged_removal(&mls_group, &group_id, staged_commit)?;
+            self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
 
             let commit_bytes = commit_out
                 .tls_serialize_detached()

@@ -458,8 +458,13 @@ struct RetainedSelfRemoveProposal {
     queued: QueuedProposal,
 }
 
+/// What became of the automatic commit of a departure that is due.
 enum ScheduledAutoCommitReplay {
     Staged,
+    /// Something else holds the group for now.
+    NotYet,
+    /// Nothing to commit, or nothing the other members would accept. That
+    /// does not change within the epoch.
     NotApplicable,
 }
 
@@ -2239,7 +2244,14 @@ impl<S: StorageProvider> Engine<S> {
                     self.drop_self_remove_auto_commit_schedules_for_group(group_id);
                     return Ok(true);
                 }
-                Ok(ScheduledAutoCommitReplay::NotApplicable) => continue,
+                Ok(ScheduledAutoCommitReplay::NotYet) => self
+                    .insert_self_remove_auto_commit_schedule(
+                        group_id,
+                        &schedule.proposal_id,
+                        schedule.source_epoch,
+                        self.convergence_now_ms(),
+                    ),
+                Ok(ScheduledAutoCommitReplay::NotApplicable) => {}
             }
         }
     }
@@ -2280,21 +2292,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(ScheduledAutoCommitReplay::NotApplicable);
         }
 
-        if self.stage_auto_commit_for_queued_proposals(
-            &schedule.group_id,
-            &mut mls_group,
-            selected,
-        )? {
-            Ok(ScheduledAutoCommitReplay::Staged)
-        } else {
-            self.schedule_self_remove_auto_commit(
-                &schedule.group_id,
-                &schedule.proposal_id,
-                schedule.source_epoch,
-                self.convergence_now_ms(),
-            )?;
-            Ok(ScheduledAutoCommitReplay::NotApplicable)
-        }
+        self.stage_auto_commit_for_queued_proposals(&schedule.group_id, &mut mls_group, selected)
     }
 
     fn retained_self_remove_proposals_for_local_commit(
@@ -2382,10 +2380,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         mls_group: &mut MlsGroup,
         queued_proposals: Vec<QueuedProposal>,
-    ) -> Result<bool, EngineError> {
-        if queued_proposals.is_empty() {
-            return Ok(false);
-        }
+    ) -> Result<ScheduledAutoCommitReplay, EngineError> {
         self.epoch_manager.ensure_pending_space()?;
         for queued in &queued_proposals {
             let decision_report = crate::auto_committer::decide_with_reason(mls_group, queued);
@@ -2407,7 +2402,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::auto_committer::AutoCommitDecision::Commit
             ) || crate::app_components::authorize_standalone_proposal(mls_group, queued).is_err()
             {
-                return Ok(false);
+                return Ok(ScheduledAutoCommitReplay::NotApplicable);
             }
         }
 
@@ -2427,7 +2422,7 @@ impl<S: StorageProvider> Engine<S> {
                 },
             );
             self.schedule_pending_convergence_group(group_id);
-            return Ok(false);
+            return Ok(ScheduledAutoCommitReplay::NotYet);
         }
 
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
@@ -2437,7 +2432,7 @@ impl<S: StorageProvider> Engine<S> {
         // other operation owns it and SelfRemove preparation waits.
         if mls_group.has_pending_proposals() {
             self.schedule_pending_convergence_group(group_id);
-            return Ok(false);
+            return Ok(ScheduledAutoCommitReplay::NotYet);
         }
 
         let pre_commit_epoch = EpochId(mls_group.epoch().as_u64());
@@ -2484,23 +2479,19 @@ impl<S: StorageProvider> Engine<S> {
         let staged_commit = mls_group
             .pending_commit()
             .ok_or_else(|| EngineError::Backend("auto-commit produced no pending commit".into()))?;
-        crate::commit_class::authorize_own_staged_commit(
-            mls_group,
-            group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            mls_group,
-            staged_commit,
-            mls_group.own_leaf_index(),
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
+        if let Err(refusal) = self.validate_own_commit(mls_group, group_id, staged_commit) {
+            // Every send runs this step first. An error would hold them all,
+            // the change that could repair the group included.
+            self.audit_group(
+                group_id,
+                marmot_forensics::AuditEventKind::AutoCommitDecision {
+                    proposal_kind: auto_proposal_kind,
+                    decision: "observe".to_string(),
+                    reason: Some(refusal.privacy_safe_kind().to_string()),
+                },
+            );
+            return Ok(ScheduledAutoCommitReplay::NotApplicable);
+        }
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
@@ -2546,7 +2537,7 @@ impl<S: StorageProvider> Engine<S> {
             welcomes: Vec::new(),
         });
         pending_commit_guard.disarm();
-        Ok(true)
+        Ok(ScheduledAutoCommitReplay::Staged)
     }
 
     /// Realize our own removal from `group_id` (member-departure.md,

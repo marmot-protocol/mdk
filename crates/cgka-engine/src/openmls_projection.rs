@@ -39,6 +39,9 @@ use crate::canonicalization::{
     MessageKind, OutboundIntent, PeeledMessage, PeeledMessageKind,
 };
 use crate::capability_manager::required_capabilities_from_group;
+use crate::commit_class::{
+    CommitAuthorityError, StagedCommitRefusal, ValidCommit, validate_staged_commit,
+};
 use crate::convergence::BranchCandidate;
 
 #[cfg(test)]
@@ -5165,110 +5168,22 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         "strict cutover freezes membership additions in legacy groups".into(),
                     ));
                 }
-                // One class decides this Commit's authority and its branch
-                // priority, from the same parent state the committer stamped
-                // it against.
-                let class = match crate::commit_class::authorize_staged_commit(
+                // The rules the committer checked before publishing, against
+                // the same parent state it stamped the Commit's class from.
+                let ValidCommit {
+                    class,
+                    committer_leaf: committer_index,
+                    committer_id: sender,
+                } = validate_staged_commit(
                     &mls_group,
                     group_id,
                     sender_leaf_index,
                     sender_id.as_ref(),
                     &staged,
-                ) {
-                    Ok(class) => class,
-                    Err(crate::commit_class::CommitAuthorityError::ParentState(err)) => {
-                        return Err(OpenMlsProjectionError::InvalidCommit {
-                            message_id,
-                            reason: format!("commit class: {err}"),
-                            rejection_category: Some(
-                                cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
-                            ),
-                        });
-                    }
-                    Err(crate::commit_class::CommitAuthorityError::Proposal(category)) => {
-                        return Err(OpenMlsProjectionError::InvalidCommit {
-                            message_id,
-                            reason: crate::app_components::proposal_rejection_category_tag(
-                                category,
-                            )
-                            .to_string(),
-                            rejection_category: Some(category),
-                        });
-                    }
-                    Err(crate::commit_class::CommitAuthorityError::NotAdmin) => {
-                        return Err(OpenMlsProjectionError::UnauthorizedCommit { message_id });
-                    }
-                    Err(crate::commit_class::CommitAuthorityError::Other(other)) => {
-                        return Err(OpenMlsProjectionError::Replay(format!(
-                            "admin check: {other:?}"
-                        )));
-                    }
-                };
-                if let Err(err) =
-                    crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-                        &mls_group, group_id, &staged,
-                    )
-                {
-                    return Err(invalid(message_id, format!("admin leaf coupling: {err}")));
-                }
-                if let Err(err) =
-                    crate::app_components::validate_app_component_integrity_for_staged_commit(
-                        &mls_group, group_id, &staged,
-                    )
-                {
-                    return Err(invalid(
-                        message_id,
-                        format!("app component integrity: {err}"),
-                    ));
-                }
-                if sender_id.is_none() {
-                    return Err(OpenMlsProjectionError::Replay(
-                        "commit has no authenticated member sender".into(),
-                    ));
-                }
-                let Some(committer_index) = sender_leaf_index else {
-                    return Err(OpenMlsProjectionError::Replay(
-                        "commit has no authenticated member leaf".into(),
-                    ));
-                };
-                let sender = sender_id
-                    .as_ref()
-                    .expect("authenticated sender checked above");
+                )
+                .map_err(|refusal| refused_commit(message_id.clone(), refusal))?;
                 let priority = class.priority();
                 let committer = sender.as_slice().to_vec();
-                // foundation/identity.md: deferred commits replayed during
-                // convergence are an inbound credential ingress too. Reject
-                // commits that introduce or mutate a member LeafNode whose
-                // credential identity is invalid, lacks a valid account proof,
-                // or no longer matches the member identity being updated.
-                // Replay only needs the validation result; the returned added
-                // member ids are used by the live apply path to emit state
-                // changes before merge.
-                if let Err(err) =
-                    crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                        &staged,
-                        &mls_group,
-                        sender,
-                        mls_group.ciphersuite(),
-                    )
-                {
-                    return Err(invalid(
-                        message_id,
-                        format!("invalid credential identity or account proof: {err}"),
-                    ));
-                }
-                if let Err(err) =
-                    crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                        &mls_group,
-                        &staged,
-                        committer_index,
-                    )
-                {
-                    return Err(invalid(
-                        message_id,
-                        format!("current-profile resulting state: {err}"),
-                    ));
-                }
                 if retain_replayed_anchors.is_some()
                     && crate::app_components::staged_commit_disbands(&mls_group, &staged)
                         .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?
@@ -5708,6 +5623,37 @@ fn kind_from_content_type(content_type: ContentType) -> OpenMlsContentKind {
         ContentType::Application => OpenMlsContentKind::Application,
         ContentType::Proposal => OpenMlsContentKind::Proposal,
         ContentType::Commit => OpenMlsContentKind::Commit,
+    }
+}
+
+/// How replay reports a Commit that [`validate_staged_commit`] refused.
+fn refused_commit(message_id: String, refusal: StagedCommitRefusal) -> OpenMlsProjectionError {
+    let (reason, rejection_category) = match refusal {
+        StagedCommitRefusal::Authority(CommitAuthorityError::NotAdmin) => {
+            return OpenMlsProjectionError::UnauthorizedCommit { message_id };
+        }
+        StagedCommitRefusal::Authority(CommitAuthorityError::Other(error)) => {
+            return OpenMlsProjectionError::Replay(format!("admin check: {error:?}"));
+        }
+        StagedCommitRefusal::NoMemberCommitter => {
+            return OpenMlsProjectionError::Replay(
+                "commit has no authenticated member sender".into(),
+            );
+        }
+        StagedCommitRefusal::Authority(CommitAuthorityError::ParentState(error)) => (
+            format!("commit class: {error}"),
+            Some(cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding),
+        ),
+        StagedCommitRefusal::Authority(CommitAuthorityError::Proposal(category)) => (
+            crate::app_components::proposal_rejection_category_tag(category).to_string(),
+            Some(category),
+        ),
+        StagedCommitRefusal::Rule(rule, error) => (format!("{rule}: {error}"), None),
+    };
+    OpenMlsProjectionError::InvalidCommit {
+        message_id,
+        reason,
+        rejection_category,
     }
 }
 

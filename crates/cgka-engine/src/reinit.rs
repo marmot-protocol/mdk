@@ -2475,20 +2475,7 @@ impl<S: StorageProvider> Engine<S> {
         let staged = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("reinit commit produced no pending commit".into())
         })?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged,
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged,
-            mls_group.own_leaf_index(),
-        )?;
-        if staged.update_path_leaf_node().is_some() {
-            return Err(ReInitAuthorizationFailed("reinit_commit_must_have_no_path"));
-        }
+        self.validate_own_commit(&mls_group, &group_id, staged)?;
 
         let commit_bytes = commit_out
             .tls_serialize_detached()

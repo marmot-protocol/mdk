@@ -501,12 +501,7 @@ impl<S: StorageProvider> Engine<S> {
         let staged_commit = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("own account devices produced no pending commit".into())
         })?;
-        let class = crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
+        let class = self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
         if class != CommitClass::SameAccount {
             return Err(EngineError::InvalidTransition(InvalidTransition {
                 from: "NotSameAccount",
@@ -514,17 +509,6 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "the commit is not a same-account commit",
             }));
         }
-        crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-            &mls_group,
-            &group_id,
-            staged_commit,
-        )?;
-        crate::app_components::validate_app_component_integrity_for_staged_commit(
-            &mls_group,
-            &group_id,
-            staged_commit,
-        )?;
-        self.validate_own_commit_profile(&mls_group, staged_commit)?;
         crate::capability_manager::check_key_packages_carry_profile(
             existing.protocol_profile,
             &parsed_kps,
