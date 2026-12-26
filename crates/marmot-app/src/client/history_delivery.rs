@@ -9,9 +9,9 @@
 //! such add into an owed history before sending anything, then exports the
 //! chat's history in inline bundles, seals each bundle's key and hash to the
 //! receiver's history key, and sends one delivery per bundle. Whether the
-//! sibling asks for history is read then. A send that reached no relay leaves
-//! the history owed; a delivery that branch selection withdraws, or whose
-//! queued publish later fails for good, makes it owed again. There are no
+//! sibling asks for history is read then. A delivery that branch selection
+//! withdraws makes the history owed again at once; one that every relay
+//! refused, in the send or later, after a wait that grows. There are no
 //! receipts: a withdrawal is acted on only when this device hears of it, so
 //! one whose device-group record was evicted, or that a crash interrupted,
 //! loses that history.
@@ -74,10 +74,24 @@ use crate::{AppError, unix_now_seconds};
 const TRACE_TARGET: &str = "marmot_app::client::history_delivery";
 /// The longest ciphertext a bundle has: its most plaintext and the AEAD tag.
 const MAX_BUNDLE_CIPHERTEXT_BYTES: u64 = HISTORY_BUNDLE_MAX_PLAINTEXT as u64 + 16;
-/// The first wait after a failed Blossom upload, send or fetch, in seconds;
-/// each further failure doubles it, up to [`MAX_BLOSSOM_RETRY_SECS`].
-const BLOSSOM_RETRY_SECS: u64 = 60;
-const MAX_BLOSSOM_RETRY_SECS: u64 = 60 * 60;
+/// The first wait after a failed Blossom upload or fetch, or a refused send,
+/// in seconds; each further failure doubles it, up to
+/// [`MAX_DELIVERY_RETRY_SECS`].
+const DELIVERY_RETRY_SECS: u64 = 60;
+const MAX_DELIVERY_RETRY_SECS: u64 = 60 * 60;
+
+/// When a history owed inline is sent again after its delivery failed for
+/// good. Only in memory, so a restart sends it again at once.
+pub(crate) struct InlineHistoryRetry {
+    /// The history's `owed_at`: one owed anew since does not wait.
+    owed_at: u64,
+    failures: u64,
+    retry_at: u64,
+}
+
+fn history_key(owed: &OwedHistoryDelivery) -> (String, String) {
+    (owed.group_id_hex.clone(), owed.receiver_slot_hex.clone())
+}
 
 /// When a Blossom upload, send or fetch that failed `attempts` times before
 /// is tried again.
@@ -89,7 +103,7 @@ fn back_off_blossom_history(
     owed: &OwedHistoryDelivery,
 ) -> Result<(), AppError> {
     if owed.blossom_due_at.is_some() {
-        let retry_at = blossom_retry_at(unix_now_seconds(), owed.blossom_attempts);
+        let retry_at = delivery_retry_at(unix_now_seconds(), owed.blossom_attempts);
         storage.defer_blossom_history_delivery(owed, retry_at)?;
     }
     Ok(())
@@ -103,8 +117,10 @@ fn parked_fetch_attempts(parked: &ParkedHistoryDelivery) -> u64 {
     }
 }
 
-fn blossom_retry_at(now: u64, attempts: u64) -> u64 {
-    let wait = (BLOSSOM_RETRY_SECS << attempts.min(6)).min(MAX_BLOSSOM_RETRY_SECS);
+/// When a delivery that failed at `now`, after `failures` earlier failures,
+/// is tried again.
+pub(super) fn delivery_retry_at(now: u64, failures: u64) -> u64 {
+    let wait = (DELIVERY_RETRY_SECS << failures.min(6)).min(MAX_DELIVERY_RETRY_SECS);
     now.saturating_add(wait)
 }
 
@@ -329,12 +345,14 @@ impl AppClient {
     /// add. An add a week old is forgotten unowed, as its history would have
     /// been. Owing again what is already owed changes nothing, so a crash
     /// between the two only owes it again.
-    fn owe_added_siblings_history(&self) -> Result<(), AppError> {
+    fn owe_added_siblings_history(&mut self) -> Result<(), AppError> {
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
         let expired_before = self
             .wall_now_seconds()
             .saturating_sub(HISTORY_DELIVERY_RETENTION_SECS);
+        self.inline_history_retries
+            .retain(|_, retry| retry.owed_at >= expired_before);
         for add in account.sibling_adds()? {
             if add.added_at >= expired_before {
                 storage.owe_history_delivery(
@@ -351,8 +369,9 @@ impl AppClient {
 
     /// Send each owed history, one delivery per bundle. Each delivery's chat
     /// and receiver are recorded before it is sent, so its withdrawal can owe
-    /// the history again. A delivery that reached no relay stops the pass
-    /// with its history still owed; sending one twice costs the receiver only
+    /// the history again. A delivery that every relay refused leaves its
+    /// history owed and waiting ([`Self::history_delivery_failed`]), and the
+    /// pass goes on with the others; sending one twice costs the receiver only
     /// the download, since import never adds a row twice. A history that can
     /// no longer be sent is forgotten.
     async fn send_owed_history_deliveries(&mut self) -> Result<(), AppError> {
@@ -363,9 +382,13 @@ impl AppClient {
         let storage = self.history_storage()?;
         let mut sent = 0;
         let mut first_error = None;
-        for owed in storage.unsent_history_deliveries()? {
+        'histories: for owed in storage.unsent_history_deliveries()? {
             // One going through Blossom is the upload's.
-            if owed.blossom_due_at.is_some() {
+            if owed.blossom_due_at.is_some()
+                || self
+                    .inline_history_retry_at(&owed)
+                    .is_some_and(|at| self.wall_now_seconds() < at)
+            {
                 continue;
             }
             match self.history_settings_ready(&exchange, &owed) {
@@ -399,7 +422,7 @@ impl AppClient {
                     .send_history_delivery(&storage, &exchange, &owed, event)
                     .await?
                 {
-                    return first_error.map_or(Ok(()), Err);
+                    continue 'histories;
                 }
                 sent += 1;
             }
@@ -414,6 +437,35 @@ impl AppClient {
             );
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// When `owed`, going inline, may be sent again after a failure.
+    pub(super) fn inline_history_retry_at(&self, owed: &OwedHistoryDelivery) -> Option<u64> {
+        self.inline_history_retries
+            .get(&history_key(owed))
+            .filter(|retry| retry.owed_at == owed.owed_at)
+            .map(|retry| retry.retry_at)
+    }
+
+    /// Make `owed`, going inline, wait after a delivery of it failed. Further
+    /// deliveries of the same attempt that fail during the wait change nothing.
+    fn back_off_inline_history(&mut self, owed: &OwedHistoryDelivery) {
+        let now = self.wall_now_seconds();
+        let retry = self
+            .inline_history_retries
+            .entry(history_key(owed))
+            .or_insert(InlineHistoryRetry {
+                owed_at: owed.owed_at,
+                failures: 0,
+                retry_at: 0,
+            });
+        if retry.owed_at != owed.owed_at {
+            (retry.owed_at, retry.failures, retry.retry_at) = (owed.owed_at, 0, 0);
+        }
+        if retry.retry_at <= now {
+            retry.retry_at = delivery_retry_at(now, retry.failures);
+            retry.failures += 1;
+        }
     }
 
     async fn send_history_delivery(
@@ -691,7 +743,7 @@ impl AppClient {
                 error_kind = error.privacy_safe_kind(),
                 "an owed history was not prepared; retrying later"
             );
-            let retry_at = blossom_retry_at(now, owed.blossom_attempts);
+            let retry_at = delivery_retry_at(now, owed.blossom_attempts);
             storage.defer_blossom_history_delivery(owed, retry_at)
         };
         for owed in storage.due_blossom_history_deliveries(now)? {
@@ -769,7 +821,7 @@ impl AppClient {
             "an uploaded history was not sent; retrying later"
         );
         if let Ok(storage) = self.history_storage() {
-            let retry_at = blossom_retry_at(self.wall_now_seconds(), owed.blossom_attempts);
+            let retry_at = delivery_retry_at(self.wall_now_seconds(), owed.blossom_attempts);
             let _ = storage.defer_blossom_history_delivery(&owed, retry_at);
         }
         false
@@ -889,7 +941,7 @@ impl AppClient {
                     );
                     storage.defer_parked_history_fetch(
                         &parked.app_event_id,
-                        blossom_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
+                        delivery_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
                     )?;
                 }
             }
@@ -935,7 +987,7 @@ impl AppClient {
         let defer = || {
             storage.defer_parked_history_fetch(
                 &parked.app_event_id,
-                blossom_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
+                delivery_retry_at(self.wall_now_seconds(), parked_fetch_attempts(&parked)),
             )
         };
         let mut progressed = true;
@@ -1190,11 +1242,16 @@ impl AppClient {
 
     /// The publish of `app_event_id` failed for good, perhaps in a drain after
     /// the send that queued it: when it was a history delivery, owe its
-    /// history again.
-    pub(crate) fn history_delivery_failed(&self, app_event_id: &str) -> Result<(), AppError> {
+    /// history again after a wait, so that a relay that refuses it is not
+    /// asked again at each maintenance pass.
+    pub(crate) fn history_delivery_failed(&mut self, app_event_id: &str) -> Result<(), AppError> {
         let storage = self.history_storage()?;
         if let Some(owed) = storage.owe_history_delivery_again(app_event_id)? {
-            back_off_blossom_history(&storage, &owed)?;
+            if owed.blossom_due_at.is_some() {
+                back_off_blossom_history(&storage, &owed)?;
+            } else {
+                self.back_off_inline_history(&owed);
+            }
             self.note_history_dispatch_changed();
             tracing::debug!(
                 target: TRACE_TARGET,

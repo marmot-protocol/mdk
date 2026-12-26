@@ -3063,6 +3063,137 @@ async fn a_new_device_without_add_to_all_my_chats_is_added_to_none() {
     assert!(!chats.iter().any(|chat| joined(&laptop, chat)));
 }
 
+/// A linked device the phone stops adding to chats leaves no maintenance due
+/// for its inventory: with "add to all my chats" turned off, and once
+/// unlinked. Turned on again, the inventory goes out at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_no_longer_added_to_chats_leaves_no_maintenance_due() {
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    passes(&relay, &mut [&mut phone, &mut laptop], 3).await;
+    // The first sign-in check waits a random few seconds of real time: run it
+    // now, so it is not the earliest time due.
+    phone.client.check_sign_ins_now().await.unwrap();
+    let slot = laptop.slot_hex();
+    // Twelve hours on, the next repeat of an inventory is due, whether sent
+    // for the first or the second time. One pass must leave nothing for the
+    // worker to come back to at once.
+    let assert_idle_after_a_pass = async |phone: &mut Device, state: &str| {
+        clock.advance_secs(12 * 60 * 60);
+        passes(&relay, &mut [&mut *phone], 1).await;
+        let due = phone.client.device_group_due(&[]).unwrap();
+        assert!(!due.owed, "{state}: owed");
+        assert!(
+            due.at.is_some_and(|at| at > clock.wall_secs()),
+            "{state}: due at {:?}, now {}",
+            due.at,
+            clock.wall_secs()
+        );
+    };
+
+    assert_idle_after_a_pass(&mut phone, "linked").await;
+    let sent = inventories_sent(&phone);
+    set_add_to_all_chats(&mut phone, &slot, false).await;
+    assert_idle_after_a_pass(&mut phone, "turned off").await;
+    assert_eq!(inventories_sent(&phone), sent);
+
+    set_add_to_all_chats(&mut phone, &slot, true).await;
+    phone.add_linked_devices_to_chats().await;
+    assert_eq!(inventories_sent(&phone), sent + 1);
+
+    boxed(|| phone.client.remove_linked_device(&slot))
+        .await
+        .unwrap();
+    assert_idle_after_a_pass(&mut phone, "unlinked").await;
+    assert_eq!(inventories_sent(&phone), sent + 1);
+}
+
+/// While an epoch gap holds the device group, no pass sends an inventory, an
+/// account seed or a private KeyPackage request, so a repeat of one that comes
+/// due wakes the worker when the hold ends and not before. It goes out then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_device_group_leaves_no_repeat_due_before_its_hold_ends() {
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    passes(&relay, &mut [&mut phone], 3).await;
+    // The first sign-in check waits a random few seconds of real time: run it
+    // now, so it is not the earliest time due.
+    phone.client.check_sign_ins_now().await.unwrap();
+    let asked = storage_sqlite::PrivateKeyPackageNeed {
+        issuer_slot_hex: laptop.slot_hex(),
+        need: 1,
+        requested_at: Some(clock.wall_secs()),
+    };
+    phone
+        .storage()
+        .put_private_key_package_need(&asked)
+        .unwrap();
+
+    clock.advance_secs(2 * 60 * 60);
+    let now = clock.wall_secs();
+    assert!(phone.client.account_pq_seed.next_due().unwrap() < now);
+    let group = phone.trusted_group().unwrap();
+    let hold_end = now + 30 * 60;
+    let held = [(group, cgka_traits::Timestamp(hold_end))];
+    let due = phone.client.device_group_due(&held).unwrap();
+    assert_eq!((due.owed, due.at), (false, Some(hold_end)));
+
+    // Without the hold the inventory's repeat was due too.
+    let sent = inventories_sent(&phone);
+    phone.add_linked_devices_to_chats().await;
+    assert_eq!(inventories_sent(&phone), sent + 1);
+}
+
+/// An inventory page the relay refuses waits before it goes again, longer
+/// after each refusal, and is sent once the relay takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_link_chat_inventory_waits_before_it_is_sent_again() {
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    let attempts = || relay.attempted_event_ids().len();
+
+    for wait in [60, 120] {
+        relay.reject_next_publish();
+        let before = attempts();
+        phone.add_linked_devices_to_chats().await;
+        assert_eq!(attempts(), before + 1);
+        clock.advance_secs(wait - 1);
+        phone.add_linked_devices_to_chats().await;
+        assert_eq!(attempts(), before + 1, "resent within {wait} s");
+        clock.advance_secs(1);
+    }
+    phone.add_linked_devices_to_chats().await;
+    let progress = laptop.step(&relay).await.chat_progress;
+    assert_eq!(progress.len(), 1, "the laptop received the inventory");
+}
+
+fn inventories_sent(device: &Device) -> usize {
+    device
+        .storage()
+        .device_group_messages()
+        .unwrap()
+        .iter()
+        .filter(|(.., kind)| *kind == 477)
+        .count()
+}
+
+fn set_add_to_all_chats<'a>(
+    device: &'a mut Device,
+    slot: &'a str,
+    on: bool,
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        device
+            .client
+            .update_linked_device_settings(slot, Some(on), None, None)
+            .await
+            .unwrap()
+    })
+}
+
 /// A device the phone's user decided to remove gets no Add from the phone
 /// while that removal waits to commit, though its link is made and the
 /// phone holds its KeyPackages.

@@ -208,6 +208,8 @@ impl AppClient {
             return Ok(());
         }
         let new_devices = self.devices_to_add_to_chats(&exchange, self.wall_now_seconds())?;
+        self.link_chat_progress
+            .keep_only(&exchange.group_id, &new_devices);
         if new_devices.is_empty() {
             return Ok(());
         }

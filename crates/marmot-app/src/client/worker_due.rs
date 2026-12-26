@@ -397,20 +397,21 @@ impl AppClient {
     ///
     /// By time: the sign-in check, for every account. With a trusted device
     /// group also its heartbeat, small-state broadcast, private KeyPackage
-    /// request pacing, a leaving sibling's decision, gap filling and a
-    /// recently linked device's inventory pages. Times a week or more out
-    /// (history expiry, inactivity, takeover) ride the run the jittered
-    /// heartbeat brings, at most 75 minutes late.
+    /// request pacing, a leaving sibling's decision, gap filling, a recently
+    /// linked device's inventory pages and a refused inline history. Times a
+    /// week or more out (history expiry, inactivity, takeover) ride the run
+    /// the jittered heartbeat brings, at most 75 minutes late.
     ///
     /// Owed with no time: an invitation decision changed or held, and with a
     /// trusted device group device-group work stored unsent or undone, a
-    /// sibling added to a chat, a device-group event, a link this device
-    /// made, a small-state edit or a pass's failure since the last run. Each
-    /// retries 15 s after the last run.
+    /// history to send inline that no relay refused yet, a sibling added to a
+    /// chat, a device-group event, a link this device made, a small-state edit
+    /// or a pass's failure since the last run. Each retries 15 s after the
+    /// last run.
     ///
     /// `held` is each live group whose self-update an epoch gap holds, with
-    /// the second that hold ends: a held device group sends no heartbeat
-    /// until then.
+    /// the second that hold ends: a held device group sends no heartbeat,
+    /// inventory page, account seed or private KeyPackage request until then.
     pub(crate) fn device_group_due(
         &self,
         held: &[(cgka_traits::GroupId, cgka_traits::Timestamp)],
@@ -452,6 +453,20 @@ impl AppClient {
                     .account_storage(&self.state.label)?
                     .sibling_adds()?
                     .is_empty();
+            for history in storage.unsent_history_deliveries()? {
+                // One going through Blossom is the upload's.
+                if history.blossom_due_at.is_some() {
+                    continue;
+                }
+                match self.inline_history_retry_at(&history) {
+                    Some(next) => at(next),
+                    None => owed = true,
+                }
+            }
+            let hold_end = held
+                .iter()
+                .find(|(held, _)| *held == group_id)
+                .map_or(0, |(_, until)| until.0);
             let group_id_hex = hex::encode(group_id.as_slice());
             let heartbeat = match storage.device_heartbeat_sent()? {
                 Some(sent) if sent.group_id_hex == group_id_hex => {
@@ -462,19 +477,23 @@ impl AppClient {
                 _ if self.runtime.device_tag_group() == Some(&group_id) => Some(0),
                 _ => None,
             };
-            if let Some(next) = heartbeat {
-                // A held device group sends none until its hold ends.
-                let hold_end = held
-                    .iter()
-                    .find(|(held, _)| *held == group_id)
-                    .map_or(0, |(_, until)| until.0);
+            let request = storage
+                .private_key_package_earliest_request()?
+                .map(|at| at.saturating_add(super::private_key_packages::REQUEST_INTERVAL_SECS));
+            // A held device group sends none of these until its hold ends.
+            for next in [
+                heartbeat,
+                request,
+                self.link_chat_progress.next_due(),
+                self.account_pq_seed.next_due(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 at(next.max(hold_end));
             }
             if let Some(schedule) = storage.small_state_schedule()? {
                 at(crate::small_state::broadcast_next_at(&schedule));
-            }
-            if let Some(requested) = storage.private_key_package_earliest_request()? {
-                at(requested.saturating_add(super::private_key_packages::REQUEST_INTERVAL_SECS));
             }
             for next in self
                 .leaving_siblings
@@ -482,10 +501,8 @@ impl AppClient {
                 .copied()
                 .chain(self.sibling_chat_gaps.next_due())
                 .chain(self.device_group_retry_at)
-                .chain(self.link_chat_progress.next_due())
                 .chain(self.link_chat_add_due_at)
                 .chain(self.link_chat_add_failed_until.values().copied())
-                .chain(self.account_pq_seed.next_due())
             {
                 at(next);
             }

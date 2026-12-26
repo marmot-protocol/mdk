@@ -1615,13 +1615,29 @@ impl AppClient {
                     continue;
                 }
 
+                let inspection = match self.inspect_held_payload(&storage, &row, &payload, true) {
+                    Ok(inspection) => inspection,
+                    // One that cannot be read now waits, never holding up the
+                    // ones behind it.
+                    Err(error) => {
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = "prepare_ratchet_tree_fetch",
+                            error_kind = error.privacy_safe_kind(),
+                            "a held ratchet-tree delivery could not be inspected; retrying later"
+                        );
+                        defer_held_welcome(&storage, &row, now)?;
+                        progress_made = true;
+                        continue;
+                    }
+                };
                 let (
                     inspected_group_id,
                     reference,
                     hosts,
                     unverified_group_name,
                     unverified_group_description,
-                ) = match self.inspect_held_payload(&storage, &row, &payload, true)? {
+                ) = match inspection {
                     HeldPayloadInspection::Ready {
                         group_id,
                         reference,
@@ -1814,7 +1830,19 @@ impl AppClient {
             downloaded_bytes,
             now,
         );
-        self.finish_ratchet_tree_fetch_inner(outcome, now).await
+        let delivery_id_hex = outcome.delivery_id_hex.clone();
+        let settled = self.finish_ratchet_tree_fetch_inner(outcome, now).await;
+        if settled.is_err() {
+            // The worker looks for the next due delivery at once. Left due,
+            // this one would be tried again without a pause.
+            let storage = self.app.account_storage(&self.state.label)?.app_storage();
+            if let Some(row) = storage.get_held_ratchet_tree_welcome(&delivery_id_hex)?
+                && row.next_attempt_at <= now
+            {
+                defer_held_welcome(&storage, &row, now)?;
+            }
+        }
+        settled
     }
 
     async fn finish_ratchet_tree_fetch_inner(
@@ -2043,6 +2071,7 @@ impl AppClient {
                     }
                     Err(_) => {
                         reconciled?;
+                        defer_held_welcome(&storage, &row, now)?;
                         Ok(false)
                     }
                 }

@@ -1386,6 +1386,10 @@ pub struct AppClient {
     /// outbox when that drive can publish early.
     pub(crate) device_link_activity_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
+    /// The inline histories that wait after a failed delivery, by chat and
+    /// receiver.
+    pub(crate) inline_history_retries:
+        HashMap<(String, String), history_delivery::InlineHistoryRetry>,
     /// Earliest Unix second this device may attempt its next linked-device
     /// chat Add while more chats remain owed, spreading onboarding Adds over
     /// time instead of bursting them on one pass.

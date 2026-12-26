@@ -33,18 +33,17 @@ impl SqliteAppStorage {
 
     /// Whether device-group work is stored that maintenance must retry with
     /// no time of its own (mdk#3265): small state, an invitation decision or
-    /// a broadcast request a send left unsent, a history to send inline,
-    /// a sibling Welcome to join that no chat holds back, or a private
-    /// KeyPackage need not yet asked for. A removal's slot withdrawal is
-    /// not counted: one no relay took fails its pass, which retries, and the
-    /// rest wait for the device group to settle or never apply (`not_me`).
+    /// a broadcast request a send left unsent, a sibling Welcome to join that
+    /// no chat holds back, or a private KeyPackage need not yet asked for. A
+    /// history to send inline is not counted: a refused one has a time, which
+    /// its sender keeps. A removal's slot withdrawal is not counted: one no
+    /// relay took fails its pass, which retries, and the rest wait for the
+    /// device group to settle or never apply (`not_me`).
     pub fn device_group_work_owed(&self) -> StorageResult<bool> {
         self.worker_scalar(
             "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE unsent = 1)
                  OR EXISTS(SELECT 1 FROM invitation_decisions WHERE unsent = 1)
                  OR EXISTS(SELECT 1 FROM small_state_sync WHERE request_owed = 1)
-                 OR EXISTS(SELECT 1 FROM history_deliveries_owed
-                            WHERE sent_at IS NULL AND blossom_due_at IS NULL)
                  OR EXISTS(SELECT 1 FROM sibling_welcomes_received
                             WHERE held_group_id_hex IS NULL)
                  OR EXISTS(SELECT 1 FROM private_key_package_requests
