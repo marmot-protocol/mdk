@@ -5039,10 +5039,10 @@ impl AppClient {
     /// next account open finishes it.
     pub fn cancel_leave(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         let group_id = &self.resolve_existing_group(group_id)?;
-        self.runtime.cancel_leave(group_id)?;
-        self.pending_convergence_groups.insert(group_id.clone());
-        let restored = self.reconcile_canonical_self_membership(group_id)?;
-        if !restored
+        if self
+            .runtime
+            .leave_in_progress(group_id)
+            .map_err(marmot_session::SessionError::from)?
             && self.app.queue_current_push_registration_share_for_group(
                 &self.state.label,
                 &hex::encode(group_id.as_slice()),
@@ -5050,6 +5050,9 @@ impl AppClient {
         {
             self.push_registration_share_queued = true;
         }
+        self.runtime.cancel_leave(group_id)?;
+        self.pending_convergence_groups.insert(group_id.clone());
+        self.reconcile_canonical_self_membership(group_id)?;
         Ok(())
     }
 
@@ -5389,8 +5392,9 @@ impl AppClient {
                         return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
                     }
                     // A local wipe removes this group's transport route. Any already-durable
-                    // removal must publish first; retaining it after the route disappears
-                    // would preserve bytes on disk without preserving liveness.
+                    // removal, and any pending share that restores a token retired by this
+                    // device's own removal, must publish first; ordinary pending shares are
+                    // wiped without blocking local deletion.
                     self.drain_existing_push_registration_removals_for_group(group_id)
                         .await?;
                     let group_id_hex = hex::encode(group_id.as_slice());
@@ -5627,19 +5631,12 @@ impl AppClient {
                         // The engine durably recorded the departure before the
                         // publish failed; clear the compensating share so retry
                         // neither spins nor resurrects the token while leaving.
-                        if let Err(clear_err) = self.app.complete_push_registration_share(
-                            &self.state.label,
+                        self.finish_pre_departure_push_share_best_effort(
                             &hex::encode(group_id.as_slice()),
-                            &comp.token_fingerprint,
-                            comp.registration_updated_at_ms,
-                        ) {
-                            tracing::warn!(
-                                target: "marmot_app::notifications",
-                                method = "leave_group_with_audit_context",
-                                error_kind = clear_err.privacy_safe_kind(),
-                                "clearing compensating push share after durable leave request failed",
-                            );
-                        }
+                            comp,
+                            true,
+                            false,
+                        );
                     } else if self.push_gossip_held()
                         || self
                             .retry_pending_push_registration_shares_best_effort()
@@ -5666,20 +5663,12 @@ impl AppClient {
         let group_id_hex = hex::encode(group_id.as_slice());
         if queued_for_sign_out {
             if let Some(comp) = pre_departure_compensation.as_ref() {
-                self.app.complete_push_registration_share(
-                    &self.state.label,
+                self.finish_pre_departure_push_share_best_effort(
                     &group_id_hex,
-                    &comp.token_fingerprint,
-                    comp.registration_updated_at_ms,
-                )?;
-                if comp.drained_other_share {
-                    let _ = self.app.mark_push_registration_shared(
-                        &self.state.label,
-                        &comp.token_fingerprint,
-                        comp.registration_updated_at_ms,
-                        self.wall_now_ms(),
-                    )?;
-                }
+                    comp,
+                    true,
+                    comp.drained_other_share,
+                );
             }
             return Ok(summary);
         }
@@ -5705,25 +5694,60 @@ impl AppClient {
                 SelfMembership::Left,
             )?;
             self.forget_push_gossip_memory_for_group(group_id);
+            if let Some(comp) = pre_departure_compensation.as_ref()
+                && comp.drained_other_share
+            {
+                self.finish_pre_departure_push_share_best_effort(&group_id_hex, comp, false, true);
+            }
         } else if let Some(comp) = pre_departure_compensation.as_ref() {
-            self.app.complete_push_registration_share(
-                &self.state.label,
+            self.finish_pre_departure_push_share_best_effort(
                 &group_id_hex,
+                comp,
+                true,
+                comp.drained_other_share,
+            );
+        }
+        Ok(summary)
+    }
+
+    fn finish_pre_departure_push_share_best_effort(
+        &self,
+        group_id_hex: &str,
+        comp: &push::PendingPushRemovalCompensation,
+        clear_share: bool,
+        mark_shared: bool,
+    ) {
+        if clear_share
+            && let Err(err) = self.app.complete_push_registration_share(
+                &self.state.label,
+                group_id_hex,
                 &comp.token_fingerprint,
                 comp.registration_updated_at_ms,
-            )?;
-        }
-        if let Some(comp) = pre_departure_compensation.as_ref()
-            && comp.drained_other_share
+            )
         {
-            let _ = self.app.mark_push_registration_shared(
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "leave_group_with_audit_context",
+                error_kind = err.privacy_safe_kind(),
+                "clearing compensating push share after departure failed",
+            );
+            return;
+        }
+        if mark_shared
+            && let Err(err) = self.app.mark_push_registration_shared(
                 &self.state.label,
                 &comp.token_fingerprint,
                 comp.registration_updated_at_ms,
                 self.wall_now_ms(),
-            )?;
+            )
+        {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "leave_group_with_audit_context",
+                error_kind = err.privacy_safe_kind(),
+                "marking push registration shared after departure failed",
+            );
         }
-        Ok(summary)
     }
 
     /// Clear in-memory push gossip caches and clocks for a group whose

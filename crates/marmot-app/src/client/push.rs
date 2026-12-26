@@ -2349,7 +2349,7 @@ impl AppClient {
         Ok(())
     }
 
-    fn has_publishable_pending_push_share_for_group(
+    fn has_pending_push_share_restoring_own_removal(
         &self,
         group_id: &GroupId,
         group_id_hex: &str,
@@ -2359,20 +2359,21 @@ impl AppClient {
         {
             return Ok(false);
         }
+        let account = self.app.account_home().account(&self.state.label)?;
         if !self
             .app
-            .notification_settings(&self.state.label)?
+            .notification_settings(&account.label)?
             .native_push_enabled
         {
             return Ok(false);
         }
-        let Some(reg) = self.app.push_registration(&self.state.label)? else {
+        let Some(reg) = self.app.push_registration(&account.label)? else {
             return Ok(false);
         };
         if !self
             .app
             .pending_push_registration_shares(
-                &self.state.label,
+                &account.label,
                 &reg.token_fingerprint,
                 reg.updated_at_ms,
             )?
@@ -2381,15 +2382,94 @@ impl AppClient {
         {
             return Ok(false);
         }
-        let Ok(ctx) = self.runtime.group_push_v2_context(group_id) else {
+        let updated_at_ms_u64 = u64::try_from(reg.updated_at_ms.max(0)).unwrap_or(0);
+        let v2_tombstones: Vec<_> = self
+            .app
+            .active_group_push_token_tombstones_v2(&account.label, group_id_hex)?
+            .into_iter()
+            .filter(|tomb| {
+                tomb.removal.member_id_hex == account.account_id_hex
+                    && tomb.removal.platform == reg.platform
+                    && tomb.removal.server_pubkey_hex == reg.server_pubkey_hex
+                    && tomb.removal.owner_ts >= updated_at_ms_u64
+            })
+            .collect();
+        let storage = self.app.account_storage(&account.label)?;
+        let platform_byte = reg.platform.platform_byte();
+        let v1_tombstones: Vec<_> = storage
+            .app_storage()
+            .group_push_token_tombstones(group_id_hex)?
+            .into_iter()
+            .filter(|tomb| {
+                tomb.member_id_hex == account.account_id_hex
+                    && tomb.platform == platform_byte
+                    && tomb.server_pubkey_hex == reg.server_pubkey_hex
+                    && tomb.owner_ts >= reg.updated_at_ms
+            })
+            .collect();
+        if v2_tombstones.is_empty() && v1_tombstones.is_empty() {
             return Ok(false);
+        }
+        let ctx = match self.runtime.group_push_v2_context(group_id) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                let app_err = AppError::from(err);
+                if matches!(
+                    app_err.as_engine_error(),
+                    Some(cgka_traits::EngineError::UnknownGroup(_))
+                ) {
+                    return Ok(false);
+                }
+                return Err(app_err);
+            }
         };
-        Ok(!(self.push_group_policy(&ctx) == PushGroupPolicy::V2Only
+        let policy = self.push_group_policy(&ctx);
+        if policy == PushGroupPolicy::V2Only
             && (ctx.own_leaf_instance_id.is_none()
                 || self
                     .app
-                    .push_server_kem_config(&self.state.label, &reg.server_pubkey_hex)?
-                    .is_none())))
+                    .push_server_kem_config(&account.label, &reg.server_pubkey_hex)?
+                    .is_none())
+        {
+            return Ok(false);
+        }
+        let own_binding = PushV2LeafBinding::own(&account.account_id_hex, &ctx);
+        let has_own_v2_tombstone = own_binding
+            .as_ref()
+            .is_some_and(|own| v2_tombstones.iter().any(|tomb| own.holds_tombstone(tomb)));
+        let has_own_v1_tombstone = policy == PushGroupPolicy::Coexistence
+            && v1_tombstones
+                .iter()
+                .any(|tomb| tomb.leaf_index == ctx.own_leaf_index);
+        if !has_own_v2_tombstone && !has_own_v1_tombstone {
+            return Ok(false);
+        }
+        let has_own_live_v2 = match own_binding.as_ref() {
+            Some(own) => self
+                .app
+                .active_group_push_tokens_v2(&account.label, group_id_hex)?
+                .iter()
+                .any(|stored| {
+                    own.holds_token(stored)
+                        && stored.record.platform == reg.platform
+                        && stored.record.server_pubkey_hex == reg.server_pubkey_hex
+                }),
+            None => false,
+        };
+        let has_own_live_v1 = if policy == PushGroupPolicy::Coexistence {
+            self.app
+                .group_push_tokens(&account.label, group_id_hex)?
+                .iter()
+                .any(|t| {
+                    t.member_id_hex == account.account_id_hex
+                        && t.leaf_index == ctx.own_leaf_index
+                        && t.platform == reg.platform
+                        && t.server_pubkey_hex == reg.server_pubkey_hex
+                })
+        } else {
+            false
+        };
+        Ok(!has_own_live_v2 && !has_own_live_v1)
     }
 
     async fn drain_existing_push_registration_removals_for_group_inner(
@@ -2404,9 +2484,9 @@ impl AppClient {
             .iter()
             .any(|(pending_group_id, _)| pending_group_id == &group_id_hex);
         let check_share = skip_share_group.is_none();
-        let had_pending_share = check_share
-            && self.has_publishable_pending_push_share_for_group(group_id, &group_id_hex)?;
-        if !had_pending_removal && !had_pending_share {
+        let had_restoring_share = check_share
+            && self.has_pending_push_share_restoring_own_removal(group_id, &group_id_hex)?;
+        if !had_pending_removal && !had_restoring_share {
             return Ok(false);
         }
         let (_, completed_published_share) =
@@ -2431,7 +2511,7 @@ impl AppClient {
             ));
         }
         if check_share
-            && self.has_publishable_pending_push_share_for_group(group_id, &group_id_hex)?
+            && self.has_pending_push_share_restoring_own_removal(group_id, &group_id_hex)?
         {
             self.push_registration_share_queued = true;
             return Err(AppError::Transport(

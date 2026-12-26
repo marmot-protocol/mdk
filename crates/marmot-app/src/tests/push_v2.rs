@@ -3780,3 +3780,140 @@ async fn durable_leave_request_retires_stale_compensating_share_on_reopen_and_up
             == SelfMembership::Left
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_group_local_does_not_block_on_ordinary_pending_shares() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app =
+        app_at_with_config(&dir, relay.clone(), cfg).with_session_clock_for_test(clock.clone());
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x5a);
+
+    // 1. Token rotation queues an ordinary pending share while the relay
+    //    refuses: local delete must succeed without attempting any publish.
+    let rotated_group = alice
+        .client
+        .create_group("Local Delete Ordinary Rotation", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let rotated_group_hex = hex::encode(rotated_group.as_slice());
+    bob.join(&relay, &rotated_group).await;
+    bob.self_update(&rotated_group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, "v2-rotate-1", &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+
+    clock.advance_ms(10);
+    relay.script([false]);
+    let rotated = bob
+        .share(PushPlatform::Fcm, "v2-rotate-2", &server_hex, Some(&pk))
+        .await;
+    assert_eq!(rotated.share.status, PushRegistrationShareStatus::Pending);
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &rotated.registration.token_fingerprint,
+            rotated.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![rotated_group_hex.clone()]
+    );
+
+    let attempted_before = relay.attempted_event_ids().len();
+    relay.script([false]);
+    assert!(bob.client.delete_group_local(&rotated_group).await.unwrap());
+    assert_eq!(
+        relay.attempted_event_ids().len(),
+        attempted_before,
+        "local delete with only an ordinary pending share must not attempt to publish"
+    );
+    // Clear the unconsumed scripted refusal before setting up scenario 2.
+    relay.script([]);
+
+    // 2. Turn push off and let the removal publish, advance the clock, then
+    //    turn push back on and re-register while the relay refuses: the new
+    //    registration's `updated_at_ms` is strictly greater than the earlier
+    //    tombstone's `owner_ts`, so local delete must succeed without publish.
+    let reenabled_group = alice
+        .client
+        .create_group("Local Delete Re-enabled Push", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let reenabled_group_hex = hex::encode(reenabled_group.as_slice());
+    bob.join(&relay, &reenabled_group).await;
+    bob.self_update(&reenabled_group).await;
+    alice.deliver(&relay).await;
+
+    let before_off = bob
+        .share(PushPlatform::Fcm, "v2-off-on-1", &server_hex, Some(&pk))
+        .await;
+    assert_eq!(
+        before_off.share.status,
+        PushRegistrationShareStatus::Complete
+    );
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", false).unwrap();
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await
+    );
+    assert!(
+        app.pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty()
+    );
+
+    clock.advance_ms(60_000);
+    app.set_native_push_enabled("bob", true).unwrap();
+    relay.script([false]);
+    let reregistered = bob
+        .share(PushPlatform::Fcm, "v2-off-on-2", &server_hex, Some(&pk))
+        .await;
+    assert_eq!(
+        reregistered.share.status,
+        PushRegistrationShareStatus::Pending
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &reregistered.registration.token_fingerprint,
+            reregistered.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![reenabled_group_hex]
+    );
+
+    let attempted_before = relay.attempted_event_ids().len();
+    relay.script([false]);
+    assert!(
+        bob.client
+            .delete_group_local(&reenabled_group)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        relay.attempted_event_ids().len(),
+        attempted_before,
+        "local delete after push off->on re-registration must not attempt to publish"
+    );
+}
