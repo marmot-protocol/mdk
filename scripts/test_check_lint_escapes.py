@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_lint_escapes import main
+from check_lint_escapes import main, scan
 
 WORKSPACE = """\
 [workspace]
@@ -167,6 +167,20 @@ allow_attributes_without_reason = "warn"
         code, output = self.run_gate()
         self.assertEqual(code, 1)
         self.assertIn("[workspace.lints.clippy] must set", output)
+
+    def test_multiline_and_multi_lint_expect_counts_once_per_list(self):
+        self.set_baseline({})
+        self.write(
+            "crates/app/src/lib.rs",
+            "#[expect(\n"
+            "    unused_results,\n"
+            "    clippy::disallowed_methods,\n"
+            "    clippy::disallowed_types,\n"
+            "    reason = \"two bans in one list\"\n"
+            ")]\n"
+            "fn f() {}\n",
+        )
+        self.assertEqual(scan(self.root), {"crates/app": 1})
 
 
 if __name__ == "__main__":

@@ -121,10 +121,29 @@ def _production_rust(root: Path, *prefixes: str) -> Iterator[Path]:
         yield rel
 
 
-def _scan(root: Path, rels, pattern: re.Pattern, message: str, rule: str) -> list[str]:
+def _scan(
+    root: Path,
+    rels,
+    pattern: re.Pattern,
+    message: str,
+    rule: str,
+    needles: tuple[str, ...] = (),
+    cache: dict[Path, str] | None = None,
+) -> list[str]:
     out = []
     for rel in rels:
-        for number, line in production_lines(root / rel):
+        path = root / rel
+        if cache is not None and rel in cache:
+            raw = cache[rel]
+        else:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            if cache is not None:
+                cache[rel] = raw
+        if needles and not any(needle in raw for needle in needles):
+            continue
+        if not pattern.search(raw):
+            continue
+        for number, line in production_lines(path):
             if not line.lstrip().startswith("//") and pattern.search(line):
                 out.append(f"{rel.as_posix()}:{number}: {message} [{rule}]")
     return out
@@ -152,7 +171,10 @@ def _retired_relay_literals(root: Path) -> list[str]:
             data = path.read_bytes()
         except (IsADirectoryError, FileNotFoundError):
             continue
-        if b"\0" in data or not any(needle in data.lower() for needle in needles):
+        if b"\0" in data:
+            continue
+        lowered_data = data.lower()
+        if not any(needle in lowered_data for needle in needles):
             continue
         lines = production_lines(path) if rel.suffix == ".rs" else numbered_lines(path)
         for number, line in lines:
@@ -329,6 +351,7 @@ def check(root: Path) -> list[str]:
         CLIENT_DEFAULT,
         "client built through Default bypasses the proxy-aware builder",
         "g3-client-default",
+        needles=("::default()",),
     )
     violations += _crate_deps(root)
     violations += _test_support_dev_only(root)
@@ -338,12 +361,15 @@ def check(root: Path) -> list[str]:
     violations += _directory_error_rows(root)
     violations += _directory_frozen_schemas(root)
     rust = list(_production_rust(root, "crates"))
+    rust_cache: dict[Path, str] = {}
     violations += _scan(
         root,
         [rel for rel in rust if rel.as_posix() != NIP59_HOME],
         NIP59_WRAP,
         "NIP-59 wrap built outside transport_nostr_peeler::gift_wrap_rumor",
         "g3-nip59-single-wrap",
+        needles=("GiftWrap", "gift_wrap", "make_seal"),
+        cache=rust_cache,
     )
     violations += _scan(
         root,
@@ -351,6 +377,8 @@ def check(root: Path) -> list[str]:
         ROUTING_TAG_READ,
         "routing tag read with first-match tag_value/tag_values; use single_tag_value",
         "g3-routing-tag-single",
+        needles=(".tag_value",),
+        cache=rust_cache,
     )
     violations += _scan(
         root,
@@ -358,5 +386,7 @@ def check(root: Path) -> list[str]:
         NIP104_KIND,
         "deprecated NIP-104 KeyPackage kind; use Marmot kind 30443 on NIP-65 relays",
         "g3-nip104-kind",
+        needles=("Kind::",),
+        cache=rust_cache,
     )
     return violations

@@ -287,6 +287,25 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(self.main("--update"), 0)
         self.assertEqual(self.recorded(), {"crates/a/tests/old.rs": {"sleep": 1}})
 
+    def test_strip_comments_and_strings_edge_cases(self):
+        source = (
+            "fn f<'a>(x: &'a str) {\n"
+            "    let a = b'\\n';\n"
+            "    let b = \"esc \\\"quote\\\" sleep(1)\";\n"
+            "    let c = r#\"raw \"sleep(1)\" /* not comment */\"#;\n"
+            "    let d = br##\"bytes #\"sleep(1)\"#\"##;\n"
+            "    let e = cr\"cstr\";\n"
+            "    /* outer /* nested sleep(1) */ still comment */\n"
+            "    // line comment sleep(1)\n"
+            "    tokio::time::sleep(D).await;\n"
+            "}\n"
+        )
+        stripped = ratchet.strip_comments_and_strings(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(stripped.count("\n"), source.count("\n"))
+        self.assertEqual(stripped.count("sleep"), 1)
+        self.assertIn("fn f<'a>(x: &'a str)", stripped)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -282,6 +282,9 @@ def check_db_open_site(root: Path) -> list[str]:
     for rel in _rust_sources(root, STORAGE):
         if _is_test_file(rel):
             continue
+        raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+        if "Connection::open" not in raw:
+            continue
         lines = production_lines(root / rel)
         for index, (number, line) in enumerate(lines):
             if not FILE_OPEN.search(_code(line)):
@@ -311,6 +314,8 @@ def check_octal_mode_parser(root: Path) -> list[str]:
         try:
             text = (root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
+            continue
+        if "from_str_radix" not in text:
             continue
         for match in OCTAL_PARSE.finditer(strip_comments_and_strings(text)):
             violations.append(
@@ -364,6 +369,9 @@ def check_message_derived_columns(root: Path) -> list[str]:
     for rel in _rust_sources(root, STORAGE):
         posix = rel.as_posix()
         if _is_test_file(rel) or posix in (MESSAGES_RS, MIGRATIONS_RS) or posix.startswith(f"{MIGRATIONS_DIR}/"):
+            continue
+        raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+        if "openmls_" not in raw.lower():
             continue
         lines = production_lines(root / rel)
         text = "\n".join(_code(line) for _, line in lines)
