@@ -156,10 +156,15 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .unwrap_or_else(|| default_log_path(root.as_path()));
     // Reject an unusable policy before clients can see a listening daemon.
     root.install_network_policy()?;
-    let socket_parent = socket
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let fallback_lease_dir = root.as_path().join("dev");
+    let socket_parent = if is_verbatim_windows_pipe(&socket) {
+        fallback_lease_dir.as_path()
+    } else {
+        socket
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
     let socket_directory = prepare_socket_dir(socket_parent, root.as_path())?;
     // Keep ownership through shutdown, not just bind. Never unlink the lock
     // file: competing starts have to lock the same inode.
@@ -295,6 +300,7 @@ async fn serve_daemon(
     }
     let mut workers = workers.lock().await;
     workers.abort_all().await;
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&defaults.socket);
     let _ = std::fs::remove_file(&defaults.pid_path);
     shutdown_result

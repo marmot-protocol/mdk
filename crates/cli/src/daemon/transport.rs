@@ -2,15 +2,44 @@
 //!
 //! - On Unix, `wnd` binds a mode-`0600` Unix domain socket inside a `0700`
 //!   staging directory and verifies each peer's effective UID.
-//! - On Windows, `wnd` binds a local-only Windows Named Pipe derived
-//!   deterministically from the configured `--socket` path (or used verbatim
-//!   when it already starts with `\\.\pipe\`), rejecting remote network clients
-//!   via `reject_remote_clients(true)`.
+//! - On Windows, `wnd` binds a local-only Windows Named Pipe with an explicit
+//!   owner-only DACL (`D:P(A;;GA;;;<user-sid>)`) and `reject_remote_clients(true)`.
+//!   Clients verify the opened pipe's owner SID matches the current user before
+//!   writing any request bytes.
 
 #[cfg(unix)]
 use std::io;
-#[cfg(unix)]
 use std::path::Path;
+
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) and lowercase
+/// so canonicalized (`PreparedMarmotRoot`) and raw paths hash identically.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_endpoint_str(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    stripped.to_ascii_lowercase()
+}
+
+/// Whether `socket` is an explicit Windows named-pipe path (`\\.\pipe\...`).
+pub(crate) fn is_verbatim_windows_pipe(socket: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        socket
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(r"\\.\pipe\")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = socket;
+        false
+    }
+}
 
 #[cfg(unix)]
 pub(crate) type DaemonStream = tokio::net::UnixStream;
@@ -45,11 +74,20 @@ pub(crate) async fn connect_daemon_stream(socket: &Path) -> io::Result<DaemonStr
     tokio::net::UnixStream::connect(socket).await
 }
 
+#[cfg(unix)]
+pub(crate) fn daemon_endpoint_available(socket: &Path) -> bool {
+    socket.exists()
+}
+
 #[cfg(windows)]
 mod windows_ipc {
+    use std::ffi::c_void;
     use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::pin::Pin;
+    use std::ptr;
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
@@ -59,25 +97,282 @@ mod windows_ipc {
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
 
+    use super::normalize_windows_endpoint_str;
+
     const ERROR_PIPE_BUSY: i32 = 231;
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+
     const PIPE_CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
     const PIPE_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle was obtained from OpenProcessToken and is owned here.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMem(*mut c_void);
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: pointer was allocated by LocalAlloc via Win32 security APIs.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    /// Query the current process's user token buffer and return `(buffer, sid_ptr)`.
+    fn current_user_token_buf() -> io::Result<(Vec<u8>, *mut c_void)> {
+        let mut raw_token: *mut c_void = ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; raw_token is a valid out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(raw_token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: querying required buffer length with null buffer is documented Win32 usage.
+        unsafe {
+            GetTokenInformation(token.0, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: buf has `needed` bytes allocated and aligned sufficiently for TOKEN_USER query.
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: GetTokenInformation(TokenUser) initializes a TokenUser struct at the start of buf.
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        let sid = token_user.user.sid;
+        if sid.is_null() {
+            return Err(io::Error::other("current process user SID is null"));
+        }
+        Ok((buf, sid))
+    }
+
+    fn current_user_sid_string() -> io::Result<String> {
+        let (_buf, sid) = current_user_token_buf()?;
+        let mut wide_ptr: *mut u16 = ptr::null_mut();
+        // SAFETY: `sid` points into `_buf`, which stays alive for this call.
+        if unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalMem(wide_ptr.cast());
+        let mut len = 0usize;
+        // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string.
+        while unsafe { *wide_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+        Ok(String::from_utf16_lossy(slice))
+    }
+
+    /// Build a Protected DACL granting Generic All exclusively to the current user SID
+    /// (`D:P(A;;GA;;;<SID>)`), excluding `Everyone` and `ANONYMOUS LOGON`.
+    fn owner_only_security_descriptor() -> io::Result<LocalMem> {
+        let sid_str = current_user_sid_string()?;
+        let sddl = format!("D:P(A;;GA;;;{sid_str})");
+        let wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: *mut c_void = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `sd` receives a LocalAlloc'd descriptor.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LocalMem(sd))
+    }
+
+    fn verify_pipe_owner_is_current_user(client: &NamedPipeClient) -> io::Result<()> {
+        let (_buf, current_sid) = current_user_token_buf()?;
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut sd: *mut c_void = ptr::null_mut();
+        // SAFETY: client handle is valid and open; sd is freed via LocalMem on drop.
+        let status = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle().cast(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalMem(sd);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        if owner_sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "daemon pipe owner SID is unavailable",
+            ));
+        }
+        // SAFETY: both SIDs are valid and live for this call.
+        if unsafe { EqualSid(owner_sid, current_sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "daemon pipe owner SID does not match current user",
+            ));
+        }
+        Ok(())
+    }
 
     /// Map a `--socket` path to a local Windows Named Pipe path.
     ///
     /// Paths that already begin with `\\.\pipe\` are used verbatim; filesystem
-    /// paths are canonicalized/normalized and hashed into `\\.\pipe\wn-<hex>`
-    /// so arbitrary directory paths fit well inside Windows' 256-char pipe name
-    /// limit.
+    /// paths canonicalize their existing parent directory, strip `\\?\` /
+    /// `\\?\UNC\` verbatim prefixes, lowercase, and hash into
+    /// `\\.\pipe\wn-<hex>` so server (`PreparedMarmotRoot`) and clients
+    /// (`resolve_home`) always derive the exact same pipe name.
     pub(crate) fn windows_pipe_name(socket: &Path) -> String {
         let raw = socket.to_string_lossy();
         if raw.to_ascii_lowercase().starts_with(r"\\.\pipe\") {
             return raw.into_owned();
         }
-        let absolute = std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf());
-        let normalized = absolute.to_string_lossy().to_ascii_lowercase();
+        let resolved = match (socket.parent(), socket.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                match std::fs::canonicalize(parent) {
+                    Ok(canon_parent) => canon_parent.join(name),
+                    Err(_) => std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf()),
+                }
+            }
+            _ => std::path::absolute(socket).unwrap_or_else(|_| socket.to_path_buf()),
+        };
+        let normalized = normalize_windows_endpoint_str(&resolved.to_string_lossy());
         let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
         format!(r"\\.\pipe\wn-{}", &digest[..32])
+    }
+
+    pub(crate) fn daemon_endpoint_available(socket: &Path) -> bool {
+        let pipe_name = windows_pipe_name(socket);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name.
+        if unsafe { WaitNamedPipeW(wide.as_ptr(), 0) } != 0 {
+            return true;
+        }
+        // ERROR_SEM_TIMEOUT means the pipe exists, though no instance is idle right now.
+        unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+    }
+
+    fn create_private_pipe_server(pipe_name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let sd = owner_only_security_descriptor()?;
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd.0,
+            b_inherit_handle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first).reject_remote_clients(true);
+        // SAFETY: `sa` points to a valid SECURITY_ATTRIBUTES with a valid descriptor
+        // that remains alive for the duration of `create_with_security_attributes_raw`.
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                pipe_name,
+                (&mut sa as *mut SecurityAttributes).cast(),
+            )
+        }
     }
 
     pub(crate) enum DaemonStream {
@@ -133,10 +428,7 @@ mod windows_ipc {
     impl DaemonListener {
         pub(crate) fn bind(socket: &Path) -> io::Result<Self> {
             let pipe_name = windows_pipe_name(socket);
-            let next_server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&pipe_name)?;
+            let next_server = create_private_pipe_server(&pipe_name, true)?;
             Ok(Self {
                 pipe_name,
                 next_server,
@@ -145,9 +437,7 @@ mod windows_ipc {
 
         pub(crate) async fn accept(&mut self) -> io::Result<DaemonStream> {
             self.next_server.connect().await?;
-            let replacement = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.pipe_name)?;
+            let replacement = create_private_pipe_server(&self.pipe_name, false)?;
             let connected = std::mem::replace(&mut self.next_server, replacement);
             Ok(DaemonStream::Server(connected))
         }
@@ -158,7 +448,10 @@ mod windows_ipc {
         let deadline = Instant::now() + PIPE_CONNECT_RETRY_TIMEOUT;
         loop {
             match ClientOptions::new().open(&pipe_name) {
-                Ok(client) => return Ok(DaemonStream::Client(client)),
+                Ok(client) => {
+                    verify_pipe_owner_is_current_user(&client)?;
+                    return Ok(DaemonStream::Client(client));
+                }
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     if Instant::now() >= deadline {
                         return Err(err);
@@ -172,7 +465,9 @@ mod windows_ipc {
 }
 
 #[cfg(windows)]
-pub(crate) use windows_ipc::{DaemonListener, DaemonStream, connect_daemon_stream};
+pub(crate) use windows_ipc::{
+    DaemonListener, DaemonStream, connect_daemon_stream, daemon_endpoint_available,
+};
 
 #[cfg(test)]
 mod tests {
@@ -180,11 +475,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn windows_endpoint_normalization_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_endpoint_str(r"\\?\C:\Users\Alice\dev\wnd.sock"),
+            normalize_windows_endpoint_str(r"c:\users\alice\dev\wnd.sock")
+        );
+        assert_eq!(
+            normalize_windows_endpoint_str(r"\\?\UNC\Server\Share\wnd.sock"),
+            normalize_windows_endpoint_str(r"\\server\share\wnd.sock")
+        );
+    }
+
     #[tokio::test]
     async fn daemon_transport_roundtrips_framed_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("roundtrip.sock");
         let mut listener = DaemonListener::bind(&socket).expect("bind daemon listener");
+        assert!(daemon_endpoint_available(&socket));
 
         let server = tokio::spawn(async move {
             let mut stream = listener.accept().await.expect("accept client");

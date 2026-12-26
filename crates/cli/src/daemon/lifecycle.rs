@@ -427,17 +427,24 @@ pub(crate) async fn start_daemon(
     command.stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
 
     // Ctrl-C stops the daemon this command starts: it runs in its own process
-    // group, so the terminal's SIGINT does not reach it. Register before the
-    // spawn so no SIGINT can end this process with the daemon left starting.
+    // group, so the terminal's SIGINT/Ctrl-C does not reach it. Register before
+    // the spawn so no interrupt can end this process with the daemon left starting.
     #[cfg(unix)]
     let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    #[cfg(windows)]
+    let ctrl_c = tokio::signal::windows::ctrl_c();
     let interrupted = async move {
         #[cfg(unix)]
         let received = match sigint {
             Ok(mut sigint) => sigint.recv().await.is_some(),
             Err(_) => false,
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let received = match ctrl_c {
+            Ok(mut ctrl_c) => ctrl_c.recv().await.is_some(),
+            Err(_) => false,
+        };
+        #[cfg(not(any(unix, windows)))]
         let received = tokio::signal::ctrl_c().await.is_ok();
         if !received {
             std::future::pending::<()>().await;
@@ -691,22 +698,40 @@ fn process_running(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn process_running(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
     if pid == 0 {
         return false;
     }
-    let filter = format!("PID eq {pid}");
-    let Ok(output) = Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
+    // SAFETY: OpenProcess returns either null or a valid process handle we close below.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // ERROR_INVALID_PARAMETER confirms no process with `pid` exists.
+        // Any other error (e.g. ERROR_ACCESS_DENIED) leaves exit unconfirmed so
+        // shutdown polling continues until the deadline.
+        let err = unsafe { GetLastError() };
+        return err != ERROR_INVALID_PARAMETER;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let needle = format!(",\"{pid}\",");
-    stdout.lines().any(|line| line.contains(&needle))
+    // SAFETY: `handle` is non-null and opened with SYNCHRONIZE access.
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    // WAIT_OBJECT_0 confirms the process has exited; WAIT_TIMEOUT or WAIT_FAILED
+    // keeps polling.
+    wait != WAIT_OBJECT_0
 }
 
 pub(crate) async fn status_daemon(json: bool, socket: &Path) -> CliOutput {
@@ -912,13 +937,34 @@ pub(crate) async fn claim_daemon_socket(
     socket: &Path,
     directory: &SocketDir,
 ) -> std::io::Result<fs_private::PrivateExclusiveFileLease> {
-    let mut lock_name = socket
-        .file_name()
-        .ok_or_else(|| {
-            std::io::Error::new(ErrorKind::InvalidInput, "socket path has no file name")
-        })?
-        .to_os_string();
-    lock_name.push(".lock");
+    #[cfg(windows)]
+    let lock_name: OsString = if is_verbatim_windows_pipe(socket) {
+        use sha2::{Digest, Sha256};
+
+        let normalized = socket.to_string_lossy().to_ascii_lowercase();
+        let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
+        OsString::from(format!("pipe-{}.lock", &digest[..32]))
+    } else {
+        let mut name = socket
+            .file_name()
+            .ok_or_else(|| {
+                std::io::Error::new(ErrorKind::InvalidInput, "socket path has no file name")
+            })?
+            .to_os_string();
+        name.push(".lock");
+        name
+    };
+    #[cfg(not(windows))]
+    let lock_name: OsString = {
+        let mut name = socket
+            .file_name()
+            .ok_or_else(|| {
+                std::io::Error::new(ErrorKind::InvalidInput, "socket path has no file name")
+            })?
+            .to_os_string();
+        name.push(".lock");
+        name
+    };
 
     tokio::time::timeout(DAEMON_START_TIMEOUT, async {
         loop {
