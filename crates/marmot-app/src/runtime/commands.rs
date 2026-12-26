@@ -3141,6 +3141,27 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<RetentionSweepReport, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        // Removing an account holds this transaction from evicting its
+        // cached storage until its directory is renamed, so resolve and run
+        // the signed-out storage path under the same lock: reopening the
+        // database inside that window would cache the deleted handle again
+        // (mdk#4070).
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            // Retention is local storage work: a signed-out account that
+            // keeps history needs its expired rows pruned without starting a
+            // signing worker or opening a relay-backed session. The storage
+            // path needs no signer, and runs off the caller's task.
+            let app = self.app.clone();
+            let label = account.label.clone();
+            return super::run_blocking_in_place(|| {
+                app.sweep_expired_retention_for_label(&label, now_ms)
+            });
+        }
+        drop(_worker_transaction);
         self.send_command(account_ref, |respond| {
             AccountWorkerCommand::SweepExpiredRetention { now_ms, respond }
         })
@@ -3152,6 +3173,24 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<Option<u64>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        // Same lock discipline as the sweep (mdk#4070): resolve and read
+        // local storage under the worker transaction so a concurrent removal
+        // cannot have this database cached again during teardown.
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            // Same local-only path as the sweep itself, so a host with only
+            // signed-out accounts still gets a deadline to schedule. The
+            // storage read runs off the caller's task.
+            let app = self.app.clone();
+            let label = account.label.clone();
+            return super::run_blocking_in_place(|| {
+                app.next_retention_sweep_due_for_label(&label, now_ms)
+            });
+        }
+        drop(_worker_transaction);
         self.read_command(
             account_ref,
             ReadClass::R3,

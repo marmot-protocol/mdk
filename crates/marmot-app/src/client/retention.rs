@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cgka_traits::GroupId;
 
 use crate::{
-    AppClient, AppError, RetentionSweepGroupOutcome, RetentionSweepReport, RetentionSweepStatus,
+    AppClient, AppError, MarmotApp, RetentionSweepGroupOutcome, RetentionSweepStatus,
     SecureDeleteExpiredResult,
 };
 
@@ -34,14 +34,23 @@ fn decide_expired_group_action(scan: &storage_sqlite::RetentionExpiryScan) -> Ex
     }
 }
 
-impl AppClient {
-    pub fn sweep_expired_retention(&self, now_ms: u64) -> Result<RetentionSweepReport, AppError> {
+impl MarmotApp {
+    /// Sweep retention from local storage without opening an engine session.
+    ///
+    /// This is the signed-out-account path (mdk#4070): retention needs no
+    /// signer, relay connection, or account worker. The expiry scan, decision,
+    /// secure prune, analytics, trace summary, and host-visibility filter are
+    /// the same storage operations used by the worker-backed client path.
+    pub(crate) fn sweep_expired_retention_for_label(
+        &self,
+        label: &str,
+        now_ms: u64,
+    ) -> Result<crate::RetentionSweepReport, AppError> {
+        let account = self.account_home().account(label)?;
         let raw_now_seconds = now_ms / 1_000;
-        let group_ids = self
-            .app
-            .groups_with_expiring_app_events(&self.state.label, raw_now_seconds)?;
+        let group_ids = self.groups_with_expiring_app_events(&account.label, raw_now_seconds)?;
         let groups = run_retention_group_sweeps(group_ids, |group_id_hex| {
-            self.sweep_expired_retention_for_group(group_id_hex, now_ms)
+            self.sweep_expired_retention_for_group(&account.label, group_id_hex, now_ms)
         });
         for group in &groups {
             let outcome = match group.status {
@@ -52,7 +61,7 @@ impl AppClient {
                     "deferred"
                 }
             };
-            self.app.inner.product_analytics.observe(
+            self.inner.product_analytics.observe(
                 crate::ProductFamily::Maintenance,
                 "retention",
                 outcome,
@@ -63,9 +72,129 @@ impl AppClient {
         trace_retention_sweep_summary(&groups);
         let groups = groups
             .into_iter()
-            .filter(|outcome| self.host_may_see_group_hex(&outcome.group_id_hex))
+            .filter(|outcome| {
+                self.host_may_see_group_for_label(&account.label, &outcome.group_id_hex)
+            })
             .collect();
-        Ok(RetentionSweepReport { groups })
+        Ok(crate::RetentionSweepReport { groups })
+    }
+
+    /// The next retention deadline from local storage without opening an
+    /// engine session (mdk#4070).
+    pub(crate) fn next_retention_sweep_due_for_label(
+        &self,
+        label: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let account = self.account_home().account(label)?;
+        let label = &account.label;
+        let raw_now_seconds = now_ms / 1_000;
+        let skew_now_seconds =
+            now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
+        for group_id_hex in self.groups_with_expiring_app_events(label, skew_now_seconds)? {
+            let scan = self.retention_expiry_scan(
+                label,
+                &group_id_hex,
+                raw_now_seconds,
+                skew_now_seconds,
+            )?;
+            if decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune {
+                return Ok(Some(now_ms));
+            }
+        }
+        let next_expiry = self.earliest_retention_expiry_after(label, skew_now_seconds)?;
+        Ok(next_expiry.map(sweep_due_for_expiry))
+    }
+
+    fn sweep_expired_retention_for_group(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        now_ms: u64,
+    ) -> Result<crate::RetentionSweepGroupOutcome, AppError> {
+        let raw_now_seconds = now_ms / 1_000;
+        let skew_now_seconds =
+            now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
+
+        // Storage answers with the projection's own read-cursor comparison
+        // over the rows the prune deletes: those whose pinned source-epoch
+        // expiry has passed, whatever the group's policy is today.
+        let scan =
+            self.retention_expiry_scan(label, group_id_hex, raw_now_seconds, skew_now_seconds)?;
+        match decide_expired_group_action(&scan) {
+            ExpiredGroupDecision::NoExpiredMessages => Ok(empty_group_outcome(
+                group_id_hex,
+                RetentionSweepStatus::NoExpiredMessages,
+            )),
+            ExpiredGroupDecision::DeferClockSkew => Ok(empty_group_outcome(
+                group_id_hex,
+                RetentionSweepStatus::DeferredClockSkew,
+            )),
+            ExpiredGroupDecision::DeferUnread => Ok(empty_group_outcome(
+                group_id_hex,
+                RetentionSweepStatus::DeferredUnread,
+            )),
+            ExpiredGroupDecision::Prune => {
+                let group_id_bytes = hex::decode(group_id_hex)?;
+                if group_id_bytes.is_empty() {
+                    // The scan only returns groups storage can name; keep this
+                    // explicit so a malformed hex cannot become a valid GroupId.
+                    return Err(AppError::UnknownGroup(group_id_hex.to_owned()));
+                }
+                let pruned = self.secure_prune_read_expired_account_app_events(
+                    label,
+                    group_id_hex,
+                    skew_now_seconds,
+                )?;
+                // GroupId is only a validity check here because the storage prune
+                // API is keyed by the group hex already returned by storage.
+                let _ = GroupId::new(group_id_bytes);
+                Ok(pruned_group_outcome(group_id_hex, pruned))
+            }
+        }
+    }
+
+    fn host_may_see_group_for_label(&self, label: &str, group_id_hex: &str) -> bool {
+        use cgka_traits::storage::{GroupStorage as _, StorageError};
+
+        let Ok(group_id_bytes) = hex::decode(group_id_hex) else {
+            return false;
+        };
+        let group_id = GroupId::new(group_id_bytes);
+        let Ok(storage) = self.account_storage(label) else {
+            return false;
+        };
+        // Fail closed, as the client classifier does: continue only when the
+        // device-group lookup succeeds and finds no record.
+        match storage.app_storage().device_group(group_id_hex) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return false,
+        }
+        match storage.get_group(&group_id) {
+            Ok(group) => !group
+                .required_capabilities
+                .app_components
+                .contains(crate::DEVICE_ROSTER_COMPONENT_ID),
+            Err(StorageError::NotFound) => {
+                // Restored history can retain expiring rows whose engine
+                // group record is absent. The earlier classifier treats an
+                // absent record as not a device group, so its pruned outcome
+                // (and media hashes) still reach the host. Any other lookup
+                // failure stays hidden.
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl AppClient {
+    pub fn sweep_expired_retention(
+        &self,
+        now_ms: u64,
+    ) -> Result<crate::RetentionSweepReport, AppError> {
+        self.app
+            .sweep_expired_retention_for_label(&self.state.label, now_ms)
     }
 
     /// When [`Self::sweep_expired_retention`] next has work to do, as Unix
@@ -93,76 +222,8 @@ impl AppClient {
     /// tolerance or an unread one defers the group, so keep a minimum gap
     /// between wakes. If this call fails, fall back to a timer.
     pub fn next_retention_sweep_due(&self, now_ms: u64) -> Result<Option<u64>, AppError> {
-        let raw_now_seconds = now_ms / 1_000;
-        let skew_now_seconds =
-            now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
-        let label = &self.state.label;
-        // Groups holding a row expired by the skew-adjusted now, found a few
-        // index seeks per group; one that would prune makes a sweep due now,
-        // with no need to read the next expiry.
-        for group_id_hex in self
-            .app
-            .groups_with_expiring_app_events(label, skew_now_seconds)?
-        {
-            let scan = self.app.retention_expiry_scan(
-                label,
-                &group_id_hex,
-                raw_now_seconds,
-                skew_now_seconds,
-            )?;
-            if decide_expired_group_action(&scan) == ExpiredGroupDecision::Prune {
-                return Ok(Some(now_ms));
-            }
-        }
-        let next_expiry = self
-            .app
-            .earliest_retention_expiry_after(label, skew_now_seconds)?;
-        Ok(next_expiry.map(sweep_due_for_expiry))
-    }
-
-    fn sweep_expired_retention_for_group(
-        &self,
-        group_id_hex: &str,
-        now_ms: u64,
-    ) -> Result<RetentionSweepGroupOutcome, AppError> {
-        let raw_now_seconds = now_ms / 1_000;
-        let skew_now_seconds =
-            now_ms.saturating_sub(RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS) / 1_000;
-
-        // Storage answers with the projection's own read-cursor comparison
-        // over the rows the prune deletes: those whose pinned source-epoch
-        // expiry has passed, whatever the group's policy is today.
-        let scan = self.app.retention_expiry_scan(
-            &self.state.label,
-            group_id_hex,
-            raw_now_seconds,
-            skew_now_seconds,
-        )?;
-        match decide_expired_group_action(&scan) {
-            ExpiredGroupDecision::NoExpiredMessages => Ok(empty_group_outcome(
-                group_id_hex,
-                RetentionSweepStatus::NoExpiredMessages,
-            )),
-            ExpiredGroupDecision::DeferClockSkew => Ok(empty_group_outcome(
-                group_id_hex,
-                RetentionSweepStatus::DeferredClockSkew,
-            )),
-            ExpiredGroupDecision::DeferUnread => Ok(empty_group_outcome(
-                group_id_hex,
-                RetentionSweepStatus::DeferredUnread,
-            )),
-            ExpiredGroupDecision::Prune => {
-                let group_id_bytes = hex::decode(group_id_hex)?;
-                if group_id_bytes.is_empty() {
-                    return Err(AppError::UnknownGroup(group_id_hex.to_owned()));
-                }
-                let pruned = self.secure_delete_read_expired_plaintext_for_group_at(
-                    &GroupId::new(group_id_bytes),
-                    skew_now_seconds,
-                )?;
-                Ok(pruned_group_outcome(group_id_hex, pruned))
-            }
-        }
+        self.app
+            .next_retention_sweep_due_for_label(&self.state.label, now_ms)
     }
 }
 
@@ -255,6 +316,8 @@ fn trace_retention_sweep_summary(groups: &[RetentionSweepGroupOutcome]) {
 
 #[cfg(test)]
 mod tests {
+    use crate::RetentionSweepReport;
+
     use super::*;
 
     fn scan(

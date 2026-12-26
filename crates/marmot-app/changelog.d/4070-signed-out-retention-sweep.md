@@ -1,0 +1,3 @@
+### Fixed
+
+- **Retention sweeps now run for signed-out accounts that keep history (`marmot-app`)**: `sweep_expired_retention` and `next_retention_sweep_due` no longer require a signing account worker. For a signed-out account that can sign (local or external signer), both calls run the same local storage expiry scan and secure prune without starting a worker, opening a relay connection, or asking a signer, returning the same pruned groups and media hashes so hosts can schedule sweeps and evict their copies. Signed-in behavior and the gate for all other worker commands are unchanged, and unknown/wiped accounts still error (`#4070`).
