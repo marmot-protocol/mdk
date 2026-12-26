@@ -131,8 +131,8 @@ pub use key_package::{
     key_package_event_deletion_event, key_package_slot_deletion_event,
 };
 pub use notification_loss::{
-    DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, NostrNotificationLoss, NostrNotificationLossBounds,
-    NostrNotificationLossError, NostrNotificationLossFloor, NostrNotificationLossScope,
+    DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, NostrNotificationLossBounds,
+    NostrNotificationLossFloor,
 };
 pub use relay_list::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST, NostrAccountRelayListKind,
@@ -940,32 +940,6 @@ pub trait NostrRelayClient: Send + Sync {
         false
     }
 
-    /// Independent, cumulative control signal for notification-channel loss.
-    /// A watch receiver coalesces updates, so skipped counts must be cumulative
-    /// within the reported receiver scope. The current SDK backend explicitly
-    /// lacks this capability until its production migration.
-    fn notification_loss(
-        &self,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        Err(NostrNotificationLossError::Unsupported)
-    }
-
-    /// Select one account receiver when a client owns several immutable
-    /// authentication contexts. A single coalescing watch cannot carry
-    /// independent cumulative watermarks for multiple accounts.
-    async fn notification_loss_for_account(
-        &self,
-        _account_id: &MemberId,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.notification_loss()
-    }
-
     async fn subscribe(&self, subscription: NostrSubscription)
     -> Result<(), TransportAdapterError>;
 
@@ -1253,28 +1227,6 @@ impl NostrTransportAdapter {
             #[cfg(all(test, feature = "sdk"))]
             sdk_dto_builds: Arc::default(),
         }
-    }
-
-    /// Observe receiver-scoped loss independently of the event-delivery queue.
-    pub fn notification_loss(
-        &self,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.relay_client.notification_loss()
-    }
-
-    pub async fn notification_loss_for_account(
-        &self,
-        account_id: &MemberId,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.relay_client
-            .notification_loss_for_account(account_id)
-            .await
     }
 
     pub async fn metrics(&self) -> NostrAdapterMetrics {

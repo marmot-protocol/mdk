@@ -410,25 +410,15 @@ async fn a_thousand_groups_fit_in_a_few_reqs_and_every_group_delivers() {
     assert_eq!(stats.rejections_total(), 0);
     assert_eq!(stats.max_tag_values_seen, GROUP_BATCH_ROUTES);
     assert_eq!(stats.open_connections(), 1, "one socket carries every REQ");
-    assert_eq!(
-        delivered.len(),
-        G,
-        "consumer_finished={} loss={:?}",
-        consumer.is_finished(),
-        fx.sdk
-            .notification_loss()
-            .unwrap()
-            .borrow()
-            .as_ref()
-            .map(|loss| (loss.receiver_generation, loss.cumulative_skipped))
+    // The consumer ends at the first gap.
+    assert!(
+        !consumer.is_finished(),
+        "the burst must not lose notifications"
     );
+    assert_eq!(delivered.len(), G);
     assert!(eose.complete());
     consumer.abort();
     let _ = consumer.await;
-    assert!(
-        fx.sdk.notification_loss().unwrap().borrow().is_none(),
-        "the burst must not lose notifications"
-    );
     fx.shutdown().await;
 }
 

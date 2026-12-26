@@ -187,8 +187,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use transport_nostr_adapter::{
-        NostrNotificationLoss, NostrNotificationLossError, NostrPublishOutcome, NostrRelayClient,
-        NostrSubscribeReport, NostrSubscription,
+        NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
     };
     use transport_nostr_peeler::NostrTransportEvent;
 
@@ -390,14 +389,6 @@ mod tests {
 
         #[async_trait]
         impl NostrRelayClient for GatedDiscoveryRelay {
-            fn notification_loss(
-                &self,
-            ) -> Result<
-                tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-                NostrNotificationLossError,
-            > {
-                Err(NostrNotificationLossError::Unsupported)
-            }
             async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
                 Ok(())
             }

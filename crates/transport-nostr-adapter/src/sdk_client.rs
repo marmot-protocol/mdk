@@ -42,10 +42,10 @@ use crate::sweep::hint_tap::{EoseHints, HintTransport};
 use crate::sweep::{ClosedReason, NegFailure, UnreachableKind};
 use crate::{
     DeliveryRoute, EoseReply, MAX_DELIVERY_LOSS_ROUTES, NostrEventPublishRequest,
-    NostrNotificationLoss, NostrNotificationLossBounds, NostrNotificationLossError,
-    NostrNotificationLossFloor, NostrNotificationLossScope, NostrPublishBatch, NostrPublishOutcome,
-    NostrRelayClient, NostrSubscribeReport, NostrSubscription, NostrTransportAdapter,
-    RelayConnection, ReplayRestart, SubscriptionRefusal, SubscriptionRefusalDisposition,
+    NostrNotificationLossBounds, NostrNotificationLossFloor, NostrPublishBatch,
+    NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
+    NostrTransportAdapter, RelayConnection, ReplayRestart, SubscriptionRefusal,
+    SubscriptionRefusalDisposition,
 };
 
 const SDK_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
@@ -582,7 +582,6 @@ struct FrontierState {
     relays: BTreeMap<RelayUrl, RelayFrontier>,
     shutdown_monitor: Option<JoinHandle<()>>,
     shutdown: bool,
-    scope: NostrNotificationLossScope,
 }
 
 impl FrontierState {
@@ -612,7 +611,6 @@ struct SdkNotificationFrontier {
     /// ([`NostrSdkRelayClient::relays_heard`]).
     heard: watch::Sender<BTreeMap<String, u64>>,
     observations: Arc<RelayObservations>,
-    loss: watch::Sender<Option<NostrNotificationLoss>>,
     /// Floors of this client's REQs, read at receiver lag. Never held across an await.
     subscription_floors: StdMutex<SubscriptionFloors>,
     owed: Arc<OwedSubscriptions>,
@@ -899,7 +897,6 @@ impl SdkNotificationFrontier {
                 changes: liveness,
                 state: StdMutex::new(ObservationState::default()),
             }),
-            loss: watch::channel(None).0,
             subscription_floors: StdMutex::default(),
             owed,
             state: StdMutex::new(FrontierState {
@@ -910,33 +907,12 @@ impl SdkNotificationFrontier {
                 relays: BTreeMap::new(),
                 shutdown_monitor: None,
                 shutdown: false,
-                scope: NostrNotificationLossScope::SharedReceiver,
             }),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, FrontierState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn record_gap(&self, skipped: u64, scope: NostrNotificationLossScope) {
-        if skipped == 0 {
-            return;
-        }
-        self.loss.send_modify(|current| {
-            let loss = current.get_or_insert(NostrNotificationLoss {
-                scope,
-                receiver_generation: 0,
-                cumulative_skipped: 0,
-            });
-            loss.cumulative_skipped = loss.cumulative_skipped.saturating_add(skipped);
-        });
-    }
-
-    fn set_account(&self, account_id: &MemberId) {
-        self.state().scope = NostrNotificationLossScope::AccountReceiver {
-            account_id: account_id.clone(),
-        };
     }
 
     fn cutover(&self, skipped: u64) {
@@ -978,14 +954,8 @@ impl SdkNotificationFrontier {
     }
 
     fn cutover_locked(&self, state: &mut FrontierState, skipped: u64) {
-        self.record_gap(skipped, state.scope.clone());
         state.pending_skipped = state.pending_skipped.saturating_add(skipped);
         state.reader = next_reader_epoch();
-        self.loss.send_modify(|current| {
-            if let Some(loss) = current {
-                loss.receiver_generation = loss.receiver_generation.saturating_add(1);
-            }
-        });
         for relay in state.relays.values_mut() {
             relay.reason = ReplayRestart::ReceiverLoss;
         }
@@ -1922,7 +1892,6 @@ impl NostrSdkRelayClient {
     /// This client, serving `account_id` with `signer`.
     fn signed_as(mut self, account_id: MemberId, signer: Arc<dyn MarmotNostrSigner>) -> Self {
         self.signer = Some(SdkSigner(signer));
-        self.frontier.set_account(&account_id);
         self.account_id = Some(account_id);
         self
     }
@@ -2333,7 +2302,6 @@ impl NostrSdkRelayClient {
         self.frontier.monitor_shutdown(&self.client);
         let (receiver, replaced) = {
             let mut state = self.frontier.state();
-            state.scope = self.notification_scope();
             let receiver = state
                 .first_receiver
                 .take()
@@ -2443,24 +2411,6 @@ impl NostrSdkRelayClient {
 
     pub fn is_multi_account(&self) -> bool {
         self.require_account_context
-    }
-
-    fn notification_scope(&self) -> NostrNotificationLossScope {
-        match &self.account_id {
-            Some(account_id) => NostrNotificationLossScope::AccountReceiver {
-                account_id: account_id.clone(),
-            },
-            None => NostrNotificationLossScope::SharedReceiver,
-        }
-    }
-
-    /// Record a gap on this client's receiver before event processing can
-    /// block. A replacement keeps the cumulative count and advances only the
-    /// receiver generation; each account has its own sender.
-    pub fn record_notification_gap(&self, skipped: u64) {
-        if skipped > 0 {
-            self.frontier.record_gap(skipped, self.notification_scope());
-        }
     }
 
     pub fn notification_receiver_replaced(&self) {
@@ -3843,26 +3793,6 @@ impl NostrRelayClient for NostrSdkRelayClient {
             .is_some_and(|hints| hints.sent_nothing(&url, subscription_id))
     }
 
-    fn notification_loss(
-        &self,
-    ) -> Result<watch::Receiver<Option<NostrNotificationLoss>>, NostrNotificationLossError> {
-        if self.require_account_context {
-            return Err(NostrNotificationLossError::Unsupported);
-        }
-        Ok(self.frontier.loss.subscribe())
-    }
-
-    async fn notification_loss_for_account(
-        &self,
-        account_id: &MemberId,
-    ) -> Result<watch::Receiver<Option<NostrNotificationLoss>>, NostrNotificationLossError> {
-        match self.account_client(account_id).await {
-            Ok(Some(account)) => account.notification_loss(),
-            Ok(None) => self.notification_loss(),
-            Err(_) => Err(NostrNotificationLossError::InvalidRequest),
-        }
-    }
-
     async fn subscribe(
         &self,
         subscription: NostrSubscription,
@@ -4837,45 +4767,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_notification_watermarks_remain_independent_across_replacement() {
-        let root = NostrSdkRelayClient::multi_account();
-        let alice = Keys::generate();
-        let bob = Keys::generate();
-        let alice_id = MemberId::new(alice.public_key().to_bytes().to_vec());
-        let bob_id = MemberId::new(bob.public_key().to_bytes().to_vec());
-        let alice_client = root
-            .register_account(alice_id.clone(), Arc::new(alice))
-            .await
-            .unwrap();
-        let bob_client = root
-            .register_account(bob_id.clone(), Arc::new(bob))
-            .await
-            .unwrap();
-        assert!(matches!(
-            root.notification_loss(),
-            Err(NostrNotificationLossError::Unsupported)
-        ));
-        let alice_watch = root.notification_loss_for_account(&alice_id).await.unwrap();
-        let bob_watch = root.notification_loss_for_account(&bob_id).await.unwrap();
-        alice_client.record_notification_gap(4);
-        alice_client.notification_receiver_replaced();
-        alice_client.record_notification_gap(2);
-        assert_eq!(alice_watch.borrow().as_ref().unwrap().cumulative_skipped, 6);
-        assert_eq!(
-            alice_watch.borrow().as_ref().unwrap().receiver_generation,
-            1
-        );
-        assert!(bob_watch.borrow().is_none());
-        bob_client.record_notification_gap(1);
-        assert_eq!(bob_watch.borrow().as_ref().unwrap().cumulative_skipped, 1);
-        assert_eq!(alice_watch.borrow().as_ref().unwrap().cumulative_skipped, 6);
-        root.remove_account(&bob_id).await;
-        assert!(root.notification_loss_for_account(&bob_id).await.is_err());
-        assert_eq!(alice_watch.borrow().as_ref().unwrap().cumulative_skipped, 6);
-        root.shutdown_accounts().await;
-    }
-
-    #[tokio::test]
     async fn invalid_account_contexts_reject_before_publication_io() {
         let root = NostrSdkRelayClient::multi_account();
         let author = Keys::generate();
@@ -4906,12 +4797,6 @@ mod tests {
             .register_account(account_id.clone(), signer.clone())
             .await
             .unwrap();
-        account.record_notification_gap(3);
-        let loss = root
-            .notification_loss_for_account(&account_id)
-            .await
-            .unwrap();
-        let before = loss.borrow().clone();
         let changed = root
             .register_account(account_id.clone(), Arc::new(author))
             .await;
@@ -4919,12 +4804,6 @@ mod tests {
             matches!(changed, Err(TransportAdapterError::Subscription(ref reason))
             if reason == "account signer changed without removing prior context")
         );
-        assert_eq!(*loss.borrow(), before);
-        assert!(matches!(
-            account.notification_loss_for_account(&other_id).await,
-            Err(NostrNotificationLossError::InvalidRequest)
-        ));
-        assert_eq!(*loss.borrow(), before);
 
         let (listener, endpoint) = listen().await;
         let requests = (0..2)
@@ -5003,7 +4882,6 @@ mod tests {
                 .is_err(),
             "invalid contexts must never dial the requested endpoint"
         );
-        assert_eq!(*loss.borrow(), before);
         root.shutdown_accounts().await;
         root.shutdown().await;
         wrong.shutdown().await;
@@ -5505,11 +5383,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut native = crate::with_gaps(relay.notifications());
-            let mut loss = self.sdk.notification_loss().unwrap();
-            let previous = loss
-                .borrow()
-                .as_ref()
-                .map_or(0, |loss| loss.cumulative_skipped);
+            let mut cutovers = self.sdk.frontier.cutovers.subscribe();
+            let unread = self.sdk.frontier.state().pending_skipped;
             let (held_tx, held_rx) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
             let frontier = self.sdk.frontier.clone();
@@ -5545,20 +5420,11 @@ mod tests {
             }).await.expect("the SDK ingests the native backlog while its monitor is held");
             release.send(()).unwrap();
             holder.join().unwrap();
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    if loss
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|loss| loss.cumulative_skipped > previous)
-                    {
-                        break;
-                    }
-                    loss.changed().await.unwrap();
-                }
-            })
-            .await
-            .expect("the native monitor detects its actual receiver lag");
+            timeout(Duration::from_secs(5), cutovers.changed())
+                .await
+                .expect("the native monitor detects its actual receiver lag")
+                .unwrap();
+            assert!(self.sdk.frontier.state().pending_skipped > unread);
         }
 
         async fn lose_frontend(&self) {
@@ -5653,8 +5519,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn monitor_loss_is_fresh() {
         let mut replay = HeldReplay::new().await;
-        let loss = replay.sdk.notification_loss().unwrap();
-        let mut cumulative = 0;
         let mut previous_epoch = match &replay.old_eose {
             NostrSdkNotification::Payload { epoch, .. } => *epoch,
             _ => unreachable!(),
@@ -5670,6 +5534,7 @@ mod tests {
             } else {
                 replay.lose_frontend().await;
             }
+            let lost_by_the_monitor = replay.sdk.frontier.state().pending_skipped;
             let update = timeout(Duration::from_secs(5), replay.updates.next())
                 .await
                 .unwrap()
@@ -5678,11 +5543,9 @@ mod tests {
                 panic!("each real gap reaches the production stream before replacement controls");
             };
             assert!(skipped > 0);
-            cumulative += skipped;
-            assert_eq!(
-                loss.borrow().as_ref().unwrap().cumulative_skipped,
-                cumulative
-            );
+            if gap < 2 {
+                assert_eq!(skipped, lost_by_the_monitor);
+            }
             if gap == 0 {
                 // Production consumers exit on Lagged and replace their
                 // reader. That handoff must not emit the same gap again.

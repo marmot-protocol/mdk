@@ -535,7 +535,7 @@ async fn sdk_account_worker_keeps_serving_through_notification_lag() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        sdk.notification_loss_for_account(&account).await.is_ok(),
+        sdk.account_relay_client(&account).await.is_some(),
         "the account keeps its SDK context"
     );
     assert_eq!(

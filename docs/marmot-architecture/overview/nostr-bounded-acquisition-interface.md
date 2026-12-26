@@ -1,14 +1,14 @@
 ---
 title: "Nostr Bounded Acquisition Interface"
 created: 2026-09-23
-updated: 2026-12-18
+updated: 2026-12-26
 tags: [marmot, nostr, recovery, transport]
 status: overview
 ---
 
 # Nostr bounded acquisition interface
 
-This is the contract for bounded finite-REQ reads and the notification-loss watch on the Nostr transport boundary.
+This is the contract for bounded finite-REQ reads and for notification loss on the Nostr transport boundary.
 Notification-loss and delivery-route types live in `crates/transport-nostr-adapter/src/notification_loss.rs`; the
 bounded finite-REQ engine lives in `crates/transport-nostr-adapter/src/finite_req.rs`. Recovery policy, durable
 admission and completion stay outside the transport. NIP-77 comparison is a separate SDK client operation; see
@@ -21,15 +21,14 @@ admission and completion stay outside the transport. NIP-77 comparison is a sepa
   directly on `FiniteRequests::fetch` with an explicit `FiniteLimits` budget and a request-local
   `tokio_util::sync::CancellationToken`. No account worker, engine or storage borrow needs to survive the network wait.
   Callers check endpoints against `RelaySafetyPolicy` before registering relays or issuing requests.
-- `NostrRelayClient::notification_loss` and `notification_loss_for_account` return a `watch` receiver for the
-  cumulative loss watermark described under [Loss scope](#loss-scope) (default implementation returns
-  `NostrNotificationLossError::Unsupported`).
+- Live notifications come from `NostrSdkRelayClient::notifications`. The same stream reports the ones its receiver
+  lost; see [Loss scope](#loss-scope).
 
-The production `NostrSdkRelayClient` implements both. `FiniteRequests` sends each endpoint's request under a reserved
-subscription id that nostr-sdk never registers, and takes the replies off the connection before the SDK's reader, so
-bounded reads never delay live delivery; the caller's task applies the SDK's event checks, the client's admission
-policy and its deletions. Only a client built with `NostrSdkRelayClient::from_builder` wires `FiniteRequests`; one
-built with `new` returns `None` from `finite_requests()`.
+`FiniteRequests` sends each endpoint's request under a reserved subscription id that nostr-sdk never registers, and
+takes the replies off the connection before the SDK's reader, so bounded reads never delay live delivery; the caller's
+task applies the SDK's event checks, the client's admission policy and its deletions. Only a client built with
+`NostrSdkRelayClient::from_builder` wires `FiniteRequests`; one built with `new` returns `None` from
+`finite_requests()`.
 
 ## Bounded finite-REQ reads
 
@@ -67,16 +66,13 @@ subscriptions without removing unrelated live interests.
 
 ## Loss scope
 
-The loss watch carries a cumulative skipped-notification watermark for the relay-client lifetime, including
-replacement receivers. A replacement advances `receiver_generation` but never resets the count, so coalesced watch
-updates cannot erase a gap. The scope is fixed and explicit: `SharedReceiver` or `AccountReceiver { account_id }`.
+The SDK client of each account has its own receiver. A gap in it arrives in the stream as
+`NotificationUpdate::Lagged`, before any replay boundary or payload of the replacement receiver; gaps the reader has
+not seen yet add up to one. The relay plane charges a gap to that account's `AccountDeliveryOverflowState`, outside
+the delivery queue, so loss stays observable when the queue is full. A gap names no lost event. It is bounded by the
+REQs that could still deliver to the receiver, overall and per route (`NostrNotificationLossBounds`).
 
-The production SDK gives each account its own receiver and `AccountReceiver` watermark. Its multi-account root returns
-`NostrNotificationLossError::Unsupported` from `notification_loss`, because one coalescing watch cannot carry
-independent account watermarks. `notification_loss_for_account` returns that account's watch or rejects an
-unregistered account.
-
-Each account context also records the `since` of every REQ it issues, before the REQ goes out. A closed REQ keeps
+Each account context records the `since` of every REQ it issues, before the REQ goes out. A closed REQ keeps
 counting for the rest of the context's life. Routing is by content, so its buffered or in-flight notifications can
 still arrive, and nothing bounds when. `notification_loss_floor` (on the root, `notification_loss_floor_for_account`)
 returns the lowest of these as a `NostrNotificationLossFloor`: no event whose notification a lag loses at that moment
@@ -92,7 +88,3 @@ or has no room for both frames gets nothing, keeps the old REQ live, and is repa
 records the REQ again first, with the `since` it was issued with, and never reopens a closed REQ, so the re-issue
 leaves the floor where it was. `subscription_eose_received` reads the same record without sending anything; the
 adapter uses it on relays it already re-issued a REQ to, which never get the REQ a second time.
-
-The recovery consumer subscribes for each activated account and never infers a group from a receiver gap. The backend
-must update the watch without waiting for room in the event-delivery queue, so loss stays observable when event
-delivery is saturated.

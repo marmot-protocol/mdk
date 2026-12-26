@@ -235,16 +235,12 @@ async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
     let keys = nostr::prelude::Keys::generate();
     let expected = keys.public_key();
     let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-    assert!(
-        sdk.notification_loss_for_account(&account_id)
-            .await
-            .is_err()
-    );
+    assert!(sdk.account_relay_client(&account_id).await.is_none());
     plane
         .set_transport_signer(&account_id, Arc::new(keys))
         .await
         .unwrap();
-    assert!(sdk.notification_loss_for_account(&account_id).await.is_ok());
+    assert!(sdk.account_relay_client(&account_id).await.is_some());
     let directory_client = plane
         .inner
         .transport
@@ -568,8 +564,6 @@ async fn abandoned_notification_lane_counts_queued_loss_for_only_its_account() {
     let sdk = NostrSdkRelayClient::multi_account();
     let (alice, alice_client) = register_account(&sdk).await;
     let (bob, _) = register_account(&sdk).await;
-    let alice_loss = sdk.notification_loss_for_account(&alice).await.unwrap();
-    let bob_loss = sdk.notification_loss_for_account(&bob).await.unwrap();
     let source = SdkRelayNotificationSource {
         client: alice_client,
     };
@@ -582,8 +576,6 @@ async fn abandoned_notification_lane_counts_queued_loss_for_only_its_account() {
         NostrNotificationLossBounds::account_wide(NostrNotificationLossFloor::Unbounded),
         "an account context with no REQ has no floor"
     );
-    assert_eq!(alice_loss.borrow().as_ref().unwrap().cumulative_skipped, 3);
-    assert!(bob_loss.borrow().is_none());
 
     let (plane, relay) = recording_plane();
     let alice_adapter = plane.account_adapter(alice.clone(), relay.clone());
@@ -658,8 +650,7 @@ impl RelayNotificationSource for QueuedWorkerFailureSource {
         false
     }
 
-    fn record_loss(&self, skipped: u64) -> NostrNotificationLossBounds {
-        self.loss.record_notification_gap(skipped);
+    fn record_loss(&self) -> NostrNotificationLossBounds {
         self.loss.notification_loss_bounds()
     }
 
@@ -681,8 +672,6 @@ async fn failed_notification_worker_latches_queued_loss_for_only_its_account() {
     let sdk = NostrSdkRelayClient::multi_account();
     let (alice, alice_client) = register_account(&sdk).await;
     let (bob, _) = register_account(&sdk).await;
-    let mut alice_loss = sdk.notification_loss_for_account(&alice).await.unwrap();
-    let bob_loss = sdk.notification_loss_for_account(&bob).await.unwrap();
 
     let (plane, relay) = recording_plane();
     let alice_adapter = plane.account_adapter(alice.clone(), relay.clone());
@@ -710,22 +699,6 @@ async fn failed_notification_worker_latches_queued_loss_for_only_its_account() {
     .expect("two more notifications enter the consumer's queue");
     source.hook.release.notify_one();
 
-    timeout(Duration::from_secs(2), async {
-        loop {
-            alice_loss.changed().await.unwrap();
-            if alice_loss
-                .borrow_and_update()
-                .as_ref()
-                .is_some_and(|gap| gap.cumulative_skipped >= 3)
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("worker panic latches the in-flight and queued loss");
-    assert_eq!(alice_loss.borrow().as_ref().unwrap().cumulative_skipped, 3);
-    assert!(bob_loss.borrow().is_none());
     timeout(Duration::from_secs(2), async {
         while alice_adapter
             .pending_delivery_overflow()
@@ -769,7 +742,6 @@ async fn busy_notification_worker_absorbs_rebuild_replay_without_loss() {
     const REPLAYED_NOTIFICATIONS: usize = 2 * 1024;
     let sdk = NostrSdkRelayClient::multi_account();
     let (alice, alice_client) = register_account(&sdk).await;
-    let alice_loss = sdk.notification_loss_for_account(&alice).await.unwrap();
     let (plane, relay) = recording_plane();
     let alice_adapter = plane.account_adapter(alice.clone(), relay);
     let source = Arc::new(QueuedWorkerFailureSource::busy(alice_client));
@@ -820,7 +792,6 @@ async fn busy_notification_worker_absorbs_rebuild_replay_without_loss() {
         0,
         "an ordinary rebuild replay is not notification loss"
     );
-    assert!(alice_loss.borrow().is_none());
     assert!(
         alice_adapter.pending_delivery_overflow().is_none(),
         "the account delivery route stays open"
@@ -1539,7 +1510,7 @@ impl RelayNotificationSource for TestNotificationSource {
         self.shutdown.load(Ordering::SeqCst)
     }
 
-    fn record_loss(&self, _skipped: u64) -> NostrNotificationLossBounds {
+    fn record_loss(&self) -> NostrNotificationLossBounds {
         NostrNotificationLossBounds::account_wide(self.lag_floor)
     }
 }
@@ -6576,7 +6547,7 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
     }
     tokio::time::resume();
     assert!(
-        sdk.notification_loss_for_account(&alice).await.is_ok(),
+        sdk.account_relay_client(&alice).await.is_some(),
         "no retirement outlives the cancelled worker"
     );
     drop(release);

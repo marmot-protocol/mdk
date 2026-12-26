@@ -1,49 +1,8 @@
 //! Receiver-scoped notification-loss and delivery-route types.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-use cgka_traits::{MemberId, TransportDelivery};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NostrNotificationLossError {
-    /// The relay client does not expose receiver-scoped notification loss.
-    Unsupported,
-    /// The requested account context is unknown or does not match this client.
-    InvalidRequest,
-}
-
-impl fmt::Display for NostrNotificationLossError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported => write!(f, "notification loss observation unsupported"),
-            Self::InvalidRequest => write!(f, "invalid notification loss account context"),
-        }
-    }
-}
-
-impl std::error::Error for NostrNotificationLossError {}
-
-/// Loss scope is the SDK receiver, never an inferred group. The shared 0.44
-/// client can report only shared-receiver loss. Account scope becomes valid
-/// only when the backend owns a separate receiver for that account.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NostrNotificationLossScope {
-    SharedReceiver,
-    AccountReceiver { account_id: MemberId },
-}
-
-/// Latest cumulative loss watermark for one relay-client lifetime. The scope
-/// stays fixed and the count never resets, even when a replacement receiver
-/// advances `receiver_generation`. Thus coalesced watch updates cannot erase
-/// a gap from a prior receiver. The generation is transport evidence, distinct
-/// from the caller-held durable attempt and account activation attempt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NostrNotificationLoss {
-    pub scope: NostrNotificationLossScope,
-    pub receiver_generation: u64,
-    pub cumulative_skipped: u64,
-}
+use cgka_traits::TransportDelivery;
 
 /// Lower bound on the wire `created_at` of the events whose notifications a
 /// receiver lost in one gap.
