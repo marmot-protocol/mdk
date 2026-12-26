@@ -6196,10 +6196,6 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     app.upsert_push_registration(updated_reg, vec![4, 5, 6])
         .unwrap();
     assert!(
-        !app.queue_push_registration_share_for_group(&g_old, "fp-2", 30, 31)
-            .unwrap()
-    );
-    assert!(
         !app.queue_current_push_registration_share_for_group("alice", &g_old, 32)
             .unwrap()
     );
@@ -6649,4 +6645,125 @@ fn queue_push_registration_removals_cancels_matching_pending_shares_only() {
         "removing the current revision must cancel its matching pending share"
     );
     assert_eq!(app.pending_push_registration_removals().unwrap().len(), 2);
+}
+
+#[test]
+fn queue_pre_departure_push_registration_removal_is_atomic_and_respects_native_push() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let account_id = "11".repeat(32);
+    let state = StoredAccountState {
+        label: "alice".to_owned(),
+        seen_events: Vec::new(),
+        last_transport_timestamp: None,
+        groups: vec![group("aa", "alpha"), group("bb", "beta")],
+    };
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .unwrap();
+
+    // Without a stored registration, nothing is queued.
+    assert!(
+        app.queue_pre_departure_push_registration_removal("alice", "aa", 10)
+            .unwrap()
+            .is_none()
+    );
+    assert!(app.pending_push_registration_removals().unwrap().is_empty());
+
+    // Store a registration while native push is still disabled (`upsert_push_registration`
+    // queues pending shares unconditionally). Pre-departure must queue the removal and
+    // delete the stale undrainable share in the same transaction.
+    let reg = alice_registration("fp-off");
+    app.upsert_push_registration(reg.clone(), vec![1]).unwrap();
+    assert_eq!(
+        pending_shares(&app, &reg.token_fingerprint, reg.updated_at_ms),
+        vec!["aa".to_owned(), "bb".to_owned()]
+    );
+    let (queued_reg, comp_queued) = app
+        .queue_pre_departure_push_registration_removal("alice", "aa", 20)
+        .unwrap()
+        .expect("registration exists");
+    assert_eq!(queued_reg.token_fingerprint, reg.token_fingerprint);
+    assert!(!comp_queued, "native push is off");
+    assert_eq!(app.pending_push_registration_removals().unwrap().len(), 1);
+    assert_eq!(
+        pending_shares(&app, &reg.token_fingerprint, reg.updated_at_ms),
+        vec!["bb".to_owned()],
+        "stale pending share for the departing group must be cleared when native push is off"
+    );
+    for pending in app.pending_push_registration_removals().unwrap() {
+        app.complete_push_registration_removal(&pending).unwrap();
+    }
+
+    // Enable native push, clear pending shares, mark shared, and verify atomic
+    // removal + compensating share queueing preserves `last_shared_at_ms`.
+    app.set_native_push_enabled("alice", &account_id, true)
+        .unwrap();
+    for g in ["aa", "bb"] {
+        app.complete_push_registration_share(g, &reg.token_fingerprint, reg.updated_at_ms)
+            .unwrap();
+    }
+    assert!(
+        app.mark_push_registration_shared("alice", &reg.token_fingerprint, reg.updated_at_ms, 25)
+            .unwrap()
+    );
+
+    // Inject a failure on `pending_push_registration_shares`: the entire
+    // transaction must roll back so no orphaned removal row is committed.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_atomic_comp BEFORE INSERT ON pending_push_registration_shares
+             BEGIN SELECT RAISE(FAIL, 'injected share insert failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        app.queue_pre_departure_push_registration_removal("alice", "aa", 30)
+            .is_err()
+    );
+    assert!(
+        app.pending_push_registration_removals().unwrap().is_empty(),
+        "rollback must not leave an orphaned removal row"
+    );
+    assert!(pending_shares(&app, &reg.token_fingerprint, reg.updated_at_ms).is_empty());
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_atomic_comp")
+        .unwrap();
+
+    // Now succeed: both removal and compensating share commit atomically, and
+    // `last_shared_at_ms` is preserved.
+    let (_, comp_queued) = app
+        .queue_pre_departure_push_registration_removal("alice", "aa", 31)
+        .unwrap()
+        .expect("registration exists");
+    assert!(comp_queued);
+    assert_eq!(app.pending_push_registration_removals().unwrap().len(), 1);
+    assert_eq!(
+        pending_shares(&app, &reg.token_fingerprint, reg.updated_at_ms),
+        vec!["aa".to_owned()]
+    );
+    assert_eq!(
+        app.push_registration("alice")
+            .unwrap()
+            .unwrap()
+            .registration
+            .last_shared_at_ms,
+        Some(25),
+        "pre-departure compensation must not wipe last_shared_at_ms on successful leaves"
+    );
+
+    // Departed or reinitialized groups queue the removal without a compensating share.
+    app.set_group_self_membership("bb", SelfMembership::Left)
+        .unwrap();
+    let (_, departed_comp) = app
+        .queue_pre_departure_push_registration_removal("alice", "bb", 32)
+        .unwrap()
+        .expect("registration exists");
+    assert!(!departed_comp);
+    assert_eq!(
+        pending_shares(&app, &reg.token_fingerprint, reg.updated_at_ms),
+        vec!["aa".to_owned()]
+    );
 }

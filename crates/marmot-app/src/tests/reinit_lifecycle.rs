@@ -288,7 +288,7 @@ async fn reinit_push_rotation_retires_old_group_and_registers_rotated_successor(
             .unwrap();
         app.queue_push_registration_removal_for_group("alice", &g1_hex, &reg1)
             .unwrap();
-        app.queue_push_registration_share_for_group("alice", &g1_hex, &reg1)
+        app.queue_current_push_registration_share_for_group("alice", &g1_hex)
             .unwrap();
     }
 

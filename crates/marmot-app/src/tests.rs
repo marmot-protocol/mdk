@@ -6492,7 +6492,7 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
         app.group_push_tokens("alice", &group_id_hex).unwrap().len(),
         1
     );
-    app.queue_push_registration_share_for_group("alice", &group_id_hex, &active_reg)
+    app.queue_current_push_registration_share_for_group("alice", &group_id_hex)
         .unwrap();
     assert_eq!(
         app.pending_push_registration_shares(
