@@ -3090,6 +3090,7 @@ impl MarmotApp {
             pending_push_leaf_reconciliations: Default::default(),
             pending_push_v2_leaf_reconciliations: Default::default(),
             push_registration_share_queued: false,
+            pending_push_removal_compensations: Default::default(),
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
             push_announce_timing: Default::default(),
@@ -5664,6 +5665,7 @@ impl MarmotApp {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_push_registration_share_for_group(
         &self,
         account_ref: &str,

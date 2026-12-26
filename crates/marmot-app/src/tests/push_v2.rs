@@ -2840,3 +2840,322 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_leave_push_removal_requeues_share_and_keeps_push_wakes_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (sk, pk) = derive_test_xwing_keypair(0x54);
+    let raw_token = "v2-token-failed-leave";
+
+    let group = alice
+        .client
+        .create_group("Failed Leave Push", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, raw_token, &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+
+    // Baseline: Alice's message wakes Bob via kind 446.
+    let from = relay.published_events.lock().unwrap().len();
+    alice.client.send(&group, b"before leave").await.unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&sk, &pk)]),
+        vec![(PushPlatform::Fcm, raw_token.as_bytes().to_vec())]
+    );
+    bob.deliver(&relay).await;
+    let _ = bob.client.take_queued_push_registration_share();
+
+    // Relay refuses publishes: Bob's leave fails during token removal.
+    relay.script([false]);
+    let leave_err = bob.client.leave_group(&group).await.unwrap_err();
+    assert!(
+        leave_err
+            .to_string()
+            .contains("push registration removal remains pending"),
+        "expected removal drain failure, got {leave_err}"
+    );
+    assert_eq!(
+        app.group("bob", &group_hex)
+            .unwrap()
+            .unwrap()
+            .self_membership,
+        SelfMembership::Member
+    );
+    assert!(
+        bob.client.take_queued_push_registration_share(),
+        "failed leave must arm worker push retry for the queued compensation"
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap(),
+        vec![group_hex.clone()],
+        "failed leave must queue a compensating push share"
+    );
+
+    // Publishing works again: normal retry drains both the removal and the
+    // compensating share, leaving Bob's token active for future wakes.
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await,
+        "retry should drain all pending push registration work"
+    );
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let from = relay.published_events.lock().unwrap().len();
+    alice
+        .client
+        .send(&group, b"after failed leave")
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&sk, &pk)]),
+        vec![(PushPlatform::Fcm, raw_token.as_bytes().to_vec())],
+        "Alice's message after a failed leave must still wake Bob"
+    );
+
+    // A subsequent successful leave still removes Bob's token.
+    bob.deliver(&relay).await;
+    bob.client.leave_group(&group).await.unwrap();
+    alice.deliver(&relay).await;
+    assert!(
+        app.active_group_push_tokens_v2("bob", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_leave_compensation_write_failure_holds_removal_until_storage_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (sk, pk) = derive_test_xwing_keypair(0x55);
+    let raw_token = "v2-token-comp-write-fail";
+
+    let group = alice
+        .client
+        .create_group("Failed Leave Comp Write", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(PushPlatform::Fcm, raw_token, &server_hex, Some(&pk))
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+    let _ = bob.client.take_queued_push_registration_share();
+
+    // Inject a SQLite write failure on `pending_push_registration_shares`
+    // while the relay refuses the pre-departure removal publish.
+    let connection = account_connection(&app, "bob");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_comp_share BEFORE INSERT ON pending_push_registration_shares
+             BEGIN SELECT RAISE(FAIL, 'injected compensation write failure'); END;",
+        )
+        .unwrap();
+    relay.script([false]);
+    let leave_err = bob.client.leave_group(&group).await.unwrap_err();
+    assert!(
+        leave_err
+            .to_string()
+            .contains("push registration removal remains pending"),
+        "expected removal drain failure, got {leave_err}"
+    );
+    assert!(bob.client.take_queued_push_registration_share());
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // Relay recovers while storage still rejects the compensating share write:
+    // retry must hold the removal rather than publishing it alone.
+    let published_before = relay.published_events.lock().unwrap().len();
+    assert!(
+        bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await,
+        "pending compensation must keep retry armed"
+    );
+    assert_eq!(
+        relay.published_events.lock().unwrap().len(),
+        published_before,
+        "removal must not publish alone while compensating share write is pending"
+    );
+    assert_eq!(
+        app.pending_push_registration_removals("bob").unwrap().len(),
+        1
+    );
+
+    // Storage recovers: retry persists the compensating share, drains both the
+    // removal and the share, and leaves push wakes working.
+    connection
+        .execute_batch("DROP TRIGGER fail_comp_share")
+        .unwrap();
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await,
+        "retry should drain both removal and compensating share once storage recovers"
+    );
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.active_group_push_tokens_v2("alice", &group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let from = relay.published_events.lock().unwrap().len();
+    alice
+        .client
+        .send(&group, b"after storage recovery")
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_v2_trigger_tokens(&relay, from, &server, &[(&sk, &pk)]),
+        vec![(PushPlatform::Fcm, raw_token.as_bytes().to_vec())],
+        "Alice's message must still wake Bob after compensation write recovery"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_leave_with_native_push_off_arms_removal_retry_without_queueing_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x56);
+
+    let group = alice
+        .client
+        .create_group("Failed Leave Push Off", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    bob.join(&relay, &group).await;
+    bob.self_update(&group).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let initial = bob
+        .share(
+            PushPlatform::Fcm,
+            "v2-token-push-off",
+            &server_hex,
+            Some(&pk),
+        )
+        .await;
+    assert_eq!(initial.share.status, PushRegistrationShareStatus::Complete);
+    alice.deliver(&relay).await;
+
+    // Disable native push while keeping the stored registration.
+    app.set_native_push_enabled("bob", false).unwrap();
+    let _ = bob.client.take_queued_push_registration_share();
+
+    relay.script([false]);
+    let leave_err = bob.client.leave_group(&group).await.unwrap_err();
+    assert!(
+        leave_err
+            .to_string()
+            .contains("push registration removal remains pending"),
+        "expected removal drain failure, got {leave_err}"
+    );
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &initial.registration.token_fingerprint,
+            initial.registration.updated_at_ms,
+        )
+        .unwrap()
+        .is_empty(),
+        "compensation must not queue an undrainable share when native push is off"
+    );
+    assert!(
+        bob.client.take_queued_push_registration_share(),
+        "failed removal drain must still arm worker retry when no share is queued"
+    );
+
+    // Once publishing works again, the pending removal drains cleanly.
+    assert!(
+        !bob.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await
+    );
+    assert!(
+        app.pending_push_registration_removals("bob")
+            .unwrap()
+            .is_empty()
+    );
+}
