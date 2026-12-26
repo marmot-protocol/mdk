@@ -227,10 +227,7 @@ impl PrivateMediaFile {
         Ok(file)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests inspect the staged file path")
-    )]
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
     }

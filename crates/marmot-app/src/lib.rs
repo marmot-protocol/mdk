@@ -2090,13 +2090,7 @@ impl MarmotApp {
     /// caller sees a change by comparing a known read with the caps it
     /// planned with. An unknown read means no information, not a change: a
     /// failed fetch reads as unknown until a later one succeeds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the recovery runner reads the cache through its host; only dial-gate tests read it here"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) async fn relay_caps(
         &self,
         endpoint: &str,

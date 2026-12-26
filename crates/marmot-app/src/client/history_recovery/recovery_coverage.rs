@@ -490,10 +490,6 @@ pub(crate) struct LiveCountRead {
 
 /// The adapter's plan for `fences`, as of `ticket`. A fence holds only group
 /// frames, so inbox routes are left out.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only tests drive the fence handoff directly")
-)]
 fn fence_plan(ticket: ReplayFenceTicket, fences: &[LiveFence]) -> ReplayFencePlan {
     ReplayFencePlan {
         ticket,
@@ -513,10 +509,6 @@ fn fence_plan(ticket: ReplayFenceTicket, fences: &[LiveFence]) -> ReplayFencePla
 }
 
 /// Runner-owned debt and live-fence handoffs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only tests drive these handoffs directly")
-)]
 impl AppClient {
     /// A newly armed gap contradicts recent coverage of this group's history.
     /// Commit its Gen-3 epoch-gap row and bounded required-relay ledger debt

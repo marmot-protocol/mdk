@@ -190,13 +190,7 @@ impl AppClient {
     /// `spawn_media_http` + [`Self::finish_confirm_group_rejoin_step`] instead
     /// so any external ratchet-tree Blossom fetch runs off-worker under a
     /// media permit.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "production workers split confirm_group_rejoin across off-worker media fetches; only tests and test-support call the synchronous helper"
-        )
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn confirm_group_rejoin(
         &mut self,
         welcome_id: &cgka_traits::MessageId,
