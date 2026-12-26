@@ -9271,7 +9271,7 @@ pub(crate) fn fresh_key_package_with_components_in_suite(
     components: Vec<u16>,
     ciphersuite: u16,
 ) -> KeyPackage {
-    let (_directory, mut session) = fresh_key_package_session(
+    let mut session = fresh_key_package_session(
         app,
         account,
         false,
@@ -9289,38 +9289,25 @@ async fn fresh_key_package_with_components(
     legacy: bool,
     components: Vec<u16>,
 ) -> KeyPackage {
-    let (_directory, mut session) =
-        fresh_key_package_session(app, account, legacy, components, &[]);
+    let mut session = fresh_key_package_session(app, account, legacy, components, &[]);
     session.fresh_key_package().await.unwrap()
 }
 
-/// A session of `account` on a new database in the returned directory, which must outlive it.
+/// A throwaway in-memory session of `account` for minting test KeyPackages
+/// without paying on-disk SQLCipher creation or migration replay.
 fn fresh_key_package_session(
     app: &MarmotApp,
     account: &AccountSummary,
     legacy: bool,
     components: Vec<u16>,
     ciphersuites: &[u16],
-) -> (tempfile::TempDir, AccountDeviceSession) {
+) -> AccountDeviceSession {
     let signer = app.account_signer_for_summary(account).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let session_path = directory.path().join(SESSION_DB_FILE);
-    let keys = app
-        .account_home()
-        .load_signing_keys(&account.label)
-        .unwrap();
-    let session_key = app
-        .sqlcipher_key(
-            &account.label,
-            &keys,
-            &session_path,
-            SqlcipherDatabaseKind::Session,
-        )
-        .unwrap();
+    let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-    let mut config = SessionConfig::new(
-        session_path,
-        session_key,
+    let mut config = SessionConfig::with_storage(
+        storage,
+        Duration::ZERO,
         account_id.as_slice().to_vec(),
         Box::new(NostrMlsPeeler::default()),
         Arc::new(NostrInboxSealer::new(
@@ -9343,7 +9330,7 @@ fn fresh_key_package_session(
     if legacy {
         config = config.legacy_compatibility_profile();
     }
-    (directory, AccountDeviceSession::open(config).unwrap())
+    AccountDeviceSession::open(config).unwrap()
 }
 
 pub(crate) fn write_key_package_cache(
@@ -9944,10 +9931,57 @@ pub(crate) async fn member_resolution_fixture(
     Vec<AccountSummary>,
     Arc<MemberResolutionDirectoryFetcher>,
 ) {
-    member_resolution_fixture_with_relays(
+    member_resolution_fixture_inner(
         count,
         split_relays,
         vec!["wss://directory.example".into()],
+        None,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn member_resolution_fixture_in_suite(
+    count: usize,
+    split_relays: bool,
+    suite: u16,
+) -> (
+    tempfile::TempDir,
+    MarmotApp,
+    Vec<AccountSummary>,
+    Arc<MemberResolutionDirectoryFetcher>,
+) {
+    member_resolution_fixture_inner(
+        count,
+        split_relays,
+        vec!["wss://directory.example".into()],
+        Some(suite),
+        false,
+    )
+    .await
+}
+
+/// Same as [`member_resolution_fixture_in_suite`], except the returned member
+/// accounts are created in a throwaway peer home rather than `app`'s local
+/// `AccountHome`. Use this when a test invites remote peers by hex pubkey and
+/// does not treat them as signed-in local accounts on `app` (avoiding N extra
+/// per-account directory caches on every directory write).
+pub(crate) async fn member_resolution_remote_fixture_in_suite(
+    count: usize,
+    split_relays: bool,
+    suite: u16,
+) -> (
+    tempfile::TempDir,
+    MarmotApp,
+    Vec<AccountSummary>,
+    Arc<MemberResolutionDirectoryFetcher>,
+) {
+    member_resolution_fixture_inner(
+        count,
+        split_relays,
+        vec!["wss://directory.example".into()],
+        Some(suite),
+        true,
     )
     .await
 }
@@ -9962,8 +9996,27 @@ pub(crate) async fn member_resolution_fixture_with_relays(
     Vec<AccountSummary>,
     Arc<MemberResolutionDirectoryFetcher>,
 ) {
+    member_resolution_fixture_inner(count, split_relays, directory_relays, None, false).await
+}
+
+async fn member_resolution_fixture_inner(
+    count: usize,
+    split_relays: bool,
+    directory_relays: Vec<String>,
+    suite: Option<u16>,
+    remote_peers: bool,
+) -> (
+    tempfile::TempDir,
+    MarmotApp,
+    Vec<AccountSummary>,
+    Arc<MemberResolutionDirectoryFetcher>,
+) {
     let directory = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(directory.path());
+    let peer_directory = remote_peers.then(|| tempfile::tempdir().unwrap());
+    let peer_root = peer_directory
+        .as_ref()
+        .map_or(directory.path(), tempfile::TempDir::path);
+    let home = AccountHome::open(peer_root);
     let accounts = (0..count)
         .map(|index| home.create_account(&format!("member-{index}")).unwrap())
         .collect::<Vec<_>>();
@@ -9971,8 +10024,15 @@ pub(crate) async fn member_resolution_fixture_with_relays(
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let mut app = MarmotApp::with_relays(directory.path(), directory_relays)
         .with_test_relay_client(relay.clone());
+    let peer_app = remote_peers.then(|| MarmotApp::with_relays(peer_root, Vec::new()));
+    let key_package_app = peer_app.as_ref().unwrap_or(&app);
     for (index, account) in accounts.iter().enumerate() {
-        let key_package = fresh_key_package_for_account(&app, account, false).await;
+        let key_package = match suite {
+            Some(ciphersuite) => {
+                fresh_key_package_for_account_in_suite(key_package_app, account, ciphersuite)
+            }
+            None => fresh_key_package_for_account(key_package_app, account, false).await,
+        };
         fetcher
             .events
             .lock()
@@ -10836,8 +10896,8 @@ async fn create_group_with_key_package_but_no_inbox_route_fails_before_group_cre
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Only routeable accounts enter the roster; unavailable accounts stay retryable.
 async fn partial_invite_route_retry() {
-    let (directory, app, accounts, fetcher) = member_resolution_fixture(3, false).await;
-    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
+    let (directory, app, accounts, fetcher) =
+        member_resolution_fixture_in_suite(3, false, founding_suite()).await;
     let missing = accounts[1].account_id_hex.clone();
     fetcher
         .events
@@ -11186,8 +11246,11 @@ async fn partial_admins_follow_members() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Repeated ready batches continue to converge with a large directory cache.
 async fn thirty_incremental_invites_with_large_directory_cache_converge_without_false_success() {
-    let (directory, app, accounts, fetcher) = member_resolution_fixture(30, false).await;
-    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
+    let (directory, app, accounts, _fetcher) =
+        member_resolution_remote_fixture_in_suite(30, false, founding_suite()).await;
+    let inviter = AccountHome::open(directory.path())
+        .create_account("incremental-inviter")
+        .unwrap();
     for _ in 0..256 {
         let account_id = Keys::generate().public_key().to_hex();
         app.directory()
@@ -11196,10 +11259,16 @@ async fn thirty_incremental_invites_with_large_directory_cache_converge_without_
             )
             .unwrap();
     }
+    assert_eq!(
+        app.directory_cache_for_account(&inviter)
+            .unwrap()
+            .known_user_ids()
+            .unwrap()
+            .len(),
+        256,
+        "inviter's directory cache must hold all 256 seeded entries"
+    );
 
-    let inviter = AccountHome::open(directory.path())
-        .create_account("incremental-inviter")
-        .unwrap();
     let mut client = app.client(&inviter.label).await.unwrap();
     let group_id = create_test_group(&mut client, "incremental route readiness", &[]).await;
 
@@ -11377,8 +11446,8 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_key_package_resolution_never_falls_back_to_cached_key_packages() {
     for reject_batch in [false, true] {
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
-        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
+        let (_directory, app, accounts, fetcher) =
+            member_resolution_fixture_in_suite(2, false, founding_suite()).await;
         let members = accounts
             .iter()
             .map(|account| account.account_id_hex.clone())
