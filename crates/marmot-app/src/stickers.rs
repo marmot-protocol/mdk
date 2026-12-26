@@ -1056,28 +1056,12 @@ fn next_installed_list_publication_timestamp(storage: &SqliteAppStorage) -> Resu
         .filter(|event| event.kind == u64::from(USER_STICKER_PACKS_KIND))
         .map(|event| event.created_at)
         .max();
-    let latest = installed_created_at
-        .into_iter()
-        .chain(outbox_created_at)
-        .max();
-    next_monotonic_publication_timestamp(
-        now,
-        latest,
-        "installed-list timestamp is too far in the future",
-    )
-}
-
-fn next_monotonic_publication_timestamp(
-    now: u64,
-    latest: Option<u64>,
-    future_error: &'static str,
-) -> Result<u64, AppError> {
-    let Some(latest) = latest else {
-        return Ok(now);
-    };
-    let next = now.max(latest.saturating_add(1));
+    let latest = installed_created_at.max(outbox_created_at).unwrap_or(0);
+    let next = crate::next_version_at(now, latest);
     if next > now.saturating_add(MAX_FUTURE_EVENT_SKEW_SECONDS) {
-        return Err(invalid_sticker(future_error));
+        return Err(invalid_sticker(
+            "installed-list timestamp is too far in the future",
+        ));
     }
     Ok(next)
 }

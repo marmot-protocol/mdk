@@ -5002,9 +5002,12 @@ impl AccountSetup<'_> {
         signer: &Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
         tags: Vec<Vec<String>>,
         content: String,
-        created_at: u64,
         context: &'static str,
     ) -> Result<Result<NostrTransportEvent, AppError>, AppError> {
+        let replaces = c.records[step.index()]
+            .as_ref()
+            .map_or(0, |event| event.created_at);
+        let created_at = crate::next_version_at(unix_now_seconds(), replaces);
         let tags = tags
             .into_iter()
             .map(Tag::parse)
@@ -5182,7 +5185,7 @@ impl AccountSetup<'_> {
                 );
                 self.save_onboarding(c)?;
             }
-            let (tags, content, created_at) = relay_repair_event(c, &proposal);
+            let (tags, content) = relay_repair_event(c, &proposal);
             let signed = match self
                 .sign_onboarding_event(
                     c,
@@ -5191,7 +5194,6 @@ impl AccountSetup<'_> {
                     &signer,
                     tags,
                     content,
-                    created_at,
                     "onboarding repair",
                 )
                 .await?
@@ -5451,7 +5453,7 @@ fn normalized_profile_url(value: &str) -> Option<String> {
 fn relay_repair_event(
     c: &OnboardingCheckpoint,
     proposal: &OnboardingRepairProposal,
-) -> (Vec<Vec<String>>, String, u64) {
+) -> (Vec<Vec<String>>, String) {
     let previous = c.records[proposal.step.index()].as_ref();
     if let Some(repair) = &proposal.relay_repair {
         return (
@@ -5461,7 +5463,6 @@ fn relay_repair_event(
                 .map(|tag| tag.fields.clone())
                 .collect(),
             repair.proposed_content.clone(),
-            unix_now_seconds().max(previous.map_or(0, |event| event.created_at.saturating_add(1))),
         );
     }
     if let Some(profile) = &proposal.profile {
@@ -5499,7 +5500,6 @@ fn relay_repair_event(
         return (
             previous.map(|e| e.tags.clone()).unwrap_or_default(),
             serde_json::Value::Object(content).to_string(),
-            unix_now_seconds().max(previous.map_or(0, |e| e.created_at.saturating_add(1))),
         );
     }
     if let Some(follows) = &proposal.follows {
@@ -5526,7 +5526,6 @@ fn relay_repair_event(
         return (
             tags,
             previous.map(|e| e.content.clone()).unwrap_or_default(),
-            unix_now_seconds().max(previous.map_or(0, |e| e.created_at.saturating_add(1))),
         );
     }
     let tag_name = if proposal.step == OnboardingStep::Relays {
@@ -5573,7 +5572,6 @@ fn relay_repair_event(
     (
         tags,
         previous.map(|e| e.content.clone()).unwrap_or_default(),
-        unix_now_seconds().max(previous.map_or(0, |e| e.created_at.saturating_add(1))),
     )
 }
 

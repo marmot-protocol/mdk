@@ -313,9 +313,9 @@ impl MarmotApp {
                 .map(Tag::parse)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| AppError::BlockListUnavailable)?;
-            // Avoid same-second replacements losing against the previous event id.
-            let at = crate::unix_now_seconds().max(list.event_created_at.saturating_add(1));
-            if at > crate::unix_now_seconds().saturating_add(300) {
+            let now = crate::unix_now_seconds();
+            let at = crate::next_version_at(now, list.event_created_at);
+            if at > now.saturating_add(300) {
                 return Err(AppError::BlockListUnavailable);
             }
             let signed = EventBuilder::new(Kind::from(MUTE_LIST_KIND as u16), content)

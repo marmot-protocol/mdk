@@ -4577,7 +4577,7 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (event.pubkey.clone(), event.kind);
         let floor = self.read_replaceable_identity_floor_locked(&latest, account_ref, &key)?;
-        let created_at = event.created_at.max(floor.max(seen).saturating_add(1));
+        let created_at = next_version_at(event.created_at, floor.max(seen));
         if created_at > max_created_at {
             return Ok(Err(created_at));
         }
@@ -11759,6 +11759,13 @@ fn unique_transport_endpoints(
         }
     }
     unique
+}
+
+/// When to date the version that replaces one from `replaces`: now, or the
+/// second after it if that is later. Relays keep the later version and, of two
+/// from the same second, the one with the lower event id, so a tie can lose.
+pub(crate) fn next_version_at(now: u64, replaces: u64) -> u64 {
+    now.max(replaces.saturating_add(1))
 }
 
 async fn sign_replaceable_identity_event_at(

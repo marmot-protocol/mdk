@@ -3128,7 +3128,7 @@ async fn defaults_append_relay_roles() {
             assert!(proposal.write_relays.is_empty());
         }
         let checkpoint = setup.persisted_checkpoint(&id);
-        let (tags, _, _) = relay_repair_event(&checkpoint, &proposal);
+        let (tags, _) = relay_repair_event(&checkpoint, &proposal);
         assert!(tags.starts_with(&event.tags));
         assert_eq!(
             tags.len(),
@@ -3155,7 +3155,7 @@ async fn defaults_append_relay_roles() {
             ["wss://edit.example"]
         );
         let checkpoint = setup.persisted_checkpoint(&id);
-        let (tags, _, _) =
+        let (tags, _) =
             relay_repair_event(&checkpoint, checkpoint.snapshot.proposal.as_ref().unwrap());
         let mut expected = if step == OnboardingStep::Relays {
             vec![event.tags[6].clone()]
@@ -4748,7 +4748,7 @@ async fn optional_repairs_preserve_unknown_profile_fields_and_follow_tag_metadat
         inconclusive: false,
         unusable_routes: BTreeMap::new(),
     };
-    let (tags, content, _) = relay_repair_event(&c, &proposal);
+    let (tags, content) = relay_repair_event(&c, &proposal);
     let json: serde_json::Value = serde_json::from_str(&content).unwrap();
     assert_eq!(json["custom"]["keep"], true);
     assert_eq!(json["name"], "fixed");
@@ -4774,7 +4774,7 @@ async fn optional_repairs_preserve_unknown_profile_fields_and_follow_tag_metadat
     proposal.step = OnboardingStep::Follows;
     proposal.profile = None;
     proposal.follows = Some(vec![retained]);
-    let (tags, content, _) = relay_repair_event(&c, &proposal);
+    let (tags, content) = relay_repair_event(&c, &proposal);
     assert_eq!(tags[0][3], "petname");
     assert_eq!(tags.len(), 2);
     assert_eq!(content, "opaque legacy content");
@@ -4963,7 +4963,7 @@ async fn profile_url_validation_and_explicit_clear_preserve_unrelated_fields() {
         inconclusive: false,
         unusable_routes: BTreeMap::new(),
     };
-    let (_, content, _) = relay_repair_event(&c, &proposal);
+    let (_, content) = relay_repair_event(&c, &proposal);
     let json: serde_json::Value = serde_json::from_str(&content).unwrap();
     assert!(json.get("picture").is_none());
     assert_eq!(json["custom"], true);
