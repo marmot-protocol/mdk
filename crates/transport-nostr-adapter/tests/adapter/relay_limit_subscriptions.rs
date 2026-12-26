@@ -1,8 +1,4 @@
 #![cfg(feature = "sdk")]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test fixtures dial local relays directly"
-)]
 
 //! Subscription behaviour against a relay that enforces the production
 //! per-connection limits (see `support/limit_relay.rs`): at most 200 live
@@ -120,8 +116,11 @@ impl Fixture {
         let upstream_url = upstream.url().await.to_string();
         let limit = LimitRelay::start(upstream_url.clone(), config).await;
         // Mirrors the production per-account context, which is built with
-        // `from_builder` (an owned relay pool).
-        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        // `from_builder` (an owned relay pool) over `NativeRelayTransport`
+        // (TCP_NODELAY + TCP_QUICKACK, avoiding Linux 40ms delayed-ACK stalls).
+        let sdk = NostrSdkRelayClient::from_builder(
+            transport_nostr_adapter::network_proxy::nostr_builder(Ok(None)),
+        );
         let adapter = NostrTransportAdapter::new(Arc::new(sdk.clone()));
         let forwarder = match notifications {
             FixtureNotifications::Forwarded => {
