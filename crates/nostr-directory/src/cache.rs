@@ -18,9 +18,9 @@ use storage_sqlite::{
     configure_statement_cache, open_hardened_sqlcipher,
 };
 
-use crate::{
-    AccountRelayListStatus, DirectoryProfileSummary, UserDirectoryRecord, UserProfileMetadata,
-};
+#[cfg(any(test, feature = "test-support"))]
+use crate::AccountRelayListStatus;
+use crate::{DirectoryProfileSummary, UserDirectoryRecord, UserProfileMetadata};
 
 /// How long a `kind:0` profile resolved by web-of-trust search stays usable
 /// before search re-fetches it.
@@ -220,26 +220,23 @@ impl DirectoryCache {
             .collect()
     }
 
-    pub(crate) fn profiles_for_ids(
+    fn directory_user_profiles_for_ids<T: DeserializeOwned>(
         &self,
         account_ids: &[String],
-    ) -> Result<Vec<(String, Option<DirectoryProfileSummary>)>, DirectoryError> {
+    ) -> Result<Vec<(String, Option<T>)>, DirectoryError> {
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
         let mut profiles = Vec::new();
         for ids in account_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
+            let ids_json = serde_json::to_string(ids)?;
             let chunk_rows = {
                 let conn = self.lock()?;
-                let placeholders = std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                // Varying IN-list lengths must not evict cached hot queries.
-                let mut statement = conn.prepare(&format!(
+                let mut statement = conn.prepare_cached(
                     "SELECT account_id_hex, profile_json FROM directory_users
-                     WHERE account_id_hex IN ({placeholders})"
-                ))?;
-                let rows = statement.query_map(params_from_iter(ids), |row| {
+                     WHERE account_id_hex IN (SELECT value FROM json_each(?1))",
+                )?;
+                let rows = statement.query_map([&ids_json], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })?;
                 let mut chunk_rows = Vec::new();
@@ -249,12 +246,26 @@ impl DirectoryCache {
                 chunk_rows
             };
             // Connection lock released before decoding this chunk; raw JSON strings
-            // drop per chunk and only compact display/avatar fields are retained.
+            // drop per chunk.
             for (id, json) in chunk_rows {
                 profiles.push((id, optional_value(json)?));
             }
         }
         Ok(profiles)
+    }
+
+    pub(crate) fn profiles_for_ids(
+        &self,
+        account_ids: &[String],
+    ) -> Result<Vec<(String, Option<DirectoryProfileSummary>)>, DirectoryError> {
+        self.directory_user_profiles_for_ids(account_ids)
+    }
+
+    pub(crate) fn full_profiles_for_ids(
+        &self,
+        account_ids: &[String],
+    ) -> Result<Vec<(String, Option<UserProfileMetadata>)>, DirectoryError> {
+        self.directory_user_profiles_for_ids(account_ids)
     }
 
     /// Public identity/profile fields only: no follow, key-package, or local-label reads.
@@ -496,6 +507,49 @@ impl DirectoryCache {
         decode_directory_user_row(row, follows, follow_source_relays)
     }
 
+    /// Unexpired profiles recorded in the un-promoted search graph for
+    /// `account_ids`. Rows without a profile or expired at `now` are omitted
+    /// so callers can fall through to later caches.
+    pub(crate) fn search_graph_profiles_for_ids(
+        &self,
+        account_ids: &[String],
+        now: i64,
+    ) -> Result<Vec<(String, String, UserProfileMetadata)>, DirectoryError> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut profiles = Vec::new();
+        for ids in account_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
+            let ids_json = serde_json::to_string(ids)?;
+            let chunk_rows = {
+                let conn = self.lock()?;
+                let mut statement = conn.prepare_cached(
+                    "SELECT account_id_hex, npub, profile_json
+                     FROM directory_search_graph_users
+                     WHERE account_id_hex IN (SELECT value FROM json_each(?1))
+                       AND profile_json IS NOT NULL
+                       AND (metadata_expires_at IS NULL OR metadata_expires_at > ?2)",
+                )?;
+                let rows = statement.query_map(params![&ids_json, now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut chunk_rows = Vec::new();
+                for row in rows {
+                    chunk_rows.push(row?);
+                }
+                chunk_rows
+            };
+            for (id, npub, json) in chunk_rows {
+                profiles.push((id, npub, serde_json::from_str(&json)?));
+            }
+        }
+        Ok(profiles)
+    }
+
     /// The un-promoted search-graph record for an account, ignoring the
     /// promoted directory entirely.
     ///
@@ -503,6 +557,7 @@ impl DirectoryCache {
     /// than [`Self::search_record`]: a promoted row exists for reasons that
     /// carry no profile, and letting it answer would hide the profile cached
     /// here.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn search_graph_record(
         &self,
         account_id_hex: &str,
@@ -604,22 +659,81 @@ impl DirectoryCache {
         Self::follow_rows(&conn, FollowTable::SearchGraph, account_id_hex).map(Some)
     }
 
-    /// Record one account in the un-promoted search graph.
+    /// Follow edges recorded for `account_ids` in the un-promoted search graph.
+    ///
+    /// Accounts whose contact list has been observed (`follows_known != 0`) are
+    /// present in the returned map (with an empty `Vec` when they follow
+    /// nobody); unobserved accounts are omitted.
+    pub(crate) fn search_graph_follows_for_ids(
+        &self,
+        account_ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, DirectoryError> {
+        if account_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut follows_by_account = HashMap::<String, Vec<String>>::new();
+        for ids in account_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
+            let ids_json = serde_json::to_string(ids)?;
+            let conn = self.lock()?;
+            let mut statement = conn.prepare_cached(
+                "SELECT u.account_id_hex, f.follow_account_id_hex
+                 FROM directory_search_graph_users AS u
+                 LEFT JOIN directory_search_graph_follows AS f
+                   ON f.account_id_hex = u.account_id_hex
+                 WHERE u.follows_known != 0
+                   AND u.account_id_hex IN (SELECT value FROM json_each(?1))
+                 ORDER BY u.account_id_hex, f.position, f.follow_account_id_hex",
+            )?;
+            let rows = statement.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut chunk_follows = HashMap::<String, Vec<String>>::new();
+            for row in rows {
+                let (account_id_hex, follow_account_id_hex) = row?;
+                let follows = chunk_follows.entry(account_id_hex).or_default();
+                if let Some(follow) = follow_account_id_hex {
+                    follows.push(follow);
+                }
+            }
+            for (account_id_hex, follows) in chunk_follows {
+                follows_by_account.entry(account_id_hex).or_insert(follows);
+            }
+        }
+        Ok(follows_by_account)
+    }
+
+    /// Record a batch of accounts in the un-promoted search graph in one
+    /// transaction.
     ///
     /// The counterpart to [`Self::remember_search_graph_follows`] for profile
-    /// metadata: it never touches `directory_users`, so an account cached here
-    /// stays invisible to `directory_sync_plan` and can never become a live
-    /// per-author subscription (mdk#687).
+    /// metadata: it never touches `directory_users`, so accounts cached here
+    /// stay invisible to `directory_sync_plan` and can never become live
+    /// per-author subscriptions (mdk#687).
+    pub(crate) fn put_search_graph_records(
+        &self,
+        records: &[DirectorySearchGraphRecord],
+        now: i64,
+    ) -> Result<(), DirectoryError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        for record in records {
+            Self::put_search_graph_record_locked(&tx, record, 0, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record one account in the un-promoted search graph.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn put_search_graph_record(
         &self,
         record: &DirectorySearchGraphRecord,
         now: i64,
     ) -> Result<(), DirectoryError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        Self::put_search_graph_record_locked(&tx, record, 0, now)?;
-        tx.commit()?;
-        Ok(())
+        self.put_search_graph_records(std::slice::from_ref(record), now)
     }
 
     /// Record a remote contact list's follow edges in the search graph without
@@ -742,16 +856,21 @@ impl DirectoryCache {
         let metadata_expires_at = record
             .metadata_expires_at
             .and_then(|value| i64::try_from(value).ok());
-        let existing_follows_created_at =
-            Self::search_graph_follows_created_at(conn, &record.account_id_hex)?;
-        let update_follows = record.follows.is_some()
-            && follow_recency_accepts(existing_follows_created_at, follows_created_at, false);
-        let follows_updated_at = update_follows.then_some(now);
-        let next_follows_created_at = if update_follows && follows_created_at > 0 {
-            follows_created_at
+        let (update_follows, next_follows_created_at) = if record.follows.is_some() {
+            let existing_follows_created_at =
+                Self::search_graph_follows_created_at(conn, &record.account_id_hex)?;
+            let update_follows =
+                follow_recency_accepts(existing_follows_created_at, follows_created_at, false);
+            let next_follows_created_at = if update_follows && follows_created_at > 0 {
+                follows_created_at
+            } else {
+                existing_follows_created_at
+            };
+            (update_follows, next_follows_created_at)
         } else {
-            existing_follows_created_at
+            (false, 0)
         };
+        let follows_updated_at = update_follows.then_some(now);
         let next_follows_created_at_i64 =
             i64::try_from(next_follows_created_at).unwrap_or(i64::MAX);
         conn.prepare_cached(
@@ -1348,6 +1467,7 @@ fn decode_directory_user_row(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct SearchGraphUserRow {
     account_id_hex: String,
     npub: String,
@@ -1541,6 +1661,144 @@ mod tests {
         let selected = cache.profiles_for_ids(&ids[10..12]).unwrap();
         assert_eq!(selected.len(), 2);
         assert!(selected.iter().all(|(id, _)| ids[10..12].contains(id)));
+    }
+
+    #[test]
+    fn search_graph_batch_reads_and_writes_stay_bounded_and_preserve_semantics() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        thread_local! {
+            static SELECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static BEGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let (_root, cache) = test_cache();
+        let now = 1_700_000_000_i64;
+        let ids: Vec<String> = (1..=1000).map(|id| format!("{id:064x}")).collect();
+        let follow_a = format!("{:064x}", 10_001);
+        let follow_b = format!("{:064x}", 10_002);
+
+        // Pre-seed follows for id 0 (populated, reverse lex order) and id 1 (known empty)
+        // so batch profile writes with `follows: None` must preserve them untouched.
+        cache
+            .remember_search_graph_follows(
+                &ids[0],
+                &npub_for_account_id_lossy(&ids[0]),
+                &[follow_b.clone(), follow_a.clone()],
+                500,
+                false,
+            )
+            .unwrap();
+        cache
+            .remember_search_graph_follows(
+                &ids[1],
+                &npub_for_account_id_lossy(&ids[1]),
+                &[],
+                600,
+                false,
+            )
+            .unwrap();
+
+        let records: Vec<DirectorySearchGraphRecord> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                // Leave id 2 profile-less, id 3 expired at `now`, id 4 expiring at `now + 1`.
+                if index == 2 {
+                    return None;
+                }
+                let expiry = match index {
+                    3 => Some(now as u64),
+                    4 => Some((now + 1) as u64),
+                    _ => Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
+                };
+                Some(DirectorySearchGraphRecord {
+                    account_id_hex: id.clone(),
+                    npub: npub_for_account_id_lossy(id),
+                    profile: Some(UserProfileMetadata {
+                        name: Some(format!("user-{index}")),
+                        created_at: 100 + index as u64,
+                        ..Default::default()
+                    }),
+                    follows: None,
+                    metadata_updated_at: Some(100 + index as u64),
+                    metadata_expires_at: expiry,
+                })
+            })
+            .collect();
+
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        if sql.starts_with("SELECT") {
+                            SELECTS.set(SELECTS.get() + 1);
+                        } else if sql.starts_with("BEGIN") {
+                            BEGINS.set(BEGINS.get() + 1);
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+        cache.put_search_graph_records(&records, now).unwrap();
+        assert_eq!(BEGINS.replace(0), 1, "batch write must use one transaction");
+        assert_eq!(
+            SELECTS.replace(0),
+            0,
+            "profile-only search-graph writes must skip follows_created_at probes"
+        );
+
+        let profiles = cache.search_graph_profiles_for_ids(&ids, now).unwrap();
+        assert_eq!(SELECTS.replace(0), 2, "1000 IDs must read in 2 chunks");
+        assert_eq!(profiles.len(), 998, "profile-less and expired rows omitted");
+        assert!(
+            !profiles
+                .iter()
+                .any(|(id, _, _)| id == &ids[2] || id == &ids[3])
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|(id, _, p)| { id == &ids[4] && p.name.as_deref() == Some("user-4") })
+        );
+
+        // Pass duplicate ids[0] spanning chunk boundary to verify no duplicate follow edges.
+        let mut follow_query_ids = ids.clone();
+        follow_query_ids.push(ids[0].clone());
+        let follows = cache
+            .search_graph_follows_for_ids(&follow_query_ids)
+            .unwrap();
+        assert_eq!(SELECTS.replace(0), 2, "1001 IDs must read in 2 chunks");
+        assert_eq!(follows.len(), 2);
+        assert_eq!(
+            follows.get(&ids[0]),
+            Some(&vec![follow_b.clone(), follow_a.clone()]),
+            "position order preserved and cross-chunk duplicates do not duplicate edges"
+        );
+        assert_eq!(
+            follows.get(&ids[1]),
+            Some(&Vec::new()),
+            "known-empty contact list distinguished from unknown"
+        );
+        assert!(!follows.contains_key(&ids[2]));
+
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        // Pre-existing follows_created_at must remain intact after profile-only write.
+        assert_eq!(
+            cache.search_graph_follows_with_created_at(&ids[0]).unwrap(),
+            Some((vec![follow_b, follow_a], 500))
+        );
+        assert_eq!(
+            cache.search_graph_follows_with_created_at(&ids[1]).unwrap(),
+            Some((Vec::new(), 600))
+        );
     }
 
     fn test_cache() -> (tempfile::TempDir, DirectoryCache) {
