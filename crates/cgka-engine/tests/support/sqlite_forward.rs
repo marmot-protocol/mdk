@@ -56,6 +56,10 @@ mod sqlite_delegates {
                 group_id: &GroupId,
             ) -> StorageResult<Vec<OutboundFanout>>;
             fn delete_outbound_fanout(&self, id: &MessageId) -> StorageResult<()>;
+            fn outbound_fanouts_for_app_event(
+                &self,
+                app_event_id: &str,
+            ) -> StorageResult<Vec<OutboundFanout>>;
         }
     }
 
@@ -146,6 +150,11 @@ mod sqlite_delegates {
             fn delete_device_group_welcome_expectation(
                 &self,
                 group_id: &GroupId,
+            ) -> StorageResult<bool>;
+            fn accept_device_group_welcome(
+                &self,
+                expected: &DeviceGroupWelcomeExpectation,
+                joined_at: cgka_traits::Timestamp,
             ) -> StorageResult<bool>;
         }
     }
@@ -306,6 +315,39 @@ macro_rules! forward_group_records {
             fn list_group_reinit_lineage(
                 &self,
             ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>>;
+            fn put_transport_group_route(
+                &self,
+                transport_group_id: &[u8],
+                group_id: &GroupId,
+                source_epoch: EpochId,
+            ) -> StorageResult<()>;
+            fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()>;
+            fn delete_transport_group_routes_below_epoch(
+                &self,
+                group_id: &GroupId,
+                cutoff: EpochId,
+            ) -> StorageResult<()>;
+            fn delete_transport_group_routes_for_group(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<()>;
+            fn list_transport_group_routes(
+                &self,
+            ) -> StorageResult<Vec<cgka_traits::storage::TransportGroupRoute>>;
+            fn forget_group_local(
+                &self,
+                id: &GroupId,
+                at: cgka_traits::Timestamp,
+            ) -> StorageResult<bool>;
+            fn is_group_forgotten(&self, id: &GroupId) -> StorageResult<bool>;
+            fn group_local_reset_cutoff(
+                &self,
+                id: &GroupId,
+            ) -> StorageResult<Option<cgka_traits::Timestamp>>;
+            fn max_group_local_reset_cutoff(
+                &self,
+            ) -> StorageResult<Option<cgka_traits::Timestamp>>;
+            fn complete_group_local_reset(&self, id: &GroupId) -> StorageResult<()>;
         }
     };
 }
@@ -314,6 +356,33 @@ macro_rules! forward_message_records {
     () => {
         forward_sqlite! {
             fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+            fn get_messages(
+                &self,
+                ids: &[MessageId],
+            ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>>;
+            fn has_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<bool>;
+            fn visit_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                visitor: &mut dyn FnMut(MessageRecord) -> bool,
+            ) -> StorageResult<()>;
+            fn load_group_hydration_messages(
+                &self,
+                group_id: &GroupId,
+                scan_floor: EpochId,
+                ceiling: EpochId,
+            ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
+            fn release_message_for_replay_without_stall_evidence(
+                &self,
+                record: &MessageRecord,
+            ) -> StorageResult<()>;
             fn list_pending_application_events(
                 &self,
             ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
@@ -332,6 +401,11 @@ macro_rules! forward_message_records {
             ) -> StorageResult<()>;
             fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool>;
             fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>>;
+            fn group_snapshot_fingerprint(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<Option<[u8; 32]>>;
             fn create_group_state_checkpoint(
                 &self,
                 group_id: &GroupId,
@@ -381,6 +455,11 @@ macro_rules! forward_intent_records {
         forward_sqlite! {
             fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()>;
             fn delete_queued_outbound_intent(&self, id: &MessageId) -> StorageResult<()>;
+            fn retire_refused_queued_outbound_intent(
+                &self,
+                record: &QueuedOutboundIntent,
+                error_kind: &str,
+            ) -> StorageResult<()>;
             fn put_own_commit_intent(
                 &self,
                 record: &cgka_traits::storage::OwnCommitIntent,
@@ -449,9 +528,54 @@ macro_rules! forward_provider {
             fn mls_storage(&self) -> &Self::Mls;
             fn pending_ref_high_water(&self) -> StorageResult<u64>;
             fn backend(&self) -> Backend;
+            fn mls_storage_failure(
+                &self,
+                error: &cgka_traits::storage::MlsStorageError<Self>,
+            ) -> Option<StorageError>;
+            fn mls_write_generation(&self) -> Option<u64>;
+            fn mls_group_write_generation(&self, group_id: &GroupId) -> Option<u64>;
+            fn group_write_generation(
+                &self,
+                group_id: &GroupId,
+            ) -> Option<cgka_traits::storage::GroupWriteGeneration>;
+            fn group_replay_state_fingerprint(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<[u8; 32]>>;
+            fn roster_tag_key_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::RosterTagKeyStorage>;
+            fn sibling_add_storage(&self) -> Option<&dyn cgka_traits::storage::SiblingAddStorage>;
+            fn list_snapshots_with_prefixes(
+                &self,
+                prefixes: &[&str],
+            ) -> StorageResult<Vec<(GroupId, String)>>;
+            fn load_group_state_checkpoint_readonly(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<Option<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>>;
+        }
+    };
+    (snapshot_loader) => {
+        forward_sqlite! {
+            fn load_group_state_snapshot_readonly(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>>;
         }
     };
     (transactions) => {
+        fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
+        where
+            Self: Sized,
+            E: From<StorageError>,
+            F: FnOnce(&Self) -> Result<T, E>,
+        {
+            self.inner.with_read_snapshot(|_inner| f(self))
+        }
+
         fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
         where
             Self: Sized,
@@ -481,8 +605,14 @@ macro_rules! forward_provider {
                 .with_group_savepoint(group_id, fallback_snapshot, |_inner| f(self))
         }
 
-        fn has_atomic_group_savepoints(&self) -> bool {
-            self.inner.has_atomic_group_savepoints()
+        fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
+            self.inner.after_commit(callback);
+        }
+
+        forward_sqlite! {
+            fn has_atomic_group_savepoints(&self) -> bool;
+            fn supports_readonly_overlay(&self) -> bool;
+            fn past_peel_context_generation(&self) -> Option<u64>;
         }
     };
 }

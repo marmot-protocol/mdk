@@ -210,12 +210,12 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     encrypted close/reopen and the following sender generation. A historical peel context is derived once per candidate
     generation rather than once per bounded slice. A failed canonical apply rolls back inside a caller
     transaction that still commits, without a full pre-apply snapshot (mdk#2326). A reorg onto a legacy full anchor
-    keeps live rows, queued intents and pending app output on SQLite and on the generic rewind, including when a
-    write fails part way through the generic one (mdk#2330). A queued intent held by a storage failure stays queued
-    (mdk#2694), and a queued `NoChange` whose retirement fails waits for the next drain while the pass keeps what it
-    prepared (mdk#2842). A blocked leave's failed marker write stays owed and a Cancel whose read fails keeps the
-    request for a retry (mdk#3014). An admin's queued `StepDownAndLeave` becomes its leave request and leaves the queue
-    in one transaction, so a failed delete leaves neither behind and a later Cancel holds (mdk#3014).
+    keeps live rows, queued intents and pending app output on SQLite and on the generic rewind, and a generic rewind
+    that fails part way leaves rows and output as they were (mdk#2330). A queued intent held by a storage failure
+    stays queued (mdk#2694), and a queued `NoChange` whose retirement fails waits for the next drain while the pass
+    keeps what it prepared (mdk#2842). A blocked leave's failed marker write stays owed and a Cancel whose read fails
+    keeps the request for a retry (mdk#3014). An admin's queued `StepDownAndLeave` becomes its leave request and leaves
+    the queue in one transaction, so a failed delete leaves neither behind and a later Cancel holds (mdk#3014).
     `a_failed_retryable_transition_keeps_the_row_and_its_account_capacity` owns a rejected
     `Retryable` write after a peeler fault retaining the row and its charged account capacity;
     `deferred_release_keeps_refusal_when_group_lookup_is_unavailable` owns an unavailable group lookup preserving
@@ -263,10 +263,10 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     the live image and replays the input; a failed rewind and a failed contained restore leave the group live. After a
     failed restore or a crash inside a committing window, an engine reopened without hydration ingests and answers a
     Welcome on live state, not on an anchor record that reads removed. It also owns mdk#3278 on
-    `FlakyGroupRecordStorage`, which keeps the trait's default transaction and group savepoint: a process killed
-    inside a contained replay leaves one guard snapshot that the next open restores; a failed contained restore or
-    release keeps that copy and refuses the group for the session; nested in a pass, the pass answers for the group
-    and keeps its own snapshot when the replay's cannot be released.
+    `FlakyGroupRecordStorage::without_savepoints`, which has the trait's default transaction and group savepoint: a
+    process killed inside a contained replay leaves one guard snapshot that the next open restores; a failed contained
+    restore or release keeps that copy and refuses the group for the session; nested in a pass, the pass answers for the
+    group and keeps its own snapshot when the replay's cannot be released.
 
   Historical context capture on SQLite is contained: a restore failure rolls back exact native/group state and
   leaves the group live. The same owner coordinates a foreign writer through SQLite's busy handler, then checks

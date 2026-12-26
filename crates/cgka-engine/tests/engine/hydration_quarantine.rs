@@ -587,10 +587,8 @@ struct SnapshotRefusal {
 /// succeeds the group is fully recoverable — exactly the partial-restore case
 /// the retry path targets.
 ///
-/// It keeps the trait's default transaction and group savepoint, so every
-/// write commits when it is made and a group savepoint is the snapshot
-/// fallback: a backend without either. Its read snapshot is the default too,
-/// unless [`Self::with_sqlite_reads`] hands it to SQLite.
+/// Everything else behaves as SQLite does, unless
+/// [`Self::without_savepoints`] takes that away.
 #[derive(Clone)]
 struct FlakyGroupRecordStorage {
     inner: SqliteAccountStorage,
@@ -603,7 +601,7 @@ struct FlakyGroupRecordStorage {
     close_after_key_package_scan: Arc<AtomicBool>,
     fail_private_key_package_list: Arc<AtomicBool>,
     before_key_package_scan: Arc<Mutex<Option<ForeignWrite>>>,
-    sqlite_reads: Arc<AtomicBool>,
+    without_savepoints: bool,
     snapshot_refusal: Arc<Mutex<Option<SnapshotRefusal>>>,
     crash_at_restore: Arc<Mutex<Option<&'static str>>>,
     list_messages_calls: Arc<AtomicUsize>,
@@ -629,19 +627,21 @@ impl FlakyGroupRecordStorage {
             close_after_key_package_scan: Arc::new(AtomicBool::new(false)),
             fail_private_key_package_list: Arc::new(AtomicBool::new(false)),
             before_key_package_scan: Arc::new(Mutex::new(None)),
-            sqlite_reads: Arc::new(AtomicBool::new(false)),
+            without_savepoints: false,
             snapshot_refusal: Arc::new(Mutex::new(None)),
             crash_at_restore: Arc::new(Mutex::new(None)),
             list_messages_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Serve read snapshots and the private KeyPackage records from the inner
-    /// storage, as the SQLite provider does, instead of the provider
-    /// defaults (no snapshot, no private records).
-    fn with_sqlite_reads(self) -> Self {
-        self.sqlite_reads.store(true, Ordering::SeqCst);
-        self
+    /// Behave as a backend with neither transactions, atomic group savepoints
+    /// nor read-only overlays: every write commits when it is made, and a
+    /// group savepoint is the snapshot fallback.
+    fn without_savepoints(self) -> Self {
+        Self {
+            without_savepoints: true,
+            ..self
+        }
     }
 
     /// Run `write` once, just before the next KeyPackage scan reads its rows.
@@ -788,11 +788,6 @@ impl PrivateKeyPackageStorage for FlakyGroupRecordStorage {
 impl GroupStorage for FlakyGroupRecordStorage {
     forward_group_records!();
     forward_sqlite! {
-        fn forget_group_local(
-            &self,
-            id: &GroupId,
-            at: cgka_traits::Timestamp,
-        ) -> StorageResult<bool>;
         fn put_group_with_roster(
             &self,
             group: &Group,
@@ -834,6 +829,18 @@ impl MessageStorage for FlakyGroupRecordStorage {
         ) -> StorageResult<()>;
         fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
         fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+        fn list_openmls_messages_in_states(
+            &self,
+            group_id: &GroupId,
+            states: &[MessageState],
+            at_or_after_epoch: EpochId,
+            filter: cgka_traits::storage::OpenMlsContentFilter,
+        ) -> StorageResult<Vec<MessageRecord>>;
+        fn list_deferred_message_metadata(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
+        fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
     }
 
     fn list_messages(
@@ -990,19 +997,35 @@ impl StorageProvider for FlakyGroupRecordStorage {
     type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
 
     forward_provider!();
+    forward_provider!(snapshot_loader);
 
-    fn group_write_generation(
-        &self,
-        group_id: &GroupId,
-    ) -> Option<cgka_traits::storage::GroupWriteGeneration> {
-        self.inner.group_write_generation(group_id)
+    fn past_peel_context_generation(&self) -> Option<u64> {
+        if self.without_savepoints {
+            None
+        } else {
+            self.inner.past_peel_context_generation()
+        }
     }
 
-    fn mls_storage_failure(
+    fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
+        if !self.without_savepoints {
+            self.inner.after_commit(callback);
+        }
+    }
+
+    fn rollback_group_state_keeping_live_records(
         &self,
-        error: &cgka_traits::storage::MlsStorageError<Self>,
-    ) -> Option<StorageError> {
-        self.inner.mls_storage_failure(error)
+        group_id: &GroupId,
+        name: &str,
+    ) -> StorageResult<()> {
+        if self.without_savepoints {
+            return cgka_traits::storage::rollback_group_state_and_put_back_live_records(
+                self, group_id, name,
+            );
+        }
+        self.check_restore(name)?;
+        self.inner
+            .rollback_group_state_keeping_live_records(group_id, name)
     }
 
     // Forwarded so hydration's durable group-evolution restore runs under this
@@ -1017,19 +1040,55 @@ impl StorageProvider for FlakyGroupRecordStorage {
         E: From<StorageError>,
         F: FnOnce(&Self) -> Result<T, E>,
     {
-        if self.sqlite_reads.load(Ordering::SeqCst) {
-            self.inner.with_read_snapshot(|_| f(self))
-        } else {
+        if self.without_savepoints {
             f(self)
+        } else {
+            self.inner.with_read_snapshot(|_| f(self))
         }
     }
 
-    fn private_key_package_storage(&self) -> Option<&dyn PrivateKeyPackageStorage> {
-        if self.sqlite_reads.load(Ordering::SeqCst) {
-            Some(self)
+    fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        Self: Sized,
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        if self.without_savepoints {
+            f(self)
         } else {
-            None
+            self.inner.with_transaction(|_| f(self))
         }
+    }
+
+    fn with_group_savepoint<T, E, F>(
+        &self,
+        group_id: &GroupId,
+        fallback_snapshot: &str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Self: Sized,
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        if self.without_savepoints {
+            cgka_traits::storage::with_group_snapshot_rollback(self, group_id, fallback_snapshot, f)
+        } else {
+            self.inner
+                .with_group_savepoint(group_id, fallback_snapshot, |_| f(self))
+        }
+    }
+
+    fn has_atomic_group_savepoints(&self) -> bool {
+        !self.without_savepoints
+    }
+
+    fn supports_readonly_overlay(&self) -> bool {
+        !self.without_savepoints
+    }
+
+    fn private_key_package_storage(&self) -> Option<&dyn PrivateKeyPackageStorage> {
+        Some(self)
     }
 }
 
@@ -1258,7 +1317,7 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
     let path = dir.path().join("owned.sqlite");
     let key = storage_sqlite::SqlCipherKey::raw([0x42; 32]);
     let open = || SqliteAccountStorage::open_encrypted(&path, &key).expect("storage");
-    let storage = FlakyGroupRecordStorage::new(open()).with_sqlite_reads();
+    let storage = FlakyGroupRecordStorage::new(open());
     let name = b"alice-owned-snapshot";
     let mut engine = build_current_engine(storage.clone(), name);
     engine.fresh_key_package().expect("key package");
@@ -1281,7 +1340,7 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
 /// (the group is gone) instead of an error for a wipe already on disk.
 #[test]
 fn a_forget_whose_offer_sweep_fails_still_reports_the_wipe() {
-    let storage = FlakyGroupRecordStorage::in_memory().with_sqlite_reads();
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut alice = build_current_engine(storage.clone(), b"alice-forget-sweep");
     let (group_id, _) = alice
         .create_group(CreateGroupRequest {
@@ -3011,10 +3070,9 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     // historical Sent/Processed application message and PQ Welcome into RAM.
     // On SQLite, `load_group_hydration_messages` runs the single covering-index
     // `UNION ALL ... ORDER BY insert_order` snapshot query (excluding both Sent
-    // and Processed OpenMlsWire applications) plus an indexed `PeelDeferred` probe;
-    // on backends keeping the trait default, it pays one `list_messages` scan.
-    // Both paths still detect below-anchor pending canonical OpenMlsWire
-    // applications and `PeelDeferred` rows.
+    // and Processed OpenMlsWire applications) plus an indexed `PeelDeferred` probe.
+    // It still detects below-anchor pending canonical OpenMlsWire applications and
+    // `PeelDeferred` rows, without a `list_messages` scan.
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::message::StoredMessagePayload;
     use cgka_traits::storage::{ConvergencePassStorage, ConvergencePolicyStorage};
@@ -3192,10 +3250,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     );
     drop(reopened_sqlite);
 
-    // 1b. Clean restart on a default-trait counting backend (`FlakyGroupRecordStorage`
-    //     keeps `MessageStorage::load_group_hydration_messages` at its single-scan
-    //     trait default): both an epoch-0 (`scan_floor == 0`) clean group and the
-    //     epoch-8 group perform exactly ONE `list_messages` scan per group, not 3.
+    // 1b. A clean restart of an epoch-0 group (`scan_floor == 0`) scans nothing either.
     let epoch_zero_storage = FlakyGroupRecordStorage::new(
         SqliteAccountStorage::in_memory_for_test().expect("epoch-0 storage"),
     );
@@ -3215,8 +3270,8 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
         epoch_zero_storage
             .list_messages_calls
             .load(Ordering::SeqCst),
-        1,
-        "default-trait backend must pay exactly one list_messages scan on a clean epoch-0 group"
+        0,
+        "hydrating a clean epoch-0 group must not list its whole history"
     );
     assert!(
         reopened_epoch_zero
@@ -3225,25 +3280,9 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     );
     drop(reopened_epoch_zero);
 
-    storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default = build_engine(storage.clone());
-    reopened_default.hydrate_all_stored_groups().unwrap();
-    assert_eq!(
-        storage.list_messages_calls.load(Ordering::SeqCst),
-        1,
-        "default-trait backend must pay exactly one list_messages scan on a clean group"
-    );
-    assert!(
-        reopened_default
-            .drain_pending_convergence_groups()
-            .is_empty()
-    );
-    drop(reopened_default);
-
     // 2. A real pending OpenMlsWire application message below the anchor (with no
-    //    PeelDeferred row) must schedule convergence work on BOTH SQLite and the
-    //    single-scan default backend (still 1 `list_messages` call), and receive
-    //    its terminal disposition when convergence advances.
+    //    PeelDeferred row) must schedule convergence work, and receive its terminal
+    //    disposition when convergence advances.
     let pending_below_id = MessageId::new(b"pending-below-anchor-app".to_vec());
     below_anchor_app_wire.id = pending_below_id.clone();
     storage
@@ -3259,22 +3298,13 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
         })
         .unwrap();
     storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default_app = build_engine(storage.clone());
-    reopened_default_app.hydrate_all_stored_groups().unwrap();
+    let mut reopened_app = build_engine(storage.clone());
+    reopened_app.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         storage.list_messages_calls.load(Ordering::SeqCst),
-        1,
-        "default-trait backend must still pay exactly one list_messages scan when pending rows exist"
+        0,
+        "hydration must not list the whole history when pending rows exist"
     );
-    assert!(
-        reopened_default_app
-            .drain_pending_convergence_groups()
-            .contains(&group)
-    );
-    drop(reopened_default_app);
-
-    let mut reopened_app = build_sqlite_engine();
-    reopened_app.hydrate_all_stored_groups().unwrap();
     assert!(
         reopened_app
             .drain_pending_convergence_groups()
@@ -3300,8 +3330,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     );
     drop(reopened_clean);
 
-    // 3. A PeelDeferred row at epoch 0 (below anchor) must also schedule convergence
-    //    work on both SQLite and the single-scan default backend (1 `list_messages` call).
+    // 3. A PeelDeferred row at epoch 0 (below anchor) must also schedule convergence work.
     let deferred_peel = MessageRecord {
         id: MessageId::new(b"deferred-peel-epoch-0".to_vec()),
         group_id: group.clone(),
@@ -3312,22 +3341,13 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     };
     storage.put_message(&deferred_peel).unwrap();
     storage.list_messages_calls.store(0, Ordering::SeqCst);
-    let mut reopened_default_peel = build_engine(storage.clone());
-    reopened_default_peel.hydrate_all_stored_groups().unwrap();
+    let mut reopened_peel = build_engine(storage.clone());
+    reopened_peel.hydrate_all_stored_groups().unwrap();
     assert_eq!(
         storage.list_messages_calls.load(Ordering::SeqCst),
-        1,
-        "default-trait backend must pay exactly one list_messages scan when PeelDeferred exists"
+        0,
+        "hydration must not list the whole history when a PeelDeferred row exists"
     );
-    assert!(
-        reopened_default_peel
-            .drain_pending_convergence_groups()
-            .contains(&group)
-    );
-    drop(reopened_default_peel);
-
-    let mut reopened_peel = build_sqlite_engine();
-    reopened_peel.hydrate_all_stored_groups().unwrap();
     assert!(
         reopened_peel
             .drain_pending_convergence_groups()
