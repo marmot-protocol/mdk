@@ -1,7 +1,7 @@
 ---
 title: "Telemetry, Logging, and Tracing Inventory"
 created: 2026-06-10
-updated: 2026-11-30
+updated: 2026-12-26
 tags: [marmot, architecture, telemetry, logging, tracing, privacy]
 status: current
 ---
@@ -21,7 +21,7 @@ runtime. It complements the policy docs:
 | --- | --- | --- | --- |
 | Structured tracing/logging | Code uses `tracing` macros with explicit `target` and `method` fields. The app/CLI does not install a global tracing subscriber in the current source, so host apps or tests decide whether these events are collected. | No, unless a host installs and exports a subscriber. | [`overview/observability.md`](./overview/observability.md), [`tracing_audit.rs`](../../crates/cgka-conformance-simulator/tests/tracing_audit.rs) |
 | Device-local relay telemetry | Always collected by the shared Nostr relay plane while it runs: lifecycle counters, delivery-spread histograms, sync timing, and redacted relay health. | No. Exposed locally via `MarmotApp::relay_telemetry`, runtime `relay_plane().relay_telemetry()`, and `wn relay-stats`. | [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs), [`telemetry.rs`](../../crates/transport-nostr-adapter/src/telemetry.rs) |
-| Device-local app performance telemetry | The default-off `app-performance-telemetry` feature enables aggregate app and host counters, duration histograms, and runtime timings, including maintenance spans. Without it, the snapshot API returns zero counters, empty histograms, and no runtime series. | No by itself. The opt-in OTLP batch includes app metrics only in builds that enable app performance telemetry. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
+| Device-local app performance telemetry | The default-off `app-performance-telemetry` feature enables aggregate app and host counters, duration histograms, and runtime timings, including maintenance spans. Without it, the snapshot API returns zero counters, empty histograms, and no runtime series. | No by itself. The opt-in OTLP batch includes app metrics only in builds that enable app performance telemetry. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime/mod.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
 | Opt-in telemetry export | Requires `otlp-export`, persisted opt-in settings, a runtime endpoint, a bearer token, and resource metadata. Exports relay metrics, plus app metrics when `app-performance-telemetry` is enabled. | Yes, only after the export gate passes. Relay metrics may carry only `relay`; account sync/catch-up failure counters carry only the closed `failure_stage` and `error_class` attributes. Other app-performance metrics are unlabeled population metrics. | [`relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs), [`export_config.rs`](../../crates/marmot-observability/src/export_config.rs) |
 | Engine convergence/outbound telemetry | Implemented inside `cgka-engine` as aggregate post-settle reorg, convergence-pass, foreground deferred-peel, outbound-phase, and queued-intent counters/histograms. Exposed locally by `Engine::engine_metrics()`. The full `EngineMetricsSnapshot` is device-local only. The relay-plane/export structs accept only an optional `EngineReorgMetrics` projection, and the periodic runtime exporter passes `None`. | No via the runtime exporter today. | [`engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs), [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs) |
 | Product analytics | Stock Aptabase via the opt-in usage and diagnostics collector; approved finite observations and memory-only queues. No crash SDK is added. | Yes, with the product export feature, configuration, and combined consent. | [Usage and diagnostics](usage-diagnostics.md) |
@@ -33,12 +33,12 @@ runtime. It complements the policy docs:
 | Privacy policy and tracing guardrail | [`docs/marmot-architecture/overview/observability.md`](./overview/observability.md), [`crates/cgka-conformance-simulator/tests/tracing_audit.rs`](../../crates/cgka-conformance-simulator/tests/tracing_audit.rs) |
 | Nostr adapter counters and local timing | [`crates/transport-nostr-adapter/src/lib.rs`](../../crates/transport-nostr-adapter/src/lib.rs), [`crates/transport-nostr-adapter/src/telemetry.rs`](../../crates/transport-nostr-adapter/src/telemetry.rs), [`crates/transport-nostr-adapter/src/sdk_client.rs`](../../crates/transport-nostr-adapter/src/sdk_client.rs) |
 | Relay plane local snapshot and export rollup | [`crates/transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs) |
-| App performance telemetry snapshot | [`crates/marmot-observability/src/app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`crates/marmot-app/src/runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
+| App performance telemetry snapshot | [`crates/marmot-observability/src/app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`crates/marmot-app/src/runtime/mod.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
 | Relay telemetry settings and export config | [`crates/marmot-app/src/config.rs`](../../crates/marmot-app/src/config.rs), [`crates/marmot-observability/src/export_config.rs`](../../crates/marmot-observability/src/export_config.rs), [`crates/storage-sqlite/src/shared.rs`](../../crates/storage-sqlite/src/shared.rs) |
 | OTLP export batch and push | [`crates/marmot-observability/src/relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs) |
-| Runtime lifecycle wiring | [`crates/marmot-app/src/runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
+| Runtime lifecycle wiring | [`crates/marmot-app/src/runtime/mod.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
 | CLI/local inspection | [`crates/cli/src/lib.rs`](../../crates/cli/src/lib.rs), [`crates/cli/README.md`](../../crates/cli/README.md) |
-| UniFFI settings bridge | [`crates/marmot-uniffi/src/lib.rs`](../../crates/marmot-uniffi/src/lib.rs), [`crates/marmot-uniffi/src/conversions.rs`](../../crates/marmot-uniffi/src/conversions/mod.rs) |
+| UniFFI settings bridge | [`crates/marmot-uniffi/src/lib.rs`](../../crates/marmot-uniffi/src/lib.rs), [`crates/marmot-uniffi/src/conversions/mod.rs`](../../crates/marmot-uniffi/src/conversions/mod.rs) |
 | Engine convergence and outbound metrics | [`crates/cgka-engine/src/engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs), [`crates/cgka-engine/src/engine.rs`](../../crates/cgka-engine/src/engine.rs) |
 
 ## What is collected locally

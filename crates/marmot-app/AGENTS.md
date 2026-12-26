@@ -834,7 +834,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   never `send_with_audit_context` (mdk#2332). The commit's fanout then names the change, so a rollback after the
   command returned `CompletionUnknown` is recorded for `group_changes_not_delivered`; a command sent the automatic way
   loses that record silently. Maintenance and other runtime-initiated commits stay automatic.
-  `tests/changes_not_delivered.rs` pins the wiring.
+  `src/tests/changes_not_delivered.rs` pins the wiring.
 - Admit every commit-preparing group change through `ensure_group_commit_admitted` (mdk#2332). The engine stages one
   commit at a time and refuses a second as an untyped `InvalidTransition`, so while the group's own commit is pending
   (`AccountDeviceRuntime::pending_commit`) the change fails typed, as `GroupCommitPending`, before the catching-up and
@@ -1054,7 +1054,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   through the window the drain first observed it in (`select::BackgroundWindows`, mdk#3538): its own answers
   never extend it, so slow relays cannot keep a drain from ending. The windows persist across `Idle` (including
   retry/cooldown/probe/recheck timer wakes) and routine `wake_recovery_runner` bumps (live EOSE fence tickets,
-  route updates, dismissals), and clear on explicit `RecoveryRunnerHandle::bump`, `ConnectivityRestored`,
+  route updates, dismissals), and clear on explicit test-only `RecoveryRunnerHandle::bump`, `ConnectivityRestored`,
   account-wide loss, or an explicit `sync()`/`repair()`; newly prioritized `PriorityHints` routes, route-scoped
   loss or released receipts (via `recovery_coverage_mark`), newly staged history (per group), lost tails, and
   reconnected relays (per relay) renew only the affected units. Suspended and given-up routes do not pin a stale
@@ -1215,7 +1215,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   outcome, live traffic never resets the backoff, and it does not cut a rate limit's cooldown short (after a restart only
   the stored streak tells the two apart, `RelaySurveyHealth::unreachable_at`). Window hints come from the live
   conversation captures (`open_conversation_groups`). The breaker's pauses and late findings are process counters
-  (`recovery_runner_counts`) carried only by the v5 `recovery_runner_paused` row, written through the turn's audit
+  (`ACCOUNT_PAUSES` and `LATE_FINDINGS`, read in tests via `recovery_runner_counts`) carried only by the v5 `recovery_runner_paused` row, written through the turn's audit
   sink (`WorkerTurn::audit`). The runner's other v5 rows (`recovery_runner/audit.rs`) go through the same hook
   (`WorkerTurn::audit`, `DebtTurn::audit`, which take the MLS group a row is about): one `recovery_runner_fetched` per
   quantum that began, one `recovery_runner_changed` per unit or route transition, raced begins coalesced per route
