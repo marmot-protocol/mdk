@@ -6415,6 +6415,23 @@ impl MarmotAppRuntime {
         profile: UserProfileMetadata,
         bootstrap: AccountRelayListBootstrap,
     ) -> Result<UserProfileMetadata, AppError> {
+        self.update_user_profile(
+            account_ref,
+            |current| merge_user_profile_update(current, profile),
+            bootstrap,
+        )
+        .await
+    }
+
+    /// Publish what `edit` makes of the newest version of the profile this
+    /// device knows once the bootstrap relays have answered, or of an empty
+    /// profile if it knows none.
+    pub async fn update_user_profile(
+        &self,
+        account_ref: &str,
+        edit: impl FnOnce(UserProfileMetadata) -> UserProfileMetadata,
+        bootstrap: AccountRelayListBootstrap,
+    ) -> Result<UserProfileMetadata, AppError> {
         let account = self.accounts.resolve(account_ref)?;
         let merge_source_relays = bootstrap.bootstrap_relays.clone();
         let publish_endpoints = self.accounts.app.outbox_endpoints(
@@ -6423,7 +6440,7 @@ impl MarmotAppRuntime {
         );
         self.publish_user_profile_to_selected_endpoints(
             &account,
-            profile,
+            edit,
             &merge_source_relays,
             publish_endpoints,
             bootstrap.indexer_relays,
@@ -6475,7 +6492,7 @@ impl MarmotAppRuntime {
             .account_profile_publish_endpoints(&relay_lists)?;
         self.publish_user_profile_to_selected_endpoints(
             &account,
-            profile,
+            |current| merge_user_profile_update(current, profile),
             &endpoints,
             endpoints.clone(),
             indexer_relays,
@@ -6498,40 +6515,45 @@ impl MarmotAppRuntime {
     async fn publish_user_profile_to_selected_endpoints(
         &self,
         account: &AccountSummary,
-        mut profile: UserProfileMetadata,
+        edit: impl FnOnce(UserProfileMetadata) -> UserProfileMetadata,
         merge_source_relays: &[TransportEndpoint],
         publish_endpoints: Vec<TransportEndpoint>,
         indexer_relays: Vec<TransportEndpoint>,
         declared_relays: Vec<TransportEndpoint>,
     ) -> Result<UserProfileMetadata, AppError> {
-        if let Some(current) = self
-            .latest_known_user_profile_for_publish(&account.account_id_hex, merge_source_relays)
-            .await?
+        let app = &self.accounts.app;
+        let directory = app.directory();
+        // The directory keeps the version these relays return if it is newer.
+        if let Err(error) = directory
+            .fetch_current_user_profile_for_account_id(
+                &account.account_id_hex,
+                merge_source_relays.to_vec(),
+            )
+            .await
         {
-            profile = merge_user_profile_update(current, profile);
+            tracing::debug!(
+                target: "marmot_app::runtime",
+                method = "publish_user_profile_to_selected_endpoints",
+                error_kind = error.privacy_safe_kind(),
+                "falling back to cached profile before publish"
+            );
         }
+        let profile = app
+            .publish_user_profile_to_endpoints_and_indexers(
+                &account.label,
+                edit,
+                publish_endpoints,
+                indexer_relays,
+                declared_relays,
+            )
+            .await?;
         // Cache the published event's own `created_at`. FFI callers pass
         // `created_at == 0` (see `UserProfileMetadataFfi -> UserProfileMetadata`),
         // which loses to any fetched kind-0 in `remember_directory_profile_if_newer`,
         // and rapid saves author timestamps that run ahead of the clock. Either
         // way, a stale or intermediate relay copy could otherwise revert the
         // local edit on the next directory refresh.
-        stamp_published_profile_created_at(&mut profile, self.accounts.app.wall_now_seconds());
-        profile.created_at = self
-            .accounts
-            .app
-            .publish_user_profile_to_endpoints_and_indexers(
-                &account.label,
-                profile.clone(),
-                publish_endpoints,
-                indexer_relays,
-                declared_relays,
-            )
-            .await?;
-        self.accounts
-            .app
-            .directory()
-            .remember_directory_profile(&account.account_id_hex, &profile)?;
+        directory.remember_directory_profile(&account.account_id_hex, &profile)?;
         Ok(profile)
     }
 
@@ -6589,37 +6611,6 @@ impl MarmotAppRuntime {
             self.accounts.app.allow_loopback_blob_endpoints(),
         )
         .await
-    }
-
-    async fn latest_known_user_profile_for_publish(
-        &self,
-        account_id_hex: &str,
-        source_relays: &[TransportEndpoint],
-    ) -> Result<Option<UserProfileMetadata>, AppError> {
-        let cached = self
-            .accounts
-            .app
-            .directory()
-            .directory_entry_for_account_id(account_id_hex)?
-            .and_then(|entry| entry.profile);
-        match self
-            .accounts
-            .app
-            .directory()
-            .fetch_current_user_profile_for_account_id(account_id_hex, source_relays.to_vec())
-            .await
-        {
-            Ok(fetched) => Ok(newest_user_profile(cached, fetched)),
-            Err(error) => {
-                tracing::debug!(
-                    target: "marmot_app::runtime",
-                    method = "latest_known_user_profile_for_publish",
-                    error_kind = error.privacy_safe_kind(),
-                    "falling back to cached profile before publish"
-                );
-                Ok(cached)
-            }
-        }
     }
 
     pub async fn publish_account_follow_list(
@@ -11647,17 +11638,6 @@ fn generated_setup_profile(
 fn stamp_published_profile_created_at(profile: &mut UserProfileMetadata, now: u64) {
     if profile.created_at == 0 {
         profile.created_at = now;
-    }
-}
-
-fn newest_user_profile(
-    cached: Option<UserProfileMetadata>,
-    fetched: Option<UserProfileMetadata>,
-) -> Option<UserProfileMetadata> {
-    match (cached, fetched) {
-        (Some(cached), Some(fetched)) if cached.created_at >= fetched.created_at => Some(cached),
-        (_, Some(fetched)) => Some(fetched),
-        (cached, None) => cached,
     }
 }
 

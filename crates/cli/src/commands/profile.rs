@@ -2,13 +2,12 @@
 
 use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
-use marmot_app::{AccountRelayListBootstrap, MarmotApp, MarmotAppRuntime};
+use marmot_app::{AccountRelayListBootstrap, MarmotApp, MarmotAppRuntime, UserProfileMetadata};
 use serde_json::json;
 
 use crate::{
     CommandOutput, ProfileCommand, WnError, ensure_signing_capable, ensure_signing_ready,
-    npub_for_account_id, resolve_account, terminal_safe_json_display, unix_now_seconds,
-    validate_relay_url,
+    npub_for_account_id, resolve_account, terminal_safe_json_display, validate_relay_url,
 };
 
 pub(crate) async fn profile_command(
@@ -70,10 +69,10 @@ pub(crate) async fn profile_command_with_runtime(
             // naive publish of just the passed flags overwrites the whole
             // profile and silently wipes every unset field. Reject the
             // no-flags call outright (it would publish an empty {} and erase
-            // everything), then fetch the current published profile, overlay
-            // only the provided fields, and publish the merged result. This
-            // mirrors the relays-add replaceable-list flow (fetch current,
-            // merge, refuse to clobber when the relay has no current event).
+            // everything), refuse when the relay has no current event, then
+            // publish the current profile with only the provided fields
+            // changed. The relay can be behind what this device has seen, so
+            // the runtime picks the version to change.
             if name.is_none()
                 && display_name.is_none()
                 && about.is_none()
@@ -85,8 +84,7 @@ pub(crate) async fn profile_command_with_runtime(
             }
             let relay = relay.ok_or(WnError::MissingRelay)?;
             let endpoint = TransportEndpoint(validate_relay_url(&relay)?);
-            let mut profile = app
-                .directory()
+            app.directory()
                 .fetch_current_user_profile_for_account_id(
                     &account.account_id_hex,
                     vec![endpoint.clone()],
@@ -96,30 +94,19 @@ pub(crate) async fn profile_command_with_runtime(
                     account_id: account.account_id_hex.clone(),
                     source_relays: vec![endpoint.0.clone()],
                 })?;
-            if let Some(name) = name {
-                profile.name = Some(name);
-            }
-            if let Some(display_name) = display_name {
-                profile.display_name = Some(display_name);
-            }
-            if let Some(about) = about {
-                profile.about = Some(about);
-            }
-            if let Some(picture) = picture {
-                profile.picture = Some(picture);
-            }
-            if let Some(nip05) = nip05 {
-                profile.nip05 = Some(nip05);
-            }
-            if let Some(lud16) = lud16 {
-                profile.lud16 = Some(lud16);
-            }
-            profile.created_at = unix_now_seconds();
-            profile.source_relays = Vec::new();
-            runtime
-                .publish_user_profile(
+            let profile = runtime
+                .update_user_profile(
                     &account.label,
-                    profile.clone(),
+                    |current| UserProfileMetadata {
+                        name: name.or(current.name),
+                        display_name: display_name.or(current.display_name),
+                        about: about.or(current.about),
+                        picture: picture.or(current.picture),
+                        nip05: nip05.or(current.nip05),
+                        lud16: lud16.or(current.lud16),
+                        source_relays: Vec::new(),
+                        ..current
+                    },
                     AccountRelayListBootstrap::new(vec![endpoint.clone()], vec![endpoint]),
                 )
                 .await?;

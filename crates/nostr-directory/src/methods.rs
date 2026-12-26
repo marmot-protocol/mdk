@@ -357,13 +357,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     ///
     /// kind:0 is a replaceable event, so a fresh publish overwrites the prior
     /// one entirely. Callers that perform partial updates (CLI `profile
-    /// update`) must read the current value here and overlay only the fields
-    /// they intend to change, otherwise unset fields are silently wiped. The
-    /// shape mirrors [`Self::fetch_current_account_relay_list_status_for_account_id`]:
+    /// update`) must ask here first and overlay only the fields they intend
+    /// to change, otherwise unset fields are silently wiped. The shape mirrors
+    /// [`Self::fetch_current_account_relay_list_status_for_account_id`]:
     /// returns `Ok(None)` when the selected relays hold no fresh profile event
     /// for the account so the caller can refuse to clobber an unconfirmed
-    /// remote state instead of publishing a partial replacement. The fetched
-    /// profile is cached in the local directory on success.
+    /// remote state instead of publishing a partial replacement.
+    ///
+    /// The relays can be behind what this device has already seen. The fetched
+    /// profile is cached in the local directory unless that holds a newer one,
+    /// so the version to overlay is the directory's, read after this returns.
     pub async fn fetch_current_user_profile_for_account_id(
         &self,
         account_id_hex: &str,

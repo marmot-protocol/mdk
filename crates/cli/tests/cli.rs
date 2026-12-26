@@ -14,8 +14,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,7 +28,9 @@ use marmot_app::{
 };
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::local_relay::LocalRelay;
-use nostr_sdk::local_relay::{LocalRelayBuilder, WritePolicy, WritePolicyResult};
+use nostr_sdk::local_relay::{
+    LocalRelayBuilder, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+};
 use serde_json::Value;
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -3727,6 +3730,73 @@ fn profile_update_merges_provided_flags_with_current_published_profile() {
         persisted.display_name.as_deref(),
         Some(original_display_name.as_str())
     );
+}
+
+/// The relay can be behind a change from another device, and this device can
+/// see that change while the command waits for the relay. An update of any
+/// older profile would undo it.
+#[test]
+fn profile_update_edits_the_newest_profile_this_device_has_seen() {
+    /// Shows this device a newer profile when the relay is asked for one the
+    /// second time. The command asks if there is a profile, then to save.
+    #[derive(Clone, Debug, Default)]
+    struct SeenMeanwhile {
+        asked: Arc<AtomicUsize>,
+        newer: Arc<OnceLock<(PathBuf, String, UserProfileMetadata)>>,
+    }
+
+    impl QueryPolicy for SeenMeanwhile {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut nostr::prelude::Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = QueryPolicyResult> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let for_a_profile = query
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&nostr::prelude::Kind::Metadata));
+                if let Some((home, account, newer)) = self.newer.get()
+                    && for_a_profile
+                    && self.asked.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    MarmotApp::with_relays(home, Vec::new())
+                        .directory()
+                        .remember_directory_profile(account, newer)
+                        .expect("see the newer profile");
+                }
+                QueryPolicyResult::Accept
+            })
+        }
+    }
+
+    let meanwhile = SeenMeanwhile::default();
+    let relay =
+        TestRelay::from_local_builder(LocalRelay::builder().query_policy(meanwhile.clone()));
+    let home = tempfile::tempdir().expect("tempdir");
+    let created = create_account_with_relays(home.path(), relay.url(), relay.url());
+    let account = created["account_id"].as_str().expect("created account id");
+    let on_the_relay = fetch_remote_profile(home.path(), account, relay.url());
+    let newer = UserProfileMetadata {
+        name: Some("elsewhere".to_owned()),
+        created_at: on_the_relay.created_at + 1,
+        ..on_the_relay
+    };
+    meanwhile
+        .newer
+        .set((home.path().to_owned(), account.to_owned(), newer))
+        .expect("one newer profile");
+
+    let updated = cli(home.path())
+        .relay(relay.url())
+        .run(&["profile", "update", "--about", "here"]);
+    assert_eq!(updated["profile"]["name"], "elsewhere");
+
+    let verify_home = tempfile::tempdir().expect("verify tempdir");
+    let persisted = fetch_remote_profile(verify_home.path(), account, relay.url());
+    assert_eq!(persisted.name.as_deref(), Some("elsewhere"));
+    assert_eq!(persisted.about.as_deref(), Some("here"));
 }
 
 #[test]

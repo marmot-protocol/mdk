@@ -3,7 +3,6 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::TransportEndpoint;
 use clap::Parser;
@@ -1035,13 +1034,6 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
             "warning": warning,
         }),
     })
-}
-
-pub(crate) fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub(crate) fn profile_display_name(profile: Option<&UserProfileMetadata>) -> Option<String> {
