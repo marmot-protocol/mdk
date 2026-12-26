@@ -13271,7 +13271,7 @@ mod tests {
         client
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn conversation_capture_retries_while_a_unit_owns_the_client() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = alice_app(&dir);
@@ -13316,7 +13316,7 @@ mod tests {
     /// While a unit holds the client, a hydration request for groups the
     /// latest published version shows hydrated is acknowledged at once from
     /// that version; the mutation before it stays deferred (mdk#3273 PR 4).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn a_hydration_request_needing_none_is_acknowledged_while_work_is_held() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = alice_app(&dir);
@@ -13469,7 +13469,7 @@ mod tests {
         assert!(ack.state.awaiting_hydration(&group_ids).is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn held_work_preserves_catch_up_barrier_across_pending_and_channel() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = alice_app(&dir);
@@ -14627,7 +14627,7 @@ mod tests {
         reserve_prepared_group_image_upload(&media_http, "upload-1").unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn media_http_capacity_stays_reserved_until_completion_is_consumed() {
         let (media_http, mut completions) = media_http_context(1);
         let permit = reserve_media_http(&media_http);
@@ -14986,7 +14986,7 @@ mod tests {
         assert_eq!(status.last_error_kind.as_deref(), Some("blob_store"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn dropping_media_http_context_cancels_active_work_and_releases_capacity() {
         struct CancellationWitness(Option<oneshot::Sender<()>>);
 
@@ -15557,7 +15557,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn receive_tail_schedules_pending_push_gossip_without_awaiting_publish() {
         let dir = tempfile::tempdir().unwrap();
         let account = AccountHome::open(dir.path())

@@ -458,7 +458,7 @@ mod tests {
         ));
         runtime.shutdown().await;
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn user_blocks_private_legacy_interop_and_unreadable_event_preserves_state() {
         let dir = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relays(dir.path(), vec![]);
