@@ -1255,7 +1255,7 @@ allows it, counting each canonical URL once:
 | `InboxRelayFailing` | `Warning` | Some inbox entries are `Failing`, beside at least one usable inbox relay: each refused to serve this account's inbox when checked | the failing entries | `RemoveInboxRelay` | none |
 | `InboxRelayUnreachable` | `Warning` | Some inbox entries have been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks, beside at least one other usable inbox relay | the unreachable entries | `RemoveInboxRelay` | max unhealthy seconds / `43200` |
 | `InboxRelayRestrictsSenders` | `Warning` | Allowed inbox relays advertise NIP-11 `auth_required`, `payment_required`, or `restricted_writes`, beside at least one usable inbox relay | restricted inbox entries | `RemoveInboxRelay` | none |
-| `RelayEventLimitTooSmall` | `Warning` (< 128 KiB) / `Notice` (< 512 KiB) | Allowed account relays have `effective_max_event_bytes` below 128 KiB (`Warning`) or in 128 KiB..512 KiB (`Notice`); emitted separately per severity tier when both buckets match; never emitted when unknown | matching account relays | `RemoveInboxRelay` and/or `RemoveNip65Relay` (by role) | smallest limit bytes / `131072` (`Warning`) or `524288` (`Notice`) |
+| `RelayEventLimitTooSmall` | `Warning` (Inbox < 128 KiB, NIP-65-only < 64 KiB) / `Notice` (Inbox < 512 KiB) | Allowed account relays have `effective_max_event_bytes` below their role's framing-adjusted floor (`threshold - 10` so advertised 64 KiB / 128 KiB / 512 KiB `max_message_length` values pass): Inbox `< 128 KiB - 10` (`Warning`) or `128 KiB - 10..512 KiB - 10` (`Notice`), NIP-65-only `< 64 KiB - 10` (`Warning` only); emitted separately per severity tier (at most one `Warning` and one `Notice`); never emitted when unknown | matching account relays | `RemoveInboxRelay` and/or `RemoveNip65Relay` (dual-role relays include `RemoveNip65Relay` only below the 64 KiB NIP-65 floor) | smallest limit bytes / `131072` (`Warning` when any Inbox relay is affected), `65536` (`Warning` when only NIP-65-only relays are affected), or `524288` (Inbox `Notice`) |
 | `SingleInboxRelay` | `Notice` | Exactly one inbox entry is usable (allowed, not `Failing`, and not persistently unreachable): an invitation sent through the list reaches this device at most there | that relay | `AddInboxRelay` | `1` / `2` |
 | `TooManyInboxRelays` | `Notice` (> 4) / `Warning` (> 10) | The published inbox list names more allowed relays than recommended (MDK truncates inbox checks and fanout at 16) | allowed inbox entries | `TrimInboxRelays` | allowed inbox count / `4` |
 | `TooManyRelays` | `Notice` (> 8) / `Warning` (> 16) | Combined inbox and NIP-65 lists name more distinct relays than recommended | every row | `TrimRelays` | total count / `8` |
@@ -1293,9 +1293,9 @@ dismissals for the account and returns the updated `AccountRelayHealthFfi`. Both
 
 `propose_relay_repair(account_ref, scope)` computes a `RelayRepairProposalFfi` purely from locally held kind `10050`
 (inbox) and kind `10002` (NIP-65) lists, dial policy, persisted relay health checks, cached NIP-11 capabilities
-(flagging `< 128 KiB` event limits, inbox sender restrictions, and `> 22`-bit PoW, ranking `< 512 KiB` and moderate-PoW
-entries first during excess trims, and filtering replacement defaults by the same capability rules), and deployment
-defaults. It performs zero network I/O and never signs or publishes, so remote or host signers (NIP-46, Amber) are
+(flagging framing-adjusted `< 128 KiB` inbox and `< 64 KiB` NIP-65 event limits, inbox sender restrictions, and
+`> 22`-bit PoW, ranking `< 512 KiB` inbox headroom and moderate-PoW entries first during excess trims, and filtering
+replacement defaults by the same per-role capability rules), and deployment defaults. It performs zero network I/O and never signs or publishes, so remote or host signers (NIP-46, Amber) are
 never prompted while previewing. `scope` selects `All`, `InboxOnly`, or `Nip65Only`. The returned `mode` is `Applicable` (ready to confirm),
 `NoChanges` (held lists already match the recommended plan), or `ManualReview` (for example when fewer than two
 repair-eligible inbox relays would remain, when a held event was truncated or has malformed relay tags, or when a
