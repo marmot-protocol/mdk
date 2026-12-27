@@ -13,7 +13,7 @@ use cgka_traits::TransportEndpoint;
 use storage_sqlite::SqliteSharedStorage;
 
 use crate::{
-    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError, MarmotApp, SqlcipherDatabaseKind,
+    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError, MarmotApp, SqlcipherDatabaseKind, lock,
 };
 use crate::{ProductFamily, ProductUnit};
 use marmot_observability::ProductOperation;
@@ -243,11 +243,7 @@ impl MarmotApp {
 
     #[cfg(test)]
     pub(crate) fn directory_cache_cached_for_test(&self, label: &str) -> bool {
-        self.inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(label)
+        lock(&self.account_context(label).open.directory).is_some()
     }
 
     pub fn account_relay_list_status(
@@ -297,8 +293,7 @@ impl MarmotApp {
         )
     }
 
-    /// The account's cache, from the handle map or opened under the storage
-    /// gate.
+    /// The account's cache, already open or opened here under the storage gate.
     fn open_directory_cache(
         &self,
         label: &str,
@@ -306,14 +301,8 @@ impl MarmotApp {
         local_signing: bool,
     ) -> Result<DirectoryCache, AppError> {
         self.ensure_storage_open("directory cache")?;
-        let cached = || {
-            self.inner
-                .directory_caches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(label)
-                .cloned()
-        };
+        let context = self.account_context(label);
+        let cached = || lock(&context.open.directory).clone();
         if let Some(cache) = cached() {
             return Ok(cache);
         }
@@ -325,8 +314,8 @@ impl MarmotApp {
         )
         .entered();
         let path = self.directory_cache_path(label);
-        let lock = crate::sqlcipher::database_open_lock(&path);
-        let database = lock.lock();
+        let open_lock = crate::sqlcipher::database_open_lock(&path);
+        let database = open_lock.lock();
         if let Some(cache) = cached() {
             return Ok(cache);
         }
@@ -354,12 +343,7 @@ impl MarmotApp {
         // Registering under `lifecycle` is what keeps this cache reachable by
         // a later `close_storage`; see `MarmotApp::begin_storage_open`.
         self.inner.root_closers.register(&lifecycle, cache.closer());
-        let mut caches = self
-            .inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(caches.entry(label.to_owned()).or_insert(cache).clone())
+        Ok(lock(&context.open.directory).get_or_insert(cache).clone())
     }
 
     pub(crate) fn directory_caches(&self) -> Result<Vec<DirectoryCache>, AppError> {

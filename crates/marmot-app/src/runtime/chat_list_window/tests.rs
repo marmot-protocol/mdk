@@ -273,12 +273,13 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
     assert!(sub.snapshot.has_more_after);
     assert_eq!(f.runtime.events.receiver_count(), before + 1);
     assert!(
-        f.app
-            .inner
-            .chat_list_projection_warmed
+        !f.app
+            .account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_empty(),
+            .was_ever_prepared(),
         "bounded path must not warm a legacy full list"
     );
     assert!(matches!(
@@ -1009,12 +1010,13 @@ async fn initial_open_repairs_multiple_base_batches_without_a_worker_or_full_lis
         ChatPresentationRead::Pending
     ));
     assert!(
-        f.app
-            .inner
-            .chat_list_projection_warmed
+        !f.app
+            .account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_empty()
+            .was_ever_prepared()
     );
     f.runtime.shutdown_and_close().await.unwrap();
 }
@@ -1101,12 +1103,13 @@ async fn group_source_changes_refresh_selected_display_without_legacy_rebuild() 
     })
     .await;
     assert!(
-        f.app
-            .inner
-            .chat_list_projection_warmed
+        !f.app
+            .account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_empty()
+            .was_ever_prepared()
     );
     f.runtime.shutdown_and_close().await.unwrap();
 }

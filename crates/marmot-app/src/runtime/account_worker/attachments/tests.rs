@@ -99,11 +99,7 @@ use marmot_account::AccountHome;
 use storage_sqlite::{StoredAccountGroup, StoredAccountState, StoredAppEvent};
 
 fn alice_cached(app: &MarmotApp) -> bool {
-    app.inner
-        .account_storages
-        .lock()
-        .unwrap()
-        .contains_key("alice")
+    app.account_storage_cached_for_test("alice")
 }
 
 fn attachment_app(dir: &std::path::Path, config: MarmotAppConfig) -> MarmotApp {
@@ -3344,7 +3340,7 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         // 1. Prepare an encrypted media upload, occupy the single blocking
         // thread so `SendStaging::open` queues behind `blocker`, evict caches,
         // and verify `WorkerTaskScope::end()` waits for staging to drain
-        // without reopening `account_storages`.
+        // without reopening the account's storage.
         let (upload_http, _finish) = client
             .prepare_encrypted_media_upload(
                 &group,
@@ -3569,7 +3565,7 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     .await
     .unwrap();
     // Hold a pre-opened handle for post-drain verification so we can verify
-    // `app.account_storages` stayed evicted without repopulating it.
+    // the account's cached storage stayed evicted without repopulating it.
     let verify_storage = app.account_storage("alice").unwrap();
 
     let (http, _completions) = context();

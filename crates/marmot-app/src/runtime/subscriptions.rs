@@ -480,8 +480,7 @@ pub struct TimelineWindowHandle {
 }
 
 pub(super) struct TimelineWindowSource {
-    pub(super) storages: Arc<StdMutex<crate::AccountStorages>>,
-    pub(super) label: String,
+    pub(super) context: Arc<crate::account_context::AccountContext>,
     pub(super) storage: storage_sqlite::SqliteAccountStorage,
     pub(super) policy: Arc<crate::TimelineReadPolicy>,
     pub(super) hydrate_preview: Arc<dyn Fn(&mut ChatListRow) + Send + Sync>,
@@ -489,8 +488,13 @@ pub(super) struct TimelineWindowSource {
 }
 
 impl TimelineWindowSource {
-    fn lock_current(&self) -> Result<std::sync::MutexGuard<'_, crate::AccountStorages>, AppError> {
-        MarmotApp::lock_current_account_storage(&self.storages, &self.label, &self.storage)
+    fn lock_current(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<storage_sqlite::SqliteAccountStorage>>, AppError>
+    {
+        self.context
+            .open
+            .lock_current_storage(&self.storage)
             .ok_or_else(|| {
                 StorageError::Closed("timeline store evicted; reopen the subscription".into())
                     .into()
@@ -1940,8 +1944,7 @@ impl MarmotAppRuntime {
                 pruned_upper_bound: None,
             })),
             source: Arc::new(TimelineWindowSource {
-                storages: app.inner.account_storages.clone(),
-                label: account_label,
+                context: app.account_context(&account_label),
                 storage: policy_storage.clone(),
                 policy,
                 hydrate_preview: Arc::new(move |row| preview_app.hydrate_chat_list_row(Some(row))),

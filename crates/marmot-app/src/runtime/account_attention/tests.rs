@@ -84,23 +84,15 @@ impl Fixture {
     }
 
     fn assert_not_warmed(&self) {
-        assert!(
-            self.app()
-                .inner
-                .chat_list_projection_warmed
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        for label in ["alice", self.bob.label.as_str()] {
+            let context = self.app().account_context(label);
+            assert!(!context.open.chat_list.lock().unwrap().was_ever_prepared());
+        }
     }
 
     fn evict_alice(&self) {
-        self.app()
-            .inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .remove("alice");
+        let context = self.app().account_context("alice");
+        *context.open.storage.lock().unwrap() = None;
     }
 
     fn corrupt_bob_record(&self) -> (std::path::PathBuf, Vec<u8>) {

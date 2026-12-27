@@ -10465,9 +10465,10 @@ mod idle_checkpoint_tests {
         let probe = crate::tests::fault_connection(&app);
         async fn idle_checkpoint(app: &crate::MarmotApp, client: &mut crate::AppClient) -> bool {
             {
-                let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
-                let generation = staleness.generation("alice");
-                staleness.record_rebuilt("alice", generation);
+                let context = app.account_context("alice");
+                let mut list = context.open.chat_list.lock().unwrap();
+                let generation = list.generation();
+                list.record_prepared(generation);
             }
             assert!(
                 client
@@ -10475,11 +10476,12 @@ mod idle_checkpoint_tests {
                     .await
                     .is_ok()
             );
-            app.inner
-                .chat_list_projection_stale
+            app.account_context("alice")
+                .open
+                .chat_list
                 .lock()
                 .unwrap()
-                .is_stale("alice")
+                .is_stale()
         }
         // Settle what the open and the create left pending.
         client

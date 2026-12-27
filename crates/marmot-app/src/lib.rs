@@ -602,7 +602,6 @@ use key_package_records::{
 use key_package_records::{
     fresh_or_cached_key_package, select_key_packages_from_records, validated_cached_key_package,
 };
-use nostr_directory::DirectoryCache;
 use nostr_directory::display_name_for_profile;
 
 /// Once-only marker for the open/upgrade backfill that derives
@@ -756,8 +755,6 @@ impl MarmotApp {
 
 const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<usize>());
 
-type AccountStorages = HashMap<String, SqliteAccountStorage>;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TimelineReadRevision {
     prune: u64,
@@ -888,7 +885,8 @@ pub(crate) struct MarmotAppInner {
     pub(crate) storage_lifecycle: Arc<RwLock<()>>,
     /// What [`MarmotApp::close_storage`] closes: every resource in the root that
     /// can hold a file lock, registered when it opens under
-    /// `storage_lifecycle`. The handle caches below only serve lookups.
+    /// `storage_lifecycle`. The handles in `account_contexts` and
+    /// `shared_storage` only serve lookups.
     pub(crate) root_closers: root_closers::RootClosers,
     pub(crate) audit_export_lifecycle: audit_export_lifecycle::AuditExportLifecycle,
     pub(crate) relay_urls: Vec<String>,
@@ -903,20 +901,10 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_session_clock: Option<crate::test_support::ManualSessionClock>,
     pub(crate) config: MarmotAppConfig,
-    pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
-    /// One encrypted media store per account (mdk#2314), over that account's
-    /// cached storage handle. Its in-flight set and sweep cursor are per
-    /// instance, so every caller shares this one.
-    pub(crate) account_media_stores: Arc<Mutex<HashMap<String, AccountMediaStore>>>,
-    /// What this process's legacy attachment migration batches saw, per
-    /// account (mdk#2314 step 6). Dropped with the account's media store.
-    pub(crate) legacy_media_migrations:
-        Arc<Mutex<HashMap<String, media::legacy_migration::SharedLegacyMigration>>>,
     /// Closers for handles outside the storage caches; `close_storage` runs
     /// them all.
     pub(crate) close_registry: Arc<close_registry::CloseRegistry>,
     pub(crate) account_session_owners: Arc<Mutex<HashSet<String>>>,
-    pub(crate) directory_caches: Arc<Mutex<HashMap<String, DirectoryCache>>>,
     /// What the directory keeps between calls; [`MarmotApp::directory`] shares it
     /// with every service it builds.
     pub(crate) directory_state: nostr_directory::DirectoryState,
@@ -989,9 +977,9 @@ pub(crate) struct MarmotAppInner {
     /// device group's removal of this device does not unlink it (mdk#2628
     /// D67).
     pub(crate) signing_out_accounts: Arc<Mutex<HashMap<String, usize>>>,
-    pub(crate) account_state_ready: Arc<Mutex<HashSet<String>>>,
-    pub(crate) chat_list_projection_warmed: Arc<Mutex<HashSet<String>>>,
-    pub(crate) chat_list_projection_stale: Arc<Mutex<ChatListStaleness>>,
+    /// Held while an account's state is prepared for use, and while what is open for
+    /// an account is dropped: one at a time, whichever account it is.
+    pub(crate) account_preparation: Arc<Mutex<()>>,
     pub(crate) audit_log_source: Arc<Mutex<AuditLogSource>>,
     pub(crate) audit_recorders: Arc<Mutex<HashMap<String, audit_log::AuditRecorderSlot>>>,
     pub(crate) product_analytics: marmot_observability::ProductRecorder,
@@ -2530,12 +2518,8 @@ impl MarmotApp {
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
-                account_storages: Arc::new(Mutex::new(HashMap::new())),
-                account_media_stores: Arc::new(Mutex::new(HashMap::new())),
-                legacy_media_migrations: Arc::default(),
                 close_registry: Default::default(),
                 account_session_owners: Arc::new(Mutex::new(HashSet::new())),
-                directory_caches: Arc::new(Mutex::new(HashMap::new())),
                 directory_state: nostr_directory::DirectoryState::default(),
                 #[cfg(test)]
                 directory_test_clock: None,
@@ -2575,9 +2559,7 @@ impl MarmotApp {
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
-                account_state_ready: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_warmed: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_stale: Arc::default(),
+                account_preparation: Arc::default(),
                 audit_log_source: Arc::default(),
                 audit_recorders: Arc::default(),
                 product_analytics,
@@ -2643,11 +2625,7 @@ impl MarmotApp {
 
     #[cfg(test)]
     fn account_storage_cached_for_test(&self, label: &str) -> bool {
-        self.inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(label)
+        lock(&self.account_context(label).open.storage).is_some()
     }
 
     #[cfg(test)]
@@ -8416,22 +8394,14 @@ impl MarmotApp {
                 MAX_SEEN_EVENT_IDS,
                 TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
             )?;
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate(&state.label);
+        lock(&self.account_context(&state.label).open.chat_list).invalidate();
         Ok(())
     }
 
     /// Rebuild `label`'s chat list on its next read and wake presentation,
     /// without writing anything.
     pub(crate) fn invalidate_chat_list_projection(&self, label: &str) {
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate(label);
+        lock(&self.account_context(label).open.chat_list).invalidate();
         self.inner.presentation_signals.wake_account(label);
     }
 
@@ -8509,11 +8479,7 @@ impl MarmotApp {
         // another dirty group; a later full-list query performs that rebuild.
         // A single-row refresh does not prove the full projection is warmed.
         if has_other_dirty_groups {
-            self.inner
-                .chat_list_projection_stale
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .invalidate(&delta.label);
+            lock(&self.account_context(&delta.label).open.chat_list).invalidate();
         }
         Ok(row)
     }
@@ -8549,16 +8515,7 @@ impl MarmotApp {
             Ok::<_, AppError>(result?.did_delete())
         })?;
         self.inner.presentation_signals.wake_account(label);
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate(label);
-        self.inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
+        lock(&self.account_context(label).open.chat_list).invalidate();
         Ok(deleted)
     }
 
@@ -8612,12 +8569,9 @@ impl MarmotApp {
         .entered();
         let account = self.account_home().account(account_ref)?;
         let label = account.label.as_str();
-        let mut ready = self
-            .inner
-            .account_state_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if ready.contains(label) {
+        let _preparation = lock(&self.inner.account_preparation);
+        let context = self.account_context(label);
+        if context.open.ready.load(Ordering::Acquire) {
             return Ok(account);
         }
         #[cfg(test)]
@@ -8632,7 +8586,7 @@ impl MarmotApp {
         self.account_storage(label)?
             .app_storage()
             .ensure_account_projection_with_identity(label, &account.account_id_hex)?;
-        ready.insert(label.to_owned());
+        context.open.ready.store(true, Ordering::Release);
         Ok(account)
     }
 
@@ -8666,29 +8620,17 @@ impl MarmotApp {
         account: &AccountSummary,
         pinned: Option<&SqliteAccountStorage>,
     ) -> Result<(), AppError> {
+        let context = self.account_context(&account.label);
         // The generation this rebuild covers. An invalidation while it runs
         // moves the generation past it, so the list stays stale for the
         // next read instead of the rebuild clearing a mark it never saw.
         let (stale, generation) = {
-            let staleness = self
-                .inner
-                .chat_list_projection_stale
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                staleness.is_stale(&account.label),
-                staleness.generation(&account.label),
-            )
+            let list = lock(&context.open.chat_list);
+            if list.is_current() {
+                return Ok(());
+            }
+            (list.is_stale(), list.generation())
         };
-        let warmed = self
-            .inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&account.label);
-        if warmed && !stale {
-            return Ok(());
-        }
         let storage = match pinned {
             Some(store) => store.app_storage(),
             None => self.account_storage(&account.label)?.app_storage(),
@@ -8705,33 +8647,13 @@ impl MarmotApp {
                 hook();
             }
         });
-        // An evicted folder store cannot mark its replacement's projection warm.
-        let _stores = if let Some(store) = pinned {
-            let stores = self
-                .inner
-                .account_storages
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !stores
-                .get(&account.label)
-                .is_some_and(|cached| cached.shares_connection_with(store))
-            {
-                return Ok(());
-            }
-            Some(stores)
-        } else {
-            None
-        };
-        self.inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(account.label.clone());
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record_rebuilt(&account.label, generation);
+        // An evicted folder store cannot mark its replacement's list prepared.
+        // The current one stays in place until the mark is set.
+        let current = pinned.map(|store| context.open.lock_current_storage(store));
+        if matches!(current, Some(None)) {
+            return Ok(());
+        }
+        lock(&context.open.chat_list).record_prepared(generation);
         Ok(())
     }
 
@@ -8968,15 +8890,20 @@ impl MarmotApp {
         // Empty the lookup caches so nothing reaches a closed handle through
         // them, but keep their handles alive until the closers below have
         // closed them explicitly rather than by a last drop.
-        let account_storages = self
-            .inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .map(|(label, storage)| {
-                let _ = self.inner.presentation_signals.account_resets.send(label);
-                storage
+        let contexts = lock(&self.inner.account_contexts)
+            .iter()
+            .map(|(label, context)| (label.clone(), context.clone()))
+            .collect::<Vec<_>>();
+        let account_storages = contexts
+            .iter()
+            .filter_map(|(label, context)| {
+                let storage = lock(&context.open.storage).take()?;
+                let _ = self
+                    .inner
+                    .presentation_signals
+                    .account_resets
+                    .send(label.clone());
+                Some(storage)
             })
             .collect::<Vec<_>>();
         // Latch every database closed first: a media sweep waiting on a
@@ -8987,23 +8914,13 @@ impl MarmotApp {
         // Registered handles (media stores) close with the databases. Media
         // files hold no locks; closing stops media I/O at the same instant.
         let registered_closed = self.inner.close_registry.close_all();
-        self.inner
-            .account_media_stores
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.inner
-            .legacy_media_migrations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        let directory_caches = self
-            .inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .map(|(_, cache)| cache)
+        let directory_caches = contexts
+            .iter()
+            .map(|(_, context)| {
+                *lock(&context.open.media_store) = None;
+                *lock(&context.open.legacy_media_migration) = Default::default();
+                lock(&context.open.directory).take()
+            })
             .collect::<Vec<_>>();
         let shared_storage = self
             .inner
@@ -9158,13 +9075,7 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> media::legacy_migration::SharedLegacyMigration {
-        self.inner
-            .legacy_media_migrations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(label.to_owned())
-            .or_default()
-            .clone()
+        lock(&self.account_context(label).open.legacy_media_migration).clone()
     }
 
     /// The account's encrypted media store over `storage`, the caller's
@@ -9180,28 +9091,18 @@ impl MarmotApp {
         storage: &SqliteAccountStorage,
     ) -> Result<AccountMediaStore, AppError> {
         let _lifecycle = self.begin_storage_open("media store")?;
-        let mut stores = self
-            .inner
-            .account_media_stores
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context = self.account_context(label);
+        let mut current = lock(&context.open.media_store);
         // Only the account's current handle may own its store. Removal drops
         // the cached handle before it evicts the store under this lock, so a
         // caller still holding an evicted handle can neither recreate a store
         // after removal nor replace (and close) a reopened account's store.
-        let current = self
-            .inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .is_some_and(|cached| cached.shares_connection_with(storage));
-        if !current {
+        if context.open.lock_current_storage(storage).is_none() {
             return Err(AppError::from(cgka_traits::StorageError::Closed(
                 "media store unavailable: account storage handle was evicted".into(),
             )));
         }
-        if let Some(store) = stores.get(label).filter(|store| {
+        if let Some(store) = current.as_ref().filter(|store| {
             !store.is_closed()
                 && store
                     .catalog()
@@ -9219,8 +9120,7 @@ impl MarmotApp {
         self.inner
             .close_registry
             .register(media_close_key(label), move || closing.close());
-        stores.insert(label.to_owned(), store.clone());
-        Ok(store)
+        Ok(current.insert(store).clone())
     }
 
     /// The account's storage if it is already open, and only while app
@@ -9228,12 +9128,7 @@ impl MarmotApp {
     /// that `shutdown_and_close` or a removal let go of.
     pub(crate) fn open_account_storage(&self, label: &str) -> Option<SqliteAccountStorage> {
         self.ensure_storage_open("account storage").ok()?;
-        self.inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .cloned()
+        lock(&self.account_context(label).open.storage).clone()
     }
 
     /// Observe account-open admission before analytics or cache locks; preserve the original storage result.
@@ -9279,14 +9174,9 @@ impl MarmotApp {
         probe: &startup_diagnostics::NativeStartupProbe,
     ) -> Result<SqliteAccountStorage, AppError> {
         self.ensure_storage_open("account storage")?;
-        if let Some(storage) = self
-            .inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .cloned()
-        {
+        let context = self.account_context(label);
+        let cached = || lock(&context.open.storage).clone();
+        if let Some(storage) = cached() {
             return Ok(storage);
         }
         probe.record_history();
@@ -9299,19 +9189,12 @@ impl MarmotApp {
         )
         .entered();
         let path = self.account_storage_path(label);
-        let lock = sqlcipher::database_open_lock(&path);
+        let open_lock = sqlcipher::database_open_lock(&path);
         probe.phase(NativeStartupStage::DatabaseOpenLock);
-        let database = lock.lock();
+        let database = open_lock.lock();
         // Another opener may have filled the cache while we waited. Hold the
         // database guard through key selection, migrations and publication.
-        if let Some(storage) = self
-            .inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .cloned()
-        {
+        if let Some(storage) = cached() {
             return Ok(storage);
         }
         probe.phase(NativeStartupStage::AccountResolution);
@@ -9405,15 +9288,7 @@ impl MarmotApp {
         self.inner
             .root_closers
             .register(&lifecycle, storage.closer());
-        let mut storages = self
-            .inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(storages
-            .entry(label.to_owned())
-            .or_insert_with(|| storage.clone())
-            .clone())
+        Ok(lock(&context.open.storage).get_or_insert(storage).clone())
     }
 
     pub(crate) fn record_account_app_event(
@@ -10081,30 +9956,18 @@ impl MarmotApp {
         label: &str,
         storage: &SqliteAccountStorage,
     ) -> bool {
-        Self::lock_current_account_storage(&self.inner.account_storages, label, storage).is_some()
-    }
-
-    /// Hold the cache entry stable until the caller publishes its result.
-    fn lock_current_account_storage<'a>(
-        storages: &'a Mutex<AccountStorages>,
-        label: &str,
-        storage: &SqliteAccountStorage,
-    ) -> Option<std::sync::MutexGuard<'a, AccountStorages>> {
-        let storages = storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        storages
-            .get(label)
-            .is_some_and(|cached| cached.shares_connection_with(storage))
-            .then_some(storages)
+        self.account_context(label)
+            .open
+            .lock_current_storage(storage)
+            .is_some()
     }
 
     fn rollback_unpublished_account_setup(&self, account: &AccountSummary) -> Result<(), AppError> {
         let label = &account.label;
-        let mut ready = self.lock_account_state_for_cache_eviction();
+        let preparation = self.lock_account_preparation_for_eviction();
         self.with_account_opens_blocked(label, || {
             self.account_home().rollback_account_setup(account, || {
-                self.drop_account_caches_with_ready(label, &mut ready);
+                self.drop_account_caches_under(&preparation, label);
                 self.remove_account_key_package_artifacts(label)
             })
         })
@@ -10122,11 +9985,11 @@ impl MarmotApp {
         label: &str,
         remove: impl FnOnce(&AccountHome) -> Result<T, AccountHomeError>,
     ) -> Result<T, AppError> {
-        let mut ready = self.lock_account_state_for_cache_eviction();
+        let preparation = self.lock_account_preparation_for_eviction();
         self.with_account_opens_blocked(label, || {
-            self.drop_account_caches_with_ready(label, &mut ready);
+            self.drop_account_caches_under(&preparation, label);
             // Every account shares this lock, and deleting files takes time.
-            drop(ready);
+            drop(preparation);
             self.remove_account_key_package_artifacts(label)?;
             Ok(remove(&self.account_home())?)
         })
@@ -10134,7 +9997,7 @@ impl MarmotApp {
 
     /// Run `work` while no caller can open either of `label`'s databases.
     ///
-    /// Lock order: account readiness, these open locks, then AccountHome's
+    /// Lock order: `account_preparation`, these open locks, then AccountHome's
     /// mutation lock, which an opener takes to load an external signer's
     /// secret. `work` must not wait for storage admission: `close_storage`
     /// may be waiting there for an opener that waits here.
@@ -10146,30 +10009,23 @@ impl MarmotApp {
         work()
     }
 
-    fn lock_account_state_for_cache_eviction(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn lock_account_preparation_for_eviction(&self) -> std::sync::MutexGuard<'_, ()> {
         #[cfg(test)]
         ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
             if let Some(signal) = signal.take() {
                 let _ = signal.send(());
             }
         });
-        self.inner
-            .account_state_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.inner.account_preparation)
     }
 
-    /// Evict every in-memory handle and warm flag bound to `label`, for an
-    /// account that stays on disk. To delete the account as well, call
-    /// [`Self::evict_and_remove_account`].
+    /// Let go of what is open for `label`, for an account that stays on disk. To
+    /// delete the account as well, call [`Self::evict_and_remove_account`].
     fn drop_account_caches(&self, label: &str) {
-        self.drop_account_caches_with_ready(
-            label,
-            &mut self.lock_account_state_for_cache_eviction(),
-        );
+        self.drop_account_caches_under(&self.lock_account_preparation_for_eviction(), label);
     }
 
-    fn drop_account_caches_with_ready(&self, label: &str, ready: &mut HashSet<String>) {
+    fn drop_account_caches_under(&self, _preparation: &std::sync::MutexGuard<'_, ()>, label: &str) {
         // Close live bounded windows before a label can bind to another store.
         let _ = self
             .inner
@@ -10182,43 +10038,27 @@ impl MarmotApp {
                 .relay_plane
                 .evict_account_publish_client(&account.account_id_hex);
         }
-        self.inner
-            .account_storages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
+        let context = self.account_context(label);
+        let account_context::OpenAccount {
+            storage,
+            media_store,
+            legacy_media_migration,
+            directory,
+            ready,
+            chat_list,
+        } = &context.open;
+        *lock(storage) = None;
         {
             // Evict and close under one lock, so no creator can observe the
             // empty entry before the latch is tripped.
-            let mut stores = self
-                .inner
-                .account_media_stores
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            stores.remove(label);
+            let mut store = lock(media_store);
+            *store = None;
             self.inner.close_registry.close(&media_close_key(label));
         }
-        self.inner
-            .legacy_media_migrations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
-        self.inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
-        ready.remove(label);
-        self.inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .forget(label);
+        *lock(legacy_media_migration) = Default::default();
+        *lock(directory) = None;
+        ready.store(false, Ordering::Release);
+        lock(chat_list).invalidate();
     }
 
     fn shared_storage_path(&self) -> PathBuf {
@@ -10818,50 +10658,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// Per-account chat-list invalidation, as generations rather than a flag.
-/// Each invalidation advances the account's generation; a rebuild records
-/// the generation it snapshotted before it read anything. The list is stale
-/// while the generation is ahead of the last one rebuilt, so an invalidation
-/// that lands during a rebuild survives it (mdk#2923).
-#[derive(Default)]
-struct ChatListStaleness(HashMap<String, (u64, u64)>);
-
-impl ChatListStaleness {
-    /// Make `label`'s next read rebuild its chat list.
-    fn invalidate(&mut self, label: &str) {
-        let (generation, _) = self.0.entry(label.to_owned()).or_default();
-        *generation += 1;
-    }
-
-    /// Whether an invalidation is newer than `label`'s last rebuild.
-    fn is_stale(&self, label: &str) -> bool {
-        self.0
-            .get(label)
-            .is_some_and(|(generation, rebuilt)| generation > rebuilt)
-    }
-
-    /// The generation a rebuild starting now covers.
-    fn generation(&self, label: &str) -> u64 {
-        self.0.get(label).map_or(0, |(generation, _)| *generation)
-    }
-
-    /// A rebuild that snapshotted `generation` finished. Concurrent rebuilds
-    /// can finish out of order, so the newest snapshot wins.
-    fn record_rebuilt(&mut self, label: &str, generation: u64) {
-        if let Some((_, rebuilt)) = self.0.get_mut(label) {
-            *rebuilt = (*rebuilt).max(generation);
-        }
-    }
-
-    /// `label`'s caches were evicted. Advances the generation like an
-    /// invalidation instead of removing it, so generations never go back:
-    /// a refresh of the evicted incarnation still running holds an older
-    /// snapshot and can never mark a later invalidation rebuilt.
-    fn forget(&mut self, label: &str) {
-        self.invalidate(label);
-    }
 }
 
 #[derive(Clone)]
@@ -11879,6 +11675,13 @@ fn observe_public_indexer_outcomes(
             "public directory indexer publication was incomplete"
         );
     }
+}
+
+/// Lock `mutex`, whether or not a holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: impl AsRef<Path>) -> Result<T, AppError> {
