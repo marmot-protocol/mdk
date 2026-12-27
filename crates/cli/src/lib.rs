@@ -1796,7 +1796,7 @@ mod tests {
     use marmot_app::{
         AppMessageRecord, DurationHistogramSnapshot, HistogramBucket, NostrAdapterMetrics,
         RelayDeliverySpread, RelayDeliveryStats, RelayLatencyStats, RelayPlaneHealth,
-        RelayRefusalStats, RelaySyncSnapshot, RelayTelemetrySnapshot,
+        RelayRecoveryStats, RelayRefusalStats, RelaySyncSnapshot, RelayTelemetrySnapshot,
         SubscriptionRefusalDisposition, SubscriptionRouteKind,
     };
 
@@ -1852,6 +1852,12 @@ mod tests {
                     count: 2,
                 }],
             },
+            recovery: vec![RelayRecoveryStats {
+                relay_index: 0,
+                failures: 4,
+                cooldown_escalations: 1,
+                unit_breaks: 1,
+            }],
             health: RelayPlaneHealth {
                 sdk_backed: true,
                 total_relays: 1,
@@ -2028,6 +2034,7 @@ mod tests {
         assert!(plain.contains("relay#0"));
         assert!(plain.contains("first_deliverer=75%"));
         assert!(plain.contains("eose_p50=100ms"));
+        assert!(plain.contains("recovery_failures=4 cooldown_escalations=1 unit_breaks=1"));
         assert!(plain.contains("relay#0 inbox auth-required dropped x2"));
         assert!(
             !plain.contains("wss://") && !plain.contains("ws://"),
@@ -2049,6 +2056,10 @@ mod tests {
             "auth-required"
         );
         assert_eq!(output.json["sync"]["refusals"][0]["route_kind"], "inbox");
+        assert_eq!(output.json["recovery"][0]["relay_index"], 0);
+        assert_eq!(output.json["recovery"][0]["failures"], 4);
+        assert_eq!(output.json["recovery"][0]["cooldown_escalations"], 1);
+        assert_eq!(output.json["recovery"][0]["unit_breaks"], 1);
         assert_eq!(output.json["health"]["connected"], 1);
     }
 

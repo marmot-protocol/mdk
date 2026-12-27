@@ -83,6 +83,7 @@ binding.
 | `relay_eose_latency_ms` | histogram | `RelaySyncSnapshot.eose` (currently aggregate) | sync speed |
 | `relay_first_deliverer_rate` | ratio | new: how often this relay delivered a copy first | redundancy value |
 | `relay_delivery_count` / `relay_redundant_count` | counters | adapter inbound path | reliability |
+| `relay_recovery_failures` / `relay_recovery_cooldown_escalations` / `relay_recovery_unit_breaks` | counters | recovery runner settlement -> adapter per-relay telemetry | history-recovery reliability (separate from group stalls) |
 | `relay_publish_accept` / `relay_publish_reject` (by kind) | counters | publish path / `NostrAdapterMetrics` | write health, kind policy |
 | `relay_connection_success_rate` | ratio | `NostrSdkRelayHealth` | connectivity |
 | `cross_relay_spread_ms` | histogram | `RelayDeliverySpread` (global, not per-relay) | population delivery jitter → quiescence |

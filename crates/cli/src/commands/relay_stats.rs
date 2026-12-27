@@ -2,7 +2,8 @@
 
 use marmot_app::{
     DurationHistogramSnapshot, MarmotApp, MarmotAppRuntime, RelayDeliverySpread,
-    RelayDeliveryStats, RelayLatencyStats, RelaySyncSnapshot, RelayTelemetrySnapshot,
+    RelayDeliveryStats, RelayLatencyStats, RelayRecoveryStats, RelaySyncSnapshot,
+    RelayTelemetrySnapshot,
 };
 
 use crate::{CommandOutput, WnError};
@@ -94,7 +95,7 @@ pub(crate) fn relay_stats_plain(snapshot: &RelayTelemetrySnapshot) -> String {
         relay_stats_percentile(&sync.eose, 0.5),
     ));
 
-    let per_relay = relay_stats_per_relay_rows(spread, sync);
+    let per_relay = relay_stats_per_relay_rows(spread, sync, &snapshot.recovery);
     if per_relay.is_empty() {
         lines.push("per-relay: none observed yet".to_owned());
     } else {
@@ -139,17 +140,19 @@ pub(crate) fn relay_stats_plain(snapshot: &RelayTelemetrySnapshot) -> String {
     lines.join("\n")
 }
 
-/// Join the per-relay delivery attribution and sync-timing rows by opaque relay
-/// index into one line per relay.
+/// Join the per-relay delivery attribution, sync-timing, and recovery failure
+/// rows by opaque relay index into one line per relay.
 fn relay_stats_per_relay_rows(
     spread: &RelayDeliverySpread,
     sync: &RelaySyncSnapshot,
+    recovery: &[RelayRecoveryStats],
 ) -> Vec<String> {
     let mut indices: Vec<u32> = spread
         .per_relay
         .iter()
         .map(|stats| stats.relay_index)
         .chain(sync.per_relay.iter().map(|stats| stats.relay_index))
+        .chain(recovery.iter().map(|stats| stats.relay_index))
         .collect();
     indices.sort_unstable();
     indices.dedup();
@@ -165,7 +168,8 @@ fn relay_stats_per_relay_rows(
                 .per_relay
                 .iter()
                 .find(|stats| stats.relay_index == index);
-            relay_stats_per_relay_line(index, delivery, latency)
+            let recovery = recovery.iter().find(|stats| stats.relay_index == index);
+            relay_stats_per_relay_line(index, delivery, latency, recovery)
         })
         .collect()
 }
@@ -174,6 +178,7 @@ fn relay_stats_per_relay_line(
     index: u32,
     delivery: Option<&RelayDeliveryStats>,
     latency: Option<&RelayLatencyStats>,
+    recovery: Option<&RelayRecoveryStats>,
 ) -> String {
     let mut parts = vec![format!("  relay#{index}")];
     if let Some(delivery) = delivery {
@@ -191,6 +196,12 @@ fn relay_stats_per_relay_line(
             "first_event_p50={} eose_p50={}",
             relay_stats_percentile(&latency.first_event, 0.5),
             relay_stats_percentile(&latency.eose, 0.5),
+        ));
+    }
+    if let Some(recovery) = recovery {
+        parts.push(format!(
+            "recovery_failures={} cooldown_escalations={} unit_breaks={}",
+            recovery.failures, recovery.cooldown_escalations, recovery.unit_breaks,
         ));
     }
     parts.join(" ")

@@ -119,11 +119,17 @@ fn build_export_batch_labels_only_resolved_relays() {
                 eose_latency: hist(1),
                 delivered_first: 3,
                 delivered_later: 1,
+                recovery_failures: 5,
+                recovery_cooldown_escalations: 2,
+                recovery_unit_breaks: 1,
             },
             // Index 1 has no resolved label, so it must be skipped entirely.
             RelayRollupEntry {
                 relay_index: 1,
                 delivered_first: 9,
+                recovery_failures: 7,
+                recovery_cooldown_escalations: 3,
+                recovery_unit_breaks: 2,
                 ..Default::default()
             },
         ],
@@ -150,7 +156,7 @@ fn build_export_batch_labels_only_resolved_relays() {
         .iter()
         .filter(|point| point.relay.is_some())
         .collect();
-    assert_eq!(relay_points.len(), 5, "unresolved relays add no series");
+    assert_eq!(relay_points.len(), 8, "unresolved relays add no series");
     for (name, value) in [
         (metric_names::FIRST_EVENT_LATENCY, histogram(2, 100)),
         (metric_names::EOSE_LATENCY, histogram(1, 50)),
@@ -159,6 +165,18 @@ fn build_export_batch_labels_only_resolved_relays() {
         (
             metric_names::FIRST_DELIVERER_RATE,
             ExportMetricValue::Gauge(0.75),
+        ),
+        (
+            metric_names::RECOVERY_FAILURES,
+            ExportMetricValue::Counter(5),
+        ),
+        (
+            metric_names::RECOVERY_COOLDOWN_ESCALATIONS,
+            ExportMetricValue::Counter(2),
+        ),
+        (
+            metric_names::RECOVERY_UNIT_BREAKS,
+            ExportMetricValue::Counter(1),
         ),
     ] {
         let points: Vec<_> = relay_points
@@ -196,9 +214,59 @@ fn build_export_batch_labels_only_resolved_relays() {
                 && point.name != metric_names::EOSE_LATENCY
                 && point.name != metric_names::DELIVERY_COUNT
                 && point.name != metric_names::REDUNDANT_COUNT
-                && point.name != metric_names::FIRST_DELIVERER_RATE)
+                && point.name != metric_names::FIRST_DELIVERER_RATE
+                && point.name != metric_names::RECOVERY_FAILURES
+                && point.name != metric_names::RECOVERY_COOLDOWN_ESCALATIONS
+                && point.name != metric_names::RECOVERY_UNIT_BREAKS)
             .all(|point| point.relay.is_none())
     );
+}
+
+#[test]
+fn recovery_failure_counters_delta_from_zero_baseline_under_relay_label() {
+    let resolution = RelayLabelResolution::from_pairs([(
+        RelayIndex(0),
+        TransportEndpoint("wss://flaky.example/".into()),
+    )]);
+    let rollup_at = |failures, escalations, breaks| RelayTelemetryRollup {
+        relays: vec![RelayRollupEntry {
+            relay_index: 0,
+            delivered_first: 1,
+            recovery_failures: failures,
+            recovery_cooldown_escalations: escalations,
+            recovery_unit_breaks: breaks,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let baseline_batch = build_export_batch(&rollup_at(0, 0, 0), &resolution);
+    let next_batch = build_export_batch(&rollup_at(4, 2, 1), &resolution);
+    let exporter = exporter(&MarmotRelayPlane::full_history());
+
+    let (first, _) =
+        exporter.since_baseline(baseline_batch, &Default::default(), &Default::default());
+    let (second, _) = exporter.since_baseline(next_batch, &Default::default(), &Default::default());
+
+    for (name, expected_first, expected_second) in [
+        (metric_names::RECOVERY_FAILURES, 0, 4),
+        (metric_names::RECOVERY_COOLDOWN_ESCALATIONS, 0, 2),
+        (metric_names::RECOVERY_UNIT_BREAKS, 0, 1),
+    ] {
+        let p1 = first
+            .points
+            .iter()
+            .find(|p| p.name == name && p.relay.as_deref() == Some("wss://flaky.example/"))
+            .unwrap_or_else(|| panic!("missing baseline {name}"));
+        assert_eq!(p1.value, ExportMetricValue::Counter(expected_first));
+
+        let p2 = second
+            .points
+            .iter()
+            .find(|p| p.name == name && p.relay.as_deref() == Some("wss://flaky.example/"))
+            .unwrap_or_else(|| panic!("missing delta {name}"));
+        assert_eq!(p2.value, ExportMetricValue::Counter(expected_second));
+    }
 }
 
 #[test]

@@ -49,7 +49,7 @@ use transport_nostr_adapter::sweep::{
 };
 
 use super::select::{BegunBatchEntry, SweepPlan};
-use super::{RecoveryRunnerPolicy, RunnerHost, UnitKey, WorkerTurn};
+use super::{RecoveryRunnerPolicy, RunnerHost, SettlementEscalation, UnitKey, WorkerTurn};
 
 /// Why staging refused a slice and stopped the sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -871,7 +871,12 @@ pub(super) fn stage_and_settle_batch_route(
     staged_input: &BatchRouteStage,
     bytes_already_charged: bool,
     policy: &RecoveryRunnerPolicy,
-) -> StorageResult<(QuantumReport, RecoveryUnitOutcome, Option<RecoveryUnit>)> {
+) -> StorageResult<(
+    QuantumReport,
+    RecoveryUnitOutcome,
+    Option<RecoveryUnit>,
+    SettlementEscalation,
+)> {
     let fetched_bytes = staged_input.fetched_bytes;
     let charge_bytes = if bytes_already_charged {
         0
@@ -895,7 +900,7 @@ pub(super) fn stage_and_settle_batch_route(
         stop: None,
     };
 
-    let (outcome, unit) = turn.app.with_transaction(|| {
+    let (outcome, unit, escalation) = turn.app.with_transaction(|| {
         match &staged_input.deliveries {
             Some(deliveries) => {
                 let staged = turn.app.stage_recovery_slice(
@@ -926,7 +931,7 @@ pub(super) fn stage_and_settle_batch_route(
         }
         settle(turn, plan, &report, policy)
     })?;
-    Ok((report, outcome, unit))
+    Ok((report, outcome, unit, escalation))
 }
 
 /// The outcome table (section 3 of the plan) for one quantum. `rate_limited`
@@ -1018,7 +1023,11 @@ pub(super) fn settle(
     plan: &SweepPlan,
     report: &QuantumReport,
     policy: &RecoveryRunnerPolicy,
-) -> StorageResult<(RecoveryUnitOutcome, Option<RecoveryUnit>)> {
+) -> StorageResult<(
+    RecoveryUnitOutcome,
+    Option<RecoveryUnit>,
+    SettlementEscalation,
+)> {
     let still_owed = if report.newly_covered_seconds == 0 && report.end == SweepEnd::Finished {
         planned_ranges_owe(turn.app, plan)?
     } else {
@@ -1045,7 +1054,7 @@ pub(super) fn settle(
         )
     };
     if plan.best_effort {
-        return Ok((outcome, None));
+        return Ok((outcome, None, SettlementEscalation::default()));
     }
     let key = &plan.key;
     // A sweep that stopped on a second its relay cannot prove stops there
@@ -1057,7 +1066,28 @@ pub(super) fn settle(
         _ => None,
     };
     let route_pacing = classify_route_pacing(outcome, report, policy);
-    let unit = turn.app.with_transaction(|| {
+    let relay_failure = matches!(
+        outcome,
+        RecoveryUnitOutcome::Unreachable
+            | RecoveryUnitOutcome::RateLimited
+            | RecoveryUnitOutcome::Refused
+            | RecoveryUnitOutcome::NoProgress
+    );
+    let checks_cooldown = matches!(
+        outcome,
+        RecoveryUnitOutcome::Unreachable | RecoveryUnitOutcome::RateLimited
+    );
+    let (unit, escalation) = turn.app.with_transaction(|| {
+        let before_health = if checks_cooldown {
+            turn.app.recovery_relay_health(&key.relay)?
+        } else {
+            None
+        };
+        let before_unit = if relay_failure {
+            turn.app.recovery_unit(&key.route, &key.relay)?
+        } else {
+            None
+        };
         if report.unstaged_bytes > 0 {
             // A slice that proves nothing: the bytes alone.
             turn.app.stage_recovery_slice(
@@ -1082,6 +1112,41 @@ pub(super) fn settle(
             &policy.unit,
             turn.now,
         )?;
+        let after_health = if checks_cooldown {
+            turn.app.recovery_relay_health(&key.relay)?
+        } else {
+            None
+        };
+        let cooldown =
+            super::cooldown_escalation(before_health.as_ref(), after_health.as_ref(), turn.now);
+        let was_broken = before_unit
+            .as_ref()
+            .is_some_and(|u| matches!(u.state, storage_sqlite::RecoveryUnitState::Broken(_)));
+        let was_probing = before_unit.as_ref().is_some_and(|u| {
+            matches!(u.state, storage_sqlite::RecoveryUnitState::Broken(_)) && u.probe
+        });
+        let before_backoff = before_unit.as_ref().map_or(0, |u| u.backoff_step);
+        let (unit_broken, probes_exhausted) = match unit.state {
+            storage_sqlite::RecoveryUnitState::Broken(reason) if !was_broken => {
+                (Some(reason), None)
+            }
+            storage_sqlite::RecoveryUnitState::Broken(reason)
+                if was_probing
+                    && !unit.probe
+                    && before_backoff <= policy.unit.max_broken_probes
+                    && unit.backoff_step > policy.unit.max_broken_probes =>
+            {
+                (None, Some((reason, unit.backoff_step)))
+            }
+            _ => (None, None),
+        };
+        let escalation = SettlementEscalation {
+            outcome: Some(outcome),
+            relay_failure,
+            cooldown,
+            unit_broken,
+            probes_exhausted,
+        };
         // The slicing only seeds the next quantum's first request, so a failed
         // write costs one resize and never changes the settled outcome. Wrap it
         // in a savepoint so a fault rolls back only the slicing update without
@@ -1100,9 +1165,9 @@ pub(super) fn settle(
         {
             super::log_failure("slicing", error);
         }
-        Ok(unit)
+        Ok((unit, escalation))
     })?;
-    Ok((outcome, Some(unit)))
+    Ok((outcome, Some(unit), escalation))
 }
 
 /// Whether the unit's durable debt still overlaps any planned range.
@@ -1266,7 +1331,7 @@ mod tests {
         };
         app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
             .unwrap();
-        let (report, outcome, _) =
+        let (report, outcome, _, _) =
             stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
         assert_eq!(report.newly_covered_seconds, 10);
         assert_eq!(outcome, RecoveryUnitOutcome::Advanced);
@@ -1274,7 +1339,7 @@ mod tests {
         // Re-running on already-covered ranges reports 0 newly covered seconds and NothingOwed.
         app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
             .unwrap();
-        let (repeat_report, repeat_outcome, _) =
+        let (repeat_report, repeat_outcome, _, _) =
             stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
         assert_eq!(repeat_report.newly_covered_seconds, 0);
         assert_eq!(repeat_outcome, RecoveryUnitOutcome::NothingOwed);

@@ -916,6 +916,16 @@ impl RunnerHost for AccountRunnerHost {
                     .min()
             })
     }
+
+    async fn record_recovery_failure(
+        &self,
+        relay: &str,
+        failure: transport_nostr_adapter::RelayRecoveryFailure,
+    ) {
+        self.relay_plane
+            .record_relay_recovery_failure(&TransportEndpoint(relay.to_owned()), failure)
+            .await;
+    }
 }
 
 /// Admit one staged delivery through the account's recovered-ingest path. An

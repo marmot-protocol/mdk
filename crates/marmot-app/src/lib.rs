@@ -521,8 +521,8 @@ pub use transport_nostr::{
 use transport_nostr_adapter::parse_nip65_relay_set;
 pub use transport_nostr_adapter::{
     DurationHistogramSnapshot, HistogramBucket, NostrAdapterMetrics, RelayDeliverySpread,
-    RelayDeliveryStats, RelayLabelResolution, RelayLatencyStats, RelayRefusalStats,
-    RelaySyncSnapshot, SubscriptionRefusalDisposition, SubscriptionRouteKind,
+    RelayDeliveryStats, RelayLabelResolution, RelayLatencyStats, RelayRecoveryStats,
+    RelayRefusalStats, RelaySyncSnapshot, SubscriptionRefusalDisposition, SubscriptionRouteKind,
 };
 
 /// Member selection and the operation performed with the eligible members.

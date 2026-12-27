@@ -105,7 +105,8 @@ pub use telemetry::rollup_from_snapshots;
 pub use cgka_traits::TransportPublishTarget;
 #[cfg(test)]
 pub use transport_nostr_adapter::{
-    DurationHistogramSnapshot, NostrAdapterMetrics, RelayDeliverySpread, RelaySyncSnapshot,
+    DurationHistogramSnapshot, NostrAdapterMetrics, RelayDeliverySpread, RelayRecoveryFailure,
+    RelayRecoveryStats, RelaySyncSnapshot,
 };
 
 pub const ACCOUNT_DELIVERY_BUFFER: usize = 1024;
@@ -2285,8 +2286,24 @@ impl MarmotRelayPlane {
             metrics: adapter.metrics().await,
             delivery_spread: adapter.delivery_spread().await,
             sync: adapter.relay_sync().await,
+            recovery: adapter.relay_recovery().await,
             health: self.relay_health().await,
         }
+    }
+
+    /// Record one required-relay history recovery failure against `endpoint`'s
+    /// opaque device-local relay index.
+    #[doc(hidden)]
+    pub async fn record_relay_recovery_failure(
+        &self,
+        endpoint: &TransportEndpoint,
+        failure: transport_nostr_adapter::RelayRecoveryFailure,
+    ) {
+        self.inner
+            .transport
+            .adapter
+            .record_recovery_failure(endpoint, failure)
+            .await;
     }
 
     /// Resolve opaque relay indices to relay endpoints — the export label
@@ -2329,9 +2346,10 @@ impl MarmotRelayPlane {
         let adapter = &self.inner.transport.adapter;
         let spread = adapter.delivery_spread().await;
         let sync = adapter.relay_sync().await;
+        let recovery = adapter.relay_recovery().await;
         let metrics = adapter.metrics().await;
         let health = self.relay_health().await;
-        rollup_from_snapshots(spread, sync, metrics, health)
+        rollup_from_snapshots(spread, sync, recovery, metrics, health)
     }
 
     #[doc(hidden)]

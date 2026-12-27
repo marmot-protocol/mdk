@@ -1788,3 +1788,113 @@ async fn paused_parked_group_epoch_advance_persists_settled_capture_fence_withou
         "persisted fence must survive losing live counts on restart"
     );
 }
+
+/// Regression for #2257's >256-event follow-up: on a non-NIP-77 relay holding
+/// more than 256 events after an older missing commit, an epoch-gap sweep
+/// pages across multiple slices, admits oldest-first so the missing commit is
+/// delivered even when a later slice fails, never certifies coverage for any
+/// partial or failed slice, and resumes cleanly once the relay recovers.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_sweep_pages_past_256_events_oldest_first_and_never_certifies_failed_pages() {
+    let (account, clock, start, route) = epoch_group();
+    let count: u64 = 300;
+    let floor = start - count;
+    let events = every([1; 32], floor, start, 1);
+    assert_eq!(events.len(), 300);
+    let missing_commit = &events[0];
+    assert_eq!(missing_commit.created_at.as_secs(), floor);
+
+    account.goal(&route, floor);
+    account.arm_gap();
+
+    let owned = epoch_route(&route, &[RELAY], 0x0a);
+    // Cap 100 without NIP-77 forces multi-slice plain-REQ paging across >256 events.
+    let relay = ModelRelay::new(RELAY, caps(100, false))
+        .with_events(events.clone())
+        .build();
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    host.tails.stand(&route, RELAY, start);
+
+    // Slice width of 90s proves each 90-event page under cap=100, requiring at
+    // least 4 pages across the 300-event window. Hold on the 3rd request so
+    // page 1 (containing the oldest missing commit) and page 2 succeed, then
+    // the relay drops mid-sweep.
+    let mut policy = test_policy();
+    policy.sweep.initial_delta = 90;
+    policy.sweep.max_delta = 90;
+    let (mut owner, handle) = runner(&host, policy);
+
+    relay.gate.hold_from(2);
+    let stepping = tokio::spawn(async move {
+        let step = owner.step().await;
+        (owner, step)
+    });
+    wait_until("third page request", WAIT, || relay.gate.waiting() == 1).await;
+    relay.set_reachable(false);
+    relay.gate.open();
+    let (mut owner, partial) = stepping.await.unwrap();
+    assert_eq!(ran(partial).outcome, Outcome::Advanced);
+
+    // Failed/unfetched suffix must NEVER be certified as covered.
+    assert!(
+        !account.covers(&route, RELAY, floor, start - 1),
+        "partial/failed multi-page sweep must never certify the unfetched suffix"
+    );
+    let remaining_debt = account.debt(&route, RELAY, start - 1);
+    assert!(
+        !remaining_debt.is_empty(),
+        "unfetched suffix past the failed page must remain owed"
+    );
+
+    // Admitting staged history delivers the older missing commit first, in
+    // strict oldest-first order, even while the newer suffix is still owed.
+    while account.admitted_events() == 0 {
+        owner.step().await;
+    }
+    let partial_admitted = account.admitted();
+    assert!(
+        partial_admitted.is_sorted(),
+        "partial admission must be strictly oldest-first"
+    );
+    assert_eq!(
+        partial_admitted[0],
+        (
+            missing_commit.created_at.as_secs(),
+            missing_commit.id.to_bytes().to_vec(),
+        ),
+        "older missing commit beyond 256 newer events must be admitted first"
+    );
+
+    // Once the relay recovers, the sweep resumes from the uncertified frontier
+    // across the remaining pages (>256 events total) and covers the full window.
+    relay.set_reachable(true);
+    handle.relay_reconnected(RELAY);
+    for _ in 0..32 {
+        if account.covers(&route, RELAY, floor, start - 1) && account.admitted_events() == count {
+            break;
+        }
+        if let Step::Idle { next_due: Some(at) } = owner.step().await {
+            clock.advance_to(at);
+        }
+    }
+
+    assert!(
+        account.covers(&route, RELAY, floor, start - 1),
+        "resumed multi-page sweep must certify full coverage once all pages succeed"
+    );
+    assert!(
+        relay.queries().len() >= 4,
+        "300 events at cap=100 must page across at least 4 slices, got {}",
+        relay.queries().len()
+    );
+    let mut expected: Vec<(u64, Vec<u8>)> = events
+        .iter()
+        .map(|ev| (ev.created_at.as_secs(), ev.id.to_bytes().to_vec()))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        account.admitted(),
+        expected,
+        "all 300 events must be admitted strictly oldest-first"
+    );
+}

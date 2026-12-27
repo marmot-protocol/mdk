@@ -148,8 +148,8 @@ pub use sdk_client::{
 pub use telemetry::{
     DurationHistogramSnapshot, HistogramBucket, RelayDeliverySpread, RelayDeliveryStats,
     RelayDeliveryTelemetry, RelayExportConsent, RelayIndex, RelayIndexRegistry,
-    RelayLabelResolution, RelayLatencyStats, RelayRefusalStats, RelaySyncSnapshot,
-    RelaySyncTelemetry,
+    RelayLabelResolution, RelayLatencyStats, RelayRecoveryFailure, RelayRecoveryStats,
+    RelayRecoveryTelemetry, RelayRefusalStats, RelaySyncSnapshot, RelaySyncTelemetry,
 };
 
 const DELIVERY_BUFFER: usize = 1024;
@@ -1571,6 +1571,29 @@ impl NostrTransportAdapter {
             "snapshotting relay sync timing"
         );
         self.state.read().await.sync.snapshot()
+    }
+
+    /// Record one required-relay history recovery failure under `endpoint`'s
+    /// opaque [`RelayIndex`].
+    pub async fn record_recovery_failure(
+        &self,
+        endpoint: &TransportEndpoint,
+        failure: RelayRecoveryFailure,
+    ) {
+        let mut state = self.state.write().await;
+        let relay = state.relay_index.index_for(endpoint);
+        state.recovery.record_failure(relay, failure);
+    }
+
+    /// Aggregate per-relay history recovery failure snapshot, ascending by
+    /// opaque [`RelayIndex`]. Privacy-safe: no relay URLs.
+    pub async fn relay_recovery(&self) -> Vec<RelayRecoveryStats> {
+        tracing::trace!(
+            target: "transport_nostr_adapter::adapter",
+            method = "relay_recovery",
+            "snapshotting relay recovery telemetry"
+        );
+        self.state.read().await.recovery.snapshot()
     }
 
     /// Initial-sync gate: whether every endpoint of `subscription_id` has
@@ -5540,6 +5563,7 @@ struct AdapterState {
     relay_index: RelayIndexRegistry,
     telemetry: RelayDeliveryTelemetry,
     sync: RelaySyncTelemetry,
+    recovery: RelayRecoveryTelemetry,
     wall_clock: WallClockSource,
 }
 

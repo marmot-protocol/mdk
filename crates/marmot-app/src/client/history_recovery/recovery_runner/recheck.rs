@@ -53,7 +53,8 @@ use super::compare::{CompareFacts, ComparePlan, local_items, recorded_caps};
 use super::quantum::{QuantumReport, classify};
 use super::select::{Candidate, RelaySurveyHealth, relay_health, route_pacing_for, suspended};
 use super::{
-    DebtTurn, RecoveryRunnerPolicy, RunnerRoute, UnitKey, WorkerTurn, fetch_route, recovery_caps,
+    DebtTurn, RecoveryRunnerPolicy, RunnerRoute, SettlementEscalation, UnitKey, WorkerTurn,
+    fetch_route, recovery_caps,
 };
 
 /// One re-check quantum's plan. Not `Debug`: it carries its unit.
@@ -73,6 +74,8 @@ pub(super) struct RecheckSettled {
     pub(super) complete: bool,
     /// The pass moved on: it finished or certified a window.
     pub(super) moved: bool,
+    /// Relay failure/cooldown transitions observed inside the committed settle.
+    pub(super) escalation: SettlementEscalation,
 }
 
 /// When the unit's pass falls due.
@@ -501,7 +504,22 @@ pub(super) fn settle(
     let complete = facts.end == CompareEnd::Finished && report.stop.is_none();
     let moved = complete || facts.checked_through.is_some();
     let route_pacing = classify_route_pacing(outcome, report, complete, moved, policy);
-    turn.app.with_transaction(|| {
+    let relay_failure = matches!(
+        outcome,
+        RecoveryUnitOutcome::Unreachable
+            | RecoveryUnitOutcome::RateLimited
+            | RecoveryUnitOutcome::Refused
+    ) || (outcome == RecoveryUnitOutcome::NoProgress && !complete && !moved);
+    let checks_cooldown = matches!(
+        outcome,
+        RecoveryUnitOutcome::Unreachable | RecoveryUnitOutcome::RateLimited
+    );
+    let cooldown = turn.app.with_transaction(|| {
+        let before_health = if checks_cooldown {
+            turn.app.recovery_relay_health(&key.relay)?
+        } else {
+            None
+        };
         if report.unstaged_bytes > 0 {
             turn.app.stage_recovery_slice(
                 &RecoveryStagedSlice {
@@ -524,6 +542,13 @@ pub(super) fn settle(
             &policy.unit,
             turn.now,
         )?;
+        let after_health = if checks_cooldown {
+            turn.app.recovery_relay_health(&key.relay)?
+        } else {
+            None
+        };
+        let cooldown =
+            super::cooldown_escalation(before_health.as_ref(), after_health.as_ref(), turn.now);
         if moved {
             turn.app.record_recovery_recheck(
                 &key.route,
@@ -534,11 +559,18 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        Ok::<_, cgka_traits::storage::StorageError>(())
+        Ok::<_, cgka_traits::storage::StorageError>(cooldown)
     })?;
     Ok(RecheckSettled {
         outcome,
         complete,
         moved,
+        escalation: SettlementEscalation {
+            outcome: Some(outcome),
+            relay_failure,
+            cooldown,
+            unit_broken: None,
+            probes_exhausted: None,
+        },
     })
 }

@@ -912,6 +912,80 @@ pub struct RelayRefusalStats {
     pub count: u64,
 }
 
+/// One relay-attributed history recovery failure event recorded against a
+/// relay's opaque [`RelayIndex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayRecoveryFailure {
+    /// Whether this failure entered or stepped up persistent relay cooldown.
+    pub cooldown_escalated: bool,
+    /// Whether this failure transitioned a `(route, relay)` unit into `Broken`.
+    pub unit_broken: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RecoveryTally {
+    failures: u64,
+    cooldown_escalations: u64,
+    unit_breaks: u64,
+}
+
+/// Local, aggregate per-relay history recovery failure recorder.
+///
+/// Keyed by opaque [`RelayIndex`] so device-local snapshots never carry relay
+/// URLs. Diagnostic only; must never feed convergence or scheduling decisions.
+#[derive(Clone, Debug, Default)]
+pub struct RelayRecoveryTelemetry {
+    per_relay: HashMap<RelayIndex, RecoveryTally>,
+}
+
+impl RelayRecoveryTelemetry {
+    /// Record one required-relay history recovery failure and any cooldown
+    /// escalation or unit break that settled with it.
+    pub fn record_failure(&mut self, relay: RelayIndex, failure: RelayRecoveryFailure) {
+        let tally = self.per_relay.entry(relay).or_default();
+        tally.failures = tally.failures.saturating_add(1);
+        if failure.cooldown_escalated {
+            tally.cooldown_escalations = tally.cooldown_escalations.saturating_add(1);
+        }
+        if failure.unit_broken {
+            tally.unit_breaks = tally.unit_breaks.saturating_add(1);
+        }
+    }
+
+    /// Aggregate, privacy-safe snapshot ascending by opaque relay index.
+    pub fn snapshot(&self) -> Vec<RelayRecoveryStats> {
+        let mut per_relay: Vec<RelayRecoveryStats> = self
+            .per_relay
+            .iter()
+            .map(|(relay, tally)| RelayRecoveryStats {
+                relay_index: relay.0,
+                failures: tally.failures,
+                cooldown_escalations: tally.cooldown_escalations,
+                unit_breaks: tally.unit_breaks,
+            })
+            .collect();
+        per_relay.sort_unstable_by_key(|stats| stats.relay_index);
+        per_relay
+    }
+}
+
+/// Per-relay history recovery failure and escalation counts for one relay.
+///
+/// Opaque device-local relay index and aggregate counts only: no relay URLs,
+/// account ids, group ids, or route ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRecoveryStats {
+    /// Opaque device-local relay index.
+    pub relay_index: u32,
+    /// Required-relay history recovery quanta that failed on this relay.
+    pub failures: u64,
+    /// Transitions where this relay entered or stepped up persistent recovery
+    /// cooldown.
+    pub cooldown_escalations: u64,
+    /// Transitions where a `(route, relay)` recovery unit broke.
+    pub unit_breaks: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,6 +1399,51 @@ mod tests {
         assert_eq!(telem.subscription_synced("reissued"), Some(true));
         assert_eq!(telem.subscription_synced("unrelated"), Some(true));
         assert_eq!(telem.subscription_synced("new"), None);
+    }
+
+    #[test]
+    fn recovery_telemetry_aggregates_failures_escalations_and_breaks_per_opaque_index() {
+        let mut telem = RelayRecoveryTelemetry::default();
+        telem.record_failure(B, RelayRecoveryFailure::default());
+        telem.record_failure(
+            B,
+            RelayRecoveryFailure {
+                cooldown_escalated: true,
+                unit_broken: false,
+            },
+        );
+        telem.record_failure(
+            A,
+            RelayRecoveryFailure {
+                cooldown_escalated: false,
+                unit_broken: true,
+            },
+        );
+        telem.record_failure(
+            B,
+            RelayRecoveryFailure {
+                cooldown_escalated: true,
+                unit_broken: true,
+            },
+        );
+
+        assert_eq!(
+            telem.snapshot(),
+            vec![
+                RelayRecoveryStats {
+                    relay_index: A.0,
+                    failures: 1,
+                    cooldown_escalations: 0,
+                    unit_breaks: 1,
+                },
+                RelayRecoveryStats {
+                    relay_index: B.0,
+                    failures: 3,
+                    cooldown_escalations: 2,
+                    unit_breaks: 1,
+                },
+            ]
+        );
     }
 
     /// Literal occupied buckets and sums, independent of the recorder under
