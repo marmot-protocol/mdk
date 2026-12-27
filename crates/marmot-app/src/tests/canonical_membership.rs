@@ -1050,7 +1050,9 @@ async fn termination_then_restoration_preserves_failed_sends_and_archive() {
         );
         assert!(
             !storage
-                .apply_group_push_token(&account_group_push_token_from_app(&withdrawn))
+                .apply_group_push_token(&crate::conversions::account_group_push_token_from_app(
+                    &withdrawn
+                ))
                 .unwrap(),
             "termination/restoration must preserve peers' anti-resurrection evidence"
         );
