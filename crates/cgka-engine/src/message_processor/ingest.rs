@@ -66,6 +66,7 @@ pub(crate) struct DeferredPeelSweep<'a> {
     drain: ConvergenceDrain,
     branch_contexts: &'a [CandidateBranchPeelContext],
     past_contexts: Option<&'a PastPeelContextCache>,
+    cache_capacity_refusals: bool,
 }
 
 /// Secret-bearing, single-group cache held in the group's deferred-peel state
@@ -314,10 +315,22 @@ struct RecoveryPeel {
 
 impl<'a> DeferredPeelSweep<'a> {
     /// Ordinary live ingest: no sweep, no candidate branches, no contest.
+    /// Consults and populates the per-group deferred-peel capacity refusal cache.
     pub(crate) const LIVE: Self = Self {
         drain: ConvergenceDrain::Now,
         branch_contexts: &[],
         past_contexts: None,
+        cache_capacity_refusals: true,
+    };
+
+    /// Internal replay of already-stored raw rows (`replay_buffered_messages`):
+    /// drains immediately like live ingest, without consulting or populating
+    /// the live capacity-refusal fast path.
+    pub(crate) const REPLAY: Self = Self {
+        drain: ConvergenceDrain::Now,
+        branch_contexts: &[],
+        past_contexts: None,
+        cache_capacity_refusals: false,
     };
 
     pub(crate) fn over_branches(peel: &'a CandidateBranchPeel) -> Self {
@@ -325,12 +338,17 @@ impl<'a> DeferredPeelSweep<'a> {
             drain: ConvergenceDrain::DeferredToCaller,
             branch_contexts: &peel.contexts,
             past_contexts: None,
+            cache_capacity_refusals: false,
         }
     }
 
     pub(super) fn with_past_contexts(mut self, contexts: Option<&'a PastPeelContextCache>) -> Self {
         self.past_contexts = contexts;
         self
+    }
+
+    fn uses_capacity_refusal_cache(&self) -> bool {
+        self.cache_capacity_refusals
     }
 
     fn branch_contexts(&self) -> &'a [CandidateBranchPeelContext] {
@@ -886,11 +904,14 @@ impl<S: StorageProvider> Engine<S> {
                 }
             };
             let deferred_payload_bytes = prepared.encoded_payload.len();
-            if self.has_peel_deferred_capacity(
-                &group_id,
-                prepared.previous_payload_bytes,
-                deferred_payload_bytes,
-            )? {
+            if self
+                .peel_deferred_capacity_refusal(
+                    &group_id,
+                    prepared.previous_payload_bytes,
+                    deferred_payload_bytes,
+                )?
+                .is_none()
+            {
                 self.persist_encoded_transport_message_for_existing_group(
                     msg,
                     &group_id,
@@ -921,6 +942,14 @@ impl<S: StorageProvider> Engine<S> {
         let _ = self.sync_unrecoverable_halt_from_storage(&group_id)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
 
+        // Sample snapshot-aware generation before loading `MlsGroup` so any
+        // concurrent group or anchor write between load and refusal recording
+        // is detected before caching (matching `return_unmodified_mls_group`).
+        let pre_past_peel_gen = sweep
+            .uses_capacity_refusal_cache()
+            .then(|| self.storage.past_peel_context_generation())
+            .flatten();
+
         // Load MlsGroup from storage.
         let mut mls_group = match self.take_mls_group(&group_id) {
             Ok(Some(g)) => g,
@@ -948,6 +977,7 @@ impl<S: StorageProvider> Engine<S> {
                 return Err(EngineError::Backend(format!("load: {e:?}")));
             }
         };
+        let pre_mls_group_gen = self.mls_group_cache.peek_taken(&group_id);
 
         // Must be ingestible in current EpochState. PendingPublish / Merging
         // store the transport message for deterministic replay once the
@@ -1015,16 +1045,29 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
+        if sweep.uses_capacity_refusal_cache()
+            && self.is_cached_capacity_refusal(
+                &group_id,
+                msg,
+                current_epoch,
+                pre_mls_group_gen,
+                pre_past_peel_gen,
+            )
+        {
+            self.return_unmodified_mls_group(&group_id, mls_group);
+            return reported(self.peel_deferred_capacity_refused(&group_id, &msg.id));
+        }
+
         let live_past_contexts = if sweep.past_contexts.is_none() {
-            self.past_peel_contexts(&group_id)
+            if sweep.uses_capacity_refusal_cache() {
+                self.past_peel_contexts_if_tracked(&group_id, pre_past_peel_gen.is_some())
+            } else {
+                self.past_peel_contexts(&group_id)
+            }
         } else {
             None
         };
-        let sweep = DeferredPeelSweep {
-            drain: sweep.drain,
-            branch_contexts: sweep.branch_contexts,
-            past_contexts: sweep.past_contexts.or(live_past_contexts.as_deref()),
-        };
+        let sweep = sweep.with_past_contexts(sweep.past_contexts.or(live_past_contexts.as_deref()));
 
         // Peel only after the group and its ingest gate have been checked.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
@@ -1210,7 +1253,7 @@ impl<S: StorageProvider> Engine<S> {
                         }
                     };
                     let deferred_payload_bytes = prepared.encoded_payload.len();
-                    if !self.has_peel_deferred_capacity(
+                    if let Some(refused_resource) = self.peel_deferred_capacity_refusal(
                         &group_id,
                         prepared.previous_payload_bytes,
                         deferred_payload_bytes,
@@ -1220,6 +1263,16 @@ impl<S: StorageProvider> Engine<S> {
                             method = "ingest_group_message",
                             "peel-deferred row cap reached; dropping undecryptable input unpersisted"
                         );
+                        if sweep.uses_capacity_refusal_cache() {
+                            self.remember_capacity_refusal(
+                                &group_id,
+                                msg,
+                                current_epoch,
+                                pre_mls_group_gen,
+                                pre_past_peel_gen,
+                                refused_resource,
+                            );
+                        }
                         self.return_unmodified_mls_group(&group_id, mls_group);
                         return reported(self.peel_deferred_capacity_refused(&group_id, &msg.id));
                     }
@@ -3494,6 +3547,7 @@ mod tests {
 
         let sweep = DeferredPeelSweep::over_branches(&uncontested);
         assert!(!sweep.has_branch_contexts());
+        assert!(!sweep.uses_capacity_refusal_cache());
         assert!(matches!(
             sweep.drain_policy(),
             ConvergenceDrain::DeferredToCaller
@@ -3502,6 +3556,12 @@ mod tests {
             DeferredPeelSweep::LIVE.drain_policy(),
             ConvergenceDrain::Now
         ));
+        assert!(DeferredPeelSweep::LIVE.uses_capacity_refusal_cache());
+        assert!(matches!(
+            DeferredPeelSweep::REPLAY.drain_policy(),
+            ConvergenceDrain::Now
+        ));
+        assert!(!DeferredPeelSweep::REPLAY.uses_capacity_refusal_cache());
     }
 
     #[test]

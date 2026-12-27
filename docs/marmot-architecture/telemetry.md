@@ -193,7 +193,7 @@ are no samples, and `None` if the percentile falls in overflow.
 | `foreground_deferred_completed`, `foreground_deferred_budget_exhausted`, `foreground_deferred_normalization_pending`, `foreground_deferred_unchanged`, `foreground_deferred_errors` | Aggregate foreground outcomes. |
 | `foreground_deferred_budget_overrun_ms` | Histogram of elapsed foreground time beyond its configured monotonic budget; zero is recorded when work completes within budget. |
 | `deferred_peel_sweeps` | Aggregate deferred-peel retry sweeps. |
-| `deferred_peel_*_capacity_refusals` | Separate row-per-group, byte-per-group, and byte-per-account refusal counters. |
+| `deferred_peel_*_capacity_refusals` | Separate row-per-group, byte-per-group, and byte-per-account counters for evaluated capacity refusals (cached fast-path redeliveries under unchanged peel state and capacity skip re-evaluation and do not re-increment these counters). |
 | `deferred_peel_peak_rows_per_group`, `deferred_peel_peak_bytes_per_group`, `deferred_peel_peak_bytes_per_account` | Aggregate high-water marks used to compare capacity policies without exposing identifiers or payloads. |
 | `queued_outbound_wait_ms` | Histogram from durable intent acceptance to later regeneration attempt. |
 

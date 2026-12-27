@@ -710,12 +710,15 @@ pub struct EngineMetricsSnapshot {
     pub past_peel_context_derivations: u64,
     /// Candidate enumeration elapsed time in local monotonic milliseconds.
     pub deferred_peel_candidate_enumeration_ms: HistogramSnapshot,
-    /// New rows refused because one group reached its row limit.
+    /// Evaluated rows refused because one group reached its row limit (cached
+    /// fast-path redeliveries skip re-evaluation and do not re-increment).
     pub deferred_peel_row_capacity_refusals: u64,
-    /// New rows refused because one group reached its encoded-byte limit.
+    /// Evaluated rows refused because one group reached its encoded-byte limit
+    /// (cached fast-path redeliveries skip re-evaluation).
     pub deferred_peel_group_byte_capacity_refusals: u64,
-    /// New rows refused because the account-device database reached its
-    /// aggregate encoded-byte limit.
+    /// Evaluated rows refused because the account-device database reached its
+    /// aggregate encoded-byte limit (cached fast-path redeliveries skip
+    /// re-evaluation).
     pub deferred_peel_account_byte_capacity_refusals: u64,
     /// Greatest deferred row count observed for any one group.
     pub deferred_peel_peak_rows_per_group: u64,

@@ -195,6 +195,20 @@ pub const MAX_DEFERRED_PEEL_RESIDENCE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// below that history refuses all of the group's later undecryptable input.
 pub const MAX_PEEL_DEFERRED_ROWS_PER_GROUP: usize = 8192;
 
+/// In-memory per-group bound on refused deliveries remembered after a
+/// deferred-peel capacity refusal (mdk#3591).
+///
+/// Field audits of stalled ~200-member groups saw ~100–900 distinct events
+/// redelivered hundreds of times while a group sat at capacity under unchanged
+/// state. Each entry is a fixed `[u8; 32]` SHA-256 digest of the full
+/// `TransportMessage` (so variable-length `MessageId`s never grow entry size
+/// and a smaller or modified same-id delivery misses and re-evaluates): 2,048
+/// entries covers more than 2x the largest observed backlog while strictly
+/// bounding worst-case per-stalled-group memory at ~200 KiB (and allocating
+/// nothing for groups that are not at capacity). Strictly in-memory and never
+/// persisted; dropped whenever peel state or capacity changes.
+pub(crate) const MAX_CAPACITY_REFUSED_IDS_PER_GROUP: usize = 2_048;
+
 /// Maximum encoded `PeelDeferred` payload bytes retained for one group.
 ///
 /// Row count alone is not a meaningful storage bound because the opaque
@@ -381,6 +395,12 @@ pub(crate) struct DeferredPeelGroupState {
     /// per rejected message; this suppresses the repeats until the backlog
     /// drops back below the cap and re-arms.
     cap_rejection_audited: bool,
+    /// Bounded in-memory set of fixed 32-byte delivery digests already refused
+    /// for deferred-peel capacity under unchanged group peel state and capacity
+    /// (mdk#3591). Lazily allocated only while a group is actually refusing at
+    /// capacity, and dropped on invalidation so healthy groups keep zero
+    /// overhead.
+    capacity_refusal_cache: Option<CapacityRefusalCache>,
     /// Scheduling hint after an unretained capacity refusal. While this
     /// backlog drains, background work returns to transport between epochs.
     /// This neither owns the refused input nor gates convergence on its return.
@@ -483,6 +503,99 @@ struct DeferredPeelContext {
     full: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapacityRefusalStamp {
+    epoch: EpochId,
+    mls_group_generation: u64,
+    global_invalidation_gen: u64,
+}
+
+struct CapacityRefusalCache {
+    stamp: CapacityRefusalStamp,
+    /// When `Some(gen)`, at least one cached delivery was refused for
+    /// `BytesPerAccount` at `account_byte_release_gen == gen`; any later
+    /// account-wide byte release invalidates this cache. When `None`, every
+    /// cached delivery was refused on a group-local limit (`RowsPerGroup` or
+    /// `BytesPerGroup`), so unrelated groups releasing rows leave this cache
+    /// intact.
+    account_byte_release_gen: Option<u64>,
+    /// Snapshot-aware account-wide generation at which `anchor_fingerprints`
+    /// were last verified. While `past_peel_context_generation()` matches,
+    /// lookups skip snapshot metadata reads completely.
+    past_peel_generation: u64,
+    /// Sorted `(snapshot_name, fingerprint)` pairs for retained past-epoch
+    /// anchors (`source_epoch < epoch`). When `past_peel_context_generation()`
+    /// moves due to another group's write, matching fingerprints rebase
+    /// `past_peel_generation` without dropping this group's cached refusals.
+    anchor_fingerprints: Vec<(String, [u8; 32])>,
+    /// Fixed-width SHA-256 digests of refused `TransportMessage` deliveries
+    /// (`capacity_refusal_key`), giving a strict per-group memory byte bound
+    /// regardless of `MessageId` length while ensuring smaller or altered
+    /// same-id deliveries miss and re-evaluate.
+    keys: crate::bounded_id_set::BoundedIdSet<[u8; 32]>,
+}
+
+impl CapacityRefusalCache {
+    fn account_capacity_valid(&self, current_account_byte_release_gen: u64) -> bool {
+        self.account_byte_release_gen
+            .is_none_or(|generation| generation == current_account_byte_release_gen)
+    }
+
+    fn note_refusal_resource(
+        &mut self,
+        resource: DeferredPeelCapacityResource,
+        current_account_byte_release_gen: u64,
+    ) {
+        if resource == DeferredPeelCapacityResource::BytesPerAccount {
+            self.account_byte_release_gen = Some(current_account_byte_release_gen);
+        }
+    }
+}
+
+/// Fixed-width digest identifying one exact transport delivery in
+/// `CapacityRefusalCache` (mdk#3591).
+///
+/// Exhaustively destructures `TransportMessage` so any delivery with a smaller
+/// or different payload, `causal_deps`, timestamp, source, or envelope under
+/// the same `MessageId` produces a distinct key and re-evaluates normally,
+/// while keeping every cached entry fixed at 32 bytes regardless of
+/// variable-length `MessageId` byte sizes.
+fn capacity_refusal_key(msg: &TransportMessage) -> [u8; 32] {
+    let TransportMessage {
+        id,
+        payload,
+        timestamp,
+        causal_deps,
+        source,
+        envelope,
+    } = msg;
+    let mut hasher = Sha256::new();
+    hasher.update(b"cgka-engine-capacity-refusal-key/v1");
+    let update_bytes = |hasher: &mut Sha256, bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    update_bytes(&mut hasher, id.as_slice());
+    update_bytes(&mut hasher, payload.as_slice());
+    hasher.update(timestamp.0.to_be_bytes());
+    hasher.update((causal_deps.len() as u64).to_be_bytes());
+    for dep in causal_deps {
+        update_bytes(&mut hasher, dep.as_slice());
+    }
+    update_bytes(&mut hasher, source.0.as_bytes());
+    match envelope {
+        cgka_traits::transport::TransportEnvelope::GroupMessage { transport_group_id } => {
+            hasher.update([0u8]);
+            update_bytes(&mut hasher, transport_group_id.as_slice());
+        }
+        cgka_traits::transport::TransportEnvelope::Welcome { recipient } => {
+            hasher.update([1u8]);
+            update_bytes(&mut hasher, recipient.as_slice());
+        }
+    }
+    hasher.finalize().into()
+}
+
 struct DeferredPeelCandidateCacheEntry {
     context_fingerprint: [u8; 32],
     /// Exact durable barrier generation observed after enumeration. `None` is
@@ -502,16 +615,22 @@ struct DeferredPeelCandidateEnumerationFailure {
 }
 
 impl DeferredPeelGroupState {
-    fn has_capacity(
+    fn capacity_refusal(
         &self,
         incoming_rows: usize,
         incoming_bytes: usize,
         row_limit: usize,
         byte_limit: usize,
-    ) -> bool {
-        (incoming_rows == 0 || self.deferred_rows.saturating_add(incoming_rows) <= row_limit)
-            && (incoming_bytes == 0
-                || self.deferred_bytes.saturating_add(incoming_bytes) <= byte_limit)
+    ) -> Option<DeferredPeelCapacityResource> {
+        if incoming_rows > 0 && self.deferred_rows.saturating_add(incoming_rows) > row_limit {
+            Some(DeferredPeelCapacityResource::RowsPerGroup)
+        } else if incoming_bytes > 0
+            && self.deferred_bytes.saturating_add(incoming_bytes) > byte_limit
+        {
+            Some(DeferredPeelCapacityResource::BytesPerGroup)
+        } else {
+            None
+        }
     }
 
     fn note_row_persisted(&mut self, id: MessageId, payload_bytes: usize) -> Option<usize> {
@@ -547,7 +666,7 @@ pub(crate) struct DeferredPeelAccountState {
     /// Four sites share that rule and must keep agreeing:
     /// [`Engine::ensure_peel_deferred_usage_initialized`] reconstructs the sum,
     /// [`Engine::note_peel_deferred_row_persisted`] adds each later row,
-    /// [`Engine::has_peel_deferred_capacity`] measures admission against it,
+    /// [`Engine::peel_deferred_capacity_refusal`] measures admission against it,
     /// and `Engine::enter_hydration_quarantine` / `leave_hydration_quarantine`
     /// move a group's bytes out and back as quarantine is established or
     /// lifted. The reconstruction is lazy and a quarantine is established
@@ -574,6 +693,16 @@ pub(crate) struct DeferredPeelAccountState {
     /// charged, so the retire path is deliberately ungated.
     bytes: usize,
     counted: bool,
+    /// Monotonic counter bumped whenever any group releases or shrinks
+    /// deferred-peel bytes (row retirement, shrinking replacement, quarantine
+    /// discharge, or usage shrink). Only invalidates refusal caches that
+    /// depend on account-wide byte capacity (`BytesPerAccount`).
+    account_byte_release_gen: u64,
+    /// Monotonic counter bumped on account-wide resets or limit changes
+    /// (`reset_for_recount`, `set_deferred_peel_limits_for_tests`).
+    /// Invalidates every group's refusal cache in O(1) without scanning
+    /// `Engine::deferred_peel`.
+    global_invalidation_gen: u64,
 }
 
 impl DeferredPeelAccountState {
@@ -584,6 +713,20 @@ impl DeferredPeelAccountState {
                 .saturating_sub(previous_bytes)
                 .saturating_add(current_bytes);
         }
+    }
+
+    pub(crate) fn note_account_bytes_released(&mut self) {
+        self.account_byte_release_gen = self.account_byte_release_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn note_global_limits_changed(&mut self) {
+        self.global_invalidation_gen = self.global_invalidation_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn reset_for_recount(&mut self) {
+        self.bytes = 0;
+        self.counted = false;
+        self.note_global_limits_changed();
     }
 
     #[cfg(test)]
@@ -4018,7 +4161,11 @@ impl<S: StorageProvider> Engine<S> {
     /// rows.
     pub(crate) fn discharge_deferred_peel_account_for_group(&mut self, group_id: &GroupId) {
         let bytes = self.charged_deferred_peel_bytes(group_id);
-        self.deferred_peel_account.bytes = self.deferred_peel_account.bytes.saturating_sub(bytes);
+        if bytes > 0 {
+            self.deferred_peel_account.bytes =
+                self.deferred_peel_account.bytes.saturating_sub(bytes);
+            self.deferred_peel_account.note_account_bytes_released();
+        }
     }
 
     /// Inverse of [`Self::discharge_deferred_peel_account_for_group`].
@@ -4075,9 +4222,13 @@ impl<S: StorageProvider> Engine<S> {
             sum.saturating_add(record.payload_len)
         });
         let state = self.deferred_peel.entry(group_id.clone()).or_default();
+        let previous_rows = state.deferred_rows;
         let previous_bytes = state.deferred_bytes;
         state.deferred_rows = rows;
         state.deferred_bytes = bytes;
+        if rows < previous_rows || bytes < previous_bytes {
+            state.capacity_refusal_cache = None;
+        }
         state.deferred_payload_bytes_by_id = records
             .iter()
             .map(|record| (record.id.clone(), record.payload_len))
@@ -4088,20 +4239,25 @@ impl<S: StorageProvider> Engine<S> {
         // uncounted would add its bytes a second time on its first sweep.
         self.deferred_peel_account
             .reconcile_group_bytes(previous_bytes, bytes);
+        if bytes < previous_bytes {
+            self.deferred_peel_account.note_account_bytes_released();
+        }
         self.engine_metrics
             .note_deferred_peel_usage(rows, bytes, self.deferred_peel_account.bytes);
     }
 
     /// Check row, per-group byte, and account-wide byte capacity for one
-    /// `PeelDeferred` write. `previous_payload_bytes` is present when this is a
-    /// replacement of an already-retained id, in which case only growth is
-    /// charged and no row slot is consumed.
-    pub(crate) fn has_peel_deferred_capacity(
+    /// `PeelDeferred` write. Returns `Ok(None)` when there is capacity, or
+    /// `Ok(Some(resource))` naming the first limit exceeded.
+    /// `previous_payload_bytes` is present when this is a replacement of an
+    /// already-retained id, in which case only growth is charged and no row
+    /// slot is consumed.
+    pub(crate) fn peel_deferred_capacity_refusal(
         &mut self,
         group_id: &GroupId,
         previous_payload_bytes: Option<usize>,
         incoming_payload_bytes: usize,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<DeferredPeelCapacityResource>, EngineError> {
         self.ensure_peel_deferred_usage_initialized()?;
         let incoming_rows = usize::from(previous_payload_bytes.is_none());
         let additional_bytes =
@@ -4114,12 +4270,6 @@ impl<S: StorageProvider> Engine<S> {
         // below, is its bound.
         let charges_account = !self.deferred_peel_sweep_is_blocked(group_id);
         let state = self.deferred_peel.entry(group_id.clone()).or_default();
-        let group_has_capacity = state.has_capacity(
-            incoming_rows,
-            additional_bytes,
-            self.deferred_peel_row_limit,
-            self.deferred_peel_group_byte_limit,
-        );
         let account_has_capacity = additional_bytes == 0
             || !charges_account
             || self
@@ -4127,25 +4277,21 @@ impl<S: StorageProvider> Engine<S> {
                 .bytes
                 .saturating_add(additional_bytes)
                 <= self.deferred_peel_account_byte_limit;
-        let refusal = if incoming_rows > 0
-            && state.deferred_rows.saturating_add(incoming_rows) > self.deferred_peel_row_limit
-        {
-            Some(DeferredPeelCapacityResource::RowsPerGroup)
-        } else if additional_bytes > 0
-            && state.deferred_bytes.saturating_add(additional_bytes)
-                > self.deferred_peel_group_byte_limit
-        {
-            Some(DeferredPeelCapacityResource::BytesPerGroup)
-        } else if !account_has_capacity {
-            Some(DeferredPeelCapacityResource::BytesPerAccount)
-        } else {
-            None
-        };
+        let refusal = state
+            .capacity_refusal(
+                incoming_rows,
+                additional_bytes,
+                self.deferred_peel_row_limit,
+                self.deferred_peel_group_byte_limit,
+            )
+            .or_else(|| {
+                (!account_has_capacity).then_some(DeferredPeelCapacityResource::BytesPerAccount)
+            });
         if let Some(resource) = refusal {
             self.engine_metrics
                 .note_deferred_peel_capacity_refusal(resource);
         }
-        Ok(group_has_capacity && account_has_capacity)
+        Ok(refusal)
     }
 
     /// Prepare the exact bytes that admission measures and persistence writes.
@@ -4166,6 +4312,174 @@ impl<S: StorageProvider> Engine<S> {
             previous_payload_bytes,
             encoded_payload,
         })
+    }
+
+    fn past_peel_anchor_fingerprints(
+        &self,
+        group_id: &GroupId,
+        current_epoch: EpochId,
+    ) -> Option<Vec<(String, [u8; 32])>> {
+        let snapshots = self.available_past_peel_snapshots(group_id).ok()?;
+        let mut anchors = Vec::new();
+        for (source_epoch, snapshot_name) in snapshots {
+            if source_epoch >= current_epoch {
+                continue;
+            }
+            // Fail closed if any retained anchor lacks a content fingerprint:
+            // without it we cannot detect a same-name anchor replacement.
+            let fingerprint = self
+                .storage
+                .group_snapshot_fingerprint(group_id, &snapshot_name)
+                .ok()??;
+            anchors.push((snapshot_name, fingerprint));
+        }
+        anchors.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Some(anchors)
+    }
+
+    pub(super) fn is_cached_capacity_refusal(
+        &mut self,
+        group_id: &GroupId,
+        msg: &TransportMessage,
+        current_epoch: EpochId,
+        pre_mls_group_gen: Option<u64>,
+        pre_past_peel_gen: Option<u64>,
+    ) -> bool {
+        // Take the cache once so every early `return false` drops it
+        // automatically, and healthy groups (`None`) pay zero storage reads or
+        // digest hashing.
+        let Some(mut cache) = self
+            .deferred_peel
+            .get_mut(group_id)
+            .and_then(|state| state.capacity_refusal_cache.take())
+        else {
+            return false;
+        };
+
+        let (Some(mls_group_gen), Some(current_past_gen)) = (pre_mls_group_gen, pre_past_peel_gen)
+        else {
+            return false;
+        };
+
+        let current_stamp = CapacityRefusalStamp {
+            epoch: current_epoch,
+            mls_group_generation: mls_group_gen,
+            global_invalidation_gen: self.deferred_peel_account.global_invalidation_gen,
+        };
+        if cache.stamp != current_stamp
+            || !cache.account_capacity_valid(self.deferred_peel_account.account_byte_release_gen)
+        {
+            return false;
+        }
+
+        if current_past_gen != cache.past_peel_generation {
+            // Another group's write or a local snapshot mutation moved the
+            // account-wide `past_peel_context_generation`. Revalidate this
+            // group's retained-anchor fingerprints coherently and rebase on
+            // match; otherwise drop the cache so the event peels normally.
+            let Some(before) = self.storage.past_peel_context_generation() else {
+                return false;
+            };
+            let Some(current_anchors) = self.past_peel_anchor_fingerprints(group_id, current_epoch)
+            else {
+                return false;
+            };
+            if self.storage.past_peel_context_generation() != Some(before)
+                || self.storage.mls_group_write_generation(group_id) != Some(mls_group_gen)
+                || cache.anchor_fingerprints != current_anchors
+            {
+                return false;
+            }
+            cache.past_peel_generation = before;
+        }
+
+        let hit = cache.keys.contains(&capacity_refusal_key(msg));
+        if let Some(state) = self.deferred_peel.get_mut(group_id) {
+            state.capacity_refusal_cache = Some(cache);
+        }
+        hit
+    }
+
+    pub(super) fn remember_capacity_refusal(
+        &mut self,
+        group_id: &GroupId,
+        msg: &TransportMessage,
+        current_epoch: EpochId,
+        pre_mls_group_gen: Option<u64>,
+        pre_past_peel_gen: Option<u64>,
+        refused_resource: DeferredPeelCapacityResource,
+    ) {
+        // Without both storage generations, validity across out-of-band or
+        // snapshot writes cannot be proven; fail closed and skip caching.
+        let (Some(pre_group_gen), Some(pre_past_gen)) = (pre_mls_group_gen, pre_past_peel_gen)
+        else {
+            return;
+        };
+        // Cache only when neither the group's OpenMLS state nor any snapshot
+        // generation moved between loading `MlsGroup` and recording this refusal.
+        if self.storage.mls_group_write_generation(group_id) != Some(pre_group_gen)
+            || self.storage.past_peel_context_generation() != Some(pre_past_gen)
+        {
+            return;
+        }
+        let stamp = CapacityRefusalStamp {
+            epoch: current_epoch,
+            mls_group_generation: pre_group_gen,
+            global_invalidation_gen: self.deferred_peel_account.global_invalidation_gen,
+        };
+        let account_byte_release_gen = self.deferred_peel_account.account_byte_release_gen;
+        let key = capacity_refusal_key(msg);
+        // Reuse already-verified anchor fingerprints when generations and
+        // account-capacity validity still match, avoiding re-reading and
+        // hashing snapshot blobs on every newly refused delivery.
+        if let Some(cache) = self
+            .deferred_peel
+            .get_mut(group_id)
+            .and_then(|state| state.capacity_refusal_cache.as_mut())
+            && cache.stamp == stamp
+            && cache.past_peel_generation == pre_past_gen
+            && cache.account_capacity_valid(account_byte_release_gen)
+        {
+            cache.note_refusal_resource(refused_resource, account_byte_release_gen);
+            cache.keys.insert(key);
+            return;
+        }
+        let Some(anchor_fingerprints) = self.past_peel_anchor_fingerprints(group_id, current_epoch)
+        else {
+            return;
+        };
+        if self.storage.mls_group_write_generation(group_id) != Some(pre_group_gen)
+            || self.storage.past_peel_context_generation() != Some(pre_past_gen)
+        {
+            return;
+        }
+        let state = self.deferred_peel.entry(group_id.clone()).or_default();
+        match state.capacity_refusal_cache.as_mut() {
+            Some(cache)
+                if cache.stamp == stamp
+                    && cache.anchor_fingerprints == anchor_fingerprints
+                    && cache.account_capacity_valid(account_byte_release_gen) =>
+            {
+                cache.past_peel_generation = pre_past_gen;
+                cache.note_refusal_resource(refused_resource, account_byte_release_gen);
+                cache.keys.insert(key);
+            }
+            _ => {
+                let mut keys = crate::bounded_id_set::BoundedIdSet::with_capacity(
+                    MAX_CAPACITY_REFUSED_IDS_PER_GROUP,
+                );
+                keys.insert(key);
+                state.capacity_refusal_cache = Some(CapacityRefusalCache {
+                    stamp,
+                    account_byte_release_gen: (refused_resource
+                        == DeferredPeelCapacityResource::BytesPerAccount)
+                        .then_some(account_byte_release_gen),
+                    past_peel_generation: pre_past_gen,
+                    anchor_fingerprints,
+                    keys,
+                });
+            }
+        }
     }
 
     pub(crate) fn peel_deferred_capacity_refused(
@@ -4212,12 +4526,18 @@ impl<S: StorageProvider> Engine<S> {
             let state = self.deferred_peel.entry(group_id.clone()).or_default();
             match state.note_row_persisted(message_id.clone(), payload_bytes) {
                 Some(previous) => {
+                    if payload_bytes < previous {
+                        state.capacity_refusal_cache = None;
+                    }
                     if charges_account && self.deferred_peel_account.counted {
                         self.deferred_peel_account.bytes = self
                             .deferred_peel_account
                             .bytes
                             .saturating_sub(previous)
                             .saturating_add(payload_bytes);
+                    }
+                    if payload_bytes < previous {
+                        self.deferred_peel_account.note_account_bytes_released();
                     }
                 }
                 None => {
@@ -4243,13 +4563,15 @@ impl<S: StorageProvider> Engine<S> {
     /// group, fingerprint, generation, and branch identities never leave
     /// engine memory.
     pub(crate) fn invalidate_deferred_peel_candidate_cache(&mut self, group_id: &GroupId) {
-        if let Some(state) = self.deferred_peel.get_mut(group_id)
-            && !state
+        if let Some(state) = self.deferred_peel.get_mut(group_id) {
+            state.capacity_refusal_cache = None;
+            if !state
                 .past_peel_contexts
                 .as_ref()
                 .is_some_and(|contexts| contexts.demote().is_ok())
-        {
-            state.past_peel_contexts = None;
+            {
+                state.past_peel_contexts = None;
+            }
         }
         self.clear_peel_candidates(group_id);
     }
@@ -4292,7 +4614,16 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
     ) -> Option<Arc<crate::message_processor::ingest::PastPeelContextCache>> {
-        if self.storage.past_peel_context_generation().is_none() {
+        let tracked = self.storage.past_peel_context_generation().is_some();
+        self.past_peel_contexts_if_tracked(group_id, tracked)
+    }
+
+    fn past_peel_contexts_if_tracked(
+        &mut self,
+        group_id: &GroupId,
+        tracked: bool,
+    ) -> Option<Arc<crate::message_processor::ingest::PastPeelContextCache>> {
+        if !tracked {
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.past_peel_contexts = None;
             }
@@ -4344,6 +4675,7 @@ impl<S: StorageProvider> Engine<S> {
             let Some(payload_bytes) = state.deferred_payload_bytes_by_id.remove(id) else {
                 return;
             };
+            state.capacity_refusal_cache = None;
             state.deferred_rows = state.deferred_rows.saturating_sub(1);
             state.deferred_bytes = state.deferred_bytes.saturating_sub(payload_bytes);
             if self.deferred_peel_account.counted {
@@ -4352,6 +4684,7 @@ impl<S: StorageProvider> Engine<S> {
                     .bytes
                     .saturating_sub(payload_bytes);
             }
+            self.deferred_peel_account.note_account_bytes_released();
             state.deferred_rows < self.deferred_peel_row_limit
                 && state.deferred_bytes < self.deferred_peel_group_byte_limit
                 && self.deferred_peel_account.bytes < self.deferred_peel_account_byte_limit
@@ -4685,7 +5018,7 @@ impl<S: StorageProvider> Engine<S> {
             match self.ingest_group_message_from_sweep(
                 msg,
                 group_id.as_slice(),
-                ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
+                ingest::DeferredPeelSweep::REPLAY.with_past_contexts(past_contexts.as_deref()),
             ) {
                 Ok(
                     Deferred(_)
@@ -5339,7 +5672,7 @@ mod deferred_peel_accounting_tests {
     fn capacity_check_does_not_consume_slot_before_persist() {
         let mut state = DeferredPeelGroupState::default();
 
-        assert!(state.has_capacity(1, 10, 2, 20));
+        assert!(state.capacity_refusal(1, 10, 2, 20).is_none());
         assert_eq!(
             state.deferred_rows, 0,
             "a failed write must consume no slot"
@@ -5349,10 +5682,13 @@ mod deferred_peel_accounting_tests {
         assert_eq!(state.deferred_rows, 1);
         assert_eq!(state.deferred_bytes, 10);
         assert!(
-            state.has_capacity(0, 0, 0, 0),
+            state.capacity_refusal(0, 0, 0, 0).is_none(),
             "same-size exact-id retries stay eligible after a limit is lowered"
         );
-        assert!(!state.has_capacity(0, 1, 0, 0));
+        assert_eq!(
+            state.capacity_refusal(0, 1, 0, 0),
+            Some(DeferredPeelCapacityResource::BytesPerGroup)
+        );
     }
 
     #[test]
@@ -5361,5 +5697,274 @@ mod deferred_peel_accounting_tests {
             "injected get_message failure".into(),
         )));
         assert!(matches!(result, Err(StorageError::Busy(_))));
+    }
+
+    fn sample_refusal_message(group_id: &GroupId, id: MessageId) -> TransportMessage {
+        TransportMessage {
+            id,
+            payload: b"undecryptable-ciphertext".to_vec(),
+            timestamp: cgka_traits::transport::Timestamp(1_700_000_000),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("test".into()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+        }
+    }
+
+    #[test]
+    fn capacity_refusal_cache_stays_strictly_bounded_per_group() {
+        let (mut engine, group_id) = replay_engine("capacity refusal cache bound");
+        let epoch = EpochId(1);
+        let mls_gen = engine.storage.mls_group_write_generation(&group_id);
+        let past_gen = engine.storage.past_peel_context_generation();
+        assert!(mls_gen.is_some() && past_gen.is_some());
+        let overflow_count = 16;
+        let total = MAX_CAPACITY_REFUSED_IDS_PER_GROUP + overflow_count;
+
+        // Exercise oversized variable-length MessageIds (4 KiB each): each
+        // cached entry is a fixed 32-byte digest rather than a copy of the
+        // variable-length MessageId, so memory stays strictly byte-bounded.
+        let make_msg = |i: usize| {
+            let mut raw_id = vec![0xA5u8; 4_096];
+            raw_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            sample_refusal_message(&group_id, MessageId::new(raw_id))
+        };
+
+        for i in 0..total {
+            let msg = make_msg(i);
+            engine.remember_capacity_refusal(
+                &group_id,
+                &msg,
+                epoch,
+                mls_gen,
+                past_gen,
+                DeferredPeelCapacityResource::RowsPerGroup,
+            );
+            let cached = engine
+                .deferred_peel
+                .get(&group_id)
+                .and_then(|state| state.capacity_refusal_cache.as_ref())
+                .expect("capacity refusal cache populated");
+            assert!(
+                cached.keys.len() <= MAX_CAPACITY_REFUSED_IDS_PER_GROUP,
+                "cache length must never exceed MAX_CAPACITY_REFUSED_IDS_PER_GROUP"
+            );
+        }
+
+        let cached = engine
+            .deferred_peel
+            .get(&group_id)
+            .and_then(|state| state.capacity_refusal_cache.as_ref())
+            .expect("capacity refusal cache populated");
+        assert_eq!(cached.keys.len(), MAX_CAPACITY_REFUSED_IDS_PER_GROUP);
+        assert_eq!(cached.keys.capacity(), MAX_CAPACITY_REFUSED_IDS_PER_GROUP);
+        for key in cached.keys.iter() {
+            assert_eq!(std::mem::size_of_val(key), 32);
+        }
+
+        // Oldest entries were evicted FIFO while the newest entries still hit.
+        for i in 0..overflow_count {
+            let evicted = make_msg(i);
+            assert!(
+                !engine.is_cached_capacity_refusal(&group_id, &evicted, epoch, mls_gen, past_gen),
+                "evicted entry {i} must miss"
+            );
+        }
+        for i in overflow_count..total {
+            let retained = make_msg(i);
+            assert!(
+                engine.is_cached_capacity_refusal(&group_id, &retained, epoch, mls_gen, past_gen),
+                "retained entry {i} must hit"
+            );
+        }
+
+        // Same MessageId with altered causal_deps or payload must produce a
+        // distinct digest and miss the cache.
+        let mut smaller_deps = make_msg(total - 1);
+        smaller_deps.causal_deps.push(MessageId::new(vec![1; 32]));
+        assert!(!engine.is_cached_capacity_refusal(
+            &group_id,
+            &smaller_deps,
+            epoch,
+            mls_gen,
+            past_gen
+        ));
+        let mut altered_payload = make_msg(total - 1);
+        altered_payload.payload = b"different-ciphertext".to_vec();
+        assert!(!engine.is_cached_capacity_refusal(
+            &group_id,
+            &altered_payload,
+            epoch,
+            mls_gen,
+            past_gen
+        ));
+
+        // Invalidating the group drops the allocation immediately.
+        engine.invalidate_deferred_peel_candidate_cache(&group_id);
+        assert!(
+            engine
+                .deferred_peel
+                .get(&group_id)
+                .and_then(|state| state.capacity_refusal_cache.as_ref())
+                .is_none(),
+            "invalidation must drop the refusal cache immediately"
+        );
+    }
+
+    #[test]
+    fn capacity_refusal_cache_fails_closed_without_coherent_storage_generations() {
+        let (mut engine, group_id) = replay_engine("capacity refusal cache fail closed");
+        let epoch = EpochId(1);
+        let msg = sample_refusal_message(&group_id, MessageId::new(b"refused-id".to_vec()));
+        let mls_gen = engine.storage.mls_group_write_generation(&group_id);
+        let past_gen = engine.storage.past_peel_context_generation();
+
+        // Unavailable generation (`None`) must never cache or match `None == None`.
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            None,
+            past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            None,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            None,
+            None,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        assert!(
+            engine
+                .deferred_peel
+                .get(&group_id)
+                .and_then(|state| state.capacity_refusal_cache.as_ref())
+                .is_none(),
+            "untracked storage generations must disable caching"
+        );
+        assert!(!engine.is_cached_capacity_refusal(&group_id, &msg, epoch, None, None));
+
+        // Stale pre-peel generation (simulating a concurrent write between
+        // load and refusal recording) must not associate the old peel with the
+        // new generation.
+        let stale_mls_gen = mls_gen.map(|generation| generation.wrapping_sub(1));
+        let stale_past_gen = past_gen.map(|generation| generation.wrapping_sub(1));
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            stale_mls_gen,
+            past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            stale_past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        assert!(
+            engine
+                .deferred_peel
+                .get(&group_id)
+                .and_then(|state| state.capacity_refusal_cache.as_ref())
+                .is_none(),
+            "mismatched pre/post generations must refuse to cache"
+        );
+
+        // Coherent generations cache normally, and dropping to `None` clears.
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        assert!(engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen));
+        assert!(!engine.is_cached_capacity_refusal(&group_id, &msg, epoch, None, past_gen));
+        assert!(
+            engine
+                .deferred_peel
+                .get(&group_id)
+                .and_then(|state| state.capacity_refusal_cache.as_ref())
+                .is_none(),
+            "losing storage generation must drop any cached refusals"
+        );
+    }
+
+    #[test]
+    fn capacity_refusal_cache_invalidates_on_recount_and_quarantine_discharge() {
+        let (mut engine, group_id) = replay_engine("capacity refusal cache account release");
+        let other_group = GroupId::new(vec![0xAB; 16]);
+        let epoch = EpochId(1);
+        let msg = sample_refusal_message(&group_id, MessageId::new(b"refused-id".to_vec()));
+        let mls_gen = engine.storage.mls_group_write_generation(&group_id);
+        let past_gen = engine.storage.past_peel_context_generation();
+
+        // Direct `reset_for_recount()` invalidates via `global_invalidation_gen`
+        // for any refusal resource, even when storage generations are unchanged.
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        assert!(engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen));
+        engine.deferred_peel_account.reset_for_recount();
+        assert!(
+            !engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen),
+            "reset_for_recount must invalidate cached refusals via global_invalidation_gen"
+        );
+
+        // Quarantine discharge of another group holding charged account bytes
+        // leaves a group-local (`RowsPerGroup`) cache intact, while
+        // invalidating a `BytesPerAccount` cache via `account_byte_release_gen`.
+        engine.deferred_peel_account.counted = true;
+        engine.note_peel_deferred_row_persisted(&other_group, &MessageId::new(vec![7]), 512);
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            past_gen,
+            DeferredPeelCapacityResource::RowsPerGroup,
+        );
+        engine.discharge_deferred_peel_account_for_group(&other_group);
+        assert!(
+            engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen),
+            "discharging another group's account bytes must NOT flush a RowsPerGroup cache"
+        );
+
+        engine.note_peel_deferred_row_persisted(&other_group, &MessageId::new(vec![8]), 512);
+        engine.remember_capacity_refusal(
+            &group_id,
+            &msg,
+            epoch,
+            mls_gen,
+            past_gen,
+            DeferredPeelCapacityResource::BytesPerAccount,
+        );
+        assert!(engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen));
+        engine.discharge_deferred_peel_account_for_group(&other_group);
+        assert!(
+            !engine.is_cached_capacity_refusal(&group_id, &msg, epoch, mls_gen, past_gen),
+            "discharging another group's account bytes must invalidate a BytesPerAccount cache"
+        );
     }
 }

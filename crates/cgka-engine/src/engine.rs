@@ -1276,6 +1276,7 @@ impl<S: StorageProvider> Engine<S> {
         self.deferred_peel_row_limit = rows_per_group;
         self.deferred_peel_group_byte_limit = bytes_per_group;
         self.deferred_peel_account_byte_limit = bytes_per_account;
+        self.deferred_peel_account.note_global_limits_changed();
     }
 
     pub fn epoch_state(&self, group_id: &GroupId) -> Option<cgka_traits::EpochState> {
@@ -6076,7 +6077,7 @@ impl<S: StorageProvider> Engine<S> {
             self.rewinds.forget(hop);
         }
         // Recompute the account byte budget lazily from the remaining durable rows.
-        self.deferred_peel_account = Default::default();
+        self.deferred_peel_account.reset_for_recount();
         for hop in &all_hops {
             self.clear_group_runtime_shadow_state(hop);
         }

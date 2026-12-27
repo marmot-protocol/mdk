@@ -1,22 +1,27 @@
 //! [`BoundedIdSet`] is a capacity-bounded FIFO membership cache.
 //!
-//! The engine keeps two in-memory dedup caches — `seen_message_ids` and
-//! `sent_message_ids` — that back typed duplicate / own-echo exclusions. The
-//! durable `MessageRecord` store is authoritative (checked first via
-//! `recorded_message_outcome` in `do_ingest`), so these caches are a hot-process
-//! fast path, not history. Backing them with a plain `HashSet` made them
-//! append-only: RSS climbed monotonically with total lifetime message volume on
-//! always-on clients and daemons.
+//! The engine uses it in two places:
 //!
-//! This type bounds that growth: it tracks membership in a `HashSet` for O(1)
-//! `contains`, and insertion order in a `VecDeque` so the oldest id is evicted
-//! once the cap is reached. A re-inserted id is a no-op (it does not refresh
-//! recency or consume another slot), so duplicate traffic cannot inflate the
-//! cap accounting. Eviction only affects the in-memory fallback; durable storage
-//! still classifies ids that age out of the cache. For outbound OpenMLS bytes,
-//! the engine persists both the transport id and a content-derived `Sent`
-//! marker so re-wrapped own echoes remain `OwnEcho` after cache eviction or
-//! restart.
+//! 1. **Dedup / own-echo caches (`seen_message_ids`, `sent_message_ids`):**
+//!    a hot-process fast path in front of the authoritative durable
+//!    `MessageRecord` store (checked first via `recorded_message_outcome` in
+//!    `do_ingest`). Eviction only affects the in-memory fallback; durable
+//!    storage still classifies ids that age out of the cache, and outbound
+//!    OpenMLS sends persist a content-derived `Sent` marker for re-wrapped own
+//!    echoes whose transport id changed.
+//! 2. **Per-group deferred-peel capacity refusal caches
+//!    (`DeferredPeelGroupState::capacity_refusal_cache`, mdk#3591):**
+//!    strictly in-memory fixed-width `[u8; 32]` delivery digests refused at
+//!    deferred-peel capacity under unchanged group peel state and capacity.
+//!    Refused deliveries have no durable row; eviction simply causes the next
+//!    redelivery to peel again.
+//!
+//! Backing these caches with a plain `HashSet` would let RSS climb
+//! monotonically with lifetime volume on always-on clients and daemons. This
+//! type tracks membership in a `HashSet` for O(1) `contains` and insertion
+//! order in a `VecDeque` so the oldest id is evicted once the cap is reached.
+//! A re-inserted id is a no-op (it does not refresh recency or consume another
+//! slot), so duplicate traffic cannot inflate the cap accounting.
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
