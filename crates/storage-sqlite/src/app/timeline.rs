@@ -4517,6 +4517,17 @@ fn timeline_trigger_for_event_row(
     }
 }
 
+pub(crate) fn reply_message_ids_for_targets_sql(group_count: usize, target_count: usize) -> String {
+    let group_predicate = crate::app::reinit_lineage::group_in_clause("group_id_hex", group_count);
+    let placeholders = in_placeholders(target_count);
+    format!(
+        "SELECT message_id_hex
+         FROM message_timeline
+         WHERE {group_predicate}
+           AND reply_to_message_id_hex IN ({placeholders})"
+    )
+}
+
 fn reply_message_ids_for_targets_tx(
     tx: &Connection,
     group_id_hex: &str,
@@ -4526,19 +4537,12 @@ fn reply_message_ids_for_targets_tx(
         return Ok(BTreeSet::new());
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-    let group_predicate = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
         .saturating_sub(chain.len())
         .max(1);
     let mut message_ids = BTreeSet::new();
     for chunk in target_message_ids.chunks(chunk_limit) {
-        let placeholders = in_placeholders(chunk.len());
-        let sql = format!(
-            "SELECT message_id_hex
-             FROM message_timeline
-             WHERE {group_predicate}
-               AND reply_to_message_id_hex IN ({placeholders})"
-        );
+        let sql = reply_message_ids_for_targets_sql(chain.len(), chunk.len());
         let mut stmt = tx.prepare_cached(&sql).storage()?;
         let chunk_ids = stmt
             .query_map(params_from_iter(chain.iter().chain(chunk)), |row| {
