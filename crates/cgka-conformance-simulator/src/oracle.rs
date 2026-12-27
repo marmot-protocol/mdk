@@ -8,7 +8,7 @@ use crate::{
     ScenarioStep, ScenarioTrace, TraceExpectation, compare_trace_expectations,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,29 +144,34 @@ pub fn build_scenario_oracle_report(
     assertion_observations: &[ScenarioAssertionObservationV2],
     quiescence_observations: &[QuiescenceObservation],
 ) -> ScenarioOracleReport {
-    let stimuli = scenario_stimuli(spec);
+    let timeline = StepTimeline::from_spec(spec);
+    let stimuli = timeline.stimuli.iter().copied().collect::<Vec<_>>();
     let mut oracle_behaviors = expected_behavior_set(expected_trace, expected_outcomes);
-    if spec.steps.iter().any(|step| {
-        matches!(
-            ungroup(step),
-            ScenarioStep::Assert { assertion } if payload_count_covers_delivery(assertion)
-        )
-    }) {
-        oracle_behaviors.insert(OracleBehavior::DeliveredPayload);
+    for &(_, behavior) in &timeline.declared_assert_behaviors {
+        oracle_behaviors.insert(behavior);
     }
-    if spec
-        .steps
-        .iter()
-        .any(|step| matches!(step, ScenarioStep::AwaitQuiescence { .. }))
-    {
+    if !timeline.quiescence_steps.is_empty() {
         oracle_behaviors.insert(OracleBehavior::QuiescenceState);
     }
     let evidence = behavior_evidence(observed_trace);
     let mut observed = trace_behavior_set(observed_trace, &evidence);
-    if assertion_observations.iter().any(|observation| {
-        observation.passed && payload_count_covers_delivery(&observation.assertion)
-    }) {
-        observed.insert(OracleBehavior::DeliveredPayload);
+    for observation in assertion_observations
+        .iter()
+        .filter(|observation| observation.passed)
+    {
+        for &behavior in positive_assertion_behaviors(&observation.assertion) {
+            let cutoff = timeline.latest_cutoff_with_step(
+                behavior,
+                timeline
+                    .declared_assert_behaviors
+                    .iter()
+                    .filter_map(|&(step, b)| (b == behavior).then_some(step)),
+            );
+            if cutoff.is_some_and(|cutoff| observation.step_index <= cutoff) {
+                continue;
+            }
+            observed.insert(behavior);
+        }
     }
     // The global heuristics in `trace_behaviors` compare every observation in
     // the trace, so they cannot see subset agreement when a scenario also
@@ -200,16 +205,25 @@ pub fn build_scenario_oracle_report(
             }
         }
     }
-    if quiescence_observations
-        .iter()
-        .any(|observation| observation.status.is_quiescent())
-    {
+    let quiescence_cutoff = timeline.latest_cutoff_with_step(
+        OracleBehavior::QuiescenceState,
+        timeline.quiescence_steps.iter().copied(),
+    );
+    if quiescence_observations.iter().any(|observation| {
+        observation.status.is_quiescent()
+            && quiescence_cutoff.is_none_or(|cutoff| observation.step_index > cutoff)
+    }) {
         observed.insert(OracleBehavior::QuiescenceState);
     }
     let missing_observed_behaviors = oracle_behaviors.difference(&observed).copied().collect();
     let oracle_behaviors = oracle_behaviors.into_iter().collect::<Vec<_>>();
     let observed_behaviors = observed.into_iter().collect();
-    let weak_oracle_warnings = weak_oracle_warnings(&stimuli, &oracle_behaviors);
+    let weak_oracle_warnings = weak_oracle_warnings_for_timeline(
+        &timeline,
+        expected_trace,
+        expected_outcomes,
+        &oracle_behaviors,
+    );
 
     ScenarioOracleReport {
         stimuli,
@@ -400,136 +414,347 @@ fn property_entry(
 }
 
 pub fn scenario_stimuli(spec: &ScenarioSpec) -> Vec<ScenarioStimulus> {
-    let mut stimuli = BTreeSet::new();
-    let mut sends = 0usize;
-    let mut commits = 0usize;
+    StepTimeline::from_spec(spec).stimuli.into_iter().collect()
+}
 
-    if spec.clients.len() >= 20 {
-        stimuli.insert(ScenarioStimulus::LargeGroup);
-    }
+struct StepTimeline {
+    stimuli: BTreeSet<ScenarioStimulus>,
+    last_stimulus_step: BTreeMap<ScenarioStimulus, usize>,
+    last_advance_time_step: Option<usize>,
+    last_observe_step_by_client: BTreeMap<String, usize>,
+    last_exact_observe_step_by_client: BTreeMap<String, usize>,
+    last_decryptability_probe_step: BTreeMap<BTreeSet<String>, usize>,
+    quiescence_steps: Vec<usize>,
+    declared_assert_behaviors: Vec<(usize, OracleBehavior)>,
+}
 
-    for step in &spec.steps {
-        let stimulus = match ungroup(step) {
-            ScenarioStep::InGroup { .. } => unreachable!("all group wrappers were unwrapped"),
-            ScenarioStep::CreateGroup { .. } => ScenarioStimulus::CreateGroup,
-            ScenarioStep::InviteMembers { .. } | ScenarioStep::ExpectInviteMembersError { .. } => {
-                ScenarioStimulus::InviteMembers
-            }
-            ScenarioStep::RemoveMembers { .. } | ScenarioStep::RemoveOwnAccountDevices { .. } => {
-                commits += 1;
-                ScenarioStimulus::RemoveMembers
-            }
-            ScenarioStep::SelfUpdate { .. } => {
-                commits += 1;
-                ScenarioStimulus::SelfUpdate
-            }
-            ScenarioStep::UpdateGroupData { .. } | ScenarioStep::UpdateGroupProfile { .. } => {
-                commits += 1;
-                ScenarioStimulus::GroupDataUpdate
-            }
-            ScenarioStep::UpdateAdminPolicy { .. } => {
-                commits += 1;
-                ScenarioStimulus::AdminPolicyUpdate
-            }
-            ScenarioStep::ExpectUpdateAdminPolicyError { .. } => {
-                ScenarioStimulus::AdminPolicyUpdate
-            }
-            ScenarioStep::RequireAccountDevices { .. } => {
-                commits += 1;
-                ScenarioStimulus::AccountDevicesActivation
-            }
-            ScenarioStep::ExpectRequireAccountDevicesError { .. } => {
-                ScenarioStimulus::AccountDevicesActivation
-            }
-            ScenarioStep::AcknowledgeOutbound { outcome, .. } => match outcome {
-                crate::SubjectOutboundOutcome::Accepted => ScenarioStimulus::PublishConfirm,
-                crate::SubjectOutboundOutcome::ReachedNoEndpoint => ScenarioStimulus::PublishFail,
-            },
-            ScenarioStep::SendAppMessage { .. } => {
-                sends += 1;
-                ScenarioStimulus::AppMessage
-            }
-            ScenarioStep::ProbeBidirectionalDecryptability { clients } => {
-                stimuli.insert(ScenarioStimulus::AppMessage);
-                sends += clients.len();
-                ScenarioStimulus::BidirectionalDecryptabilityProbe
-            }
-            ScenarioStep::Leave { .. } => ScenarioStimulus::Leave,
-            ScenarioStep::OmitMessage { .. } => ScenarioStimulus::QueueDrop,
-            ScenarioStep::DuplicateMessage { .. } => ScenarioStimulus::QueueDuplicate,
-            ScenarioStep::WithholdMessage { .. } | ScenarioStep::ReleaseWithheld { .. } => {
-                ScenarioStimulus::QueueDelay
-            }
-            ScenarioStep::ReorderMessages { .. } => ScenarioStimulus::QueueReorder,
-            ScenarioStep::SetPartition { .. } | ScenarioStep::ClearPartition => {
-                ScenarioStimulus::Partition
-            }
-            ScenarioStep::RaceInviteProfile { .. } => {
-                stimuli.insert(ScenarioStimulus::InviteMembers);
-                commits += 2;
-                ScenarioStimulus::GroupDataUpdate
-            }
-            ScenarioStep::RaceGroupProfiles { updates } => {
-                commits += updates.len();
-                ScenarioStimulus::GroupDataUpdate
-            }
-            ScenarioStep::InterruptRelay { .. } => ScenarioStimulus::OfflineReconnect,
-            ScenarioStep::RestartClient { .. }
-            | ScenarioStep::SetAccountDevicesSupport { .. }
-            | ScenarioStep::ConfigureClientCapabilities { .. } => ScenarioStimulus::Restart,
-            ScenarioStep::ExchangeReinitOffers { .. } | ScenarioStep::CompleteReinit { .. } => {
-                ScenarioStimulus::GroupReinit
-            }
-            ScenarioStep::PrepareReinitCommit { .. } => {
-                commits += 1;
-                ScenarioStimulus::GroupReinit
-            }
-            ScenarioStep::SetClientOffline { .. } | ScenarioStep::ReconnectClient { .. } => {
-                ScenarioStimulus::OfflineReconnect
-            }
-            ScenarioStep::SyncRelayHistory { .. } => ScenarioStimulus::RetainedRelaySync,
-            ScenarioStep::ConfigureRelay { .. } | ScenarioStep::SetRelayEventVisibility { .. } => {
-                ScenarioStimulus::RelayHistoryControl
-            }
-            ScenarioStep::ReconcileRelayHistories { .. } => {
-                ScenarioStimulus::RelayHistoryReconciliation
-            }
-            ScenarioStep::CrashProcess { .. } | ScenarioStep::RestartProcess { .. } => {
-                ScenarioStimulus::ProcessCrash
-            }
-            ScenarioStep::InjectStorageFault { .. } | ScenarioStep::ClearStorageFault { .. } => {
-                ScenarioStimulus::StorageFault
-            }
-            ScenarioStep::AdvanceTime { .. } => ScenarioStimulus::VirtualTimeAdvance,
-            ScenarioStep::AwaitQuiescence { .. } => {
-                stimuli.insert(ScenarioStimulus::QuiescenceGate);
-                ScenarioStimulus::VirtualTimeAdvance
-            }
-            ScenarioStep::DeliverAll
-            | ScenarioStep::Tick { .. }
-            | ScenarioStep::ExpectTickError { .. }
-            | ScenarioStep::Observe { .. }
-            | ScenarioStep::ObserveExact { .. }
-            | ScenarioStep::ObserveAdminPolicy { .. }
-            | ScenarioStep::ObserveGroupCiphersuite { .. }
-            | ScenarioStep::ClearEvents { .. }
-            | ScenarioStep::Barrier { .. }
-            | ScenarioStep::Assert { .. } => continue,
+impl StepTimeline {
+    fn from_spec(spec: &ScenarioSpec) -> Self {
+        let mut timeline = Self {
+            stimuli: BTreeSet::new(),
+            last_stimulus_step: BTreeMap::new(),
+            last_advance_time_step: None,
+            last_observe_step_by_client: BTreeMap::new(),
+            last_exact_observe_step_by_client: BTreeMap::new(),
+            last_decryptability_probe_step: BTreeMap::new(),
+            quiescence_steps: Vec::new(),
+            declared_assert_behaviors: Vec::new(),
         };
-        stimuli.insert(stimulus);
+        let mut sends = 0usize;
+        let mut commits = 0usize;
+
+        if spec.clients.len() >= 20 {
+            timeline.stimuli.insert(ScenarioStimulus::LargeGroup);
+        }
+
+        for (step_index, step) in spec.steps.iter().enumerate() {
+            let mut record = |stimulus: ScenarioStimulus| {
+                timeline.stimuli.insert(stimulus);
+                timeline.last_stimulus_step.insert(stimulus, step_index);
+            };
+            match ungroup(step) {
+                ScenarioStep::InGroup { .. } => unreachable!("all group wrappers were unwrapped"),
+                ScenarioStep::CreateGroup { .. } => record(ScenarioStimulus::CreateGroup),
+                ScenarioStep::InviteMembers { .. }
+                | ScenarioStep::ExpectInviteMembersError { .. } => {
+                    record(ScenarioStimulus::InviteMembers);
+                }
+                ScenarioStep::RemoveMembers { .. }
+                | ScenarioStep::RemoveOwnAccountDevices { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::RemoveMembers);
+                }
+                ScenarioStep::SelfUpdate { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::SelfUpdate);
+                }
+                ScenarioStep::UpdateGroupData { .. } | ScenarioStep::UpdateGroupProfile { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::GroupDataUpdate);
+                }
+                ScenarioStep::UpdateAdminPolicy { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::AdminPolicyUpdate);
+                }
+                ScenarioStep::ExpectUpdateAdminPolicyError { .. } => {
+                    record(ScenarioStimulus::AdminPolicyUpdate);
+                }
+                ScenarioStep::RequireAccountDevices { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::AccountDevicesActivation);
+                }
+                ScenarioStep::ExpectRequireAccountDevicesError { .. } => {
+                    record(ScenarioStimulus::AccountDevicesActivation);
+                }
+                ScenarioStep::AcknowledgeOutbound { outcome, .. } => match outcome {
+                    crate::SubjectOutboundOutcome::Accepted => {
+                        record(ScenarioStimulus::PublishConfirm);
+                    }
+                    crate::SubjectOutboundOutcome::ReachedNoEndpoint => {
+                        record(ScenarioStimulus::PublishFail);
+                    }
+                },
+                ScenarioStep::SendAppMessage { .. } => {
+                    sends += 1;
+                    record(ScenarioStimulus::AppMessage);
+                }
+                ScenarioStep::ProbeBidirectionalDecryptability { clients } => {
+                    sends += clients.len();
+                    record(ScenarioStimulus::AppMessage);
+                    record(ScenarioStimulus::BidirectionalDecryptabilityProbe);
+                    let client_set: BTreeSet<String> = clients.iter().cloned().collect();
+                    if clients.len() >= 2 && client_set.len() == clients.len() {
+                        timeline
+                            .last_decryptability_probe_step
+                            .insert(client_set, step_index);
+                    }
+                }
+                ScenarioStep::Leave { .. } => record(ScenarioStimulus::Leave),
+                ScenarioStep::OmitMessage { .. } => record(ScenarioStimulus::QueueDrop),
+                ScenarioStep::DuplicateMessage { .. } => record(ScenarioStimulus::QueueDuplicate),
+                ScenarioStep::WithholdMessage { .. } | ScenarioStep::ReleaseWithheld { .. } => {
+                    record(ScenarioStimulus::QueueDelay);
+                }
+                ScenarioStep::ReorderMessages { .. } => record(ScenarioStimulus::QueueReorder),
+                ScenarioStep::SetPartition { .. } | ScenarioStep::ClearPartition => {
+                    record(ScenarioStimulus::Partition);
+                }
+                ScenarioStep::RaceInviteProfile { .. } => {
+                    commits += 2;
+                    record(ScenarioStimulus::InviteMembers);
+                    record(ScenarioStimulus::GroupDataUpdate);
+                }
+                ScenarioStep::RaceGroupProfiles { updates } => {
+                    commits += updates.len();
+                    record(ScenarioStimulus::GroupDataUpdate);
+                }
+                ScenarioStep::InterruptRelay { .. } => record(ScenarioStimulus::OfflineReconnect),
+                ScenarioStep::RestartClient { .. }
+                | ScenarioStep::SetAccountDevicesSupport { .. }
+                | ScenarioStep::ConfigureClientCapabilities { .. } => {
+                    record(ScenarioStimulus::Restart);
+                }
+                ScenarioStep::ExchangeReinitOffers { .. } | ScenarioStep::CompleteReinit { .. } => {
+                    record(ScenarioStimulus::GroupReinit);
+                }
+                ScenarioStep::PrepareReinitCommit { .. } => {
+                    commits += 1;
+                    record(ScenarioStimulus::GroupReinit);
+                }
+                ScenarioStep::SetClientOffline { .. } | ScenarioStep::ReconnectClient { .. } => {
+                    record(ScenarioStimulus::OfflineReconnect);
+                }
+                ScenarioStep::SyncRelayHistory { .. } => {
+                    record(ScenarioStimulus::RetainedRelaySync);
+                }
+                ScenarioStep::ConfigureRelay { .. }
+                | ScenarioStep::SetRelayEventVisibility { .. } => {
+                    record(ScenarioStimulus::RelayHistoryControl);
+                }
+                ScenarioStep::ReconcileRelayHistories { .. } => {
+                    record(ScenarioStimulus::RelayHistoryReconciliation);
+                }
+                ScenarioStep::CrashProcess { .. } | ScenarioStep::RestartProcess { .. } => {
+                    record(ScenarioStimulus::ProcessCrash);
+                }
+                ScenarioStep::InjectStorageFault { .. }
+                | ScenarioStep::ClearStorageFault { .. } => {
+                    record(ScenarioStimulus::StorageFault);
+                }
+                ScenarioStep::AdvanceTime { .. } => {
+                    timeline.last_advance_time_step = Some(step_index);
+                    record(ScenarioStimulus::VirtualTimeAdvance);
+                }
+                ScenarioStep::AwaitQuiescence { .. } => {
+                    timeline.quiescence_steps.push(step_index);
+                    record(ScenarioStimulus::QuiescenceGate);
+                    record(ScenarioStimulus::VirtualTimeAdvance);
+                }
+                ScenarioStep::Observe { clients } => {
+                    for client in clients {
+                        timeline
+                            .last_observe_step_by_client
+                            .insert(client.clone(), step_index);
+                    }
+                }
+                ScenarioStep::ObserveExact { clients } => {
+                    for client in clients {
+                        timeline
+                            .last_observe_step_by_client
+                            .insert(client.clone(), step_index);
+                        timeline
+                            .last_exact_observe_step_by_client
+                            .insert(client.clone(), step_index);
+                    }
+                }
+                ScenarioStep::Assert { assertion } => {
+                    for &behavior in positive_assertion_behaviors(assertion) {
+                        timeline
+                            .declared_assert_behaviors
+                            .push((step_index, behavior));
+                    }
+                }
+                ScenarioStep::DeliverAll
+                | ScenarioStep::Tick { .. }
+                | ScenarioStep::ExpectTickError { .. }
+                | ScenarioStep::ObserveAdminPolicy { .. }
+                | ScenarioStep::ObserveGroupCiphersuite { .. }
+                | ScenarioStep::ClearEvents { .. }
+                | ScenarioStep::Barrier { .. } => {}
+            }
+        }
+
+        if sends >= 20 {
+            timeline.stimuli.insert(ScenarioStimulus::MessageStorm);
+        }
+        if commits >= 4 {
+            timeline.stimuli.insert(ScenarioStimulus::CommitStorm);
+        }
+        if sends >= 20 && commits >= 4 {
+            timeline
+                .stimuli
+                .insert(ScenarioStimulus::MixedMessageCommitStorm);
+        }
+
+        timeline
     }
 
-    if sends >= 20 {
-        stimuli.insert(ScenarioStimulus::MessageStorm);
-    }
-    if commits >= 4 {
-        stimuli.insert(ScenarioStimulus::CommitStorm);
-    }
-    if sends >= 20 && commits >= 4 {
-        stimuli.insert(ScenarioStimulus::MixedMessageCommitStorm);
+    fn declared_behaviors_after(
+        &self,
+        cutoff: usize,
+        expected_trace: Option<&ScenarioTrace>,
+        expected_outcomes: &[TraceExpectation],
+    ) -> BTreeSet<OracleBehavior> {
+        let mut behaviors = BTreeSet::new();
+        if self.quiescence_steps.iter().any(|&step| step > cutoff) {
+            behaviors.insert(OracleBehavior::QuiescenceState);
+        }
+        for &(step, behavior) in &self.declared_assert_behaviors {
+            if step > cutoff {
+                behaviors.insert(behavior);
+            }
+        }
+        for expectation in expected_outcomes {
+            match expectation {
+                TraceExpectation::ClientsConverged { clients, .. }
+                    if all_clients_observed_after(
+                        &self.last_observe_step_by_client,
+                        clients,
+                        cutoff,
+                    ) =>
+                {
+                    behaviors.insert(OracleBehavior::ClientConvergence);
+                }
+                TraceExpectation::ClientsExactlyEquivalent { clients }
+                    if all_clients_observed_after(
+                        &self.last_exact_observe_step_by_client,
+                        clients,
+                        cutoff,
+                    ) =>
+                {
+                    behaviors.insert(OracleBehavior::ClientConvergence);
+                    behaviors.insert(OracleBehavior::ExactStateEquivalence);
+                }
+                TraceExpectation::NoPendingWork { clients }
+                    if all_clients_observed_after(
+                        &self.last_exact_observe_step_by_client,
+                        clients,
+                        cutoff,
+                    ) =>
+                {
+                    behaviors.insert(OracleBehavior::NoPendingWorkObserved);
+                }
+                TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { client }
+                    if self
+                        .last_exact_observe_step_by_client
+                        .get(client)
+                        .is_some_and(|&step| step > cutoff) =>
+                {
+                    behaviors.insert(OracleBehavior::NoPendingWorkObserved);
+                }
+                TraceExpectation::ClientsBidirectionallyDecryptable { clients } => {
+                    let client_set: BTreeSet<String> = clients.iter().cloned().collect();
+                    if clients.len() >= 2
+                        && client_set.len() == clients.len()
+                        && self
+                            .last_decryptability_probe_step
+                            .get(&client_set)
+                            .is_some_and(|&step| step > cutoff)
+                    {
+                        behaviors.insert(OracleBehavior::BidirectionalDecryptabilityObserved);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(trace) = expected_trace {
+            let trace_set = trace_behavior_set(trace, &behavior_evidence(trace));
+            let observed_after = self
+                .last_observe_step_by_client
+                .values()
+                .filter(|&&step| step > cutoff)
+                .count();
+            let exact_after = self
+                .last_exact_observe_step_by_client
+                .values()
+                .filter(|&&step| step > cutoff)
+                .count();
+            if trace_set.contains(&OracleBehavior::ClientConvergence) && observed_after >= 2 {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+            }
+            if trace_set.contains(&OracleBehavior::ExactStateEquivalence) && exact_after >= 2 {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+                behaviors.insert(OracleBehavior::ExactStateEquivalence);
+            }
+            if trace_set.contains(&OracleBehavior::NoPendingWorkObserved) && exact_after >= 1 {
+                behaviors.insert(OracleBehavior::NoPendingWorkObserved);
+            }
+            if trace_set.contains(&OracleBehavior::BidirectionalDecryptabilityObserved)
+                && self
+                    .last_decryptability_probe_step
+                    .values()
+                    .any(|&step| step > cutoff)
+            {
+                behaviors.insert(OracleBehavior::BidirectionalDecryptabilityObserved);
+            }
+        }
+        behaviors
     }
 
-    stimuli.into_iter().collect()
+    fn latest_cutoff_with_step(
+        &self,
+        behavior: OracleBehavior,
+        declared_steps: impl Iterator<Item = usize> + Clone,
+    ) -> Option<usize> {
+        let mut cutoffs = Vec::new();
+        if VIRTUAL_TIME_BEHAVIORS.contains(&behavior)
+            && let Some(advance_step) = self.last_advance_time_step
+        {
+            cutoffs.push(advance_step);
+        }
+        if POST_FAULT_RECOVERY_BEHAVIORS.contains(&behavior) {
+            for (&stimulus, &step) in &self.last_stimulus_step {
+                if requires_post_fault_recovery(stimulus) {
+                    cutoffs.push(step);
+                }
+            }
+        }
+        cutoffs
+            .into_iter()
+            .filter(|&cutoff| declared_steps.clone().any(|step| step > cutoff))
+            .max()
+    }
+}
+
+fn all_clients_observed_after(
+    steps: &BTreeMap<String, usize>,
+    clients: &[String],
+    cutoff: usize,
+) -> bool {
+    !clients.is_empty()
+        && clients
+            .iter()
+            .all(|client| steps.get(client).is_some_and(|&step| step > cutoff))
 }
 
 fn ungroup(mut step: &ScenarioStep) -> &ScenarioStep {
@@ -539,23 +764,43 @@ fn ungroup(mut step: &ScenarioStep) -> &ScenarioStep {
     step
 }
 
-/// Executable scenario assertions are oracle evidence. A positive payload-count
-/// check covers `AppMessage` without inventing a cross-sender `received_payloads`
-/// order, which MLS does not define. Declared asserts contribute expected
-/// coverage; only passing assertion observations count as observed evidence.
-fn payload_count_covers_delivery(assertion: &crate::ScenarioAssertionV2) -> bool {
+/// Executable scenario assertions are oracle evidence. Positive payload-count,
+/// public group-state, exact-equivalence, and no-pending-work assertions
+/// contribute expected coverage when declared, and observed coverage only when
+/// their runtime observation passes.
+fn positive_assertion_behaviors(
+    assertion: &crate::ScenarioAssertionV2,
+) -> &'static [OracleBehavior] {
     let predicate = match assertion {
         crate::ScenarioAssertionV2::Exactly { predicate }
         | crate::ScenarioAssertionV2::Eventually { predicate, .. }
         | crate::ScenarioAssertionV2::Within { predicate, .. } => predicate,
         crate::ScenarioAssertionV2::Never { .. } | crate::ScenarioAssertionV2::Resource { .. } => {
-            return false;
+            return &[];
         }
     };
     match predicate {
-        crate::ScenarioPredicateV2::PayloadCount { count, .. } => *count > 0,
-        crate::ScenarioPredicateV2::PublicPayloadMultiset { payloads, .. } => !payloads.is_empty(),
-        _ => false,
+        crate::ScenarioPredicateV2::PayloadCount { count, .. } if *count > 0 => {
+            &[OracleBehavior::DeliveredPayload]
+        }
+        crate::ScenarioPredicateV2::PublicPayloadMultiset { payloads, .. }
+            if !payloads.is_empty() =>
+        {
+            &[OracleBehavior::DeliveredPayload]
+        }
+        crate::ScenarioPredicateV2::PublicGroupState { clients, .. } if clients.len() >= 2 => {
+            &[OracleBehavior::ClientConvergence]
+        }
+        crate::ScenarioPredicateV2::ClientsExactlyEquivalent { clients } if !clients.is_empty() => {
+            &[
+                OracleBehavior::ClientConvergence,
+                OracleBehavior::ExactStateEquivalence,
+            ]
+        }
+        crate::ScenarioPredicateV2::NoPendingWork { clients } if !clients.is_empty() => {
+            &[OracleBehavior::NoPendingWorkObserved]
+        }
+        _ => &[],
     }
 }
 
@@ -828,14 +1073,91 @@ fn add_expectation_behaviors(
     }
 }
 
-fn weak_oracle_warnings(
-    stimuli: &[ScenarioStimulus],
+const POST_FAULT_RECOVERY_BEHAVIORS: &[OracleBehavior] = &[
+    OracleBehavior::ClientConvergence,
+    OracleBehavior::ExactStateEquivalence,
+    OracleBehavior::BidirectionalDecryptabilityObserved,
+    OracleBehavior::NoPendingWorkObserved,
+    OracleBehavior::QuiescenceState,
+];
+
+const VIRTUAL_TIME_BEHAVIORS: &[OracleBehavior] = &[
+    OracleBehavior::QuiescenceState,
+    OracleBehavior::NoPendingWorkObserved,
+];
+
+fn requires_post_fault_recovery(stimulus: ScenarioStimulus) -> bool {
+    matches!(
+        stimulus,
+        ScenarioStimulus::QueueDrop
+            | ScenarioStimulus::Partition
+            | ScenarioStimulus::Restart
+            | ScenarioStimulus::OfflineReconnect
+            | ScenarioStimulus::ProcessCrash
+            | ScenarioStimulus::StorageFault
+            | ScenarioStimulus::RetainedRelaySync
+            | ScenarioStimulus::RelayHistoryControl
+            | ScenarioStimulus::RelayHistoryReconciliation
+    )
+}
+
+fn weak_oracle_warnings_for_timeline(
+    timeline: &StepTimeline,
+    expected_trace: Option<&ScenarioTrace>,
+    expected_outcomes: &[TraceExpectation],
     oracle_behaviors: &[OracleBehavior],
 ) -> Vec<OracleCoverageWarning> {
-    stimuli
+    timeline
+        .stimuli
         .iter()
-        .filter_map(|stimulus| {
-            let expected_any_of = recommended_behaviors(*stimulus);
+        .filter_map(|&stimulus| {
+            if stimulus == ScenarioStimulus::VirtualTimeAdvance
+                && let Some(advance_step) = timeline.last_advance_time_step
+            {
+                let post_advance = timeline.declared_behaviors_after(
+                    advance_step,
+                    expected_trace,
+                    expected_outcomes,
+                );
+                if VIRTUAL_TIME_BEHAVIORS
+                    .iter()
+                    .any(|behavior| post_advance.contains(behavior))
+                {
+                    return None;
+                }
+                return Some(OracleCoverageWarning {
+                    stimulus,
+                    expected_any_of: VIRTUAL_TIME_BEHAVIORS.to_vec(),
+                    message: format!(
+                        "scenario advances virtual time at step {advance_step} without a subsequent quiescence or no-pending-work check"
+                    ),
+                });
+            }
+
+            if requires_post_fault_recovery(stimulus)
+                && let Some(&fault_step) = timeline.last_stimulus_step.get(&stimulus)
+            {
+                let post_fault = timeline.declared_behaviors_after(
+                    fault_step,
+                    expected_trace,
+                    expected_outcomes,
+                );
+                if POST_FAULT_RECOVERY_BEHAVIORS
+                    .iter()
+                    .any(|behavior| post_fault.contains(behavior))
+                {
+                    return None;
+                }
+                return Some(OracleCoverageWarning {
+                    stimulus,
+                    expected_any_of: POST_FAULT_RECOVERY_BEHAVIORS.to_vec(),
+                    message: format!(
+                        "scenario includes {stimulus:?} at step {fault_step} without a subsequent post-fault convergence, decryptability, no-pending-work, or quiescence check"
+                    ),
+                });
+            }
+
+            let expected_any_of = recommended_behaviors(stimulus);
             if expected_any_of.is_empty()
                 || expected_any_of
                     .iter()
@@ -844,7 +1166,7 @@ fn weak_oracle_warnings(
                 return None;
             }
             Some(OracleCoverageWarning {
-                stimulus: *stimulus,
+                stimulus,
                 expected_any_of: expected_any_of.to_vec(),
                 message: format!(
                     "scenario includes {stimulus:?} but no expectation checks the matching behavior"
@@ -915,10 +1237,14 @@ fn recommended_behaviors(stimulus: ScenarioStimulus) -> &'static [OracleBehavior
             OracleBehavior::ClientConvergence,
             OracleBehavior::ClientState,
         ],
-        ScenarioStimulus::QueueDrop
-        | ScenarioStimulus::QueueDuplicate
+        ScenarioStimulus::QueueDuplicate
         | ScenarioStimulus::QueueDelay
-        | ScenarioStimulus::QueueReorder
+        | ScenarioStimulus::QueueReorder => &[
+            OracleBehavior::ClientConvergence,
+            OracleBehavior::DeliveredPayload,
+            OracleBehavior::AppInvalidated,
+        ],
+        ScenarioStimulus::QueueDrop
         | ScenarioStimulus::Partition
         | ScenarioStimulus::Restart
         | ScenarioStimulus::OfflineReconnect
@@ -926,12 +1252,7 @@ fn recommended_behaviors(stimulus: ScenarioStimulus) -> &'static [OracleBehavior
         | ScenarioStimulus::StorageFault
         | ScenarioStimulus::RetainedRelaySync
         | ScenarioStimulus::RelayHistoryControl
-        | ScenarioStimulus::RelayHistoryReconciliation => &[
-            OracleBehavior::ClientConvergence,
-            OracleBehavior::ClientState,
-            OracleBehavior::DeliveredPayload,
-            OracleBehavior::AppInvalidated,
-        ],
+        | ScenarioStimulus::RelayHistoryReconciliation => POST_FAULT_RECOVERY_BEHAVIORS,
         ScenarioStimulus::LargeGroup => &[
             OracleBehavior::LargeGroupObserved,
             OracleBehavior::ClientConvergence,
@@ -957,16 +1278,7 @@ fn recommended_behaviors(stimulus: ScenarioStimulus) -> &'static [OracleBehavior
             OracleBehavior::ReplayDeduplication,
         ],
         ScenarioStimulus::PublishLifecycle => &[OracleBehavior::PublishLifecycleChecked],
-        // Advancing the controlled clock must be paired with evidence that the
-        // resulting timed work was observed. A fixed-point quiescence result is
-        // the strongest form; an exact no-pending observation is the appropriate
-        // equivalent for explicitly stepped scenarios. Coverage is set-based and
-        // does not prove that the no-pending expectation follows the advance;
-        // generated families rely on `add_strict_reliability_oracle` appending it.
-        ScenarioStimulus::VirtualTimeAdvance => &[
-            OracleBehavior::QuiescenceState,
-            OracleBehavior::NoPendingWorkObserved,
-        ],
+        ScenarioStimulus::VirtualTimeAdvance => VIRTUAL_TIME_BEHAVIORS,
     }
 }
 
@@ -1205,8 +1517,9 @@ mod tests {
                 let ScenarioStep::Assert { assertion } = step else {
                     return None;
                 };
-                payload_count_covers_delivery(assertion).then(|| {
-                    crate::ScenarioAssertionObservationV2 {
+                positive_assertion_behaviors(assertion)
+                    .contains(&OracleBehavior::DeliveredPayload)
+                    .then(|| crate::ScenarioAssertionObservationV2 {
                         step_index,
                         assertion: assertion.clone(),
                         passed: true,
@@ -1215,8 +1528,7 @@ mod tests {
                         wall_timeout_ms: None,
                         elapsed_wall_ms: None,
                         final_actual: serde_json::json!(1),
-                    }
-                })
+                    })
             })
             .collect()
     }
@@ -1375,31 +1687,545 @@ mod tests {
 
     #[test]
     fn virtual_time_accepts_fixed_point_or_exact_no_pending_evidence() {
-        assert!(
-            weak_oracle_warnings(
-                &[ScenarioStimulus::VirtualTimeAdvance],
-                &[OracleBehavior::QuiescenceState],
-            )
-            .is_empty()
+        let with_quiescence = bare_spec(
+            "oracle/vt-quiescence",
+            &["alice"],
+            vec![
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+                ScenarioStep::AwaitQuiescence {
+                    policy: Default::default(),
+                },
+            ],
         );
         assert!(
-            weak_oracle_warnings(
-                &[ScenarioStimulus::VirtualTimeAdvance],
-                &[OracleBehavior::NoPendingWorkObserved],
+            build_scenario_oracle_report(&with_quiescence, None, &[], &trace(Vec::new()), &[], &[])
+                .weak_oracle_warnings
+                .is_empty()
+        );
+
+        let only_quiescence = bare_spec(
+            "oracle/vt-await-only",
+            &["alice"],
+            vec![ScenarioStep::AwaitQuiescence {
+                policy: Default::default(),
+            }],
+        );
+        assert!(
+            build_scenario_oracle_report(&only_quiescence, None, &[], &trace(Vec::new()), &[], &[])
+                .weak_oracle_warnings
+                .is_empty()
+        );
+
+        let with_exact = bare_spec(
+            "oracle/vt-no-pending",
+            &["alice"],
+            vec![
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into()],
+                },
+            ],
+        );
+        assert!(
+            build_scenario_oracle_report(
+                &with_exact,
+                None,
+                &[TraceExpectation::NoPendingWork {
+                    clients: vec!["alice".into()],
+                }],
+                &trace(Vec::new()),
+                &[],
+                &[],
             )
+            .weak_oracle_warnings
             .is_empty()
+        );
+
+        let bare_advance = bare_spec(
+            "oracle/vt-missing",
+            &["alice"],
+            vec![ScenarioStep::AdvanceTime { delta_ms: 1_000 }],
         );
         assert_eq!(
-            weak_oracle_warnings(&[ScenarioStimulus::VirtualTimeAdvance], &[])
+            build_scenario_oracle_report(&bare_advance, None, &[], &trace(Vec::new()), &[], &[])
+                .weak_oracle_warnings
                 .first()
                 .map(|warning| warning.expected_any_of.as_slice()),
-            Some(
-                [
-                    OracleBehavior::QuiescenceState,
-                    OracleBehavior::NoPendingWorkObserved,
-                ]
-                .as_slice()
-            )
+            Some(VIRTUAL_TIME_BEHAVIORS)
         );
+    }
+
+    fn bare_spec(name: &str, clients: &[&str], steps: Vec<ScenarioStep>) -> ScenarioSpec {
+        ScenarioSpec {
+            name: name.into(),
+            spec_version: "3".into(),
+            topology: Default::default(),
+            clients: clients.iter().map(|client| (*client).into()).collect(),
+            steps,
+        }
+    }
+
+    fn post_fault_step_cases() -> Vec<(ScenarioStimulus, ScenarioStep)> {
+        vec![
+            (
+                ScenarioStimulus::QueueDrop,
+                ScenarioStep::OmitMessage {
+                    selector: crate::ScenarioMessageSelectorV2::default(),
+                },
+            ),
+            (
+                ScenarioStimulus::Partition,
+                ScenarioStep::SetPartition {
+                    allow: vec!["alice".into()],
+                },
+            ),
+            (
+                ScenarioStimulus::Restart,
+                ScenarioStep::RestartClient {
+                    client: "alice".into(),
+                },
+            ),
+            (
+                ScenarioStimulus::ProcessCrash,
+                ScenarioStep::CrashProcess {
+                    process: "process:alice".into(),
+                },
+            ),
+            (
+                ScenarioStimulus::StorageFault,
+                ScenarioStep::InjectStorageFault {
+                    fault: crate::ScenarioStorageFaultV2 {
+                        target: "alice".into(),
+                        kind: crate::ScenarioStorageFaultKind::ReadFailure,
+                        operations: 1,
+                    },
+                },
+            ),
+            (
+                ScenarioStimulus::RetainedRelaySync,
+                ScenarioStep::SyncRelayHistory {
+                    clients: vec!["alice".into()],
+                    sync: crate::ScenarioRelaySyncModeV2::FullHistory,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn post_fault_stimuli_reject_bare_client_state_and_payload_only_expectations() {
+        let client_state_with_payload = TraceExpectation::ClientState {
+            client: "alice".into(),
+            epoch: 1,
+            member_count: 2,
+            received_payloads: Some(vec!["post-fault".into()]),
+            added_members: None,
+            removed_members: None,
+        };
+        for (stimulus, fault_step) in post_fault_step_cases() {
+            let spec = bare_spec(
+                &format!("oracle/post-fault-bare-{stimulus:?}"),
+                &["alice", "bob"],
+                vec![
+                    fault_step,
+                    ScenarioStep::Observe {
+                        clients: vec!["alice".into()],
+                    },
+                ],
+            );
+            let report = build_scenario_oracle_report(
+                &spec,
+                None,
+                std::slice::from_ref(&client_state_with_payload),
+                &trace(Vec::new()),
+                &[],
+                &[],
+            );
+            let warning = report
+                .weak_oracle_warnings
+                .iter()
+                .find(|warning| warning.stimulus == stimulus)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{stimulus:?} must not be satisfied by bare ClientState/DeliveredPayload: {:#?}",
+                        report.weak_oracle_warnings
+                    )
+                });
+            assert!(
+                !warning
+                    .expected_any_of
+                    .contains(&OracleBehavior::ClientState)
+                    && !warning
+                        .expected_any_of
+                        .contains(&OracleBehavior::DeliveredPayload),
+                "{stimulus:?} warning must require post-fault recovery behaviors: {warning:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_fault_stimuli_require_post_fault_step_order() {
+        let pre_fault_only = bare_spec(
+            "oracle/pre-fault-only",
+            &["alice", "bob"],
+            vec![
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+                ScenarioStep::ProbeBidirectionalDecryptability {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+                ScenarioStep::AwaitQuiescence {
+                    policy: Default::default(),
+                },
+                ScenarioStep::RestartClient {
+                    client: "alice".into(),
+                },
+            ],
+        );
+        let outcomes = vec![
+            TraceExpectation::ClientsConverged {
+                clients: vec!["alice".into(), "bob".into()],
+                epoch: None,
+                member_count: Some(2),
+            },
+            TraceExpectation::ClientsExactlyEquivalent {
+                clients: vec!["alice".into(), "bob".into()],
+            },
+            TraceExpectation::ClientsBidirectionallyDecryptable {
+                clients: vec!["alice".into(), "bob".into()],
+            },
+            TraceExpectation::NoPendingWork {
+                clients: vec!["alice".into(), "bob".into()],
+            },
+        ];
+        let report = build_scenario_oracle_report(
+            &pre_fault_only,
+            None,
+            &outcomes,
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
+            "pre-fault observations/probes/quiescence must not satisfy Restart: {:#?}",
+            report.weak_oracle_warnings
+        );
+
+        let mut partial_post_fault = pre_fault_only.clone();
+        partial_post_fault.steps.push(ScenarioStep::ObserveExact {
+            clients: vec!["alice".into()],
+        });
+        let partial_report = build_scenario_oracle_report(
+            &partial_post_fault,
+            None,
+            &[
+                TraceExpectation::ClientsExactlyEquivalent {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+                TraceExpectation::NoPendingWork {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+            ],
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            partial_report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
+            "post-fault ObserveExact covering only alice must not satisfy bob's expectation: {:#?}",
+            partial_report.weak_oracle_warnings
+        );
+
+        let mut complete_post_fault = pre_fault_only;
+        complete_post_fault.steps.push(ScenarioStep::ObserveExact {
+            clients: vec!["alice".into(), "bob".into()],
+        });
+        let complete_report = build_scenario_oracle_report(
+            &complete_post_fault,
+            None,
+            &outcomes,
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            complete_report
+                .weak_oracle_warnings
+                .iter()
+                .all(|warning| warning.stimulus != ScenarioStimulus::Restart),
+            "post-fault ObserveExact covering all clients must satisfy Restart: {:#?}",
+            complete_report.weak_oracle_warnings
+        );
+    }
+
+    #[test]
+    fn virtual_time_advance_requires_post_advance_quiescence_or_no_pending_work() {
+        let no_pending_assert = crate::ScenarioAssertionV2::Exactly {
+            predicate: crate::ScenarioPredicateV2::NoPendingWork {
+                clients: vec!["alice".into()],
+            },
+        };
+        let pre_advance_only = bare_spec(
+            "oracle/pre-advance-only",
+            &["alice"],
+            vec![
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into()],
+                },
+                ScenarioStep::AwaitQuiescence {
+                    policy: Default::default(),
+                },
+                ScenarioStep::Assert {
+                    assertion: no_pending_assert.clone(),
+                },
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+            ],
+        );
+        let no_pending_outcome = vec![TraceExpectation::NoPendingWork {
+            clients: vec!["alice".into()],
+        }];
+        let pre_report = build_scenario_oracle_report(
+            &pre_advance_only,
+            None,
+            &no_pending_outcome,
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            pre_report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::VirtualTimeAdvance),
+            "pre-advance quiescence/no-pending-work must not satisfy AdvanceTime: {:#?}",
+            pre_report.weak_oracle_warnings
+        );
+
+        let mut with_post_exact = pre_advance_only.clone();
+        with_post_exact.steps.push(ScenarioStep::ObserveExact {
+            clients: vec!["alice".into()],
+        });
+        let exact_report = build_scenario_oracle_report(
+            &with_post_exact,
+            None,
+            &no_pending_outcome,
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            exact_report
+                .weak_oracle_warnings
+                .iter()
+                .all(|warning| warning.stimulus != ScenarioStimulus::VirtualTimeAdvance),
+            "post-advance ObserveExact + NoPendingWork must satisfy AdvanceTime: {:#?}",
+            exact_report.weak_oracle_warnings
+        );
+
+        let mut with_post_quiescence = pre_advance_only.clone();
+        with_post_quiescence
+            .steps
+            .push(ScenarioStep::AwaitQuiescence {
+                policy: Default::default(),
+            });
+        let empty_progress = || crate::SubjectProgressSnapshot {
+            schema_version: "1".into(),
+            structural_token: "idle".into(),
+            current_monotonic_ms: 0,
+            runnable_engine_work: 0,
+            runnable_work: 0,
+            earliest_next_wake_monotonic_ms: None,
+            deferred_retry_work: 0,
+            outbound_awaiting_acknowledgement: 0,
+            transport_queued_messages: 0,
+            transport_delayed_messages: 0,
+            transport_mailbox_messages: 0,
+            scenario_inputs_pending: 0,
+            terminal_blockers: Vec::new(),
+            clients: Vec::new(),
+        };
+        let pre_only_quiescent = crate::QuiescenceObservation {
+            step_index: 1,
+            policy: Default::default(),
+            status: crate::QuiescenceStatus::Quiescent,
+            iterations: 1,
+            work_units: 0,
+            virtual_time_advanced_ms: 0,
+            final_progress: empty_progress(),
+        };
+        let post_timed_out = crate::QuiescenceObservation {
+            step_index: 4,
+            policy: Default::default(),
+            status: crate::QuiescenceStatus::TimedOut {
+                watchdog: crate::QuiescenceWatchdog::Iterations,
+                subsystems: vec!["engine".into()],
+            },
+            iterations: 10,
+            work_units: 10,
+            virtual_time_advanced_ms: 1_000,
+            final_progress: empty_progress(),
+        };
+        let quiescence_failed_report = build_scenario_oracle_report(
+            &with_post_quiescence,
+            None,
+            &[],
+            &trace(Vec::new()),
+            &[],
+            &[pre_only_quiescent, post_timed_out],
+        );
+        assert!(
+            quiescence_failed_report
+                .weak_oracle_warnings
+                .iter()
+                .all(|warning| warning.stimulus != ScenarioStimulus::VirtualTimeAdvance),
+            "declared post-advance AwaitQuiescence satisfies static oracle: {:#?}",
+            quiescence_failed_report.weak_oracle_warnings
+        );
+        assert!(
+            quiescence_failed_report
+                .missing_observed_behaviors
+                .contains(&OracleBehavior::QuiescenceState),
+            "pre-advance quiescent observation must not hide failed post-advance quiescence: {quiescence_failed_report:#?}"
+        );
+
+        let mut with_post_assert = bare_spec(
+            "oracle/post-advance-assert",
+            &["alice"],
+            vec![
+                ScenarioStep::Assert {
+                    assertion: no_pending_assert.clone(),
+                },
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+                ScenarioStep::Assert {
+                    assertion: no_pending_assert.clone(),
+                },
+            ],
+        );
+        let pre_assert_passed = crate::ScenarioAssertionObservationV2 {
+            step_index: 0,
+            assertion: no_pending_assert.clone(),
+            passed: true,
+            samples: 1,
+            elapsed_virtual_ms: 0,
+            wall_timeout_ms: None,
+            elapsed_wall_ms: None,
+            final_actual: serde_json::json!(true),
+        };
+        let post_assert_failed = crate::ScenarioAssertionObservationV2 {
+            step_index: 2,
+            assertion: no_pending_assert,
+            passed: false,
+            samples: 1,
+            elapsed_virtual_ms: 1_000,
+            wall_timeout_ms: None,
+            elapsed_wall_ms: None,
+            final_actual: serde_json::json!(false),
+        };
+        let assert_failed_report = build_scenario_oracle_report(
+            &with_post_assert,
+            None,
+            &[],
+            &trace(Vec::new()),
+            &[pre_assert_passed, post_assert_failed],
+            &[],
+        );
+        assert!(
+            assert_failed_report
+                .weak_oracle_warnings
+                .iter()
+                .all(|warning| warning.stimulus != ScenarioStimulus::VirtualTimeAdvance),
+            "post-advance Assert(NoPendingWork) satisfies static oracle: {:#?}",
+            assert_failed_report.weak_oracle_warnings
+        );
+        assert!(
+            assert_failed_report
+                .missing_observed_behaviors
+                .contains(&OracleBehavior::NoPendingWorkObserved),
+            "pre-advance passing Assert(NoPendingWork) must not hide failed post-advance assert: {assert_failed_report:#?}"
+        );
+        with_post_assert.steps.pop();
+        let pre_assert_only_report = build_scenario_oracle_report(
+            &with_post_assert,
+            None,
+            &[],
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            pre_assert_only_report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::VirtualTimeAdvance),
+            "pre-advance Assert(NoPendingWork) alone must fail VirtualTimeAdvance: {:#?}",
+            pre_assert_only_report.weak_oracle_warnings
+        );
+    }
+
+    #[test]
+    fn public_app_post_fault_convergence_satisfies_recovery_without_engine_exact_steps() {
+        let public_state_assert = crate::ScenarioAssertionV2::Eventually {
+            predicate: crate::ScenarioPredicateV2::PublicGroupState {
+                clients: vec!["alice".into(), "bob".into()],
+                members: vec!["alice".into(), "bob".into()],
+                admins: vec!["alice".into()],
+                name: "group".into(),
+                description: String::new(),
+                minimum_epoch: 1,
+            },
+            max_iterations: 10,
+        };
+        let spec = bare_spec(
+            "oracle/public-app-recovery",
+            &["alice", "bob"],
+            vec![
+                ScenarioStep::RestartClient {
+                    client: "bob".into(),
+                },
+                ScenarioStep::SyncRelayHistory {
+                    clients: vec!["bob".into()],
+                    sync: crate::ScenarioRelaySyncModeV2::FullHistory,
+                },
+                ScenarioStep::Assert {
+                    assertion: public_state_assert.clone(),
+                },
+            ],
+        );
+        let report = build_scenario_oracle_report(
+            &spec,
+            None,
+            &[],
+            &trace(Vec::new()),
+            &[crate::ScenarioAssertionObservationV2 {
+                step_index: 2,
+                assertion: public_state_assert,
+                passed: true,
+                samples: 1,
+                elapsed_virtual_ms: 0,
+                wall_timeout_ms: Some(1_000),
+                elapsed_wall_ms: Some(10),
+                final_actual: serde_json::json!(true),
+            }],
+            &[],
+        );
+        assert!(
+            report.weak_oracle_warnings.is_empty(),
+            "post-fault PublicGroupState assert across >=2 clients must satisfy public-app recovery: {:#?}",
+            report.weak_oracle_warnings
+        );
+        assert!(
+            report
+                .observed_behaviors
+                .contains(&OracleBehavior::ClientConvergence),
+            "{report:#?}"
+        );
+        assert!(report.missing_observed_behaviors.is_empty(), "{report:#?}");
     }
 }

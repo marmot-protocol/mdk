@@ -112,6 +112,12 @@
         "clients": [
           "alice"
         ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice"
+        ]
       }
     ]
   },
@@ -133,6 +139,12 @@
       ],
       "removed_members": [
         "bob"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice"
       ]
     }
   ]
