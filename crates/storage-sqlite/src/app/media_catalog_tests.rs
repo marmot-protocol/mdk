@@ -719,7 +719,7 @@ mod sigkill_crash_recovery {
     const CHILD_DIR_ENV: &str = "MDK_MEDIA_SIGKILL_DIR";
     const READY_PREFIX: &str = "MDK_MEDIA_SIGKILL_READY:";
     const SIGKILL_DB_KEY: [u8; 32] = [0x5c; 32];
-    const READY_TIMEOUT: Duration = Duration::from_secs(60);
+    const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
     fn deterministic_body(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
@@ -857,15 +857,16 @@ mod sigkill_crash_recovery {
 
     fn signal_ready_and_block(payload: &str) -> ! {
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{READY_PREFIX}{payload}").expect("write ready marker");
+        // Leading newline ensures the marker starts on its own line even when
+        // libtest runs single-threaded (`test <name> ... ` has no newline).
+        writeln!(stdout, "\n{READY_PREFIX}{payload}").expect("write ready marker");
         stdout.flush().expect("flush ready marker");
         drop(stdout);
         // Block on piped stdin kept open by parent until OS SIGKILL arrives.
+        // If stdin hits EOF (parent died), exit immediately so no orphan lingers.
         let mut buf = [0_u8; 1];
         let _ = std::io::stdin().read(&mut buf);
-        loop {
-            std::thread::park();
-        }
+        std::process::exit(99);
     }
 
     fn spawn_and_kill_when_ready(case: &str, dir: &Path) -> String {

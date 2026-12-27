@@ -91,13 +91,13 @@ async fn device_link_sigkill_child() {
             let (relay, phone_app, phone_client, laptop_app, laptop_client) =
                 open_pairing_pair_in(&phone_dir, &laptop_dir).await;
             let mut phone = Device {
-                _dir: tempfile::tempdir().unwrap(),
+                _dir: tempfile::tempdir_in(&dir).unwrap(),
                 app: phone_app,
                 client: phone_client,
                 cursor: 0,
             };
             let mut laptop = Device {
-                _dir: tempfile::tempdir().unwrap(),
+                _dir: tempfile::tempdir_in(&dir).unwrap(),
                 app: laptop_app,
                 client: laptop_client,
                 cursor: 0,

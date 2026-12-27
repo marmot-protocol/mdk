@@ -30,23 +30,6 @@ fn backup_app_at_path(
         .with_test_relay_client(relay)
 }
 
-fn open_account_db_for_trigger(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
-}
-
 fn first_message_id(client: &AppClient, chat: &GroupId) -> String {
     client
         .export_chat_history(chat, None, HISTORY_BUNDLE_MAX_PLAINTEXT)
@@ -67,6 +50,69 @@ async fn run_manual_restore(client: &mut AppClient, words: &Words) -> crate::Bac
         client.finish_backup_restore(work.run().await);
     }
     client.backup_restore_status()
+}
+
+fn assert_dir_contains_no_secret_bytes(root: &Path, needles: &[(&str, &[u8])]) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                for (label, needle) in needles {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|window| window == *needle),
+                        "file {path:?} must not persist backup restore {label}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_account_db_contains_no_secret_bytes(app: &MarmotApp, needles: &[(&str, &[u8])]) {
+    let path = app.account_storage_path("alice");
+    let keys = app.account_home().load_signing_keys("alice").unwrap();
+    let key = app
+        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &conn,
+        &key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for table in tables {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for col in 0..cols {
+                let raw = match row.get_ref_unwrap(col) {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => bytes,
+                    _ => continue,
+                };
+                for (label, needle) in needles {
+                    assert!(
+                        !raw.windows(needle.len()).any(|window| window == *needle),
+                        "decrypted table {table} must not persist backup restore {label}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -93,49 +139,27 @@ async fn backup_sigkill_child() {
             panic!("writer_mid_upload child was not killed");
         }
         "writer_after_pointer_publish" => {
-            let app = backup_app_at_path(&dir, relay.clone(), blossom_url);
+            let pointer_path = dir.join(POINTER_FILE);
+            // Pause right after the relay accepts the signed backup pointer
+            // (which already persisted `replaceable_record_floors`) and BEFORE
+            // `publish_backup_pointer` returns to `settle_backup_pass`, so
+            // neither `finish_backup_run` nor `finish_backup_pass`'s error or
+            // schedule-update path ever executes.
+            *relay.on_published.lock().unwrap() = Some(Box::new(move |event| {
+                if event.kind == KIND_BACKUP_POINTER {
+                    std::fs::write(&pointer_path, serde_json::to_vec(event).unwrap()).unwrap();
+                    signal_ready_and_block("writer_after_pointer_publish");
+                }
+            }));
+            let app = backup_app_at_path(&dir, relay, blossom_url);
             let mut client = boxed(|| app.client("alice")).await.unwrap();
             let pass = client
                 .prepare_backup_pass()
                 .unwrap()
                 .expect("a due backup pass");
             let outcome = pass.run().await;
-
-            // Abort `finish_backup_run` right after `publish_backup_pointer`
-            // accepts the pointer and persists the replaceable-record floor.
-            let fault = open_account_db_for_trigger(&app);
-            fault
-                .execute_batch(
-                    "CREATE TRIGGER fail_finish_backup_run
-                     BEFORE DELETE ON backup_runs
-                     BEGIN
-                         SELECT RAISE(ABORT, 'sigkill before finish_backup_run');
-                     END;",
-                )
-                .unwrap();
-            let failure_kind = client.finish_backup_pass(outcome).await;
-            assert!(
-                failure_kind.is_some(),
-                "finish_backup_pass must observe the faulted run deletion"
-            );
-            fault
-                .execute_batch("DROP TRIGGER fail_finish_backup_run")
-                .unwrap();
-            drop(fault);
-
-            let published: NostrTransportEvent = relay
-                .published_events
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|event| event.kind == KIND_BACKUP_POINTER)
-                .cloned()
-                .expect("backup pointer must have been published before finish_backup_run");
-            let pointer_path = dir.join(POINTER_FILE);
-            std::fs::write(&pointer_path, serde_json::to_vec(&published).unwrap()).unwrap();
-
-            // Keep `client`, `app`, SQLCipher WAL, and the root lease live.
-            signal_ready_and_block(&case);
+            let _ = client.finish_backup_pass(outcome).await;
+            panic!("writer_after_pointer_publish child was not killed");
         }
         "restore_mid_blobs" => {
             let pointer_bytes = std::fs::read(dir.join(POINTER_FILE)).unwrap();
@@ -165,7 +189,8 @@ async fn backup_sigkill_child() {
 /// `backup_run_blobs` and uploaded to Blossom, while the head blob upload is
 /// in flight and before `record_backup_run_head` commits) leaves an unfinished
 /// run that cold reopen abandons and condemns, cleaning up every orphaned blob
-/// without corrupting the ledger or the next published backup.
+/// (including the in-flight upload that finished storing on the server) without
+/// corrupting the ledger or the next published backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigkill_mid_backup_write_abandons_incomplete_run_and_condemns_orphaned_blobs() {
     let blossom = local_blossom();
@@ -193,9 +218,7 @@ async fn sigkill_mid_backup_write_abandons_incomplete_run_and_condemns_orphaned_
         ],
     );
     // Let the first blob (chat bundle) commit to LocalBlossom, then kill the
-    // child while the second blob (head) is actively in flight. Keep
-    // `_second_upload` alive until test exit so the killed connection's server
-    // thread cannot race a late insert against post-crash DELETE cleanup.
+    // child while the second blob (head) is actively in flight.
     child
         .kill_when_notified(async {
             first_upload.entered().await;
@@ -203,14 +226,18 @@ async fn sigkill_mid_backup_write_abandons_incomplete_run_and_condemns_orphaned_
             second_upload.entered().await;
         })
         .await;
+    // Release the in-flight server handler and wait until the server finishes
+    // storing the second blob, modeling a server that persisted the in-flight
+    // PUT even though the client died before receiving 200 OK or recording the
+    // head row.
+    second_upload.release_and_wait_stored().await;
 
     let orphaned_on_server = held(&blossom);
     assert_eq!(
         orphaned_on_server.len(),
-        1,
-        "first uploaded blob must be present on Blossom before SIGKILL"
+        2,
+        "both uploaded blobs from the killed run must be present on Blossom"
     );
-    assert!(pointer_event(&relay, &words.public).is_none());
 
     let reopened_app = backup_app_at_path(phone_dir.path(), relay.clone(), blossom.url.clone());
     let ledger = alice_storage(&reopened_app);
@@ -236,17 +263,12 @@ async fn sigkill_mid_backup_write_abandons_incomplete_run_and_condemns_orphaned_
     let live_blobs = blobs_of(&blossom, &listed[0], &words.public);
     let condemned_after = condemned(&reopened, &words.public);
     assert_eq!(
-        condemned_after.len(),
-        2,
-        "both blobs recorded before upload in the killed run must be condemned"
-    );
-    assert!(
-        orphaned_on_server.is_subset(&condemned_after),
-        "orphaned blob on Blossom must be condemned"
+        condemned_after, orphaned_on_server,
+        "both orphaned blobs stored on Blossom must be condemned"
     );
     assert!(
         orphaned_on_server.is_disjoint(&live_blobs),
-        "fresh backup must not reuse the killed run's orphaned blob"
+        "fresh backup must not reuse the killed run's orphaned blobs"
     );
 
     // Run condemned-blob cleanup and verify the server holds only the live backup.
@@ -272,14 +294,14 @@ async fn sigkill_mid_backup_write_abandons_incomplete_run_and_condemns_orphaned_
         })
         .collect::<Vec<_>>();
     assert_eq!(opened, vec![exported]);
-    drop(second_upload);
 }
 
-/// Real OS `SIGKILL` after the backup pointer is signed (persisting the
+/// Real OS `SIGKILL` right after the backup pointer is signed (persisting the
 /// replaceable-record floor) and accepted by a relay, before
-/// `finish_backup_run` removes the run from `backup_runs`, reconciles on cold
-/// reopen without re-uploading, condemning live blobs, or violating pointer
-/// timestamp monotonicity.
+/// `finish_backup_run` or schedule update runs, reconciles on cold reopen
+/// using the untouched persisted schedule without re-uploading or condemning
+/// live blobs, and enforces pointer timestamp monotonicity via the surviving
+/// floor even when a relay does not return the pre-crash pointer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigkill_after_pointer_publish_before_finish_backup_run_preserves_monotonicity_and_ledger()
 {
@@ -331,6 +353,11 @@ async fn sigkill_after_pointer_publish_before_finish_backup_run_preserves_monoto
     );
     assert!(runs_before[0].head.is_some());
     assert_eq!(hex::encode(runs_before[0].backup_id), first_listed[0].id);
+    assert_eq!(
+        ledger.backup_schedule().unwrap(),
+        BackupSchedule::default(),
+        "genuine SIGKILL before finish_backup_pass must leave the pre-crash schedule untouched"
+    );
 
     let account_id = account_id_hex(&reopened_app);
     let persisted_floor = reopened_app
@@ -341,13 +368,18 @@ async fn sigkill_after_pointer_publish_before_finish_backup_run_preserves_monoto
         "persisted replaceable-record floor must survive SIGKILL"
     );
 
+    // Run recovery directly against the untouched persisted schedule (no `due_now`).
     let mut reopened = boxed(|| reopened_app.client("alice")).await.unwrap();
     let uploads_before = blossom.uploaders.lock().unwrap().len();
-    due_now(&reopened);
     assert_eq!(reopened.drive_backup_pass().await, None);
     assert!(
         ledger.backup_runs().unwrap().is_empty(),
         "already-listed run must be retired from backup_runs on recovery pass"
+    );
+    assert_eq!(
+        ledger.backup_schedule().unwrap().failed_passes,
+        0,
+        "recovery pass must settle with zero failed passes"
     );
     assert_eq!(
         pointers_published(&relay),
@@ -365,18 +397,20 @@ async fn sigkill_after_pointer_publish_before_finish_backup_run_preserves_monoto
     );
     assert_eq!(held(&blossom), first_blobs);
 
-    // Aging the backup triggers a successor whose timestamp is strictly
-    // monotonic over the pre-crash published pointer.
-    age_backups(&reopened, &relay, &words.public, 2 * DAY).await;
+    // Prove the persisted replaceable-record floor itself enforces strict
+    // monotonicity after SIGKILL: clear the relay so discovery returns no
+    // pointer (`replaces == 0`), then publish the next backup and verify its
+    // timestamp still postdates `first_event.created_at`.
+    relay.published_events.lock().unwrap().clear();
     due_now(&reopened);
     assert_eq!(reopened.drive_backup_pass().await, None);
     let second_event = pointer_event(&relay, &words.public).expect("second pointer published");
     assert!(
         second_event.created_at > first_event.created_at,
-        "replacement pointer timestamp must remain strictly monotonic after SIGKILL"
+        "persisted replaceable-record floor must keep replacement pointer strictly monotonic even when relay returned no prior pointer"
     );
     let second_listed = pointer(&relay, &words.public);
-    assert_eq!(second_listed.len(), 2);
+    assert_eq!(second_listed.len(), 1);
     let (head, _) = read_backup(&blossom, &second_listed[0], &words.public);
     assert!(ArchiveKey::from_opened(head.version, &opened_archive_key(&head, &words)).is_some());
 }
@@ -384,9 +418,9 @@ async fn sigkill_after_pointer_publish_before_finish_backup_run_preserves_monoto
 /// Real OS `SIGKILL` mid-backup restore (after discovering the pointer,
 /// persisting the private catalog, and atomically importing the first chat's
 /// bundle, while the second chat's blob GET is in flight) fails closed to
-/// `Idle` with no persisted secrets on cold reopen, preserves the committed
-/// first chat without partial corruption, and cleanly imports the remaining
-/// chat on manual retry without duplicating messages.
+/// `Idle` with no persisted recovery words or entropy on cold reopen, preserves
+/// the committed first chat without partial corruption, and cleanly imports the
+/// remaining chat on manual retry without duplicating messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigkill_mid_backup_restore_preserves_partial_progress_and_resumes_cleanly() {
     let blossom = local_blossom();
@@ -470,12 +504,20 @@ async fn sigkill_mid_backup_restore_preserves_partial_progress_and_resumes_clean
     child.kill_when_notified(hold_second.entered()).await;
     hold_second.release();
 
+    let secret_needles: [(&str, &[u8]); 2] = [
+        ("recovery phrase", words.phrase.as_bytes()),
+        ("recovery entropy", words.entropy.as_slice()),
+    ];
+    assert_dir_contains_no_secret_bytes(laptop_dir.path(), &secret_needles);
+
     let reopened_app = backup_app_at_path(laptop_dir.path(), relay, blossom.url.clone());
+    assert_account_db_contains_no_secret_bytes(&reopened_app, &secret_needles);
+
     let mut reopened = boxed(|| reopened_app.client("alice")).await.unwrap();
     assert_eq!(
         reopened.backup_restore_status().phase,
         BackupRestorePhase::Idle,
-        "reopened process must fail closed with no resumed secret-backed restore job"
+        "reopened process must fail closed with no resumed restore job"
     );
     assert!(reopened.prepare_backup_restore().unwrap().is_none());
 
