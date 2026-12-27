@@ -14,8 +14,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   module instead of regrowing `src/lib.rs`. The module splits along these seams: `mod.rs` (the `MarmotAppRuntime`
   orchestration core — construction/start/shutdown, shared services, lifecycle, module wiring and re-exports),
   `account_worker.rs` (the per-account worker loop, reconnect backoff, and runtime-event publishers; its boxed domain command enum lives in `account_worker/command.rs` and per-domain command dispatch in `account_worker/dispatch.rs`),
-  `subscriptions.rs` (the `Runtime*Subscription` handles and the materialized-timeline window), `commands.rs` (the
-  `AccountManager` command-RPC wrappers that send a worker command and await its oneshot reply), `onboarding.rs` and `onboarding/` (account
+  `subscriptions.rs` (the `Runtime*Subscription` handles and the materialized-timeline window), `commands.rs`
+  (`AccountManager`'s helpers that ask a worker and await its answer, and the operations that no feature file holds yet),
+  `devices.rs` (linked devices, sign-ins and peer keys), `onboarding.rs` and `onboarding/` (account
   setup: durable preflight, cancellation, advisory installation detection, the usage-diagnostics pause
   observation in `onboarding/analytics.rs`, generated setup's procedures in
   `onboarding/generated_setup.rs`, and its background tasks and teardown fence in `onboarding/generated_setup_tasks.rs`), `audit_tracker.rs` (the forensic audit-log tracker's
@@ -26,6 +27,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   ranges), and `account_worker/attachments.rs` (durable attachment demand admission, fair background transfer capacity
   and publication into the account's media store). Other runtime modules are listed in the Code map below. Keep `mod.rs` re-exporting the
   moved public types so `crate::runtime::Item` and the `marmot_app::...` paths stay stable.
+- Write each host operation that an account worker carries out in one place: as a documented `MarmotAppRuntime` method in
+  the file of its feature, such as `runtime/devices.rs`. It asks the worker through the helpers in `runtime/commands.rs`
+  (`send_command`, `read_command`, `read_from_state`). `AccountManager` gets no copy of it.
 - Keep account setup's state out of `AccountManager` (mdk#2782). Setup's in-memory state is `SetupState`, whose
   fields are private to `runtime/onboarding/`; setup's code runs on `AccountSetup` (that state paired with an
   `AccountManager`, both borrowed: an owned manager clone was ~3 KB before `MarmotApp` became `Arc`-backed (now <600 B) and, nested under every reconcile, overflowed the
@@ -1558,7 +1562,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   The account recovery-status read retains the app's terminal-close latch and checks it after building its status:
   a visibility fact fails closed on a storage error, so a close during those facts must make this account-status
   read return `Closed`, never a successful status with groups or notices silently omitted (mdk#3451).
-- The account reads in `runtime/commands.rs` that answer from A (`read_from_state`) take the worker lane's
+- The account reads that answer from A (`read_from_state` in `runtime/commands.rs`) take the worker lane's
   admission, then answer from one version on the caller's task: no I/O, no queue wait. The lane carries a
   `ReadStateReader`, paired with the worker's `ReadStateSender` at spawn. The reader checks
   `MarmotApp::storage_closed` after taking the version and before reading it (`close_storage` sets the flag before it

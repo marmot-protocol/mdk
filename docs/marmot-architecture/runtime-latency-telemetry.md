@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-12-25
+updated: 2026-12-27
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -176,7 +176,8 @@ Publication success retains the existing required-ack semantics, not recipient d
 ### Host read classes
 
 The `read_queue_r<n>` series follow the read classes of the read-path plan (mdk#3273), sorted
-by what a read needs from the account worker. Reads are named by their `AccountManager` method.
+by what a read needs from the account worker. Reads are named by their method on `MarmotAppRuntime` or
+`AccountManager`.
 Reads marked *A* answer from the worker's published read state on the caller's task, so they
 wait for no unit and record in their class's series only when the worker answers them instead:
 before the worker's first publish, or for a published failure that has no exact copy. A group

@@ -14,9 +14,9 @@
 - marmot-app-cursor-seal: the checkpointed transport cursor moves only through
   `AppClient::seal_transport_cursor` / `finish_transport_cursor`.
 - marmot-app-read-classes-doc: the "Host read classes" table in
-  docs/marmot-architecture/runtime-latency-telemetry.md lists every
-  `AccountManager` read in `runtime/commands.rs` under its `ReadClass`, and
-  marks exactly the reads answered from the published read state "from A".
+  docs/marmot-architecture/runtime-latency-telemetry.md lists every host read
+  in the files of `runtime/` under its `ReadClass`, and marks exactly the reads
+  answered from the published read state "from A".
 """
 
 from __future__ import annotations
@@ -195,7 +195,7 @@ def check_cursor_seal(root: Path) -> list[str]:
 
 # --- marmot-app-read-classes-doc --------------------------------------------
 
-COMMANDS = f"{CRATE}/src/runtime/commands.rs"
+RUNTIME = f"{CRATE}/src/runtime"
 READ_DOC = "docs/marmot-architecture/runtime-latency-telemetry.md"
 ANY_FN = re.compile(r"^\s*(?P<pub>pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>[a-z_0-9]+)")
 READ_CALL = re.compile(r"\.(read_from_state_where_held|read_from_state|read_group_from_state|read_command)\b")
@@ -259,10 +259,13 @@ def _doc_reads(path: Path) -> tuple[dict[str, set[tuple[str, str]]], int]:
 
 
 def check_read_classes_doc(root: Path) -> list[str]:
-    commands, doc = root / COMMANDS, root / READ_DOC
-    if not commands.is_file() or not doc.is_file():
+    code: dict[str, set[tuple[str, str]]] = {}
+    for path in (root / RUNTIME).glob("*.rs"):
+        for name, found in _code_reads([line for _, line in numbered_lines(path)]).items():
+            code.setdefault(name, set()).update(found)
+    doc = root / READ_DOC
+    if not code or not doc.is_file():
         return []
-    code = _code_reads([line for _, line in numbered_lines(commands)])
     documented, row = _doc_reads(doc)
     if not row:
         return [f"{READ_DOC}:1: no `### Host read classes` table [marmot-app-read-classes-doc]"]
@@ -276,14 +279,14 @@ def check_read_classes_doc(root: Path) -> list[str]:
                 f"{cls}{' from A' if kind == 'A' else ''}" for cls, kind in sorted(want - have)
             )
             violations.append(
-                f"{READ_DOC}:{row}: `{name}` ({COMMANDS}) is not listed as {missing} [marmot-app-read-classes-doc]"
+                f"{READ_DOC}:{row}: `{name}` ({RUNTIME}) is not listed as {missing} [marmot-app-read-classes-doc]"
             )
     for name in sorted(documented):
         stale = {(cls, kind) for cls, kind in documented[name] if kind == "A"} - code.get(name, set())
         if name in code and stale:
             violations.append(
                 f"{READ_DOC}:{row}: `{name}` is listed from A in "
-                f"{', '.join(cls for cls, _ in sorted(stale))} but {COMMANDS} does not answer it there "
+                f"{', '.join(cls for cls, _ in sorted(stale))} but {RUNTIME} does not answer it there "
                 "[marmot-app-read-classes-doc]"
             )
     return violations
