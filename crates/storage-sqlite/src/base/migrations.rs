@@ -2948,13 +2948,66 @@ mod tests {
 
     #[test]
     fn message_timeline_reply_lookup_index_is_migrated() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let conn = store.lock().unwrap();
-        assert!(connection_has_index(
-            &conn,
+        let assert_reply_lookup_plan = |label: &str, conn: &Connection| {
+            assert!(
+                connection_has_index(
+                    conn,
+                    "message_timeline",
+                    "idx_message_timeline_reply_lookup"
+                ),
+                "{label}: missing idx_message_timeline_reply_lookup"
+            );
+            for (case, groups, targets) in [
+                ("single group, single target", &["g1"][..], &["m1"][..]),
+                ("single group, multi target", &["g1"][..], &["m1", "m2"][..]),
+                (
+                    "multi-hop lineage, multi target",
+                    &["g1", "g2"][..],
+                    &["m1", "m2"][..],
+                ),
+            ] {
+                let sql = format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    crate::app::timeline::reply_message_ids_for_targets_sql(
+                        groups.len(),
+                        targets.len(),
+                    )
+                );
+                let plan = conn
+                    .prepare(&sql)
+                    .unwrap()
+                    .query_map(
+                        rusqlite::params_from_iter(groups.iter().chain(targets)),
+                        |row| row.get::<_, String>(3),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                assert!(
+                    plan.contains("using covering index idx_message_timeline_reply_lookup"),
+                    "{label} ({case}) must seek covering index idx_message_timeline_reply_lookup: {plan}"
+                );
+                assert!(
+                    !plan.contains("scan message_timeline"),
+                    "{label} ({case}) must not scan message_timeline: {plan}"
+                );
+            }
+        };
+
+        let mut migrated = schema_at_fk(13);
+        assert!(!connection_has_index(
+            &migrated,
             "message_timeline",
             "idx_message_timeline_reply_lookup"
         ));
+        run(&mut migrated, MIGRATIONS).unwrap();
+        assert_reply_lookup_plan("upgraded from v13", &migrated);
+
+        let fresh = SqliteAccountStorage::in_memory().unwrap();
+        let conn = fresh.lock().unwrap();
+        assert_reply_lookup_plan("fresh baseline", &conn);
     }
 
     #[test]
