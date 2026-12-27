@@ -114,6 +114,32 @@ enum InlineBuildOutcome {
     UseBlossom,
 }
 
+/// Borrowed bundle encryption key and ciphertext digest sealed in a delivery.
+/// Intentionally omits `Debug` so key bytes cannot be formatted.
+#[derive(Clone, Copy)]
+struct BundleSeal<'a> {
+    key: &'a [u8; 32],
+    ciphertext_sha256: &'a [u8; 32],
+}
+
+/// A parked history delivery opened with this device's history key.
+/// Intentionally omits `Debug` so key bytes cannot be formatted.
+struct OpenedParkedDelivery {
+    chat: GroupId,
+    from: DeviceSlotId,
+    key: Zeroizing<[u8; 32]>,
+    ciphertext_sha256: [u8; 32],
+}
+
+impl OpenedParkedDelivery {
+    fn seal(&self) -> BundleSeal<'_> {
+        BundleSeal {
+            key: &self.key,
+            ciphertext_sha256: &self.ciphertext_sha256,
+        }
+    }
+}
+
 /// A history to send through Blossom, prepared on the account worker by
 /// [`AppClient::prepare_history_upload`]. Running it exports, encrypts and
 /// uploads each bundle off the worker, one at a time, holding only the
@@ -559,8 +585,10 @@ impl AppClient {
                 device_group_ciphersuite,
                 receiver,
                 chat,
-                &sealed_bundle.key,
-                &sealed_bundle.ciphertext_sha256,
+                BundleSeal {
+                    key: &sealed_bundle.key,
+                    ciphertext_sha256: &sealed_bundle.ciphertext_sha256,
+                },
                 DeliveredBundle::Inline(sealed_bundle.ciphertext),
             )? {
                 Ok(event) => events.push(event),
@@ -587,25 +615,22 @@ impl AppClient {
             device_group_ciphersuite,
             receiver,
             chat,
-            key,
-            ciphertext_sha256,
+            BundleSeal {
+                key,
+                ciphertext_sha256,
+            },
             bundle,
         )?
         .map_err(|_| AppError::DeviceGroupRefused("history_delivery_too_large"))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper carries the delivery metadata fields directly"
-    )]
     fn try_history_delivery_event(
         &self,
         exchange: &Exchange,
         device_group_ciphersuite: u16,
         receiver: &DeviceSlotId,
         chat: &GroupId,
-        key: &[u8; 32],
-        ciphertext_sha256: &[u8; 32],
+        seal: BundleSeal<'_>,
         bundle: DeliveredBundle,
     ) -> Result<Result<MarmotAppEvent, usize>, AppError> {
         let refused = AppError::DeviceGroupRefused;
@@ -618,7 +643,7 @@ impl AppClient {
             .seal_history_for_ciphersuite(
                 history_key,
                 &delivery_context(&exchange.own_slot, receiver, chat.as_slice()),
-                &sealed_plaintext(key, ciphertext_sha256),
+                &sealed_plaintext(seal.key, seal.ciphertext_sha256),
                 device_group_ciphersuite,
             )?
             .ok_or(refused("history_delivery_key"))?;
@@ -862,12 +887,12 @@ impl AppClient {
                 continue;
             }
             match self.open_parked_history_delivery(&exchange, &parked) {
-                Ok((_, _, _, hash)) => {
+                Ok(opened) => {
                     return Ok(Some(HistoryFetch {
                         source,
                         servers: servers.clone(),
                         parked,
-                        ciphertext_sha256: hash,
+                        ciphertext_sha256: opened.ciphertext_sha256,
                         transport: self.blossom_http_transport.clone(),
                     }));
                 }
@@ -925,8 +950,8 @@ impl AppClient {
             let Some(exchange) = self.device_group_exchange()? else {
                 return Ok(false);
             };
-            let (chat, from, key, hash) = self.open_parked_history_delivery(&exchange, &parked)?;
-            self.import_delivered_bundle(&chat, &from, &key, &hash, &ciphertext)
+            let opened = self.open_parked_history_delivery(&exchange, &parked)?;
+            self.import_delivered_bundle(&opened.chat, &opened.from, opened.seal(), &ciphertext)
                 .map(|()| true)
         });
         let Ok(storage) = self.history_storage() else {
@@ -1019,7 +1044,7 @@ impl AppClient {
         }
         self.ensure_sent_by(group_id, &exchange.roster, sender, &delivery.from)?;
         // Opened now, so one that never opens is refused rather than parked.
-        let (key, hash) = self.open_history_delivery(
+        let (key, ciphertext_sha256) = self.open_history_delivery(
             &exchange,
             &delivery.from,
             &exchange.own_slot,
@@ -1035,7 +1060,15 @@ impl AppClient {
         };
         let bundle = match delivery.bundle {
             DeliveredBundle::Inline(bundle) if available => {
-                return self.import_delivered_bundle(&chat, &delivery.from, &key, &hash, &bundle);
+                return self.import_delivered_bundle(
+                    &chat,
+                    &delivery.from,
+                    BundleSeal {
+                        key: &key,
+                        ciphertext_sha256: &ciphertext_sha256,
+                    },
+                    &bundle,
+                );
             }
             DeliveredBundle::Inline(bundle) => ParkedBundle::Inline(bundle),
             // Fetched off the worker, once this device holds the chat; one
@@ -1080,8 +1113,13 @@ impl AppClient {
                 };
                 let imported = self
                     .open_parked_history_delivery(&exchange, &parked)
-                    .and_then(|(chat, from, key, hash)| {
-                        self.import_delivered_bundle(&chat, &from, &key, &hash, bundle)
+                    .and_then(|opened| {
+                        self.import_delivered_bundle(
+                            &opened.chat,
+                            &opened.from,
+                            opened.seal(),
+                            bundle,
+                        )
                     });
                 match imported {
                     Ok(()) => {}
@@ -1103,15 +1141,11 @@ impl AppClient {
 
     /// A parked delivery's chat, its sender while still a sibling, and its
     /// bundle key and hash, opened again with this device's history key.
-    #[expect(
-        clippy::type_complexity,
-        reason = "one tuple of the opened chat, sender, key and hash"
-    )]
     fn open_parked_history_delivery(
         &self,
         exchange: &Exchange,
         parked: &ParkedHistoryDelivery,
-    ) -> Result<(GroupId, DeviceSlotId, Zeroizing<[u8; 32]>, [u8; 32]), AppError> {
+    ) -> Result<OpenedParkedDelivery, AppError> {
         let from = hex::decode(&parked.sender_slot_hex)
             .ok()
             .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
@@ -1119,9 +1153,14 @@ impl AppClient {
             .ok_or(AppError::DeviceGroupRefused("history_delivery_sender"))?;
         let chat = hex::decode(&parked.group_id_hex)
             .map_err(|_| AppError::DeviceGroupRefused("history_delivery_chat"))?;
-        let (key, hash) =
+        let (key, ciphertext_sha256) =
             self.open_history_delivery(exchange, &from, &exchange.own_slot, &chat, &parked.sealed)?;
-        Ok((GroupId::new(chat), from, key, hash))
+        Ok(OpenedParkedDelivery {
+            chat: GroupId::new(chat),
+            from,
+            key,
+            ciphertext_sha256,
+        })
     }
 
     /// A delivery's bundle key and ciphertext hash, opened with this device's
@@ -1151,11 +1190,12 @@ impl AppClient {
         &mut self,
         chat: &GroupId,
         from: &DeviceSlotId,
-        key: &[u8; 32],
-        hash: &[u8; 32],
+        seal: BundleSeal<'_>,
         bundle: &[u8],
     ) -> Result<(), AppError> {
-        if let Some(update) = self.import_history_bundle(chat, from, key, hash, bundle)? {
+        if let Some(update) =
+            self.import_history_bundle(chat, from, seal.key, seal.ciphertext_sha256, bundle)?
+        {
             self.pending_projection_updates.push(update);
         }
         Ok(())
