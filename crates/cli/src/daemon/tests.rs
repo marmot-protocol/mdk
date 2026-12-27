@@ -452,7 +452,7 @@ fn test_defaults(suffix: &str) -> DaemonDefaults {
         socket: PathBuf::from(format!("/tmp/wn-daemon{suffix}.sock")),
         pid_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.pid")),
         log_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.log")),
-        relay: None,
+        relay: "wss://daemon.example".to_owned(),
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
         secret_store: Some(crate::SecretStoreKind::File),
@@ -462,7 +462,6 @@ fn test_defaults(suffix: &str) -> DaemonDefaults {
 
 fn relay_defaults() -> DaemonDefaults {
     DaemonDefaults {
-        relay: Some("wss://daemon.example".to_owned()),
         discovery_relays: vec!["wss://discovery.example".to_owned()],
         default_account_relays: vec!["wss://account.example".to_owned()],
         ..test_defaults("")
@@ -486,10 +485,7 @@ fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
 
 #[test]
 fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
-    let defaults = DaemonDefaults {
-        relay: Some("wss://daemon.example".to_owned()),
-        ..test_defaults("")
-    };
+    let defaults = test_defaults("");
     let mut cli = Cli {
         home: Some(PathBuf::from("/tmp/client-selected-home")),
         socket: Some(PathBuf::from("/tmp/forwarded.sock")),
@@ -836,7 +832,7 @@ async fn daemon_status_response_does_not_wait_for_busy_workers() {
 
 #[tokio::test]
 async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
-    // A relay-less local command takes the `run_cli_local` path, which opens its own
+    // A local command takes the `run_cli_local` path, which opens its own
     // account/session and touches no shared daemon state. It must run WITHOUT acquiring the
     // workers lock, so a concurrent lock holder (e.g. another command mid-reconcile against a
     // slow relay) cannot head-of-line block it (#633). We hold the workers lock for the entire
@@ -851,7 +847,7 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
         socket: home.join("wnd.sock"),
         pid_path: home.join("wnd.pid"),
         log_path: home.join("wnd.log"),
-        relay: None,
+        relay: "wss://daemon.example".to_owned(),
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
         secret_store: Some(crate::SecretStoreKind::File),
@@ -876,7 +872,7 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
         handle_execute_connection(cli, None, None, &mut server, &defaults, state, &workers),
     )
     .await
-    .expect("a relay-less Execute must not block on the held workers lock");
+    .expect("a local Execute must not block on the held workers lock");
     result.expect("handle_execute_connection should succeed off the lock");
 
     let mut client = client;
@@ -920,38 +916,6 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
         .expect("import_nsec sidecar")
         .into_inner();
     assert_eq!(recovered.as_str(), nsec);
-}
-
-#[tokio::test]
-async fn disabled_app_runtime_skips_relay_validation_and_preserves_nsec_sidecar() {
-    let defaults = DaemonDefaults {
-        default_account_relays: vec!["not-a-valid-relay-url".to_owned()],
-        ..test_defaults("-nsec-fallback")
-    };
-    let mut cli = login_cli();
-    apply_defaults(&mut cli, &defaults);
-    let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
-    let mut import_nsec = Some(crate::ImportNsec::new(zeroize::Zeroizing::new(
-        nsec.to_owned(),
-    )));
-
-    let output = handle_app_runtime_account_setup_request(
-        &cli,
-        &mut import_nsec,
-        &defaults,
-        test_state(1, 0, false),
-        &SharedDaemonWorkers::default(),
-    )
-    .await;
-
-    assert!(
-        output.is_none(),
-        "disabled app runtime must fall through before relay validation"
-    );
-    let retained = import_nsec
-        .expect("local fallback must retain the nsec sidecar when hosting is disabled")
-        .into_inner();
-    assert_eq!(retained.as_str(), nsec);
 }
 
 #[test]
@@ -1629,7 +1593,7 @@ fn gated_daemon(home: &Path) -> (DaemonDefaults, Arc<StartGate>) {
         socket: home.join("wnd.sock"),
         pid_path: home.join("wnd.pid"),
         log_path: home.join("wnd.log"),
-        relay: Some("wss://relay.example".to_owned()),
+        relay: "wss://relay.example".to_owned(),
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
         secret_store: Some(crate::SecretStoreKind::File),
@@ -2810,7 +2774,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
     });
 
     let (mut defaults, _gate) = gated_daemon(home.path());
-    defaults.relay = Some(relay_url.clone());
+    defaults.relay = relay_url.clone();
 
     let secret_store = crate::resolve_secret_store(defaults.secret_store).expect("secret store");
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
