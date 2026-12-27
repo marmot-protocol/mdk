@@ -1527,7 +1527,7 @@ async fn parked_media_and_due_durable_send_do_not_spin_catch_up_slices() {
     }
 
     // Park two account-wide media commands (`UploadPreparedGroupImage`, whose
-    // `waits_behind_sign_in_check()` is true even when `sign_in_held` is false)
+    // `waits_behind_sign_in_check` is true even when `sign_in_held` is false)
     // behind the exhausted media permits so `pending.len() > parked` with no
     // ready command.
     let mut parked_media_responses = Vec::new();
