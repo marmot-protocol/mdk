@@ -178,8 +178,8 @@ impl<S: StorageProvider> Engine<S> {
             Ok::<_, EngineError>((wrapped, content_id))
         })?;
         self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-        self.track_pending_origin_commit(pending_ref, wrapped.id.clone());
+        self.epoch_manager
+            .commit_pending(prepared_pending, Some(wrapped.id.clone()));
         self.sent_message_ids.insert(wrapped.id.clone());
         self.sent_message_ids.insert(content_id);
         pending_commit_guard.disarm();

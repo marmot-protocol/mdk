@@ -2581,9 +2581,8 @@ impl<S: StorageProvider> Engine<S> {
             pre_commit_epoch,
         )?;
         self.invalidate_deferred_peel_candidate_cache(group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-
-        self.track_pending_origin_commit(pending_ref, wrapped.id.clone());
+        self.epoch_manager
+            .commit_pending(prepared_pending, Some(wrapped.id.clone()));
         self.auto_publish_buf.push_back(AutoPublish {
             msg: wrapped,
             pending: pending_ref,

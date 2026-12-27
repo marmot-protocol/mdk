@@ -2539,8 +2539,8 @@ impl<S: StorageProvider> Engine<S> {
             guards.insert(group_id.clone());
         }
         self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-        self.track_pending_origin_commit(pending_ref, commit_msg.id.clone());
+        self.epoch_manager
+            .commit_pending(prepared_pending, Some(commit_msg.id.clone()));
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {

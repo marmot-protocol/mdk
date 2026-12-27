@@ -12,7 +12,7 @@ use cgka_traits::app_components::{
     encode_group_lifecycle_v1,
 };
 use cgka_traits::engine::SendResult;
-use cgka_traits::engine_state::{EpochState, StagedCommitHandle};
+use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::EngineError;
 use cgka_traits::message::DeferredMessageMetadata;
 use cgka_traits::storage::{
@@ -149,11 +149,9 @@ impl<S: StorageProvider> Engine<S> {
         })?;
         self.queued_intent_by_message
             .retain(|_, (queued_group, _)| queued_group != &group_id);
-        self.queued_intent_by_pending
-            .retain(|_, (queued_group, _)| queued_group != &group_id);
+        self.epoch_manager.unlink_queued_intents_of(&group_id);
         if !preserve_staged_publish {
-            self.host_change_by_pending
-                .retain(|_, (queued_group, _)| queued_group != &group_id);
+            self.epoch_manager.unlink_host_changes_of(&group_id);
         }
         self.drop_self_remove_auto_commit_schedules_for_group(&group_id);
         self.schedule_pending_convergence_group(&group_id);
@@ -355,7 +353,6 @@ impl<S: StorageProvider> Engine<S> {
             group_id.clone(),
             source_epoch,
             target_epoch,
-            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
             crate::epoch_manager::PendingKind::Disband,
             self.current_audit_context.clone(),
         )?;
@@ -376,8 +373,8 @@ impl<S: StorageProvider> Engine<S> {
         })?;
 
         self.invalidate_deferred_peel_candidate_cache(group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-        self.track_pending_origin_commit(pending, wrapped.id.clone());
+        self.epoch_manager
+            .commit_pending(prepared_pending, Some(wrapped.id.clone()));
         self.sent_message_ids.insert(wrapped.id.clone());
         self.sent_message_ids.insert(content_id);
         guard.disarm();
@@ -743,14 +740,8 @@ mod tests {
         engine
             .queued_intent_by_message
             .insert(msg_key, (group_id.clone(), intent_id.clone()));
-        let pending_ref = PendingStateRef::new(u64::from(tag) * 100 + 1);
-        engine
-            .queued_intent_by_pending
-            .insert(pending_ref, (group_id.clone(), intent_id));
-        engine.host_change_by_pending.insert(
-            PendingStateRef::new(u64::from(tag) * 100 + 2),
-            (group_id.clone(), "update_group_data"),
-        );
+        let pending = insert_host_change(engine, group_id);
+        engine.epoch_manager.link_queued_intent(pending, intent_id);
         engine
             .unfinished_staging_cleanups
             .record(group_id.clone(), vec![]);
@@ -765,11 +756,23 @@ mod tests {
         tracked_deferred_bytes
     }
 
+    /// A pending commit that carries a host's change, in a group that is not publishing.
+    fn insert_host_change(
+        engine: &mut Engine<SqliteAccountStorage>,
+        id: &GroupId,
+    ) -> PendingStateRef {
+        let pending = engine.epoch_manager.insert_publication_for_test(id);
+        engine
+            .epoch_manager
+            .link_host_change(pending, "update_group_data");
+        pending
+    }
+
     fn has_host_change(engine: &Engine<SqliteAccountStorage>, id: &GroupId) -> bool {
         engine
-            .host_change_by_pending
-            .values()
-            .any(|(group, _)| group == id)
+            .epoch_manager
+            .publications_of(id)
+            .any(|publication| publication.host_change.is_some())
     }
 
     fn assert_queue_state(engine: &Engine<SqliteAccountStorage>, id: &GroupId, present: bool) {
@@ -782,9 +785,9 @@ mod tests {
         );
         assert_eq!(
             engine
-                .queued_intent_by_pending
-                .values()
-                .any(|(group, _)| group == id),
+                .epoch_manager
+                .publications_of(id)
+                .any(|publication| publication.queued_intent.is_some()),
             present
         );
         assert_eq!(has_host_change(engine, id), present);
@@ -910,23 +913,17 @@ mod tests {
         let group_terminated = create_solo_current_group(&mut engine, "terminated");
         let sibling_group = create_solo_current_group(&mut engine, "sibling");
 
-        // 1. do_request_disband with !preserve_staged_publish clears host_change_by_pending
+        // 1. do_request_disband with !preserve_staged_publish drops the host change
         //    while keeping unfinished_staging_cleanups for prepare_pending_disband.
-        engine.host_change_by_pending.insert(
-            PendingStateRef::new(901),
-            (group_unblocked.clone(), "update_group_data"),
-        );
-        engine.host_change_by_pending.insert(
-            PendingStateRef::new(902),
-            (sibling_group.clone(), "update_group_data"),
-        );
+        insert_host_change(&mut engine, &group_unblocked);
+        insert_host_change(&mut engine, &sibling_group);
         engine
             .unfinished_staging_cleanups
             .record(group_unblocked.clone(), vec![]);
         engine.do_request_disband(group_unblocked.clone()).unwrap();
         assert!(
             !has_host_change(&engine, &group_unblocked),
-            "disband request must drop stale host_change_by_pending when no publish is preserved"
+            "disband request must drop a stale host change when no publish is preserved"
         );
         assert!(
             engine
@@ -952,15 +949,16 @@ mod tests {
             SendResult::GroupEvolution { pending, .. } => pending,
             other => panic!("expected GroupEvolution, got {other:?}"),
         };
-        assert!(engine.host_change_by_pending.contains_key(&staged_pending));
+        assert!(engine.host_change_kind(staged_pending).is_some());
         engine.do_request_disband(group_staged.clone()).unwrap();
         assert!(
-            engine.host_change_by_pending.contains_key(&staged_pending),
-            "preserved staged publish must retain its host_change_by_pending entry"
+            engine.host_change_kind(staged_pending).is_some(),
+            "preserved staged publish must retain its host change"
         );
 
-        // 3. finish_local_group_termination clears valid_proposal_groups and queue/host-change maps
-        //    while preserving transport routes and cached MLS group state for potential restoration.
+        // 3. finish_local_group_termination clears valid_proposal_groups and what queued intents
+        //    and hosts wait for, while preserving transport routes and cached MLS group state for
+        //    potential restoration.
         engine
             .with_mls_group(&group_terminated, |_| Ok(()))
             .unwrap();
@@ -972,14 +970,10 @@ mod tests {
             MessageId::new(vec![0x71]),
             (group_terminated.clone(), MessageId::new(vec![0x72])),
         );
-        engine.queued_intent_by_pending.insert(
-            PendingStateRef::new(903),
-            (group_terminated.clone(), MessageId::new(vec![0x73])),
-        );
-        engine.host_change_by_pending.insert(
-            PendingStateRef::new(904),
-            (group_terminated.clone(), "update_group_data"),
-        );
+        let pending = insert_host_change(&mut engine, &group_terminated);
+        engine
+            .epoch_manager
+            .link_queued_intent(pending, MessageId::new(vec![0x73]));
 
         engine
             .discard_queued_outbound_intents_with_termination(&group_terminated, true)

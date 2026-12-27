@@ -52,7 +52,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `welcome_split.rs` | `SplitWelcome`: extracts one single-recipient `MLSMessage(Welcome)` per target `KeyPackageRef` (RFC 9420 §12.4.3.1, mdk#3516 Rule R11) so outbound Welcomes carry no co-invitee `EncryptedGroupSecrets` entries |
 | `message_processor/` | `mod.rs`: entry points (`do_ingest`, `do_send`, convergence/queue drains, `replay_buffered_messages`), shared helpers, re-exports. `ingest.rs`: inbound path, peel/snapshot recovery, `convergence_ingest_outcome`. `send.rs`: `do_send_*` incl. `do_send_invite` / `do_send_leave`, MIP-03 guards. `store.rs`: durable persistence, dedup classification, stored-message transitions, `retire_raw_wrapper`. `application_replay.rs`: bounded background drain of retained canonical applications |
 | `message_disposition.rs` | Closed classification of why a raw inbound message was not applied; shared by both seams and the deferred-peel lifecycle |
-| `epoch_manager.rs` | Only mutator of `EpochState`; `PendingMeta` (group_id + prior_epoch + kind) |
+| `epoch_manager.rs` | Only mutator of `EpochState`; one `PendingPublication` per staged commit: all the engine keeps in memory about it, its origin commit and the queued intent or host change it carries included |
 | `group_state_changes.rs` | Pure before/after diffs (admins, profile name, avatar) → `GroupStateChange` / `GroupEvent::GroupStateChanged` |
 | `publish.rs` | `do_confirm_published` (merge staged commit + mirror Marmot/cache) and `do_publish_failed` (`clear_pending_commit` + re-derive) |
 | `pending_commit_guard.rs` | `PendingCommitCleanupGuard`: clears an orphaned OpenMLS pending commit if a commit-producing send path exits before handing off a `PendingStateRef` |
@@ -618,7 +618,7 @@ sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retai
   fits none of its invitee's inbox relays, judged before the commit is published by the check a direct invite uses.
   A pending commit the session gives up because it reached no relay (mdk#2332) goes through `publish_not_delivered`:
   the same retirement in the rollback's transaction, announced as `not_delivered`. The drain's link from a pending
-  commit to its intent (`queued_intent_by_pending`) is in memory, so the session stores it on the commit's frozen
+  commit to its intent (in its `PendingPublication`) is in memory, so the session stores it on the commit's frozen
   fanout as it stages it (`drained_queued_intent_id`, `OutboundFanout::set_queued_intent`), and hydration restores it
   from the fanout it restores the pending commit from, only while that intent is still queued in the group. So
   confirmation, the size rollback and `publish_not_delivered` retire the right intent after a restart; a fanout staged
