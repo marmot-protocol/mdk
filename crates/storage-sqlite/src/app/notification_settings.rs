@@ -34,7 +34,9 @@ pub enum AccountChatNotificationMode {
     /// Every message may notify. A chat with no stored mode has this one.
     #[default]
     All,
-    /// Only messages that mention this account directly may notify.
+    /// Only messages that mention this account directly may notify, plus a
+    /// `RemovedFromGroup` notice when this account is removed from the
+    /// group. A mute still silences it.
     DirectMentionsOnly,
 }
 

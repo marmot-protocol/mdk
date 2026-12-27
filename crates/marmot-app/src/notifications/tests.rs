@@ -3134,10 +3134,12 @@ fn a_message_from_any_account_signed_in_here_is_from_self() {
     }
 }
 
-/// An unmuted `DirectMentionsOnly` chat only notifies for direct mentions.
-/// One long-lived resolver follows changes to both the mode and mute (mdk#4318).
+/// An unmuted `DirectMentionsOnly` chat only notifies for direct mentions,
+/// plus a `RemovedFromGroup` notice (mdk#4906); admin-change notices stay
+/// dropped, and any mute silences everything. One long-lived resolver
+/// follows changes to both the mode and mute (mdk#4318).
 #[test]
-fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
+fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention_or_removal() {
     use crate::ChatNotificationMode::{All, DirectMentionsOnly};
     use cgka_traits::app_event::{
         MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_CHAT,
@@ -3237,6 +3239,31 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
         removed_update.trigger,
         NotificationTrigger::RemovedFromGroup
     ));
+    assert!(!removed_update.is_mention);
+    // Admin-change notices are group-state too, but stay dropped here.
+    for change in [
+        cgka_traits::engine::GroupStateChange::AdminAdded {
+            member: member_id_from_hex(&account),
+        },
+        cgka_traits::engine::GroupStateChange::AdminRemoved {
+            member: member_id_from_hex(&account),
+        },
+    ] {
+        let event = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
+            account_id_hex: account.clone(),
+            account_label: chat.account_label.to_owned(),
+            event: group_state_event(
+                cgka_traits::GroupId::new(hex::decode(&chat.group_id_hex).unwrap()),
+                Some(&peer),
+                change,
+            ),
+        });
+        assert_eq!(
+            notification_update_from_event_cached(&chat.app, &mut chat.resolver, &event).unwrap(),
+            None,
+            "admin-change notices stay dropped under DirectMentionsOnly"
+        );
+    }
     let update = receive(
         &mut chat,
         MARMOT_APP_EVENT_KIND_CHAT,
@@ -3276,6 +3303,11 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
             "hey"
         )
         .is_none()
+    );
+    // The removal exception must not override the mute.
+    assert_eq!(
+        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state).unwrap(),
+        None
     );
 
     // Clearing the mute keeps the mode.
@@ -4027,84 +4059,6 @@ fn group_state_live_classification_respects_settings_and_mute() {
     );
 }
 
-/// mdk#4906: a `DirectMentionsOnly` chat must not swallow the notice that
-/// this account was removed from the group, while admin-change notices
-/// stay dropped there.
-#[test]
-fn removed_from_group_notice_passes_direct_mentions_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let account_label = "alice";
-    let local = app
-        .account_home()
-        .create_account(account_label)
-        .unwrap()
-        .account_id_hex;
-    let actor = "bb".repeat(32);
-    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
-    let group_id_hex = hex::encode(group_id.as_slice());
-
-    let mut resolver = NotificationResolver::default();
-    seed_group_state_resolver(
-        &app,
-        &mut resolver,
-        account_label,
-        &group_id_hex,
-        Some(&actor),
-        false,
-    );
-    app.set_chat_notification_mode(
-        account_label,
-        &group_id_hex,
-        crate::ChatNotificationMode::DirectMentionsOnly,
-    )
-    .unwrap();
-    // The resolver caches the chat filter on first use; drop that cache so
-    // the mode written above is the one this test actually exercises.
-    resolver
-        .chat_filters
-        .retain(|(label, _), _| label != account_label);
-
-    let removed = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
-        account_id_hex: local.clone(),
-        account_label: account_label.to_owned(),
-        event: group_state_event(
-            group_id.clone(),
-            Some(&actor),
-            cgka_traits::engine::GroupStateChange::MemberRemoved {
-                member: member_id_from_hex(&local),
-            },
-        ),
-    });
-    let update = notification_update_from_event_cached(&app, &mut resolver, &removed)
-        .unwrap()
-        .expect("self-removal must notify even in DirectMentionsOnly");
-    assert!(matches!(
-        update.trigger,
-        NotificationTrigger::RemovedFromGroup
-    ));
-
-    for change in [
-        cgka_traits::engine::GroupStateChange::AdminAdded {
-            member: member_id_from_hex(&local),
-        },
-        cgka_traits::engine::GroupStateChange::AdminRemoved {
-            member: member_id_from_hex(&local),
-        },
-    ] {
-        let event = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
-            account_id_hex: local.clone(),
-            account_label: account_label.to_owned(),
-            event: group_state_event(group_id.clone(), Some(&actor), change),
-        });
-        assert_eq!(
-            notification_update_from_event_cached(&app, &mut resolver, &event).unwrap(),
-            None,
-            "admin-change notices stay dropped under DirectMentionsOnly"
-        );
-    }
-}
-
 #[test]
 fn group_state_live_and_recovery_share_a_deterministic_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -4338,6 +4292,106 @@ fn recover_notification_updates_rebuilds_fresh_kind_1210_rows() {
     assert!(
         stale.is_empty(),
         "pre-watermark kind-1210 rows must stay history"
+    );
+}
+
+fn recovery_kind_1210_app(
+    direction: &str,
+    source_message_id_hex: Option<String>,
+    direct_mentions_only: bool,
+) -> (tempfile::TempDir, MarmotApp, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    app.notification_settings("alice").unwrap();
+    let local = account.account_id_hex.clone();
+    let actor = "bb".repeat(32);
+    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
+    let group_id_hex = hex::encode(group_id.as_slice());
+    if direct_mentions_only {
+        let mut state = app.load_state("alice").unwrap();
+        state.groups.push(crate::AppGroupRecord::new(
+            group_id_hex.clone(),
+            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
+                nostr_group_id: [0xDD; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+            String::new(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
+            crate::groups::AppGroupMessageRetentionComponent::disabled(),
+        ));
+        app.save_state(&state).unwrap();
+        app.set_chat_notification_mode(
+            "alice",
+            &group_id_hex,
+            crate::ChatNotificationMode::DirectMentionsOnly,
+        )
+        .unwrap();
+    }
+    let change = cgka_traits::engine::GroupStateChange::MemberRemoved {
+        member: member_id_from_hex(&local),
+    };
+    let actor_id = member_id_from_hex(&actor);
+    let material =
+        cgka_traits::app_event::group_system_event_material(&group_id, 4, Some(&actor_id), &change)
+            .unwrap();
+    let message_id_hex = material.message_id_hex.clone();
+    app.record_account_app_event_at(
+        "alice",
+        &crate::AppMessageProjection {
+            authority: None,
+            message_id_hex: material.message_id_hex.clone(),
+            source_message_id_hex,
+            direction: direction.to_owned(),
+            group_id_hex: material.group_id_hex,
+            sender: actor,
+            plaintext: material.content,
+            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+            tags: material.tags,
+            source_epoch: Some(4),
+            retention: None,
+            recorded_at: Some(40),
+            origin_commit_id: (direction == "system").then(|| "ab".repeat(32)),
+            moderation_grant: false,
+        },
+        40,
+    )
+    .unwrap();
+    (dir, app, local, message_id_hex)
+}
+
+/// A member-authored kind-1210 payload claiming this account was removed is
+/// a claim, not proof: recovery must not turn a received row into a notice.
+#[test]
+fn recover_notification_updates_ignores_member_authored_kind_1210_rows() {
+    let (_dir, app, _local, _message_id_hex) =
+        recovery_kind_1210_app("received", Some("cd".repeat(32)), true);
+    let recovered = recover_notification_updates(&app, Some(40)).unwrap();
+    assert!(
+        recovered.is_empty(),
+        "received kind-1210 rows never become group-state notices"
+    );
+}
+
+/// The projector-written system row still rebuilds the removal notice in a
+/// `DirectMentionsOnly` chat, with `is_mention = false` (mdk#4906).
+#[test]
+fn recover_notification_updates_rebuilds_removal_in_direct_mentions_only_chat() {
+    let (_dir, app, local, message_id_hex) = recovery_kind_1210_app("system", None, true);
+    let recovered = recover_notification_updates(&app, Some(40)).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(matches!(
+        recovered[0].trigger,
+        NotificationTrigger::RemovedFromGroup
+    ));
+    assert!(!recovered[0].is_mention);
+    assert_eq!(
+        recovered[0].notification_key,
+        format!("group-state:{local}:{message_id_hex}")
     );
 }
 
