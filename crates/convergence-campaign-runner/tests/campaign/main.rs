@@ -1,8 +1,11 @@
 mod container_runtime;
 mod distributed_runner;
+mod interop_campaigns;
 mod lane_policy;
 mod mixed_pq_campaigns;
 mod node_driver;
+
+use std::path::PathBuf;
 
 use cgka_conformance_simulator::{
     ScenarioAccountV2, ScenarioDeviceV2, ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec,
@@ -12,6 +15,10 @@ use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
     DistributedParticipantV1, ScheduledFaultV1,
 };
+
+fn node_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cgka-conformance-node"))
+}
 
 fn container(manifest: &mut DistributedCampaignManifestV1) -> &mut ContainerBackendV1 {
     let DistributedBackendV1::Container(container) = &mut manifest.backend;

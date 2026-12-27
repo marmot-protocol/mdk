@@ -15,11 +15,7 @@ use crate::node_driver::{
     CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, NodeClient, assert_converged_pair,
     run_rolling_upgrade_reinit_journey, terminal_pair, wait_for_classical_join, wait_for_messages,
 };
-use crate::{in_group, message, tick, two_party_scenario};
-
-fn node_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cgka-conformance-node"))
-}
+use crate::{in_group, message, node_binary, tick, two_party_scenario};
 
 fn mixed_pq_offline_and_restart_scenario() -> ScenarioSpec {
     two_party_scenario(

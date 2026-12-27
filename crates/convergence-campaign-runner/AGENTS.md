@@ -56,6 +56,8 @@ rejecting public or loopback addresses.
 - `src/bin/cgka-conformance-node.rs`, `src/bin/cgka-conformance-relay.rs` — Container participant node and
   campaign-only relay/loopback proxy.
 - `tests/campaign/distributed_runner.rs` (command construction, process boundary), `tests/campaign/lane_policy.rs`,
+  `tests/campaign/mixed_pq_campaigns.rs` (offline mixed classical + PQ & rolling-upgrade process campaigns),
+  `tests/campaign/interop_campaigns.rs` (offline mixed-capability conflict/restart & multi-device process campaigns),
   `tests/campaign/container_runtime.rs` (ignored; real OCI runtime).
 
 ## Invariants
