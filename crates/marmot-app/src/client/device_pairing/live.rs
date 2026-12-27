@@ -451,9 +451,13 @@ impl AppClient {
                 self.start_new_device_link(now)
             }
             DeviceLinkOp::ConfirmMatch => self.confirm_new_device_match(now),
+            DeviceLinkOp::ReportMismatch => self.report_new_device_mismatch(now),
             DeviceLinkOp::Cancel => self.cancel_new_device_link(now),
             DeviceLinkOp::Link { prompt_id, choices } => {
                 self.choose_link_device(&prompt_id, choices, now)
+            }
+            DeviceLinkOp::ReportPromptMismatch { prompt_id } => {
+                self.report_prompt_mismatch(&prompt_id, now)
             }
             DeviceLinkOp::Decline { prompt_id } => self.decline_link(&prompt_id, now),
             DeviceLinkOp::DismissMoveSibling {
@@ -741,8 +745,12 @@ impl AppClient {
     }
 
     async fn receive_pairing_message(&mut self, inbound: InboundPairingMessage, now: u64) {
+        // While this device makes its own link, it takes no step for a device
+        // asking to be linked, but that device can still cancel.
         if let Some(link) = self.device_pairing.new_device.as_mut()
             && link.outcome.is_none()
+            && (link.owns_session(inbound.message.session_id())
+                || !matches!(inbound.message, PairingMessage::Cancel(_)))
         {
             let event = link.pairing.receive(&inbound.message, now);
             self.on_new_device_event(event, now);
@@ -918,6 +926,24 @@ impl AppClient {
                 self.on_new_device_linked(confirm, link, now);
             }
         }
+        Ok(())
+    }
+
+    /// This user says the codes differ: end this device's own link and tell the
+    /// other device why.
+    fn report_new_device_mismatch(&mut self, now: u64) -> Result<(), AppError> {
+        let cancel = self
+            .device_pairing
+            .new_device
+            .as_mut()
+            .filter(|link| link.outcome.is_none() && link.joining.is_none())
+            .ok_or(AppError::DeviceGroupRefused("no_link_in_progress"))?
+            .pairing
+            .reject_match(now)
+            .map_err(pairing_refusal)?;
+        self.device_pairing
+            .send(PairingMessage::Cancel(cancel), now);
+        self.end_new_device_if_over(now);
         Ok(())
     }
 
@@ -1629,6 +1655,27 @@ impl AppClient {
         }
         self.device_pairing
             .send(PairingMessage::Confirm(confirm), now);
+        Ok(())
+    }
+
+    /// This user says the codes differ: end the prompt's session and tell the
+    /// new device why.
+    fn report_prompt_mismatch(&mut self, prompt_id: &str, now: u64) -> Result<(), AppError> {
+        let pairing = &mut *self.device_pairing;
+        let (Some(existing), Some(prompt)) = (
+            pairing.existing.as_mut(),
+            pairing
+                .prompts
+                .iter_mut()
+                .find(|prompt| prompt.id == prompt_id),
+        ) else {
+            return Err(AppError::DeviceGroupRefused("unknown_prompt"));
+        };
+        let cancel = existing
+            .reject_link(&prompt.session_id, now)
+            .map_err(pairing_refusal)?;
+        prompt.set_stage(Stage::Ended(DeviceLinkEndReason::CodesDiffer), now);
+        pairing.send(PairingMessage::Cancel(cancel), now);
         Ok(())
     }
 

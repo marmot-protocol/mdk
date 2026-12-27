@@ -40,7 +40,8 @@ pub enum NewDeviceLinkState {
     /// Waiting for a device already signed in to answer. Ask the user to
     /// open the app there.
     WaitingForAnswer,
-    /// Both screens show `code`. Offer "They match" and cancel.
+    /// Both screens show `code`. Offer "They match", "They don't match" and
+    /// cancel.
     Comparing {
         code: Vec<DeviceLinkEmoji>,
     },
@@ -91,8 +92,9 @@ pub enum DeviceLinkEndReason {
 /// A new sign-in this device can link, as its prompt shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceLinkPrompt {
-    /// Opaque local id for [`DeviceLinkOp::Link`] and
-    /// [`DeviceLinkOp::Decline`]. Never a pairing session id.
+    /// Opaque local id for [`DeviceLinkOp::Link`],
+    /// [`DeviceLinkOp::ReportPromptMismatch`] and [`DeviceLinkOp::Decline`].
+    /// Never a pairing session id.
     pub prompt_id: String,
     /// The sign-in's KeyPackage slot (the Nostr `d`, hex), once its
     /// KeyPackage was found. New sign-ins are keyed by it.
@@ -107,7 +109,8 @@ pub struct DeviceLinkPrompt {
 pub enum DeviceLinkPromptState {
     /// Checking the sign-in's KeyPackage, or waiting for the code.
     Preparing,
-    /// Both screens show `code`. Offer Link device and Not now.
+    /// Both screens show `code`. Offer Link device, "They don't match" and Not
+    /// now.
     Comparing {
         code: Vec<DeviceLinkEmoji>,
     },
@@ -337,6 +340,9 @@ pub enum DeviceLinkOp {
     ResetForRepair,
     /// On the new device: "They match".
     ConfirmMatch,
+    /// On the new device: "They don't match". Both devices then show
+    /// [`DeviceLinkEndReason::CodesDiffer`].
+    ReportMismatch,
     /// On the new device: cancel.
     Cancel,
     /// On a device already signed in: Link device.
@@ -344,6 +350,9 @@ pub enum DeviceLinkOp {
         prompt_id: String,
         choices: DeviceLinkChoices,
     },
+    /// On a device already signed in: "They don't match". Its prompt stays
+    /// and shows the same reason as the new device.
+    ReportPromptMismatch { prompt_id: String },
     /// On a device already signed in: Not now. The sign-in stays listed
     /// with the unrecognized ones.
     Decline { prompt_id: String },

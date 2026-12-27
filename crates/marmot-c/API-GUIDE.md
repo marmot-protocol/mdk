@@ -2537,6 +2537,18 @@ Record an app-defined timing through the consent-gated product exporter. Registe
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotreported_message)
 
+### `marmot_report_device_link_mismatch`
+
+On the new device, the user says the emoji differ: this device then shows `CodesDiffer`, and so does the other one if the report reaches it while its side of the link is still open. Free the snapshot with `marmot_device_link_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotreport_device_link_mismatch)
+
+### `marmot_report_device_link_prompt_mismatch`
+
+On a device already signed in, the user says the emoji of the prompt `prompt_id` differ: the prompt stays and shows `CodesDiffer`, and so does the new device if the report reaches it while its side of the link is still open. Free the snapshot with `marmot_device_link_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotreport_device_link_prompt_mismatch)
+
 ### `marmot_report_dismissals`
 
 # Safety `client` must be a live handle; string arguments must be valid NUL-terminated strings (nullable ones may be NULL); array arguments must hold their stated length (or be NULL with length 0); out-pointers must be valid.

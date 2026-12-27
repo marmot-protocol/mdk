@@ -1255,6 +1255,81 @@ async fn not_now_ends_the_session_on_both_devices() {
     assert_ended(&ended, DeviceLinkEndReason::CancelledElsewhere);
 }
 
+fn assert_codes_differ(snapshot: &DeviceLinkSnapshot, prompt_id: &str) {
+    let prompt = snapshot
+        .prompts
+        .iter()
+        .find(|prompt| prompt.prompt_id == prompt_id)
+        .expect("the prompt stays");
+    assert_eq!(
+        prompt.state,
+        DeviceLinkPromptState::Ended {
+            reason: DeviceLinkEndReason::CodesDiffer
+        }
+    );
+}
+
+/// Whichever user says that the codes differ, both devices show that as the
+/// reason the link ended, since it can mean that someone is interfering. A
+/// second report of the same link is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codes_that_differ_end_the_link_on_both_devices_for_that_reason() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let slot = laptop.slot_hex();
+
+    let prompt = link_prompt(&relay, &mut phone, &mut laptop).await;
+    let (prompt_id, _) = prompt_code(&prompt, &slot);
+    let reported = laptop.op(DeviceLinkOp::ReportMismatch).await;
+    assert_codes_differ(&phone.step(&relay).await, &prompt_id);
+    assert_ended(&reported, DeviceLinkEndReason::CodesDiffer);
+    let again = laptop
+        .client
+        .device_link(DeviceLinkOp::ReportMismatch)
+        .await;
+    assert!(
+        matches!(
+            again,
+            Err(AppError::DeviceGroupRefused("no_link_in_progress"))
+        ),
+        "{again:?}"
+    );
+
+    let prompt = link_prompt(&relay, &mut phone, &mut laptop).await;
+    let (prompt_id, _) = prompt_code(&prompt, &slot);
+    let report = |prompt_id: &str| DeviceLinkOp::ReportPromptMismatch {
+        prompt_id: prompt_id.to_owned(),
+    };
+    let reported = phone.op(report(&prompt_id)).await;
+    assert_ended(&laptop.step(&relay).await, DeviceLinkEndReason::CodesDiffer);
+    assert_codes_differ(&reported, &prompt_id);
+    for (prompt_id, code) in [
+        (prompt_id.as_str(), "pairing_wrong_step"),
+        ("never listed", "unknown_prompt"),
+    ] {
+        let again = phone.client.device_link(report(prompt_id)).await;
+        assert!(
+            matches!(again, Err(AppError::DeviceGroupRefused(refusal)) if refusal == code),
+            "{again:?}"
+        );
+    }
+}
+
+/// A device making its own link still learns that a sign-in it was comparing
+/// codes with ended, and why. Its own link goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_ends_its_prompt_while_this_device_makes_its_own_link() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let prompt = link_prompt(&relay, &mut phone, &mut laptop).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    let own_link = phone.op(DeviceLinkOp::Start).await.new_device;
+    assert_eq!(own_link, Some(NewDeviceLinkState::WaitingForAnswer));
+
+    laptop.op(DeviceLinkOp::ReportMismatch).await;
+    let told = phone.step(&relay).await;
+    assert_codes_differ(&told, &prompt_id);
+    assert_eq!(told.new_device, own_link);
+}
+
 /// Two sign-ins asking at once: Link is offered for neither, and neither is
 /// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -853,7 +853,7 @@ On the new device, request cancellation of the link. This does not guarantee not
 
 **Current.**
 
-On the new device, record that the user says both screens show the same emoji. `new_device` moves to `WaitingForOtherDevice` until the other device's user chooses Link device, then `Joining` while that device adds this one, then `Linked` once its Welcome arrives. This device joins only through a Welcome into the device group the other device's verified confirmation named, sent by the leaf that confirmation named, and only while the link waits for it. A mismatch is the user's to report: cancel instead. Refused with `no_link_in_progress` when there is no link to confirm, and ends the link with a reason when the exchange fails a check or time ran out.
+On the new device, record that the user says both screens show the same emoji. `new_device` moves to `WaitingForOtherDevice` until the other device's user chooses Link device, then `Joining` while that device adds this one, then `Linked` once its Welcome arrives. This device joins only through a Welcome into the device group the other device's verified confirmation named, sent by the leaf that confirmation named, and only while the link waits for it. If the user says the emoji differ, call `report_device_link_mismatch` instead. Refused with `no_link_in_progress` when there is no link to confirm, and ends the link with a reason when the exchange fails a check or time ran out.
 
 ### `Marmot::decline_device_link`
 
@@ -910,6 +910,18 @@ Refused when device linking is disabled or the move/sibling is unknown. Refresh 
 
 On a device already signed in, Link device for the prompt `prompt_id`, offered while its state is `Comparing`. `label` is the name the user gave the new device: not blank, at most 64 bytes (`label_invalid`). Offer `add_to_all_chats` and `bring_history` as toggles, both on by default. The prompt moves to `Linking` until the new device's confirmation verifies; then this device creates the account's device group on a first link, or adds the new device to the one it trusts, in one commit that also writes its roster entry. That commit is the approval. Its Welcome goes out only once relays confirm the commit, and the prompt remains `Linking` until the new device's first selected own change is present; a Welcome not taken by relays remains under its existing bounded delivery owner. A commit whose publish is retried keeps the prompt `Linking`. A device group that is still settling makes this device retry while the new device waits for its Welcome. A commit that rolls back, or a link not confirmed before the new device stops waiting, ends the prompt with `LinkFailed`. Refused with `unknown_prompt` for a stale prompt, including one from before the client reopened, `link_unavailable` while more than one sign-in competes or the code is not shown, `device_already_linked`, `sign_in_rejected` when its sign-in was rejected after the prompt appeared (the prompt then ends `Rejected`), or `too_many_devices` at 20 devices (remove one first).
 
+### `Marmot::report_device_link_mismatch`
+
+**Current.**
+
+On the new device, the user says the emoji differ, which can mean that someone is interfering. The link ends here with `Ended { reason: CodesDiffer }`. The other device shows the same reason if the report reaches it while its side of the link is still open; after `cancel_device_link` it shows only `CancelledElsewhere`. Refused with `pairing_wrong_step` before the code is shown or after "They match", `pairing_expired` when this call is the first to find that time ran out, and `no_link_in_progress` when there is no link to compare, or no longer. After a refusal, read `device_link_snapshot` again: it shows where the link stands.
+
+### `Marmot::report_device_link_prompt_mismatch`
+
+**Current.**
+
+On a device already signed in, the user says the emoji of the prompt `prompt_id` differ. The link ends as after `report_device_link_mismatch`, and the prompt stays to show the reason, unlike after `decline_device_link`. The sign-in stays listed with the unrecognized ones. Refused with `unknown_prompt` for a stale prompt, `pairing_wrong_step` before the code is shown or after Link device, `pairing_expired` when this call is the first to find that time ran out, and `pairing_wrong_step` or `pairing_unknown_session` once the link has ended. After a refusal, read `device_link_snapshot` again.
+
 ### `Marmot::reset_device_group_for_repair`
 
 **Current.**
@@ -920,7 +932,7 @@ After explicit user confirmation, discard only this device's quiet trusted hidde
 
 **Current.**
 
-Ask a device of this account already signed in to link this one, returning its current comparison state. If this device already trusts a different device group, the same flow moves only this device; keep showing the old trust until `snapshot.moves` reports Made, as described in [move guidance](README.md#moving-this-device-to-another-device-group). The request names this device's published KeyPackage, never one this device already joined a group by, so publish one first, and again after such a join (`key_package_not_published`). `new_device` starts at `WaitingForAnswer`: ask the user to open the app on a device already signed in. Once one answers it moves to `Comparing` with the seven emoji both screens show, each with an English `description` for screen readers; offer "They match" (`confirm_device_link_match`) and cancel (`cancel_device_link`). Refresh on `MarmotEventFfi::DeviceLinkChanged`. Fails with `MarmotKitError::Refused` while a link is in progress (`pairing_in_progress`) or device groups are off (`pairing_unsupported`). Runs on the account worker and sends one gift-wrapped request to the account's relays.
+Ask a device of this account already signed in to link this one, returning its current comparison state. If this device already trusts a different device group, the same flow moves only this device; keep showing the old trust until `snapshot.moves` reports Made, as described in [move guidance](README.md#moving-this-device-to-another-device-group). The request names this device's published KeyPackage, never one this device already joined a group by, so publish one first, and again after such a join (`key_package_not_published`). `new_device` starts at `WaitingForAnswer`: ask the user to open the app on a device already signed in. Once one answers it moves to `Comparing` with the seven emoji both screens show, each with an English `description` for screen readers; offer "They match" (`confirm_device_link_match`), "They don't match" (`report_device_link_mismatch`) and cancel (`cancel_device_link`). Refresh on `MarmotEventFfi::DeviceLinkChanged`. Fails with `MarmotKitError::Refused` while a link is in progress (`pairing_in_progress`) or device groups are off (`pairing_unsupported`). Runs on the account worker and sends one gift-wrapped request to the account's relays.
 
 </details>
 

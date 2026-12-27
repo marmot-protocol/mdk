@@ -5567,6 +5567,17 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// On the new device: the user says the emoji differ, which can mean that
+    /// someone is interfering. Both devices then show
+    /// [`crate::DeviceLinkEndReason::CodesDiffer`].
+    pub async fn report_device_link_mismatch(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::DeviceLinkSnapshot, AppError> {
+        self.device_link(account_ref, crate::DeviceLinkOp::ReportMismatch)
+            .await
+    }
+
     /// On the new device: cancel the link.
     pub async fn cancel_device_link(
         &self,
@@ -5589,6 +5600,22 @@ impl MarmotAppRuntime {
             crate::DeviceLinkOp::Link {
                 prompt_id: prompt_id.to_owned(),
                 choices,
+            },
+        )
+        .await
+    }
+
+    /// On a device already signed in: the user says the emoji differ. The
+    /// prompt stays and shows the same reason as the new device.
+    pub async fn report_device_link_prompt_mismatch(
+        &self,
+        account_ref: &str,
+        prompt_id: &str,
+    ) -> Result<crate::DeviceLinkSnapshot, AppError> {
+        self.device_link(
+            account_ref,
+            crate::DeviceLinkOp::ReportPromptMismatch {
+                prompt_id: prompt_id.to_owned(),
             },
         )
         .await

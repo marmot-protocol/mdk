@@ -2352,13 +2352,17 @@ with `pairing_unsupported`.
 
 - The new device calls `start_device_link(account_ref)` and shows `new_device`: `WaitingForAnswer` (ask the user to
   open the app on a device already signed in), then `Comparing` with the code. Offer "They match"
-  (`confirm_device_link_match`) and cancel (`cancel_device_link`). It then shows `WaitingForOtherDevice`, `Joining`,
-  and `Linked`, or `Ended` with a reason.
+  (`confirm_device_link_match`), "They don't match" (`report_device_link_mismatch`) and cancel (`cancel_device_link`).
+  It then shows `WaitingForOtherDevice`, `Joining`, and `Linked`, or `Ended` with a reason.
 - A device already signed in shows each entry in `prompts`. `Comparing` shows the code; offer a label field, "Add to
-  all my chats" and "Bring chat history" (both on by default), Link device (`link_device`) and Not now
-  (`decline_device_link`). After Link device it shows `Linking` until the new device's first change in the device group
-  arrives, then `Linked`; with none within an hour, the device is removed again and both sides show `LinkFailed`.
+  all my chats" and "Bring chat history" (both on by default), Link device (`link_device`), "They don't match"
+  (`report_device_link_prompt_mismatch`) and Not now (`decline_device_link`). After Link device it shows `Linking` until
+  the new device's first change in the device group arrives, then `Linked`; with none within an hour, the device is
+  removed again and both sides show `LinkFailed`.
   Other states say why Link isn't offered, or `AddedElsewhere`: "<device_label> was added by <added_by_label>".
+- Codes that differ can mean that someone is interfering, so each "They don't match" call makes both devices show
+  `CodesDiffer`, the other one once the report reaches it. After cancel or Not now, the other device shows only
+  `CancelledElsewhere`.
 - Post-quantum is on by default, so a first link founds the device group only at `0x0020`, with no classical
   fallback.
   The refusal names the device whose app must update. The prompt shows `UpdateNewDevice` when the new device offers only
