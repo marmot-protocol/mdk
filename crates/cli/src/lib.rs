@@ -726,6 +726,7 @@ async fn execute_inner(
             .or_else(|| cli.daemon_default_account_relays.first().cloned()),
         cli.daemon_discovery_relays.clone(),
         account_home.clone(),
+        true,
     )?;
     if commands::runs_on_runtime(&command) {
         return commands::run_one_shot(&account_home, &app, command, account_flag, relay).await;
@@ -1285,15 +1286,6 @@ pub(crate) fn relay_lists_json(status: AccountRelayListStatus) -> Value {
 }
 
 fn app_for(
-    root: &PreparedMarmotRoot,
-    relay: Option<String>,
-    directory_relays: Vec<String>,
-    account_home: AccountHome,
-) -> Result<MarmotApp, WnError> {
-    app_for_role(root, relay, directory_relays, account_home, true)
-}
-
-fn app_for_role(
     root: &PreparedMarmotRoot,
     relay: Option<String>,
     directory_relays: Vec<String>,

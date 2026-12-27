@@ -398,28 +398,32 @@ async fn handle_daemon_connection(
             apply_defaults(&mut cli, &defaults);
             let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
                 .await
-                .ok();
+                .ok()
+                .map(|hosted| hosted.runtime);
             let _ = handle_messages_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::ChatsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
             let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
                 .await
-                .ok();
+                .ok()
+                .map(|hosted| hosted.runtime);
             let _ = handle_chats_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::GroupStateSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
             let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
                 .await
-                .ok();
+                .ok()
+                .map(|hosted| hosted.runtime);
             let _ = handle_group_state_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::NotificationsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
             let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
                 .await
-                .ok();
+                .ok()
+                .map(|hosted| hosted.runtime);
             let _ = handle_notifications_subscription(&mut stream, runtime, *cli).await;
         }
         DaemonRequest::Nip46Pair { mut cli } => {
@@ -500,7 +504,12 @@ async fn daemon_status_output(
         Ok(workers_guard) => workers_guard.runtime.runtime.clone(),
         Err(_) => None,
     };
-    let status = server_status(defaults, &state, runtime.as_ref()).await;
+    let status = server_status(
+        defaults,
+        &state,
+        runtime.as_ref().map(|hosted| &hosted.runtime),
+    )
+    .await;
     CliOutput {
         code: 0,
         stdout: serde_json::to_string(&status).expect("daemon status serializes"),
