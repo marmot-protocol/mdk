@@ -44,6 +44,12 @@ LIB_BASENAME="marmot_c"
 
 cd "$WORKSPACE_DIR"
 
+HOST_TOOLS_DIR="$(mktemp -d)"
+trap 'rm -rf "$HOST_TOOLS_DIR"' EXIT
+# shellcheck source=crates/marmot-c/c-host-tools.sh
+source "$CRATE_DIR/c-host-tools.sh"
+export_marmot_c_host_tools "$WORKSPACE_DIR" "$HOST_TOOLS_DIR"
+
 python3 scripts/check_c_binding_parity.py
 echo "==> Generating C header"
 bash "$CRATE_DIR/c-header.sh"

@@ -12,6 +12,11 @@ crate_dir="$(cd "$(dirname "$0")" && pwd)"
 cd "$crate_dir/../.."
 mkdir -p "$crate_dir/include"
 
-# Expand the mirror-generating macros on the stable toolchain.
-RUSTC_BOOTSTRAP=1 cbindgen --config "$crate_dir/cbindgen.toml" --crate marmot-c \
-    --output "$crate_dir/include/marmot.h" "$crate_dir"
+# Inline the generated OUT_DIR modules directly so cbindgen does not run
+# `RUSTC_BOOTSTRAP=1 cargo rustc -Zunpretty=expanded`, which would re-check
+# the crate graph and invalidate proc-macro2 fingerprints in target/.
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+python3 scripts/check_c_binding_parity.py --write-expanded "$tmp_dir/lib.rs"
+cbindgen --config "$crate_dir/cbindgen.toml" \
+    --output "$crate_dir/include/marmot.h" "$tmp_dir/lib.rs"

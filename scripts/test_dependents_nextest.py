@@ -480,6 +480,195 @@ class DependentsNextestTests(unittest.TestCase):
 
         self.assertEqual(events, ["build:suite", "build:cli", "enter", "run:cli"])
 
+    def test_main_prebuilds_c_host_tools_and_propagates_env_when_marmot_c_is_in_scope(self):
+        graph = metadata({
+            "marmot-app": ("crates/marmot-app", []),
+            "marmot-uniffi": ("crates/marmot-uniffi", ["marmot-app"]),
+            "marmot-c": ("crates/marmot-c", ["marmot-uniffi"]),
+        })
+        events: list[tuple[str, dict[str, str] | None]] = []
+        snapshot_paths: list[Path] = []
+
+        @contextmanager
+        def fake_lock(label: str):
+            events.append((f"enter:{label}", None))
+            try:
+                yield
+            finally:
+                events.append((f"exit:{label}", None))
+
+        with tempfile.TemporaryDirectory() as snap_root:
+            snap_dir = Path(snap_root) / "generated"
+            snap_dir.mkdir()
+            snapshot_paths.append(snap_dir)
+
+            def fake_run_command(cmd, cwd=None, env=None):
+                if "--prepare-generated" in cmd:
+                    tools_json = Path(cmd[cmd.index("--prepare-generated") + 1])
+                    tools_json.write_text(
+                        json.dumps({
+                            "MARMOT_C_PREBUILT_GENERATED_DIR": str(snap_dir),
+                        })
+                    )
+                    events.append(("prepare", env))
+                    return 0, None
+                if env is not None and "MARMOT_C_PREBUILT_GENERATED_DIR" in env:
+                    self.assertTrue(Path(env["MARMOT_C_PREBUILT_GENERATED_DIR"]).is_dir())
+                if "check" in cmd:
+                    events.append(("check", env))
+                elif "--no-run" in cmd:
+                    events.append(("build", env))
+                else:
+                    events.append(("run", env))
+                return 0, None
+
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "with_verify_lock": mock.Mock(
+                            acquire_verify_lock=fake_lock, run_command=fake_run_command, test_tmpdir=fake_test_tmpdir
+                        )
+                    },
+                ),
+                mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-app/src/lib.rs"]),
+                mock.patch(
+                    "dependents_nextest.subprocess.run",
+                    return_value=mock.Mock(stdout=json.dumps(graph), returncode=0),
+                ),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 0)
+
+        self.assertEqual([kind for kind, _ in events], ["prepare", "check", "build", "enter:dependents-nextest", "run", "exit:dependents-nextest"])
+        for kind, env in events:
+            if kind in ("check", "build", "run"):
+                assert env is not None
+                self.assertEqual(env["MARMOT_C_PREBUILT_GENERATED_DIR"], str(snapshot_paths[0]))
+                if kind == "run":
+                    self.assertEqual(env["TMPDIR"], "/in-memory")
+
+        # Print mode lists the prebuild without running anything or taking the lock.
+        with (
+            mock.patch.dict(sys.modules, {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock)}),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-app/src/lib.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(graph), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master", "--print"]), 0)
+        self.assertIn("--prepare-generated", out.getvalue())
+
+        # Fallback exit code (3: unusable host cdylib/metadata) clears any stale
+        # MARMOT_C_PREBUILT_GENERATED_DIR from child envs and lets marmot-c fall
+        # back to its isolated `marmot-c-host` build.
+        events.clear()
+        seen_cmds: list[list[str]] = []
+
+        def fallback_succeeds(cmd, cwd=None, env=None):
+            seen_cmds.append(cmd)
+            if "--prepare-generated" in cmd:
+                events.append(("prepare:fallback", env))
+                return 3, None
+            assert env is not None
+            self.assertNotIn("MARMOT_C_PREBUILT_GENERATED_DIR", env)
+            if "check" in cmd:
+                events.append(("check", env))
+            elif "--no-run" in cmd:
+                events.append(("build", env))
+            else:
+                events.append(("run", env))
+            return 0, None
+
+        with (
+            mock.patch.dict(os.environ, {"MARMOT_C_PREBUILT_GENERATED_DIR": "/stale/generated"}),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=fallback_succeeds, test_tmpdir=fake_test_tmpdir
+                    )
+                },
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-app/src/lib.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(graph), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 0)
+        self.assertEqual(
+            [kind for kind, _ in events],
+            ["prepare:fallback", "check", "build", "enter:dependents-nextest", "run", "exit:dependents-nextest"],
+        )
+        check_cmd = next(cmd for cmd in seen_cmds if "check" in cmd)
+        self.assertEqual(packages(check_cmd), ["marmot-c", "marmot-uniffi"])
+
+        # Ordinary Cargo compile error (exit 1) returns immediately without falling back
+        # to marmot-c's isolated 500-crate build.
+        events.clear()
+
+        def compile_error(cmd, cwd=None, env=None):
+            if "--prepare-generated" in cmd:
+                events.append(("prepare:compile-error", env))
+                return 1, None
+            events.append(("unexpected", env))
+            return 0, None
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=compile_error, test_tmpdir=fake_test_tmpdir
+                    )
+                },
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-app/src/lib.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(graph), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 1)
+        self.assertEqual([kind for kind, _ in events], ["prepare:compile-error"])
+
+        # When fallback (exit 3) runs and the isolated build itself fails, main() returns nonzero.
+        events.clear()
+
+        def fallback_fails(cmd, cwd=None, env=None):
+            if "--prepare-generated" in cmd:
+                events.append(("prepare:fallback", env))
+                return 3, None
+            if "--no-run" in cmd:
+                events.append(("build:fail", env))
+                return 1, None
+            events.append(("unexpected", env))
+            return 0, None
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "with_verify_lock": mock.Mock(
+                        acquire_verify_lock=fake_lock, run_command=fallback_fails, test_tmpdir=fake_test_tmpdir
+                    )
+                },
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-c/src/lib.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(graph), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 1)
+        self.assertEqual([kind for kind, _ in events], ["prepare:fallback", "build:fail"])
+
     def test_main_cancellation_stops_grandchild_and_skips_remaining_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

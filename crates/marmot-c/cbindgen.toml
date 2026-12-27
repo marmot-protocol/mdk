@@ -73,6 +73,8 @@ prefix_with_name = true
 parse_deps = false
 
 [parse.expand]
-# Generated dispatch macros select the mirrors in each module. Expansion needs
-# RUSTC_BOOTSTRAP=1 on stable (set by `just c-header`).
+# Kept for direct crate-level `cbindgen` invocations (which need
+# `RUSTC_BOOTSTRAP=1` on stable). `just c-header` (`c-header.sh`) expands the
+# generated `OUT_DIR` includes directly and invokes cbindgen on the single
+# expanded source file without Cargo macro expansion or `RUSTC_BOOTSTRAP=1`.
 crates = ["marmot-c"]

@@ -480,3 +480,34 @@ fn published_filter_keeps_its_borrowed_reader() {
     assert!(output.contains("pinned: crate::memory::c_bool(self.pinned)"));
     assert!(output.contains("query: unsafe { crate::Abi::required_str(self.query) }?"));
 }
+
+#[test]
+fn unreadable_library_metadata_maps_to_distinct_exit_code() {
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let err = match run_with_args([manifest]) {
+        Err(RunError::MetadataUnusable(err)) => err,
+        Err(RunError::Generation(err)) => {
+            panic!("expected MetadataUnusable, got Generation: {err:#}")
+        }
+        Ok(()) => panic!("expected MetadataUnusable for non-library input"),
+    };
+    assert_eq!(
+        exit_code_for_result(Err(RunError::MetadataUnusable(err))),
+        ExitCode::from(METADATA_UNUSABLE_EXIT_CODE)
+    );
+}
+
+#[test]
+fn missing_library_argument_maps_to_ordinary_generation_failure() {
+    let err = match run_with_args(std::iter::empty::<&str>()) {
+        Err(RunError::Generation(err)) => err,
+        Err(RunError::MetadataUnusable(err)) => {
+            panic!("expected Generation, got MetadataUnusable: {err:#}")
+        }
+        Ok(()) => panic!("expected Generation error when library argument is missing"),
+    };
+    assert_eq!(
+        exit_code_for_result(Err(RunError::Generation(err))),
+        ExitCode::FAILURE
+    );
+}

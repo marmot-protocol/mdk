@@ -616,7 +616,14 @@ c-parity-gate:
 
 # During a mechanical C migration, reject any diff from the pre-migration ABI.
 c-migration-check base: c-parity-gate binding-docs-gate
+    #!/usr/bin/env bash
+    set -euo pipefail
     git diff --exit-code {{quote(base)}} -- crates/marmot-c/abi.json
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    # shellcheck source=crates/marmot-c/c-host-tools.sh
+    source crates/marmot-c/c-host-tools.sh
+    export_marmot_c_host_tools "$PWD" "$work"
     cargo test --locked -p marmot-c --features alloc-audit
 
 # Generate both complete API references and test the generator.

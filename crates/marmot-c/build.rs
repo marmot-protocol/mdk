@@ -18,6 +18,7 @@ fn main() {
     ] {
         println!("cargo::rerun-if-changed={input}");
     }
+    println!("cargo::rerun-if-env-changed=MARMOT_C_PREBUILT_GENERATED_DIR");
     let python = if cfg!(windows) { "python" } else { "python3" };
     let status = Command::new(python)
         .args(["-B", "../../scripts/check_c_binding_parity.py", "--build"])
