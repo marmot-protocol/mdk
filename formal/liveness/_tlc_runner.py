@@ -42,6 +42,12 @@ def run_suite(
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jar", type=Path)
     parser.add_argument("--timeout-seconds", type=int, default=default_timeout)
+    parser.add_argument(
+        "--case",
+        action="append",
+        dest="cases",
+        help="Run only the named case(s); repeat to select more than one.",
+    )
     args = parser.parse_args()
     if args.timeout_seconds <= 0:
         parser.error("timeout must be positive")
@@ -66,8 +72,16 @@ def run_suite(
     (output / "tool-version.txt").write_text(version.stdout + version.stderr)
 
     temporal_set = set(temporal_cases)
+    all_cases = list(build_cases(WORKTREE, model))
+    if args.cases:
+        available = {case[0] for case in all_cases}
+        unknown = [name for name in args.cases if name not in available]
+        if unknown:
+            raise SystemExit(f"Unknown case(s) for {model_name}: {', '.join(unknown)}")
+        selected = set(args.cases)
+        all_cases = [case for case in all_cases if case[0] in selected]
     results = []
-    for raw_case in build_cases(WORKTREE, model):
+    for raw_case in all_cases:
         name, source, config, expected, expected_exit = _resolve_expected_exit(raw_case, temporal_set)
         case_dir = output / name
         case_dir.mkdir(exist_ok=True)

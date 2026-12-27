@@ -505,19 +505,9 @@ tla-liveness-counterexample: _tla-tools
     #!/usr/bin/env bash
     set -euo pipefail
     jar="${TLA2TOOLS_JAR:-target/tla/tla2tools-v1.7.4.jar}"
-    output="$(mktemp)"
-    trap 'rm -f "$output"' EXIT
-    mkdir -p target/tla/states
-    if java -XX:+UseParallelGC -jar "$jar" -workers 1 -deadlock \
-        -metadir target/tla/states \
-        -config ConvergenceLifecycle.unfair.cfg \
-        formal/liveness/ConvergenceLifecycle.tla >"$output" 2>&1; then
-        cat "$output"
-        echo "error: unfair lifecycle model unexpectedly satisfied admin progress" >&2
-        exit 1
-    fi
-    cat "$output"
-    grep -q 'Temporal properties were violated' "$output"
+    python3 formal/liveness/verify_convergence_lifecycle.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}/convergence-lifecycle-counterexample" \
+        --case unfair
 
 policy-casegen:
     @cargo run -p cgka-conformance-simulator --bin cgka-policy-casegen -- --format tamarin formal/tamarin/policy_cases.json

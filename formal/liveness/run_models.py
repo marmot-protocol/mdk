@@ -16,6 +16,8 @@ MODELS = (
     "outbound-fanout",
     "inbound-recovery",
     "recovery-lane-scheduling",
+    "roster-key-binding",
+    "backup-condemnation",
 )
 
 
