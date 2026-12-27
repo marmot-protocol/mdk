@@ -15,9 +15,10 @@ use cgka_traits::{
 };
 use marmot_account::AccountHome;
 use marmot_app::{
-    AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp, MarmotAppRuntime,
-    RetentionSweepReport, RetentionSweepStatus, TimelineAttachmentType, TimelineMessageQuery,
-    TimelineMessageRecord, TimelinePage, TimelinePagination, group_system_event_from_message,
+    AppGroupSystemEvent, AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp,
+    MarmotAppRuntime, RetentionSweepReport, RetentionSweepStatus, TimelineAttachmentType,
+    TimelineMessageQuery, TimelineMessageRecord, TimelinePage, TimelinePagination,
+    group_system_event_from_message,
 };
 use serde_json::{Value, json};
 
@@ -1094,14 +1095,10 @@ fn timeline_group_system_json(
         .zip(local_account_id_hex)
         .is_some_and(|(subject, local)| subject == local);
     let summary = group_system_summary(
-        &event.system_type,
-        event.actor_account_id_hex.as_deref(),
+        &event,
         actor_display_name.as_deref(),
-        event.subject_account_id_hex.as_deref(),
         subject_display_name.as_deref(),
         subject_is_self,
-        event.name.as_deref(),
-        &event.text,
     );
     Some(json!({
         "system_type": event.system_type,
@@ -1116,24 +1113,24 @@ fn timeline_group_system_json(
     }))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per field of the system message being summarized"
-)]
 fn group_system_summary(
-    system_type: &str,
-    actor: Option<&str>,
+    event: &AppGroupSystemEvent,
     actor_display_name: Option<&str>,
-    subject: Option<&str>,
     subject_display_name: Option<&str>,
     subject_is_self: bool,
-    name: Option<&str>,
-    fallback_text: &str,
 ) -> String {
-    let actor = actor_label(actor, actor_display_name);
-    let subject = subject_label(subject, subject_display_name, subject_is_self);
-    let name = name.unwrap_or_default();
-    match (system_type, actor.as_deref(), subject_is_self) {
+    let actor = actor_label(event.actor_account_id_hex.as_deref(), actor_display_name);
+    let subject = subject_label(
+        event.subject_account_id_hex.as_deref(),
+        subject_display_name,
+        subject_is_self,
+    );
+    let name = event.name.as_deref().unwrap_or_default();
+    match (
+        event.system_type.as_str(),
+        actor.as_deref(),
+        subject_is_self,
+    ) {
         (GROUP_SYSTEM_TYPE_MEMBER_ADDED, Some(actor), _) => format!("{actor} added {subject}"),
         (GROUP_SYSTEM_TYPE_MEMBER_ADDED, None, _) => format!("{subject} was added"),
         (GROUP_SYSTEM_TYPE_MEMBER_REMOVED, Some(actor), true) => {
@@ -1167,10 +1164,10 @@ fn group_system_summary(
         }
         (GROUP_SYSTEM_TYPE_GROUP_AVATAR_CHANGED, None, _) => "the group avatar changed".to_owned(),
         _ => {
-            if fallback_text.is_empty() {
-                system_type.to_owned()
+            if event.text.is_empty() {
+                event.system_type.clone()
             } else {
-                fallback_text.to_owned()
+                event.text.clone()
             }
         }
     }
