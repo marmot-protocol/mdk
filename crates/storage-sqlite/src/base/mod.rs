@@ -2,7 +2,7 @@
 
 pub(crate) mod agent_threads;
 #[cfg(test)]
-mod boundary_tests;
+pub(crate) mod boundary_tests;
 pub(crate) mod codec;
 pub(crate) mod connection;
 pub(crate) mod event_version;

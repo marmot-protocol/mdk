@@ -4,6 +4,8 @@
 //! The crossings still to move are listed in `allow-list.txt`; see `README.md`.
 
 pub(crate) mod authority;
+#[cfg(test)]
+mod group_delete_tests;
 pub(crate) mod group_state;
 pub(crate) mod group_writes;
 pub(crate) mod groups;
