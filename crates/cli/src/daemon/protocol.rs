@@ -202,7 +202,7 @@ pub(crate) async fn send_nip46_pair(
     let result = async {
         let bytes = encode_daemon_request(&request)?;
         let mut stream =
-            UnixStream::connect(socket)
+            connect_daemon_stream(socket)
                 .await
                 .map_err(|source| DaemonClientError::Connect {
                     socket: socket.to_owned(),
@@ -291,7 +291,7 @@ impl DaemonClient {
     }
 }
 
-pub(crate) async fn write_daemon_output(stream: &mut UnixStream, output: &CliOutput) {
+pub(crate) async fn write_daemon_output(stream: &mut DaemonStream, output: &CliOutput) {
     let _ = write_daemon_output_within(stream, output, DAEMON_RESPONSE_WRITE_TIMEOUT).await;
 }
 
@@ -324,7 +324,7 @@ where
 }
 
 pub(crate) async fn read_daemon_request(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
 ) -> Result<DaemonRequest, Box<dyn std::error::Error + Send + Sync>> {
     let mut request = Zeroizing::new(Vec::new());
     // Buffer the raw stream so a near-1-MiB frame (e.g. an `Execute` request
@@ -363,7 +363,7 @@ pub(crate) async fn read_daemon_request(
 /// an `io::Error` of kind `TimedOut`, which the accept loop treats like any
 /// other per-connection read failure.
 pub(crate) async fn read_daemon_request_within(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     timeout: Duration,
 ) -> Result<DaemonRequest, Box<dyn std::error::Error + Send + Sync>> {
     match tokio::time::timeout(timeout, read_daemon_request(stream)).await {
@@ -377,7 +377,7 @@ pub(crate) async fn read_daemon_request_within(
 }
 
 pub(crate) async fn write_stream_response(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     response: &DaemonStreamResponse,
 ) -> bool {
     write_stream_response_within(stream, response, DAEMON_RESPONSE_WRITE_TIMEOUT).await
@@ -410,7 +410,7 @@ where
     )
 }
 
-pub(crate) async fn write_stream_end(stream: &mut UnixStream) -> bool {
+pub(crate) async fn write_stream_end(stream: &mut DaemonStream) -> bool {
     write_stream_response(
         stream,
         &DaemonStreamResponse {
@@ -454,7 +454,7 @@ pub(crate) async fn send_request(
 ) -> Result<CliOutput, DaemonClientError> {
     let bytes = encode_daemon_request(request)?;
     let mut stream =
-        UnixStream::connect(socket)
+        connect_daemon_stream(socket)
             .await
             .map_err(|source| DaemonClientError::Connect {
                 socket: socket.to_owned(),
@@ -505,7 +505,7 @@ pub(crate) async fn stream_request(
 ) -> Result<CliOutput, DaemonClientError> {
     let bytes = encode_daemon_request(request)?;
     let mut stream =
-        UnixStream::connect(socket)
+        connect_daemon_stream(socket)
             .await
             .map_err(|source| DaemonClientError::Connect {
                 socket: socket.to_owned(),

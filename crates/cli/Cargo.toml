@@ -41,6 +41,9 @@ tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "si
 url.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+
 [dev-dependencies]
 marmot-app = { workspace = true, features = ["test-support"] }
 nostr-sdk = { workspace = true, features = ["local-relay"] }

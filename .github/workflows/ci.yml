@@ -2104,6 +2104,12 @@ jobs:
           cargo nextest run --locked -p marmot-app --lib
           -E 'test(root_runtime_lease)'
 
+      - name: Test Windows daemon transport and build wn/wnd
+        run: >-
+          cargo nextest run --locked -p wn-cli --lib
+          -E 'test(daemon::transport)'
+          && cargo build --locked -p wn-cli --bins
+
   required-ci:
     name: Required CI
     # `always()`, not `!cancelled()`: this must also run, and fail, when a run
