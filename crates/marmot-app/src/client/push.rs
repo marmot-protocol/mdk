@@ -1904,6 +1904,9 @@ impl AppClient {
                     if self.push_snapshot_due_at_ms(&group_id_hex, after_epoch, now_ms) > now_ms {
                         continue;
                     }
+                    if self.runtime.relay_wait_yield_requested() {
+                        return true;
+                    }
                     match self.send_push_snapshot(&group_id_hex).await {
                         Ok(()) => true,
                         // The group's state changed since it was checked; the

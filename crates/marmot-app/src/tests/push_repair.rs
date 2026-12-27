@@ -230,7 +230,11 @@ async fn an_offline_owners_record_reaches_a_joiner_through_repair_body() {
     settle(&mut [&mut fx.alice]).await;
     let from = gossip_sent(&fx.alice);
     fx.alice.receive(&relay).await;
-    assert!(fx.alice.client.has_due_push_repair());
+    fx.alice.push_pass_beside_a_waiting_send().await;
+    assert!(
+        fx.alice.client.has_due_push_repair(),
+        "a waiting send goes first"
+    );
     assert!(!repair(&mut fx.alice).await);
     assert_eq!(listed_records(&replies(&fx.alice, from)), before_add);
     assert!(!fx.alice.client.has_due_push_repair());

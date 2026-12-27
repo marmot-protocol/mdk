@@ -1500,6 +1500,9 @@ impl AppClient {
                 self.clear_push_announce_retry_best_effort(&group_id);
                 continue;
             }
+            if self.runtime.relay_wait_yield_requested() {
+                return true;
+            }
             match self.send_push_announce(&group_id).await {
                 Ok(left_in_outbox) if left_in_outbox.is_empty() => {
                     pending |= !self.record_push_announce(

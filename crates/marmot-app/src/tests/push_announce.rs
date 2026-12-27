@@ -193,7 +193,11 @@ async fn joiner_announces_once_when_its_join_window_ends() {
     assert!(!fx.carol.client.has_pending_push_registration_work());
 
     end_join_windows(&mut fx.carol);
-    assert!(fx.carol.client.has_pending_push_registration_work());
+    fx.carol.push_pass_beside_a_waiting_send().await;
+    assert!(
+        fx.carol.client.has_due_push_announce(),
+        "a waiting send goes first"
+    );
     assert!(!retry(&mut fx.carol).await);
     let announced = sent_updates(&fx.carol, from);
     assert_eq!(announced.len(), 1);

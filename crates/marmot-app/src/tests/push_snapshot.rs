@@ -143,6 +143,11 @@ async fn snapshot_relays_an_offline_members_record_and_tombstone() {
     assert!(fx.alice.client.has_pending_push_registration_work());
 
     let before = group_message_count(&relay);
+    fx.alice.push_pass_beside_a_waiting_send().await;
+    assert!(
+        fx.alice.client.has_due_push_snapshot(),
+        "a waiting send goes first"
+    );
     assert!(!fx.alice.client.send_owed_push_snapshots().await);
     assert_eq!(
         group_message_count(&relay) - before,
