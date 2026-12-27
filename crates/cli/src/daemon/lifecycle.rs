@@ -1,5 +1,6 @@
 //! Daemon lifecycle: start/stop/status, pid/log/socket files, and process setup.
 
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileTypeExt;
 
 use super::*;
@@ -82,6 +83,89 @@ pub fn default_log_path(home: &Path) -> PathBuf {
     home.join("dev").join("wnd.log")
 }
 
+/// Where a daemon records the socket it serves, for clients that are not told.
+pub(crate) fn socket_record_path(home: &Path) -> PathBuf {
+    home.join("dev").join("wnd.socket-path")
+}
+
+pub(crate) fn record_socket(home: &Path, socket: &Path) -> std::io::Result<()> {
+    let socket = std::path::absolute(socket)?;
+    write_private_file(&socket_record_path(home), socket.as_os_str().as_bytes())
+}
+
+pub(crate) fn recorded_socket(home: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::read(socket_record_path(home)) {
+        Ok(socket) => Ok(Some(OsString::from_vec(socket).into())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Take a daemon's socket off the record, unless a daemon that started later has recorded its own.
+pub(crate) fn remove_socket_record(home: &Path, socket: &Path) {
+    if let (Ok(Some(recorded)), Ok(own)) = (recorded_socket(home), std::path::absolute(socket))
+        && recorded == own
+    {
+        let _ = std::fs::remove_file(socket_record_path(home));
+    }
+}
+
+/// The socket the caller names with `--socket` or `WN_SOCKET`.
+pub(crate) fn named_socket(cli: &Cli) -> Option<PathBuf> {
+    let from_env = || std::env::var_os("WN_SOCKET").map(PathBuf::from);
+    cli.socket.clone().or_else(from_env)
+}
+
+/// Where to reach the daemon: on the socket the caller names, else on the one that `home`'s daemon
+/// recorded, else on the default one.
+pub(crate) async fn find_daemon(cli: &Cli, home: &Path) -> Result<DaemonClient, CliOutput> {
+    if let Some(socket) = named_socket(cli) {
+        return Ok(DaemonClient::new(socket));
+    }
+    match recorded_daemon(home).await {
+        Ok(Some(daemon)) => Ok(daemon),
+        Ok(None) => Ok(DaemonClient::new(default_socket_path(home))),
+        // The home's daemon can be alive, so nothing may run beside it.
+        Err(err) => {
+            let record = socket_record_path(home);
+            let message = format!("{err}; its socket is recorded in {}", record.display());
+            Err(daemon_error(cli.json, daemon_error_code(&err), message))
+        }
+    }
+}
+
+/// The daemon that recorded a socket of its own in `home`, unless it is gone.
+///
+/// A killed daemon leaves its record behind, and another home's daemon can serve that socket by
+/// now. So the daemon there has to say that it serves `home`, and from then on the client talks to
+/// that process only.
+async fn recorded_daemon(home: &Path) -> Result<Option<DaemonClient>, DaemonClientError> {
+    let Ok(home) = home.canonicalize() else {
+        return Ok(None);
+    };
+    let Some(socket) = recorded_socket(&home)? else {
+        return Ok(None);
+    };
+    // Nobody else can serve the socket inside the home, so that one needs no check.
+    if socket == default_socket_path(&home) {
+        return Ok(None);
+    }
+    let mut daemon = DaemonClient::new(socket);
+    let status = match tokio::time::timeout(DAEMON_START_TIMEOUT, daemon.settle()).await {
+        Ok(Err(err)) if err.daemon_is_gone() => return Ok(None),
+        Ok(status) => status?,
+        Err(elapsed) => return Err(std::io::Error::from(elapsed).into()),
+    };
+    Ok((status.home == Some(home)).then_some(daemon))
+}
+
+fn daemon_error_code(err: &DaemonClientError) -> &'static str {
+    match err {
+        DaemonClientError::ServerBusy => DAEMON_SERVER_BUSY_CODE,
+        _ => "daemon_unavailable",
+    }
+}
+
 pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliOutput {
     match command {
         DaemonCommand::Start {
@@ -97,15 +181,14 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
                 Ok(root) => root,
                 Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
             };
-            let socket = cli
-                .socket
-                .clone()
-                .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(root.as_path()));
+            let daemon = match find_daemon(&cli, root.as_path()).await {
+                Ok(daemon) => daemon,
+                Err(output) => return output,
+            };
             start_daemon(
                 &cli,
                 &root,
-                &socket,
+                &daemon,
                 discovery_relays,
                 default_account_relays,
                 logs_dir,
@@ -114,21 +197,17 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
         }
         DaemonCommand::Stop => {
             let home = resolve_home(cli.home.clone());
-            let socket = cli
-                .socket
-                .clone()
-                .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&home));
-            stop_daemon(cli.json, &socket).await
+            match find_daemon(&cli, &home).await {
+                Ok(daemon) => stop_daemon(cli.json, &daemon).await,
+                Err(output) => output,
+            }
         }
         DaemonCommand::Status => {
             let home = resolve_home(cli.home.clone());
-            let socket = cli
-                .socket
-                .clone()
-                .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&home));
-            status_daemon(cli.json, &socket).await
+            match find_daemon(&cli, &home).await {
+                Ok(daemon) => status_daemon(cli.json, &daemon).await,
+                Err(output) => output,
+            }
         }
     }
 }
@@ -179,7 +258,7 @@ pub(crate) fn authorize_daemon_peer(stream: &UnixStream) -> std::io::Result<()> 
     }
     Err(std::io::Error::new(
         ErrorKind::PermissionDenied,
-        "daemon peer UID does not match server UID",
+        "a daemon and its clients must run as the same user",
     ))
 }
 
@@ -272,7 +351,7 @@ pub(crate) fn resolve_daemon_start_timeout(
 pub(crate) async fn start_daemon(
     cli: &Cli,
     root: &PreparedMarmotRoot,
-    socket: &Path,
+    daemon: &DaemonClient,
     mut discovery_relays: Vec<String>,
     mut default_account_relays: Vec<String>,
     logs_dir: Option<PathBuf>,
@@ -292,10 +371,21 @@ pub(crate) async fn start_daemon(
             );
         }
     };
-    let existing = match tokio::time::timeout(start_timeout, DaemonClient::new(socket).status())
-        .await
-    {
-        Ok(result) => result,
+    let socket = daemon.socket();
+    match tokio::time::timeout(start_timeout, daemon.status()).await {
+        Ok(Ok(status)) => {
+            return daemon_output(
+                cli.json,
+                "daemon already running",
+                daemon_status_json(status),
+                0,
+            );
+        }
+        Ok(Err(err)) if err.daemon_is_gone() => {}
+        // One can be alive there, so none is started beside it.
+        Ok(Err(err)) => {
+            return daemon_error(cli.json, daemon_error_code(&err), err.to_string());
+        }
         Err(_) => {
             return daemon_error(
                 cli.json,
@@ -306,14 +396,6 @@ pub(crate) async fn start_daemon(
                 ),
             );
         }
-    };
-    if let Ok(status) = existing {
-        return daemon_output(
-            cli.json,
-            "daemon already running",
-            daemon_status_json(status),
-            0,
-        );
     }
     discovery_relays = match normalize_relay_list(discovery_relays) {
         Ok(relays) => relays,
@@ -547,22 +629,23 @@ pub(crate) async fn wait_for_spawned_daemon(
 /// loaded machine (mdk#2696).
 pub(crate) const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) async fn stop_daemon(json: bool, socket: &Path) -> CliOutput {
-    stop_daemon_within(json, socket, DAEMON_STOP_TIMEOUT).await
+pub(crate) async fn stop_daemon(json: bool, daemon: &DaemonClient) -> CliOutput {
+    stop_daemon_within(json, daemon, DAEMON_STOP_TIMEOUT).await
 }
 
-/// Ask the daemon on `socket` to stop, and report it stopped only once its
-/// process has exited.
-pub(crate) async fn stop_daemon_within(json: bool, socket: &Path, timeout: Duration) -> CliOutput {
+/// Ask `daemon` to stop, and report it stopped only once its process has exited.
+pub(crate) async fn stop_daemon_within(
+    json: bool,
+    daemon: &DaemonClient,
+    timeout: Duration,
+) -> CliOutput {
+    let socket = daemon.socket();
     // The daemon answers before it shuts down, with the pid to wait for.
-    let pid = match DaemonClient::new(socket).shutdown().await {
+    let pid = match daemon.shutdown().await {
         Ok(output) => serde_json::from_str::<DaemonShutdownAck>(output.stdout.trim())
             .ok()
             .map(|ack| ack.pid),
-        Err(err @ DaemonClientError::ServerBusy) => {
-            return daemon_error(json, DAEMON_SERVER_BUSY_CODE, err.to_string());
-        }
-        Err(err) => return daemon_error(json, "daemon_unavailable", err.to_string()),
+        Err(err) => return daemon_error(json, daemon_error_code(&err), err.to_string()),
     };
     let exited = match pid {
         Some(pid) => wait_for_process_exit(pid, timeout).await,
@@ -664,8 +747,9 @@ fn process_running(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
-pub(crate) async fn status_daemon(json: bool, socket: &Path) -> CliOutput {
-    let status = match DaemonClient::new(socket).status().await {
+pub(crate) async fn status_daemon(json: bool, daemon: &DaemonClient) -> CliOutput {
+    let socket = daemon.socket();
+    let status = match daemon.status().await {
         Ok(status) => status,
         Err(err @ DaemonClientError::ServerBusy) => {
             return daemon_error(json, DAEMON_SERVER_BUSY_CODE, err.to_string());
@@ -929,7 +1013,7 @@ async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
 
     // A connected peer can still be starting or fail to answer. Only a
     // failed connect with no listener makes an existing socket stale.
-    match send_request(socket, &DaemonRequest::Ping).await {
+    match send_request(&DaemonClient::new(socket), &DaemonRequest::Ping).await {
         Ok(_) => Err(std::io::Error::new(
             ErrorKind::AddrInUse,
             format!("daemon already running at {}", socket.display()),

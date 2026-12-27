@@ -6621,6 +6621,82 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
     assert_eq!(wnd_pids_for_socket(&socket), Vec::<libc::pid_t>::new());
 }
 
+#[test]
+fn a_daemon_on_a_socket_outside_its_home_is_found_through_that_home() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let socket = elsewhere.path().join("run").join("wnd.sock");
+    let mut daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
+
+    let status = cli(home.path()).run(&["daemon", "status"]);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["socket"].as_str().map(Path::new), Some(&*socket));
+    // Only a daemon refuses a reset with this code.
+    let reset = cli(home.path()).error(&["reset", "--confirm"]);
+    assert_eq!(reset["code"], "daemon_forbidden");
+    let start = cli(home.path()).run(&["daemon", "start"]);
+    assert_eq!(start["pid"], status["pid"], "no second daemon");
+
+    cli(home.path()).run(&["daemon", "stop"]);
+    assert!(!daemon.running());
+}
+
+/// A killed daemon cannot take its socket off the record, and any daemon may use that socket next.
+#[test]
+fn a_socket_left_on_record_never_leads_to_another_homes_daemon() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let other_home = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let socket = elsewhere.path().join("run").join("wnd.sock");
+    DaemonGuard::start_local(home.path(), &socket, test_relay_url()).kill();
+    let mut other = DaemonGuard::start_local(other_home.path(), &socket, test_relay_url());
+
+    let status = cli(home.path()).run(&["daemon", "status"]);
+    assert_eq!(status["running"], false);
+    let stop = cli(home.path()).error(&["daemon", "stop"]);
+    assert_eq!(stop["code"], "daemon_unavailable");
+    assert!(other.running());
+}
+
+/// The daemon on record can end right after `wn` has found it, and another home's take its socket.
+#[test]
+fn a_daemon_that_takes_over_the_socket_of_a_found_one_gets_no_request() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let other_home = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let socket = elsewhere.path().join("run").join("wnd.sock");
+    let other_socket = elsewhere.path().join("run").join("other.sock");
+    DaemonGuard::start_local(home.path(), &socket, test_relay_url()).kill();
+    std::fs::remove_file(&socket).expect("remove the killed daemon's socket");
+    let mut other = DaemonGuard::start_local(other_home.path(), &other_socket, test_relay_url());
+    // What the daemon on record answers. It names the other daemon's pid, because only the kernel's
+    // word counts.
+    let mut status = cli(other_home.path()).run(&["daemon", "status"]);
+    status["home"] = serde_json::json!(home.path().canonicalize().expect("home"));
+    let answer = serde_json::json!({"code": 0, "stdout": status.to_string(), "stderr": ""});
+
+    for command in [&["whoami"][..], &["daemon", "start"], &["daemon", "stop"]] {
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind the socket");
+        let (from, to, answer) = (other_socket.clone(), socket.clone(), answer.to_string());
+        let found = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client");
+            let mut request = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut request)
+                .expect("status request");
+            std::fs::rename(from, to).expect("hand the socket over");
+            stream.write_all(answer.as_bytes()).expect("answer");
+        });
+
+        let error = cli(home.path()).error(command);
+
+        assert_eq!(error["code"], "daemon_unavailable", "{command:?}");
+        found.join().expect("the daemon on record was found");
+        std::fs::rename(&socket, &other_socket).expect("hand the socket back");
+    }
+    assert!(other.running());
+}
+
 /// `wn --json daemon start` for `home` on `socket`, against the test relay.
 fn daemon_start_command(home: &Path, socket: &Path) -> Command {
     // Daemon tests drive an in-process test relay at loopback; production

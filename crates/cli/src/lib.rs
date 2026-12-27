@@ -239,17 +239,20 @@ async fn run_cli_with_secrets(
 
     let home = resolve_home(cli.home.clone());
     let json = cli.json;
+    let explicit = daemon::named_socket(&cli).is_some();
+    let client = match daemon::find_daemon(&cli, &home).await {
+        Ok(client) => client,
+        Err(output) => return output,
+    };
     if let Some(request) = subscription_request(&cli.command) {
-        let socket = daemon_socket_path_for_client(&cli, &home);
-        return daemon::stream_request(&socket, &request(Box::new(cli)), json)
+        return daemon::stream_request(&client, &request(Box::new(cli)), json)
             .await
             .unwrap_or_else(|err| daemon_client_error(json, err));
     }
 
-    if let Some(socket) = daemon_socket_for_client(&cli, &home) {
-        let explicit = cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
+    if explicit || client.socket().exists() {
         if is_client_token_send(&cli) {
-            match daemon::DaemonClient::new(socket.clone()).status().await {
+            match client.status().await {
                 Ok(status) if status.client_token_send => {}
                 Ok(_) => {
                     return command_output_result(json, Err(WnError::DaemonUnsupportedClientToken));
@@ -262,9 +265,9 @@ async fn run_cli_with_secrets(
         }
         let pairing = commands::nip46::is_nip46_nostrconnect_command(&cli.command);
         let result = if pairing {
-            daemon::send_nip46_pair(&socket, cli).await
+            daemon::send_nip46_pair(&client, cli).await
         } else {
-            daemon::send_execute(&socket, cli, import_nsec.take(), import_bunker.take()).await
+            daemon::send_execute(&client, cli, import_nsec.take(), import_bunker.take()).await
         };
         let recover = match result {
             Ok(output) => return output,
@@ -883,28 +886,11 @@ async fn execute_inner(
     }
 }
 
-fn daemon_socket_for_client(cli: &Cli, home: &Path) -> Option<PathBuf> {
-    let socket = daemon_socket_path_for_client(cli, home);
-    let explicit_daemon_socket = cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
-    if explicit_daemon_socket || socket.exists() {
-        Some(socket)
-    } else {
-        None
-    }
-}
-
-fn daemon_socket_path_for_client(cli: &Cli, home: &Path) -> PathBuf {
-    cli.socket
-        .clone()
-        .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-        .unwrap_or_else(|| daemon::default_socket_path(home))
-}
-
 fn should_fallback_to_local_after_daemon_execute_error(
     explicit_daemon_socket: bool,
     err: &daemon::DaemonClientError,
 ) -> bool {
-    !explicit_daemon_socket && matches!(err, daemon::DaemonClientError::Connect { .. })
+    !explicit_daemon_socket && err.daemon_is_gone()
 }
 
 fn daemon_execute_error(json_output: bool, err: daemon::DaemonClientError) -> CliOutput {
@@ -3199,8 +3185,8 @@ mod tests {
         );
 
         let home = tempfile::tempdir().expect("temp home");
-        // Materialize the default socket path so `daemon_socket_for_client`
-        // takes the implicit-socket branch without us passing `--socket`.
+        // Materialize the default socket path so the client takes the
+        // implicit-socket branch without us passing `--socket`.
         let socket = crate::daemon::default_socket_path(home.path());
         std::fs::create_dir_all(socket.parent().expect("socket parent"))
             .expect("create socket dir");
@@ -3233,6 +3219,31 @@ mod tests {
                 .unwrap()
                 .contains("byte limit")
         );
+    }
+
+    /// A socket that cannot be opened does not say whether its daemon is alive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_command_runs_beside_a_daemon_that_it_cannot_reach() {
+        use std::os::unix::fs::PermissionsExt;
+        for recorded in [false, true] {
+            let home = tempfile::tempdir().expect("temp home");
+            let socket = if recorded {
+                home.path().join("custom.sock")
+            } else {
+                crate::daemon::default_socket_path(home.path())
+            };
+            crate::daemon::record_socket(home.path(), &socket).expect("record the socket");
+            let _daemon = std::os::unix::net::UnixListener::bind(&socket).expect("bind the socket");
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))
+                .expect("close the socket");
+
+            let home = home.path().to_str().expect("home");
+            let output = run_from(["wn", "--json", "--home", home, "whoami"]).await;
+
+            let error: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON");
+            assert_eq!(error["error"]["code"], "daemon_unavailable", "{error}");
+        }
     }
 
     // Regression for #192: clap renders `--help`/`--version` as `Err` with exit

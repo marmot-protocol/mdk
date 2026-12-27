@@ -69,7 +69,8 @@ Global options can be passed as flags or environment variables:
 - `--home <path>` or `WN_HOME`: account home, projections, daemon socket, pid, and log.
 - `--account <npub-or-hex>` or `WN_ACCOUNT`: selected account for account-scoped commands. `--account` goes before the
   subcommand (`wn --account <npub> chats list`).
-- `--socket <path>` or `WN_SOCKET`: daemon socket. The default is `$WN_HOME/dev/wnd.sock`.
+- `--socket <path>` or `WN_SOCKET`: daemon socket. `wnd` serves `$WN_HOME/dev/wnd.sock` by default. `wn` looks for the
+  daemon of its home there and on the socket that the daemon recorded in the home.
 - `--secret-store keychain|file` or `WN_SECRET_STORE`: signing-key backend.
 - `--keychain-service <name>` or `WN_KEYCHAIN_SERVICE`: keychain service name.
 - `--json`: return a stable JSON envelope for scripts and daemon forwarding.
@@ -178,7 +179,7 @@ wn reset --confirm
   relay-list and KeyPackage lookup, but cannot sign, publish KeyPackages, sync groups, or send messages.
 - `wn logout` is destructive: it removes that account's local data (messages, group membership, and MLS state) from this
   device, and for a local-signing account deletes the signing key too. While `wnd` runs, the daemon does the removal, so
-  it lets go of the account first. If it uses a custom socket, pass `--socket`: `wn` does not find that daemon by itself.
+  it lets go of the account first.
 - `export-nsec` exists for command-shape compatibility but returns `private_key_export_disabled`; this CLI never prints
   private keys.
 - `accounts create` is kept as a compatibility/repair surface (pass `--publish-missing-relay-lists` to publish missing
@@ -845,9 +846,10 @@ other devices removed it. No new storage migration or background scheduler is in
 ## Daemon
 
 `wn daemon start` launches `wnd` in the background for the selected home. The daemon owns the Unix socket, writes
-`dev/wnd.pid`, appends startup errors to `dev/wnd.log`, and hosts one `MarmotAppRuntime`. The runtime keeps long-lived
-relay subscriptions for local signing accounts using the daemon's discovery and account-relay defaults, and updates them
-automatically after identity, group, and message mutations forwarded through it.
+`dev/wnd.pid`, records its socket in `dev/wnd.socket-path`, appends startup errors to `dev/wnd.log`, and hosts one
+`MarmotAppRuntime`. The runtime keeps long-lived relay subscriptions for local signing accounts using the daemon's
+discovery and account-relay defaults, and updates them automatically after identity, group, and message mutations
+forwarded through it.
 
 ```sh
 export WN_HOME="$PWD/dev/data/daemon-demo"
@@ -876,9 +878,10 @@ wn daemon stop
 - `wn daemon stop` prints `daemon stopped` only once the daemon process has exited. The daemon answers the request
   before it shuts down its runtime, which can wait on relays; if it is still running 30 seconds later, the command
   fails with `daemon_stop_timeout` and names its pid, and leaves it to finish shutting down.
-- When a daemon socket exists for a home, normal `wn --home <path> ...` commands are forwarded to it. `wn daemon status`
-  and `wn daemon stop` handle daemon access directly. Use `--socket` or `WN_SOCKET` to target a specific
-  daemon.
+- When a daemon serves a home, normal `wn --home <path> ...` commands are forwarded to it, on the default socket or the
+  one it recorded in the home. They run without it only when it is gone: a daemon that is busy or cannot be reached
+  makes them fail. `wn daemon status` and `wn daemon stop` handle daemon access directly. Use `--socket` or `WN_SOCKET`
+  to target a specific daemon.
 - `wnd` answers on its socket as soon as it binds it, before it has opened its accounts, which the runtime allows 45
   seconds. Meanwhile `wn daemon status` prints `daemon starting` (`"starting": true` in `--json`), `wn daemon stop`
   stops it, and other commands wait until the accounts are open.
