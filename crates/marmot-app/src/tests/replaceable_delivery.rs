@@ -611,27 +611,62 @@ async fn a_profile_save_does_not_outdate_a_version_it_did_not_read() {
 }
 
 /// A version dated beyond the directory's future limit was stored while a clock
-/// was wrong. Relays would refuse a save dated after it.
+/// was wrong, here by another app. Relays would refuse a save dated after it,
+/// and it must not come back over the save: the next partial one would undo the
+/// first. It still counts for what the user did not change, not the version
+/// before it, which a relay that refused it returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_profile_save_is_not_dated_after_a_version_beyond_the_future_limit() {
-    let (_directory, app, relay, label) = quorum_app();
+async fn a_version_beyond_the_future_limit_neither_dates_nor_undoes_a_profile_save() {
+    let (_directory, mut app, relay, label) = quorum_app();
     let account_id_hex = app.account_home().account(&label).unwrap().account_id_hex;
-    let limit = app.inner.config.directory_max_future_skew.as_secs();
-    let beyond = crate::unix_now_seconds() + limit + 60;
+    let now = crate::unix_now_seconds();
+    let beyond = now + app.inner.config.directory_max_future_skew.as_secs() + 60;
     let held = UserProfileMetadata {
+        about: Some("Elsewhere".into()),
+        lud16: Some("new@pay.example".into()),
         created_at: beyond,
-        ..named_profile("Before")
+        ..named_profile("Elsewhere")
     };
     app.directory()
         .remember_directory_profile(&account_id_hex, &held)
         .unwrap();
+    let older = r#"{"name":"Before","about":"Before","lud16":"old@pay.example"}"#;
+    let older = written_elsewhere(&app, &label, KIND_NOSTR_METADATA, vec![], older, now - 60).await;
+    let lagging = Arc::new(MemberResolutionDirectoryFetcher::default());
+    lagging.events.lock().unwrap().push(older);
+    app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(None, relay.clone(), lagging, false);
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
 
-    app.publish_user_profile(&label, named_profile("Here"), two_relay_bootstrap())
+    let name = |current| UserProfileMetadata {
+        name: Some("Here".into()),
+        ..current
+    };
+    let about = |current| UserProfileMetadata {
+        about: Some("Here".into()),
+        ..current
+    };
+    runtime
+        .update_user_profile(&label, name, two_relay_bootstrap())
         .await
-        .unwrap();
+        .expect("save the name");
+    runtime
+        .update_user_profile(&label, about, two_relay_bootstrap())
+        .await
+        .expect("save the about text");
 
-    let saved = newest_authored(&relay, KIND_NOSTR_METADATA);
-    assert!(saved < beyond, "{saved} is dated after {beyond}");
+    let saved = relay
+        .attempted_events()
+        .into_iter()
+        .filter(|event| event.kind == KIND_NOSTR_METADATA)
+        .max_by_key(|event| event.created_at)
+        .unwrap();
+    assert!(saved.created_at < beyond, "dated after {beyond}: {saved:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved.content).unwrap(),
+        serde_json::json!({"name": "Here", "about": "Here", "lud16": "new@pay.example"})
+    );
+    runtime.shutdown().await;
 }
 
 fn newest_authored(relay: &ScriptedPushRelayClient, kind: u64) -> u64 {
