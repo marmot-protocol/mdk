@@ -699,8 +699,8 @@ TransientGateEventuallyResolves ==
     gatePendingRecheck ~>
         (~gatePendingRecheck /\ gateChecked /\ (~gateStop \/ accountUnlinked \/ storedRemoved))
 
-(* Every started Device-Group Move eventually finishes cleanup (and carries
-   rejections) or fails cleanly, unless the account is unlinked for real. *)
+(* Every started Device-Group Move eventually finishes cleanup or fails
+   cleanly, unless the account is unlinked for real. *)
 MoveEventuallyResolves ==
     (movePhase \in {"waiting", "joined", "made"}) ~>
         (movePhase \in {"finished", "failed"} \/ RealUnlinked)

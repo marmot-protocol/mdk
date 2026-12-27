@@ -311,6 +311,16 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
 
     liveness_mutations = [
         (
+            "no-gone-takeover-liveness",
+            [
+                (
+                    "    /\\ SF_vars(TakeOverGoneWriter)\n",
+                    "",
+                )
+            ],
+            "GoneWriterEventuallyTakenOver",
+        ),
+        (
             "no-quiet-takeover-liveness",
             [
                 (
@@ -353,6 +363,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("replacement-and-condemned-delete", "NoReplacementAndCondemnedDelete"),
         ("re-listed-not-deleted", "NoReListedNotDeleted"),
         ("re-list-re-condemn-and-delete", "NoReListReCondemnAndDelete"),
+        ("third-condemnation-and-delete", "NoThirdCondemnationAndDelete"),
         ("partial-blocked-writer", "NoPartialBlockedWriter"),
         ("signer-stopped-kept-past-week", "NoSignerStoppedKeptPastWeek"),
         ("mid-pass-key-rotation-abandon", "NoMidPassKeyRotationAbandon"),
@@ -390,6 +401,7 @@ if __name__ == "__main__":
         extra_tlc_args=("-lncheck", "final"),
         temporal_cases={
             "unfair",
+            "mutant-no-gone-takeover-liveness",
             "mutant-no-quiet-takeover-liveness",
             "mutant-no-condemned-delete-liveness",
         },

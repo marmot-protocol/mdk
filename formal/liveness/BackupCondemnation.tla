@@ -310,7 +310,7 @@ PreparePass ==
           /\ condemnedKey' = [b \in Backups |->
                IF b = 2 /\ abandonHeadless THEN activeKey ELSE condemnedKey[b]]
           /\ condemnGen' = [b \in Backups |->
-               IF b = 2 /\ abandonHeadless /\ condemnGen[2] < 2 THEN condemnGen[2] + 1 ELSE condemnGen[b]]
+               IF b = 2 /\ abandonHeadless THEN condemnGen[2] + 1 ELSE condemnGen[b]]
           /\ deleteWindowElapsed' = [b \in Backups |->
                IF b = 2 /\ abandonHeadless THEN FALSE ELSE deleteWindowElapsed[b]]
           /\ runState' = IF abandonHeadless \/ forgetForeignRun THEN "none" ELSE runState
@@ -458,7 +458,7 @@ FinishDeletePhase ==
        IN /\ condemned' = [condemned EXCEPT ![2] = IF abandonFormer THEN "pending" ELSE condemned[2]]
           /\ condemnedKey' = [condemnedKey EXCEPT ![2] = IF abandonFormer THEN runKey ELSE condemnedKey[2]]
           /\ condemnGen' = [condemnGen EXCEPT ![2] =
-               IF abandonFormer /\ condemnGen[2] < 2 THEN condemnGen[2] + 1 ELSE condemnGen[2]]
+               IF abandonFormer THEN condemnGen[2] + 1 ELSE condemnGen[2]]
           /\ deleteWindowElapsed' = [deleteWindowElapsed EXCEPT ![2] =
                IF abandonFormer THEN FALSE ELSE deleteWindowElapsed[2]]
           /\ runState' = IF settleListed \/ abandonFormer THEN "none" ELSE runState
@@ -508,7 +508,7 @@ WriteBackupRecordHeadAndCondemn ==
        IN /\ condemned' = [condemned EXCEPT ![1] = IF condemnOld THEN "pending" ELSE condemned[1]]
           /\ condemnedKey' = [condemnedKey EXCEPT ![1] = IF condemnOld THEN 1 ELSE condemnedKey[1]]
           /\ condemnGen' = [condemnGen EXCEPT ![1] =
-               IF condemnOld /\ condemnGen[1] < 2 THEN condemnGen[1] + 1 ELSE condemnGen[1]]
+               IF condemnOld THEN condemnGen[1] + 1 ELSE condemnGen[1]]
           /\ deleteWindowElapsed' = [deleteWindowElapsed EXCEPT ![1] =
                IF condemnOld THEN FALSE ELSE deleteWindowElapsed[1]]
     /\ runState' = "head_uploaded"
@@ -534,7 +534,7 @@ RepublishPendingRun ==
        IN /\ condemned' = [condemned EXCEPT ![1] = IF condemnOld THEN "pending" ELSE condemned[1]]
           /\ condemnedKey' = [condemnedKey EXCEPT ![1] = IF condemnOld THEN 1 ELSE condemnedKey[1]]
           /\ condemnGen' = [condemnGen EXCEPT ![1] =
-               IF condemnOld /\ condemnGen[1] < 2 THEN condemnGen[1] + 1 ELSE condemnGen[1]]
+               IF condemnOld THEN condemnGen[1] + 1 ELSE condemnGen[1]]
           /\ deleteWindowElapsed' = [deleteWindowElapsed EXCEPT ![1] =
                IF condemnOld THEN FALSE ELSE deleteWindowElapsed[1]]
     /\ passState' = "pending_publish"
@@ -612,7 +612,7 @@ FinishPassAbandonRoleOrKeyChanged ==
     /\ runKey' = 0
     /\ condemned' = [condemned EXCEPT ![2] = "pending"]
     /\ condemnedKey' = [condemnedKey EXCEPT ![2] = passKey]
-    /\ condemnGen' = [condemnGen EXCEPT ![2] = IF condemnGen[2] < 2 THEN condemnGen[2] + 1 ELSE condemnGen[2]]
+    /\ condemnGen' = [condemnGen EXCEPT ![2] = condemnGen[2] + 1]
     /\ deleteWindowElapsed' = [deleteWindowElapsed EXCEPT ![2] = FALSE]
     /\ passState' = "idle"
     /\ passKey' = 0
@@ -891,8 +891,8 @@ TypeOK ==
     /\ condemned \in [Backups -> {"none", "pending", "forgotten"}]
     /\ condemnedKey \in [Backups -> {0, 1, 2}]
     /\ deletedByKey \in [Backups -> {0, 1, 2}]
-    /\ condemnGen \in [Backups -> 0..2]
-    /\ graceGen \in [Backups -> 0..2]
+    /\ condemnGen \in [Backups -> 0..(MaxFaults + 1)]
+    /\ graceGen \in [Backups -> 0..(MaxFaults + 1)]
     /\ deleteWindowElapsed \in [Backups -> BOOLEAN]
     /\ signerStopped \in BOOLEAN
     /\ signerStopUsed \in BOOLEAN
@@ -1017,6 +1017,9 @@ NoReListedNotDeleted ==
 
 NoReListReCondemnAndDelete ==
     ~(sawReListedNotDeleted /\ condemnGen[1] = 2 /\ 1 \in everDeleted)
+
+NoThirdCondemnationAndDelete ==
+    ~(sawReListedNotDeleted /\ condemnGen[1] = 3 /\ 1 \in everDeleted)
 
 NoPartialBlockedWriter ==
     ~sawPartialBlockedWriter

@@ -371,6 +371,16 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             ],
             "MoveEventuallyResolves",
         ),
+        (
+            "move-no-carry-liveness",
+            [
+                (
+                    "    /\\ WF_vars(CarryRejectionToDest)\n",
+                    "",
+                )
+            ],
+            "MoveCarryEventuallySettles",
+        ),
     ]
     for name, replacements, prop in liveness_mutations:
         config = (
@@ -430,5 +440,6 @@ if __name__ == "__main__":
             "unfair",
             "mutant-transient-gate-no-recheck-liveness",
             "mutant-move-no-cleanup-liveness",
+            "mutant-move-no-carry-liveness",
         },
     )
