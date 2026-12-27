@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -45,6 +46,30 @@ name = "cgka-conformance-simulator"
 
 [dependencies]
 cgka-engine = { workspace = true, features = ["test-conformance-snapshot"] }
+"""
+
+AUDIT_LIST = """fn safe_failure_category(input: &str) -> String {
+    match input {
+        "storage" | "unclassified" => input.to_owned(),
+        "unknown group" => "unknown_group".to_owned(),
+        _ => "unclassified".to_owned(),
+    }
+}
+"""
+
+ERROR_KINDS = """impl EngineError {
+    pub fn privacy_safe_kind(&self) -> &'static str {
+        match self {
+            // "unknown_pending" is gone.
+            Self::Storage(_) => "storage",
+            Self::UnknownGroup(_) => "unknown_group",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        "not_a_failure_name"
+    }
+}
 """
 
 
@@ -163,6 +188,21 @@ class G2CgkaEngineTest(unittest.TestCase):
         [violation] = g2_cgka_engine.check(root)
         self.assertIn("crates/marmot-app/src/events.rs:2:", violation)
         self.assertTrue(violation.endswith("[cgka-engine-no-pairwise-fork-recovery]"))
+
+    def audit_name_violations(self, function: str) -> list[str]:
+        source = "crates/traits/src/error.rs"
+        root = self.tree({g2_cgka_engine.AUDIT_NAME_LIST[0]: AUDIT_LIST, source: ERROR_KINDS})
+        with mock.patch.object(g2_cgka_engine, "AUDIT_NAME_SOURCES", ((source, function),)):
+            return g2_cgka_engine.check(root)
+
+    def test_a_failure_name_the_audit_log_does_not_list_is_flagged(self):
+        [violation] = self.audit_name_violations("privacy_safe_kind")
+        self.assertTrue(violation.startswith("crates/traits/src/error.rs:6: the audit log writes `unknown_group`"))
+        self.assertTrue(violation.endswith("[audit-failure-names]"))
+
+    def test_a_source_of_failure_names_that_moved_is_flagged(self):
+        [violation] = self.audit_name_violations("renamed_kind")
+        self.assertIn("`renamed_kind` names no failures any more", violation)
 
 
 if __name__ == "__main__":

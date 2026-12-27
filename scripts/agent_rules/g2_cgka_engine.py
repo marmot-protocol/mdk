@@ -14,6 +14,9 @@
 - cgka-engine-no-pairwise-fork-recovery: the deleted pairwise fork fast path
   stays deleted; every member adjudicates forks through distributed
   convergence.
+- audit-failure-names: every name that the engine's failure-naming functions
+  return is in the audit log's list, or the log writes it as `unclassified`.
+  A reason written out where the event is recorded is not seen.
 
 Engine tests that sleep instead of moving a manual clock (mdk#3496) are held
 by `scripts/check_test_timing_ratchet.py`.
@@ -49,6 +52,31 @@ NOSTR_USE = re.compile(r"(?<![\w:])(?:::)?nostr::|^\s*(?:pub(?:\([^)]*\))?\s+)?u
 TEST_ONLY_CONSUMERS = frozenset({"crates/cgka-conformance-simulator"})
 
 PAIRWISE_FORK = re.compile(r"\b(ForkRecoveryManager|ForkRecovered)\b")
+
+# The names the audit log keeps in its `reason` and error-kind fields, and the
+# functions that name a failure for them. Every string in these functions is
+# such a name, except the `method` of a tracing call.
+AUDIT_NAME_LIST = ("crates/marmot-forensics/src/v5/operational.rs", "safe_failure_category")
+AUDIT_NAME_SOURCES = (
+    ("crates/traits/src/error.rs", "privacy_safe_kind"),
+    ("crates/traits/src/transport_adapter.rs", "privacy_safe_kind"),
+    (f"{ENGINE}/src/app_components.rs", "proposal_rejection_category_tag"),
+    (f"{ENGINE}/src/audit_helpers.rs", "ingest_outcome_event"),
+    (f"{ENGINE}/src/audit_helpers.rs", "input_rejection_category_tag"),
+    (f"{ENGINE}/src/audit_helpers.rs", "peeler_error_kind"),
+    (f"{ENGINE}/src/audit_helpers.rs", "stale_reason_str"),
+    (f"{ENGINE}/src/auto_committer.rs", "decide_with_reason"),
+    (f"{ENGINE}/src/distributed_convergence.rs", "canonicalization_error_tag"),
+    (f"{ENGINE}/src/distributed_convergence.rs", "failed_pass_reason"),
+    (f"{ENGINE}/src/distributed_convergence.rs", "projection_error_kind"),
+    (f"{ENGINE}/src/engine.rs", "hydration_quarantine_reason_tag"),
+    (f"{ENGINE}/src/message_disposition.rs", "tag"),
+    (f"{ENGINE}/src/openmls_projection.rs", "openmls_canonicalization_dispositions"),
+    (f"{ENGINE}/src/queued_intent_refusal.rs", "announce_refused_queued_intent"),
+)
+AUDIT_NAME = re.compile(r'(?<!method = )"([a-z0-9_]+)"')
+# In the list, `"name".to_owned()` is what another text becomes. The name itself is not kept.
+AUDIT_NAME_KEPT = re.compile(r'"([a-z0-9_]+)"(?!\.to_owned)')
 
 
 def _code(line: str) -> str:
@@ -192,6 +220,38 @@ def _check_no_pairwise_fork(root: Path) -> list[str]:
     return violations
 
 
+def _names_in(path: Path, function: str, pattern: re.Pattern[str]) -> list[tuple[int, str]]:
+    """The names in the body of a function of a rustfmt-formatted file."""
+    found = []
+    end = None
+    for number, line in numbered_lines(path) if path.is_file() else ():
+        opened = re.match(rf"(\s*)(?:pub(?:\([^)]*\))? )?(?:const )?fn {function}\b", line)
+        if opened:
+            end = opened[1] + "}"
+        if end is not None:
+            found += [(number, name) for name in pattern.findall(_code(line))]
+            if line == end:
+                break
+    return found
+
+
+def _check_audit_failure_names(root: Path) -> list[str]:
+    path, function = AUDIT_NAME_LIST
+    if not (root / path).is_file():
+        return []
+    listed = {name for _, name in _names_in(root / path, function, AUDIT_NAME_KEPT)}
+    violations = []
+    for source, function in AUDIT_NAME_SOURCES:
+        names = _names_in(root / source, function, AUDIT_NAME)
+        if not names:
+            violations.append(f"{source}:1: `{function}` names no failures any more; correct AUDIT_NAME_SOURCES in "
+                              "scripts/agent_rules/g2_cgka_engine.py [audit-failure-names]")
+        violations += [f"{source}:{number}: the audit log writes `{name}` as `unclassified`; add it to "
+                       f"`{AUDIT_NAME_LIST[1]}` in {path} [audit-failure-names]"
+                       for number, name in names if name not in listed]
+    return violations
+
+
 def check(root: Path) -> list[str]:
     return [
         *_check_engine_deps(root),
@@ -199,4 +259,5 @@ def check(root: Path) -> list[str]:
         *_check_test_features(root),
         *_check_openmls_single_rev(root),
         *_check_no_pairwise_fork(root),
+        *_check_audit_failure_names(root),
     ]

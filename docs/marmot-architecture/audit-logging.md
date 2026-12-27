@@ -1,7 +1,7 @@
 ---
 title: "Forensic Audit Logging Inventory"
 created: 2026-06-10
-updated: 2026-12-11
+updated: 2026-12-27
 tags: [marmot, architecture, audit, forensics, jsonl, privacy]
 status: current
 ---
@@ -944,11 +944,19 @@ the `convergence.run_id` context, so a run's phases and its selection are one st
 - `group_quarantined`
 - `already_unrecoverable`
 - `frozen_pass_integrity_failure`
+- `pass_failed_select`, `pass_failed_halt`, `pass_failed_complete_blocked`, `pass_failed_prepare_apply`,
+  `pass_failed_apply` — an attempt at a frozen batch failed at that step. `phase` is `failed` while another attempt
+  follows, and `blocked` once the batch is parked.
+- `pass_reopened_new_input`
+- `pass_retry_requested`
 
 `error_kind` values found in production call sites:
 
 - `frozen_member_integrity`
 - `missing_retained_anchor`
+- `missing_own_commit_checkpoint`
+- with a `pass_failed_*` reason, the names of `projection_error_kind` in
+  `crates/cgka-engine/src/distributed_convergence.rs`
 
 Metadata notes:
 
@@ -1516,6 +1524,12 @@ Current `reason` values found in production call sites:
 | `stale_epoch_no_snapshot` | Stale-epoch peel failed and no fallback snapshot could recover it; state becomes `failed`. |
 | `app_payload_retention_expired` | A message peeled to MLS bytes, but OpenMLS proved the application ciphertext is outside the retained app-payload window; state becomes `failed`. |
 | `superseded_by_replacement_welcome` | A verified replacement Welcome discarded this device's live MLS copy, so an unresolved commit retained below the new copy's epoch can never be applied; state becomes `epoch_invalidated`. |
+| `canonicalization_accepted` | A convergence pass took the message into the branch it selected; state becomes `processed`. |
+| `canonicalization_deferred` | The pass gave the message no terminal disposition; state becomes `convergence_deferred`. |
+| `canonicalization_dropped_*` | The pass dropped the message as `malformed`, `unsupported_policy`, `beyond_rollback_horizon`, `beyond_anchor`, `beyond_app_retention` or `invalid_candidate_state`. |
+| `canonicalization_invalidated_*` | The pass left an application message without a place on the selected branch: `losing_branch`, `undecryptable`, `beyond_anchor` or `beyond_app_retention`. |
+| `content_record_already_durable`, `buffered_into_convergence`, `recovered_under_candidate_branch`, `app_evidence_for_contested_pass`, `parent_dependent_proposal_converged` | A content record now stands for the transport wrapper that carried it, so the wrapper's own row becomes `processed`. |
+| `malformed_payload`, `malformed_payload_snapshot_fallback`, `invalid_signature`, `wrong_recipient`, `wrong_recipient_snapshot_fallback`, `peeled_welcome_in_group_message`, `malformed_mls_message`, `non_mls_message_body`, `unattributable_sender`, `invalid_app_payload` | The transport wrapper carries nothing this device can ever ingest, so its row becomes `failed`. |
 
 Metadata notes:
 
@@ -1527,10 +1541,13 @@ Metadata notes:
   `peel_deferred -> peel_deferred` row per advance.
 - The reasons above are the `MessageDisposition` tags in `crates/cgka-engine/src/message_disposition.rs` plus the
   literal call-site reasons. v5 keeps each one verbatim on `reason` (here and on `rejection`); the engine test
-  `every_disposition_tag_survives_v5_recording` fails if a new tag is missing from the v5 allowlist. v5 rows written
+  `every_disposition_tag_survives_v5_recording` fails if a new tag is missing from the v5 allowlist, and the repository
+  rule `audit-failure-names` does if any function that names a failure returns a name missing there. v5 rows written
   before mdk#2120 recorded `pre_membership_event`, `app_payload_retention_expired`, `peel_failed_no_snapshot`, and
-  `quarantined_group_input_deferred` as `unclassified`; an older `unclassified` reason is therefore ambiguous and must
-  not be attributed to any one of them.
+  `quarantined_group_input_deferred` as `unclassified`. Rows written before mdk#4936 did the same to every
+  `canonicalization_*` reason, to most reasons for a retired wrapper, to the reason of a failed convergence pass, to
+  every `error_kind` of such a pass except `storage` and `serialize`, and to 13 engine error kinds. An older
+  `unclassified` is therefore ambiguous and must not be attributed to any one of them.
 
 ### `rejection`
 
@@ -1562,8 +1579,8 @@ metadata keys for indexing.
 | `envelope_kind` | `welcome`, `group_message` |
 | `outcome_kind` | `processed`, `account_control`, `buffered`, `ignored`, `local_state`, `transport_deferred`, `resource_refused`, `stale`, `rejected` |
 | `stale_reason` | `duplicate`, `already_at_epoch`, `wrong_recipient`, `unknown_group`, `own_echo`, `invalid_encoding`, `invalid_signature`, `unsupported_required_feature`, `authorization_failed`, `transport_deferred`, `resource_refused_deferred_capacity`, `resource_refused_retry_budget`, `pre_membership`, `beyond_anchor`, `beyond_rollback_horizon`, `beyond_app_retention`, `losing_branch`, `invalid_against_canonical_state`, `removed`, `quarantined` |
-| `engine error_kind` | `unknown_group`, `unknown_pending`, `not_a_member`, `not_group_admin`, `unknown_member`, `invalid_credential_identity`, `admin_cannot_self_remove`, `admin_depletion`, `missing_required_capabilities`, `unsupported_ciphersuite`, `invalid_app_message_payload`, `invalid_account_identity_proof`, `forked_epoch`, `invalid_transition`, `storage`, `peeler`, `serialize`, `backend`, `other` |
-| `peeler error_kind` | `malformed`, `decrypt_failed`, `stale_epoch`, `missing_context`, `wrap_failed`, `backend` |
+| `engine error_kind` | every name in `EngineError::privacy_safe_kind` (`crates/traits/src/error.rs`) |
+| `peeler error_kind` | every name in `peeler_error_kind` |
 | `intent_kind` | `app_message`, `invite`, `remove_members`, `leave`, `update_app_components`, `update_group_data` |
 | `result_kind` | `application_message`, `queued`, `proposal`, `group_evolution`, `group_created` |
 | `target_kind` | `group`, `inbox`, `unknown` |
@@ -1579,7 +1596,7 @@ metadata keys for indexing.
 | `epoch_state.reason` (historical) | `auto_commit_stage_failed`, `update_group_data_stage_failed` |
 | `group_state.change_kind` | `member_added`, `member_removed`, `member_left`, `admin_added`, `admin_removed`, `group_renamed`, `group_avatar_changed`, `message_retention_changed` |
 | `group_state.fields` | `members`, `membership`, `admins`, `name`, `avatar`, `message_retention` |
-| `convergence error_kinds` | `unsupported_policy`, `missing_retained_anchor`, `candidate_state_unavailable`, `mls_validation_failed`, `outbound_intent_stale`, `storage_unavailable` |
+| `convergence error_kinds` | `unsupported_policy`, `missing_retained_anchor`, `missing_own_commit_checkpoint`, `candidate_state_unavailable`, `mls_validation_failed`, `outbound_intent_stale`, `storage_unavailable` |
 | `proposal_kind` | `add`, `update`, `remove`, `pre_shared_key`, `re_init`, `external_init`, `group_context_extensions`, `self_remove`, `app_ephemeral`, `app_data_update`, `custom` |
 | `new_state` | `sent`, `created`, `processed`, `failed`, `retryable`, `peel_deferred`, `epoch_invalidated` |
 | `ForkWinner` | `candidate`, `incumbent`, `missing_snapshot` |

@@ -129,6 +129,18 @@ fn projection_error_kind(error: &OpenMlsProjectionError) -> &'static str {
     }
 }
 
+/// Audit reason of a failed attempt, by the step it stopped at. The row's phase
+/// says whether the batch waits for its next attempt or is parked.
+fn failed_pass_reason(step: ConvergencePassStep) -> &'static str {
+    match step {
+        ConvergencePassStep::Select => "pass_failed_select",
+        ConvergencePassStep::Halt => "pass_failed_halt",
+        ConvergencePassStep::CompleteBlocked => "pass_failed_complete_blocked",
+        ConvergencePassStep::PrepareApply => "pass_failed_prepare_apply",
+        ConvergencePassStep::Apply => "pass_failed_apply",
+    }
+}
+
 /// An attempt at a frozen batch that stopped before its apply committed.
 struct ConvergencePassFailure {
     step: ConvergencePassStep,
@@ -1226,7 +1238,7 @@ impl<S: StorageProvider> Engine<S> {
                 phase: ConvergencePhase::Waiting,
                 current_tip_epoch: Some(pass.base_epoch.0),
                 retained_anchor_horizon: Some(retained_anchor_horizon),
-                reason: Some("pass_reopened:new_input".to_string()),
+                reason: Some("pass_reopened_new_input".to_string()),
                 error_kind: None,
             },
         );
@@ -2574,11 +2586,7 @@ impl<S: StorageProvider> Engine<S> {
                 phase,
                 current_tip_epoch: Some(previous_tip.0),
                 retained_anchor_horizon: Some(retained_anchor_epoch),
-                reason: Some(if parked {
-                    format!("pass_parked:{}", step.as_str())
-                } else {
-                    format!("pass_failed:{}", step.as_str())
-                }),
+                reason: Some(failed_pass_reason(step).to_string()),
                 error_kind: Some(projection_error_kind(error).to_string()),
             },
         );

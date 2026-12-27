@@ -74,7 +74,7 @@ pub enum ConvergencePassStep {
 }
 
 impl ConvergencePassStep {
-    /// Stable low-cardinality label for tracing and audit records.
+    /// Stable low-cardinality label for tracing.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Select => "select",
