@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::commands::relays::RelayListEdits;
+use crate::commands::{CommandContext, RuntimeHost, run_command, runs_on_runtime};
 use crate::{ImportBunkerUri, ImportNsec};
 
 #[derive(Debug)]
@@ -328,7 +329,7 @@ pub(crate) async fn handle_app_runtime_command_request(
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
 ) -> Option<CliOutput> {
-    if !is_hosted_runtime_command(cli) {
+    if !runs_on_runtime(&cli.command) {
         return None;
     }
     if is_local_only_hosted_command(cli) {
@@ -340,17 +341,15 @@ pub(crate) async fn handle_app_runtime_command_request(
             )
         };
         if let Some(runtime) = existing_runtime {
-            return dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits)
-                .await;
+            return Some(run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await);
         }
         let runtime = match open_app_runtime(defaults) {
             Ok(runtime) => runtime,
             Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
         };
-        let output =
-            dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await;
+        let output = run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await;
         runtime.shutdown().await;
-        return output;
+        return Some(output);
     }
     let (runtime, relay_list_edits) = {
         let mut guard = workers.lock().await;
@@ -363,7 +362,7 @@ pub(crate) async fn handle_app_runtime_command_request(
         Ok(runtime) => runtime,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await
+    Some(run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await)
 }
 
 fn is_local_only_hosted_command(cli: &Cli) -> bool {
@@ -375,218 +374,27 @@ fn is_local_only_hosted_command(cli: &Cli) -> bool {
     )
 }
 
-/// Dispatch a hosted runtime command against an already-resolved runtime handle. Performs the
-/// relay-backed command work and touches no shared daemon state, so callers run it off the
-/// workers lock.
-async fn dispatch_hosted_runtime_command(
+/// Run a hosted command on an already-resolved runtime handle. It touches no shared daemon state,
+/// so callers run it off the workers lock.
+async fn run_hosted_command(
     cli: &Cli,
     defaults: &DaemonDefaults,
     runtime: &marmot_app::MarmotAppRuntime,
     relay_list_edits: &RelayListEdits,
-) -> Option<CliOutput> {
+) -> CliOutput {
     let (account_home, app) = match defaults.command_app() {
         Ok(context) => context,
-        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
+        Err(err) => return crate::command_output_result(cli.json, Err(err)),
     };
-
-    let output = match cli.command.clone() {
-        crate::Command::Logout { pubkey } => {
-            crate::commands::account::logout_command_with_runtime(runtime, pubkey).await
-        }
-        crate::Command::Devices { command } => {
-            crate::commands::devices::devices_command_with_runtime(
-                &account_home,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::UsageDiagnostics { command } => {
-            crate::usage_diagnostics_command(runtime, command)
-        }
-        crate::Command::Group {
-            command,
-            accept_stale,
-            accept_undelivered,
-        } => {
-            crate::commands::groups::group_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-                crate::commands::groups::AcceptedGroupChangeRisks {
-                    stale: accept_stale,
-                    undelivered: accept_undelivered,
-                },
-            )
-            .await
-        }
-        crate::Command::Chats { command } => {
-            crate::commands::chats::chats_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::Groups {
-            command,
-            accept_stale,
-            accept_undelivered,
-        } => {
-            crate::commands::groups::groups_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-                crate::commands::groups::AcceptedGroupChangeRisks {
-                    stale: accept_stale,
-                    undelivered: accept_undelivered,
-                },
-            )
-            .await
-        }
-        crate::Command::Message { command } | crate::Command::Messages { command } => {
-            crate::commands::messages::message_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::Keys { command } => {
-            crate::commands::key_package::key_package_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::Follows { command } => {
-            crate::commands::follows::follows_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-                cli.relay.clone(),
-            )
-            .await
-        }
-        crate::Command::Profile { command } => {
-            crate::commands::profile::profile_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-                cli.relay.clone(),
-            )
-            .await
-        }
-        crate::Command::Relays { command } => {
-            crate::commands::relays::relays_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-                cli.relay.clone(),
-                Some(relay_list_edits),
-            )
-            .await
-        }
-        crate::Command::Users { command } => {
-            crate::commands::users::users_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::Media { command } => {
-            crate::commands::media::media_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
-                command,
-                cli.account.clone(),
-            )
-            .await
-        }
-        crate::Command::RelayStats => {
-            crate::commands::relay_stats::relay_stats_command_with_runtime(runtime).await
-        }
-        crate::Command::Account {
-            command:
-                crate::AccountCommand::Nip46 {
-                    command: crate::Nip46Command::Remove { account },
-                },
-        }
-        | crate::Command::Accounts {
-            command:
-                crate::AccountCommand::Nip46 {
-                    command: crate::Nip46Command::Remove { account },
-                },
-        } => {
-            crate::commands::nip46::nip46_remove_with_runtime(
-                &account_home,
-                runtime,
-                cli.account.clone(),
-                account,
-            )
-            .await
-        }
-        _ => return None,
+    let ctx = CommandContext {
+        account_home: &account_home,
+        app: &app,
+        runtime,
+        account_flag: cli.account.clone(),
+        relay: cli.relay.clone(),
+        host: RuntimeHost::Daemon(relay_list_edits),
     };
-    Some(crate::command_output_result(cli.json, output))
-}
-
-pub(crate) fn is_hosted_runtime_command(cli: &Cli) -> bool {
-    match &cli.command {
-        crate::Command::Logout { .. } => true,
-        crate::Command::Devices { .. } => true,
-        crate::Command::UsageDiagnostics { .. } => true,
-        crate::Command::Group { .. } | crate::Command::Groups { .. } => true,
-        crate::Command::Chats { command } => !matches!(
-            command,
-            crate::ChatsCommand::Subscribe | crate::ChatsCommand::SubscribeArchived
-        ),
-        crate::Command::Message { command } | crate::Command::Messages { command } => {
-            !matches!(command, crate::MessageCommand::Subscribe { .. })
-        }
-        crate::Command::Account {
-            command:
-                crate::AccountCommand::Nip46 {
-                    command: crate::Nip46Command::Remove { .. },
-                },
-        }
-        | crate::Command::Accounts {
-            command:
-                crate::AccountCommand::Nip46 {
-                    command: crate::Nip46Command::Remove { .. },
-                },
-        } => true,
-        crate::Command::Keys { .. }
-        | crate::Command::Follows { .. }
-        | crate::Command::Profile { .. }
-        | crate::Command::Relays { .. }
-        | crate::Command::RelayStats
-        | crate::Command::Users { .. }
-        | crate::Command::Media { .. } => true,
-        _ => false,
-    }
+    crate::command_output_result(cli.json, run_command(&ctx, cli.command.clone()).await)
 }
 
 pub(crate) fn app_runtime_account_setup_request(
@@ -984,59 +792,5 @@ pub(crate) fn apply_default_account_relays(cli: &mut Cli, defaults: &DaemonDefau
                 &defaults.discovery_relays
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    fn cli(argv: &[&str]) -> Cli {
-        Cli::try_parse_from(argv.iter().copied()).expect("argv parses")
-    }
-
-    /// This predicate decides whether the daemon answers a command with its
-    /// live app runtime or falls through to a runtime-less local run. Getting
-    /// it wrong is silent: the command still succeeds, just without whatever
-    /// the runtime knows.
-    #[test]
-    fn user_search_is_answered_with_the_daemons_runtime() {
-        // Group co-members are live MLS state only the runtime holds, so a
-        // search dispatched without it silently loses them.
-        assert!(is_hosted_runtime_command(&cli(&[
-            "wn", "users", "search", "alice"
-        ])));
-    }
-
-    #[test]
-    fn user_show_is_answered_with_the_daemons_runtime() {
-        assert!(is_hosted_runtime_command(&cli(&[
-            "wn",
-            "users",
-            "show",
-            &"aa".repeat(32)
-        ])));
-    }
-
-    /// Commands that touch no runtime state must keep falling through, so the
-    /// daemon does not reconcile accounts to answer a local question.
-    #[test]
-    fn purely_local_commands_are_not_hosted() {
-        assert!(!is_hosted_runtime_command(&cli(&[
-            "wn", "settings", "show"
-        ])));
-        assert!(!is_hosted_runtime_command(&cli(&["wn", "whoami"])));
-    }
-
-    /// Streaming subscriptions have their own socket entry points; routing them
-    /// through the one-shot hosted path would answer once and hang up.
-    #[test]
-    fn streaming_subscriptions_are_not_hosted() {
-        assert!(!is_hosted_runtime_command(&cli(&[
-            "wn",
-            "chats",
-            "subscribe"
-        ])));
     }
 }

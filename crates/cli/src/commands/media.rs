@@ -2,46 +2,24 @@
 
 use std::path::{Path, PathBuf};
 
-use marmot_account::AccountHome;
 use marmot_app::{
-    AppBlobEndpoint, AppError, AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime,
+    AppBlobEndpoint, AppError, AppMessageQuery, AppMessageRecord, MarmotAppRuntime,
     MediaAttachmentReference, MediaLocator, MediaUploadAttachmentRequest, MediaUploadRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, MediaCommand, WnError, ensure_signing_capable, normalize_group_id_hex,
-    npub_for_account_id, resolve_account, terminal_safe_text, write_private_output_file,
+    npub_for_account_id, terminal_safe_text, write_private_output_file,
 };
 
 pub(crate) async fn media_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: MediaCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        media_command_with_runtime(account_home, app, &runtime, command, account_flag).await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn media_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: MediaCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let signing = super::SigningContext {
-        account_home,
-        app,
-        runtime,
-    };
+    let CommandContext { app, runtime, .. } = *ctx;
     match command {
         MediaCommand::Upload {
             group,
@@ -51,7 +29,7 @@ pub(crate) async fn media_command_with_runtime(
             media_type,
             server,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group).await?;
             // Every file in one request so `--send` publishes a single kind-9
             // message whose `imeta` tags keep the command-line order.
             let mut attachments = Vec::with_capacity(file_paths.len());
@@ -114,7 +92,7 @@ pub(crate) async fn media_command_with_runtime(
             file_hash,
             output,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group).await?;
             let file_hash_hex = normalize_sha256_hex(&file_hash)?;
             let messages = group_messages(runtime, &account.account_id_hex, &group_id_hex)?;
             let (message_id_hex, reference) = media_message_attachment_for_hash(
@@ -147,7 +125,7 @@ pub(crate) async fn media_command_with_runtime(
             })
         }
         MediaCommand::List { group } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group_id_hex = normalize_group_id_hex(&group)?;
@@ -160,7 +138,7 @@ pub(crate) async fn media_command_with_runtime(
             attachments,
             message,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group).await?;
             let allow_loopback = app.allow_loopback_blob_endpoints();
             // Projected references are looked up lazily so a pure
             // upload-output send never reads the whole group history.
@@ -235,7 +213,7 @@ pub(crate) async fn media_command_with_runtime(
             urls,
             locator_kind,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group).await?;
             let endpoints = urls
                 .iter()
                 .map(|url| AppBlobEndpoint {

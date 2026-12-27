@@ -1,41 +1,21 @@
 //! `profile` command namespace handlers.
 
 use cgka_traits::TransportEndpoint;
-use marmot_account::AccountHome;
-use marmot_app::{AccountRelayListBootstrap, MarmotApp, MarmotAppRuntime, UserProfileMetadata};
+use marmot_app::{AccountRelayListBootstrap, UserProfileMetadata};
 use serde_json::json;
 
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, ProfileCommand, WnError, ensure_signing_capable, ensure_signing_ready,
-    npub_for_account_id, resolve_account, terminal_safe_json_display, validate_relay_url,
+    npub_for_account_id, terminal_safe_json_display, validate_relay_url,
 };
 
 pub(crate) async fn profile_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: ProfileCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        profile_command_with_runtime(account_home, app, &runtime, command, account_flag, relay)
-            .await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn profile_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: ProfileCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(account_home, account_flag)?;
+    let CommandContext { app, runtime, .. } = *ctx;
+    let account = ctx.account()?;
     match command {
         ProfileCommand::Show => {
             ensure_signing_capable(&account)?;
@@ -82,8 +62,8 @@ pub(crate) async fn profile_command_with_runtime(
             {
                 return Err(WnError::EmptyProfileUpdate);
             }
-            let relay = relay.ok_or(WnError::MissingRelay)?;
-            let endpoint = TransportEndpoint(validate_relay_url(&relay)?);
+            let relay = ctx.relay.as_deref().ok_or(WnError::MissingRelay)?;
+            let endpoint = TransportEndpoint(validate_relay_url(relay)?);
             app.directory()
                 .fetch_current_user_profile_for_account_id(
                     &account.account_id_hex,

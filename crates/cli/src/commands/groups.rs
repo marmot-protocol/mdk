@@ -13,6 +13,7 @@ use marmot_app::{
 };
 use serde_json::{Value, json};
 
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, GroupCommand, GroupsCommand, MaintenancePolicySetting, WnError,
     ensure_signing_capable, ensure_signing_ready, group_json, group_list_plain, group_show_output,
@@ -50,49 +51,18 @@ async fn accept_group_invite_retrying_busy(
     Err(last_retryable)
 }
 
-fn group_command_requires_welcome_drain(command: &GroupCommand) -> bool {
+pub(crate) fn group_command_requires_welcome_drain(command: &GroupCommand) -> bool {
     matches!(
         command,
         GroupCommand::Create { .. } | GroupCommand::Invite { .. }
     )
 }
 
-fn groups_command_requires_welcome_drain(command: &GroupsCommand) -> bool {
+pub(crate) fn groups_command_requires_welcome_drain(command: &GroupsCommand) -> bool {
     matches!(
         command,
         GroupsCommand::Create { .. } | GroupsCommand::AddMembers { .. }
     )
-}
-
-async fn finish_group_command(
-    runtime: &MarmotAppRuntime,
-    requires_welcome_drain: bool,
-) -> Result<(), AppError> {
-    // Only create/invite launch post-response Welcome fanout. Read-only and
-    // unrelated mutation commands must not join a retained startup Welcome.
-    let drain_result = if requires_welcome_drain {
-        runtime.drain_in_flight_work().await
-    } else {
-        Ok(())
-    };
-    runtime.shutdown().await;
-    drain_result
-}
-
-pub(crate) async fn group_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    command: GroupCommand,
-    account_flag: Option<String>,
-    accepted: AcceptedGroupChangeRisks,
-) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let requires_welcome_drain = group_command_requires_welcome_drain(&command);
-    let result =
-        group_command_with_runtime(account_home, app, &runtime, command, account_flag, accepted)
-            .await;
-    finish_group_command(&runtime, requires_welcome_drain).await?;
-    result
 }
 
 /// Advisory group-change refusals the caller accepts up front: `--accept-stale`
@@ -145,46 +115,27 @@ where
     result
 }
 
-pub(crate) async fn group_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
+pub(crate) async fn group_command(
+    ctx: &CommandContext<'_>,
     command: GroupCommand,
-    account_flag: Option<String>,
     accepted: AcceptedGroupChangeRisks,
 ) -> Result<CommandOutput, WnError> {
     retry_accepting_risks(
-        account_home,
-        runtime,
-        account_flag.clone(),
+        ctx.account_home,
+        ctx.runtime,
+        ctx.account_flag.clone(),
         accepted,
-        || {
-            group_command_once(
-                account_home,
-                app,
-                runtime,
-                command.clone(),
-                account_flag.clone(),
-            )
-        },
+        || group_command_once(ctx, command.clone()),
     )
     .await
 }
 
 async fn group_command_once(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
+    ctx: &CommandContext<'_>,
     command: GroupCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let account = super::SigningContext {
-        account_home,
-        app,
-        runtime,
-    }
-    .account(account_flag)
-    .await?;
+    let CommandContext { app, runtime, .. } = *ctx;
+    let account = ctx.signing_account().await?;
     match command {
         GroupCommand::Create {
             name,
@@ -372,65 +323,30 @@ async fn group_command_once(
 }
 
 pub(crate) async fn groups_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: GroupsCommand,
-    account_flag: Option<String>,
-    accepted: AcceptedGroupChangeRisks,
-) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let requires_welcome_drain = groups_command_requires_welcome_drain(&command);
-    let result =
-        groups_command_with_runtime(account_home, app, &runtime, command, account_flag, accepted)
-            .await;
-    finish_group_command(&runtime, requires_welcome_drain).await?;
-    result
-}
-
-pub(crate) async fn groups_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: GroupsCommand,
-    account_flag: Option<String>,
     accepted: AcceptedGroupChangeRisks,
 ) -> Result<CommandOutput, WnError> {
     retry_accepting_risks(
-        account_home,
-        runtime,
-        account_flag.clone(),
+        ctx.account_home,
+        ctx.runtime,
+        ctx.account_flag.clone(),
         accepted,
-        || {
-            groups_command_once(
-                account_home,
-                app,
-                runtime,
-                command.clone(),
-                account_flag.clone(),
-            )
-        },
+        || groups_command_once(ctx, command.clone()),
     )
     .await
 }
 
 async fn groups_command_once(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
+    ctx: &CommandContext<'_>,
     command: GroupsCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let signing = super::SigningContext {
-        account_home,
-        app,
-        runtime,
-    };
-    let legacy = |flag, command| group_command_once(account_home, app, runtime, command, flag);
-    let admin =
-        |flag, group_id, action| group_admin_policy_output(&signing, flag, group_id, action);
+    let CommandContext { app, runtime, .. } = *ctx;
+    let legacy = |command| group_command_once(ctx, command);
+    let admin = |group_id, action| group_admin_policy_output(ctx, group_id, action);
     match command {
         GroupsCommand::List => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let groups = app.visible_groups(&account.label)?;
@@ -452,14 +368,11 @@ async fn groups_command_once(
             image_media_type,
         } => {
             if retention.is_none() && image.is_none() {
-                return legacy(
-                    account_flag,
-                    GroupCommand::Create {
-                        name,
-                        members,
-                        description,
-                    },
-                )
+                return legacy(GroupCommand::Create {
+                    name,
+                    members,
+                    description,
+                })
                 .await;
             }
             // Founding retention and a founding image are part of the create
@@ -481,7 +394,7 @@ async fn groups_command_once(
                     dim: None,
                     thumbhash: None,
                 });
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = runtime
                 .create_group_with_options(
                     &account.label,
@@ -499,7 +412,7 @@ async fn groups_command_once(
             created_group_output(app, runtime, &account, &group_id).await
         }
         GroupsCommand::Show { group_id } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let group_id_hex = hex::encode(group_id.as_slice());
@@ -514,31 +427,25 @@ async fn groups_command_once(
             members,
             admins,
         } => {
-            legacy(
-                account_flag,
-                GroupCommand::Invite {
-                    group: group_id,
-                    members,
-                    admins,
-                },
-            )
+            legacy(GroupCommand::Invite {
+                group: group_id,
+                members,
+                admins,
+            })
             .await
         }
         GroupsCommand::RemoveMembers { group_id, members } => {
-            legacy(
-                account_flag,
-                GroupCommand::Remove {
-                    group: group_id,
-                    members,
-                },
-            )
+            legacy(GroupCommand::Remove {
+                group: group_id,
+                members,
+            })
             .await
         }
         GroupsCommand::Members { group_id } => {
-            legacy(account_flag, GroupCommand::Members { group: group_id }).await
+            legacy(GroupCommand::Members { group: group_id }).await
         }
         GroupsCommand::Admins { group_id } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group_id = normalize_group_id_hex(&group_id)?;
@@ -573,7 +480,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Relays { group_id } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group_id = normalize_group_id_hex(&group_id)?;
@@ -589,7 +496,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Leave { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime.leave_group(&account.label, &group_id).await?;
             Ok(CommandOutput {
@@ -609,14 +516,11 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Rename { group_id, name } => {
-            legacy(
-                account_flag,
-                GroupCommand::Update {
-                    group: group_id,
-                    name: Some(name),
-                    description: None,
-                },
-            )
+            legacy(GroupCommand::Update {
+                group: group_id,
+                name: Some(name),
+                description: None,
+            })
             .await
         }
         GroupsCommand::SetAvatarUrl {
@@ -626,20 +530,17 @@ async fn groups_command_once(
             thumbhash,
             clear,
         } => {
-            legacy(
-                account_flag,
-                GroupCommand::SetAvatarUrl {
-                    group: group_id,
-                    url,
-                    dim,
-                    thumbhash,
-                    clear,
-                },
-            )
+            legacy(GroupCommand::SetAvatarUrl {
+                group: group_id,
+                url,
+                dim,
+                thumbhash,
+                clear,
+            })
             .await
         }
         GroupsCommand::Invites => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let invites = app
@@ -657,7 +558,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Accept { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let group =
                 accept_group_invite_retrying_busy(runtime, &account.label, &group_id).await?;
@@ -673,7 +574,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Decline { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let declined = runtime
                 .decline_group_invite(&account.label, &group_id)
@@ -695,16 +596,16 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Promote { group_id, pubkey } => {
-            admin(account_flag, group_id, GroupAdminAction::Promote(pubkey)).await
+            admin(group_id, GroupAdminAction::Promote(pubkey)).await
         }
         GroupsCommand::Demote { group_id, pubkey } => {
-            admin(account_flag, group_id, GroupAdminAction::Demote(pubkey)).await
+            admin(group_id, GroupAdminAction::Demote(pubkey)).await
         }
         GroupsCommand::SelfDemote { group_id } => {
-            admin(account_flag, group_id, GroupAdminAction::SelfDemote).await
+            admin(group_id, GroupAdminAction::SelfDemote).await
         }
         GroupsCommand::MaintenanceStatus { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let status = runtime
                 .maintenance_status(&account.label, &group_id)
@@ -736,7 +637,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::ScheduleSelfUpdate { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let obligation_id = runtime
                 .schedule_manual_self_update(&account.label, &group_id)
@@ -756,7 +657,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::MaintenancePolicy { set } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             if let Some(setting) = set {
                 let policy = match setting {
                     MaintenancePolicySetting::Enabled => {
@@ -783,7 +684,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::PauseMaintenance | GroupsCommand::ResumeMaintenance => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let paused = matches!(command, GroupsCommand::PauseMaintenance);
             if paused {
                 runtime.pause_maintenance(&account.label).await?;
@@ -805,7 +706,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::RunMaintenance => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let summary = runtime.run_due_maintenance(&account.label).await?;
             Ok(CommandOutput {
                 plain: format!("maintenance published={}", summary.published),
@@ -825,18 +726,15 @@ async fn groups_command_once(
             name,
             description,
         } => {
-            legacy(
-                account_flag,
-                GroupCommand::Update {
-                    group: group_id,
-                    name,
-                    description,
-                },
-            )
+            legacy(GroupCommand::Update {
+                group: group_id,
+                name,
+                description,
+            })
             .await
         }
         GroupsCommand::Retention { group_id, set } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             if set.is_some() {
                 ensure_signing_ready(runtime, &account).await?;
             } else {
@@ -883,7 +781,7 @@ async fn groups_command_once(
             Ok(CommandOutput { plain, json })
         }
         GroupsCommand::EnableDisbanding { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let summary = runtime
                 .enable_group_disbanding(&account.label, &group_id)
                 .await?;
@@ -913,7 +811,7 @@ async fn groups_command_once(
                     reason: "disbanding a group is irreversible for every member",
                 });
             }
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let request = runtime.disband_group(&account.label, &group_id).await?;
             // A returned request is durable local intent, not proof that the
             // terminal commit published or that any member observed the end.
@@ -931,7 +829,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::DisbandStatus { group_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id_hex = normalize_group_id_hex(&group_id)?;
             let (group, mls) = group_record_and_mls(app, runtime, &account, &group_id_hex).await?;
             let mut json = disband_status_json(&group, mls.as_ref());
@@ -949,7 +847,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::AcknowledgeDisbandFailure { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let acknowledged = runtime
                 .acknowledge_disband_failure(&account.label, &group_id)
                 .await?;
@@ -966,7 +864,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Management { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let group = require_group(app, &account.label, &group_id_hex)?;
             let members = runtime.group_members(&account.label, &group_id).await?;
             let mls = runtime.group_mls_state(&account.label, &group_id).await?;
@@ -990,7 +888,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::CommitDelivery { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let delivery = runtime
                 .group_commit_delivery(&account.label, &group_id)
                 .await?;
@@ -1015,7 +913,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::PendingCommit { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let pending = runtime
                 .group_pending_commit(&account.label, &group_id)
                 .await?;
@@ -1046,7 +944,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::ChangesNotDelivered { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let changes = runtime
                 .group_changes_not_delivered(&account.label, &group_id)
                 .await?;
@@ -1077,7 +975,7 @@ async fn groups_command_once(
             group_id,
             commit_id,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let acknowledged = runtime
                 .acknowledge_change_not_delivered(&account.label, &group_id, &commit_id)
                 .await?;
@@ -1095,7 +993,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::RecoveryStatus { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let status = runtime
                 .group_recovery_status(&account.label, &group_id)
                 .await?;
@@ -1127,7 +1025,7 @@ async fn groups_command_once(
             }
             let welcome_id_hex = normalize_welcome_id_hex(&welcome_id)?;
             let token = parse_rejoin_token(&local_state_token)?;
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let status = runtime
                 .confirm_group_rejoin(
                     &account.label,
@@ -1146,7 +1044,7 @@ async fn groups_command_once(
         }
         GroupsCommand::DeclineRejoin { welcome_id } => {
             let welcome_id_hex = normalize_welcome_id_hex(&welcome_id)?;
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             runtime
                 .decline_group_rejoin(
                     &account.label,
@@ -1164,7 +1062,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::Quarantined => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let quarantined = runtime.quarantined_groups(&account.label).await?;
             Ok(CommandOutput {
                 plain: if quarantined.is_empty() {
@@ -1190,7 +1088,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::RetryHydrate { group_id } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let recovered = runtime
                 .retry_hydrate_quarantined_group(&account.label, &group_id)
                 .await?;
@@ -1212,7 +1110,7 @@ async fn groups_command_once(
                     reason: "deletes this group's local messages and projection without leaving",
                 });
             }
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let deleted = runtime
                 .delete_group_local(&account.label, &group_id)
                 .await?;
@@ -1232,29 +1130,13 @@ async fn groups_command_once(
             media_type,
         } => {
             let (plaintext, media_type) = read_group_image_file(Path::new(&file_path), media_type)?;
-            group_image_update_output(
-                &signing,
-                account_flag,
-                &group_id,
-                plaintext,
-                media_type,
-                "set",
-            )
-            .await
+            group_image_update_output(ctx, &group_id, plaintext, media_type, "set").await
         }
         GroupsCommand::ClearImage { group_id } => {
-            group_image_update_output(
-                &signing,
-                account_flag,
-                &group_id,
-                Vec::new(),
-                String::new(),
-                "cleared",
-            )
-            .await
+            group_image_update_output(ctx, &group_id, Vec::new(), String::new(), "cleared").await
         }
         GroupsCommand::DownloadImage { group_id, output } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let group = require_group(app, &account.label, &group_id_hex)?;
             if !group.image.present {
                 return Err(WnError::GroupImageAbsent(group_id_hex));
@@ -1291,7 +1173,7 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::PendingWelcomes => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let pending = runtime.pending_welcome_deliveries(&account.label).await?;
             Ok(CommandOutput {
                 plain: if pending.is_empty() {
@@ -1319,7 +1201,7 @@ async fn groups_command_once(
         }
         GroupsCommand::RedeliverWelcome { message_id } => {
             let message_id_hex = normalize_welcome_id_hex(&message_id)?;
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let summary = runtime
                 .redeliver_welcome(&account.label, &message_id_hex)
                 .await?;
@@ -1510,15 +1392,14 @@ pub(crate) fn group_image_summary_json(image: &AppGroupImageComponent) -> Value 
 }
 
 async fn group_image_update_output(
-    signing: &super::SigningContext<'_>,
-    account_flag: Option<String>,
+    ctx: &CommandContext<'_>,
     group_id: &str,
     plaintext: Vec<u8>,
     media_type: String,
     action: &str,
 ) -> Result<CommandOutput, WnError> {
-    let (account, group_id_hex, group_id) = signing.group(account_flag, group_id).await?;
-    let (app, runtime) = (signing.app, signing.runtime);
+    let (account, group_id_hex, group_id) = ctx.signing_group(group_id).await?;
+    let CommandContext { app, runtime, .. } = *ctx;
     let summary = runtime
         .update_group_image(&account.label, &group_id, plaintext, media_type)
         .await?;
@@ -1742,13 +1623,12 @@ enum GroupAdminAction {
 }
 
 async fn group_admin_policy_output(
-    signing: &super::SigningContext<'_>,
-    account_flag: Option<String>,
+    ctx: &CommandContext<'_>,
     group_id: String,
     action: GroupAdminAction,
 ) -> Result<CommandOutput, WnError> {
-    let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
-    let (app, runtime) = (signing.app, signing.runtime);
+    let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
+    let CommandContext { app, runtime, .. } = *ctx;
     let (verb, admin_id, summary) = match action {
         GroupAdminAction::Promote(pubkey) => {
             let admin_id = parse_public_key(&pubkey)?;

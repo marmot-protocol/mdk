@@ -13,7 +13,6 @@ use cgka_traits::{
         MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
     },
 };
-use marmot_account::AccountHome;
 use marmot_app::{
     AppGroupSystemEvent, AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp,
     MarmotAppRuntime, RetentionSweepReport, RetentionSweepStatus, TimelineAttachmentType,
@@ -23,10 +22,11 @@ use marmot_app::{
 use serde_json::{Value, json};
 
 use crate::args::SearchAttachmentType;
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, MessageCommand, MessageTimelineCommand, WnError, display_name_for_sender,
     ensure_signing_capable, normalize_group_id_hex, npub_for_account_id, parse_public_key,
-    resolve_account, terminal_safe_text,
+    terminal_safe_text,
 };
 
 pub(crate) fn message_target_and_text(
@@ -216,32 +216,10 @@ async fn send_with_client_token(
 }
 
 pub(crate) async fn message_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: MessageCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        message_command_with_runtime(account_home, app, &runtime, command, account_flag).await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn message_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: MessageCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let signing = super::SigningContext {
-        account_home,
-        app,
-        runtime,
-    };
+    let CommandContext { app, runtime, .. } = *ctx;
     match command {
         MessageCommand::Send {
             group_flag,
@@ -267,7 +245,7 @@ pub(crate) async fn message_command_with_runtime(
             if payload.is_empty() {
                 return Err(WnError::EmptyMessage);
             }
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group).await?;
             if let Some(client_token) = client_token {
                 let status = send_with_client_token(
                     runtime,
@@ -316,7 +294,7 @@ pub(crate) async fn message_command_with_runtime(
             tags,
             content,
         } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             if marmot_app::is_reserved_app_event_kind(kind) {
                 return Err(WnError::ReservedAppEventKind(kind));
             }
@@ -354,7 +332,7 @@ pub(crate) async fn message_command_with_runtime(
             group_id,
             client_token,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             let group_id_hex = normalize_group_id_hex(&group_id)?;
             let group_id = GroupId::new(hex::decode(&group_id_hex)?);
             let status = runtime.local_send_status(&account.label, &group_id, &client_token)?;
@@ -365,7 +343,7 @@ pub(crate) async fn message_command_with_runtime(
             message_id,
             text,
         } => {
-            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let content = text.join(" ");
             if content.trim().is_empty() {
                 return Err(WnError::EmptyMessage);
@@ -399,7 +377,7 @@ pub(crate) async fn message_command_with_runtime(
             group_id,
             message_id,
         } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .delete_message(&account.label, &group_id, &message_id)
@@ -421,7 +399,7 @@ pub(crate) async fn message_command_with_runtime(
             })
         }
         MessageCommand::Retry { group_id, event_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             // The runtime retry is group-scoped: it republishes durable
             // pending work for the whole group and never re-encrypts fresh
@@ -452,7 +430,7 @@ pub(crate) async fn message_command_with_runtime(
             message_id,
             emoji,
         } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .react_to_message(&account.label, &group_id, &message_id, &emoji)
@@ -483,7 +461,7 @@ pub(crate) async fn message_command_with_runtime(
             group_id,
             message_id,
         } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .unreact_from_message(&account.label, &group_id, &message_id)
@@ -520,7 +498,7 @@ pub(crate) async fn message_command_with_runtime(
                 after,
                 after_message_id.as_deref(),
             )?;
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group = group.or(group_id);
@@ -557,15 +535,13 @@ pub(crate) async fn message_command_with_runtime(
                 }),
             })
         }
-        MessageCommand::Timeline { command } => {
-            handle_message_timeline_command(app, account_home, command, account_flag)
-        }
+        MessageCommand::Timeline { command } => handle_message_timeline_command(ctx, command),
         MessageCommand::Search {
             group_id,
             query,
             limit,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let messages = search_messages(app, &account.label, Some(group_id), &query, limit)?;
@@ -580,7 +556,7 @@ pub(crate) async fn message_command_with_runtime(
             })
         }
         MessageCommand::SearchAll { query, limit } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let messages = search_messages(app, &account.label, None, &query, limit)?;
@@ -595,7 +571,7 @@ pub(crate) async fn message_command_with_runtime(
             })
         }
         MessageCommand::SweepExpired => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             // Production clock semantics: the engine applies its own skew
             // tolerance, unread deferral, and scan bounds to this wall-clock
             // value. There is deliberately no flag to supply an arbitrary time.
@@ -698,11 +674,10 @@ fn parse_event_tag(raw: &str) -> Result<Vec<String>, WnError> {
 }
 
 fn handle_message_timeline_command(
-    app: &MarmotApp,
-    account_home: &AccountHome,
+    ctx: &CommandContext<'_>,
     command: MessageTimelineCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
+    let app = ctx.app;
     match command {
         MessageTimelineCommand::List {
             group_id,
@@ -713,7 +688,7 @@ fn handle_message_timeline_command(
             after_message_id,
             limit,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group = group.or(group_id);
@@ -752,7 +727,7 @@ fn handle_message_timeline_command(
             cursor_group_id,
             limit,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group = group.or(group_id);
@@ -1227,8 +1202,33 @@ pub(crate) fn message_record_json(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use marmot_account::AccountHome;
     use marmot_app::TimelineReactionSummary;
+
+    use super::*;
+
+    /// Run `command` for `account` as `wn` does without a daemon.
+    async fn one_shot(
+        account_home: &AccountHome,
+        app: &MarmotApp,
+        account: &str,
+        command: crate::Command,
+    ) -> Result<CommandOutput, WnError> {
+        let account = Some(account.to_owned());
+        crate::commands::run_one_shot(account_home, app, command, account, None).await
+    }
+
+    fn create_group(name: &str) -> crate::Command {
+        crate::Command::Group {
+            command: crate::GroupCommand::Create {
+                name: name.to_owned(),
+                members: Vec::new(),
+                description: None,
+            },
+            accept_stale: false,
+            accept_undelivered: false,
+        }
+    }
 
     #[test]
     fn parse_event_tag_accepts_json_string_arrays() {
@@ -1538,37 +1538,29 @@ mod tests {
         let config =
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
         let app = MarmotApp::with_relay_and_config(home.path(), url.clone(), config.clone());
-        let created = crate::commands::groups::group_command(
-            &account_home,
-            &app,
-            crate::GroupCommand::Create {
-                name: "one-shot".into(),
-                members: Vec::new(),
-                description: None,
-            },
-            Some(alice.clone()),
-            crate::commands::groups::AcceptedGroupChangeRisks::default(),
-        )
-        .await
-        .unwrap();
+        let created = one_shot(&account_home, &app, &alice, create_group("one-shot"))
+            .await
+            .unwrap();
         let group_id = created.json["group_id"].as_str().unwrap().to_owned();
         drop(app);
         assert!(all_closed().await, "the group command left a connection");
 
         let app = MarmotApp::with_relay_and_config(home.path(), url, config);
         let opened_before = opened.load(Ordering::SeqCst);
-        let sent = message_command(
+        let sent = one_shot(
             &account_home,
             &app,
-            MessageCommand::Send {
-                group_flag: Some(group_id),
-                reply_to: None,
-                client_token: None,
-                text_stdin: false,
-                stdin_text: None,
-                args: vec!["hello".into()],
+            &alice,
+            crate::Command::Message {
+                command: MessageCommand::Send {
+                    group_flag: Some(group_id),
+                    reply_to: None,
+                    client_token: None,
+                    text_stdin: false,
+                    stdin_text: None,
+                    args: vec!["hello".into()],
+                },
             },
-            Some(alice.clone()),
         )
         .await
         .unwrap();
@@ -1592,45 +1584,39 @@ mod tests {
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
         let app =
             MarmotApp::with_relay_and_config(home.path(), relay.url().await.to_string(), config);
-        let created = crate::commands::groups::group_command(
-            &account_home,
-            &app,
-            crate::GroupCommand::Create {
-                name: "alerts".into(),
-                members: Vec::new(),
-                description: None,
-            },
-            Some(alice.clone()),
-            crate::commands::groups::AcceptedGroupChangeRisks::default(),
-        )
-        .await
-        .unwrap();
+        let created = one_shot(&account_home, &app, &alice, create_group("alerts"))
+            .await
+            .unwrap();
         let group_id = created.json["group_id"].as_str().unwrap().to_owned();
         let send_as = |token: &str, reply_to: Option<&str>, text: &str| {
-            message_command(
+            one_shot(
                 &account_home,
                 &app,
-                MessageCommand::Send {
-                    group_flag: Some(group_id.clone()),
-                    reply_to: reply_to.map(str::to_owned),
-                    client_token: Some(token.into()),
-                    text_stdin: false,
-                    stdin_text: None,
-                    args: vec![text.into()],
+                &alice,
+                crate::Command::Message {
+                    command: MessageCommand::Send {
+                        group_flag: Some(group_id.clone()),
+                        reply_to: reply_to.map(str::to_owned),
+                        client_token: Some(token.into()),
+                        text_stdin: false,
+                        stdin_text: None,
+                        args: vec![text.into()],
+                    },
                 },
-                Some(alice.clone()),
             )
         };
         let send = |text: &str| send_as("alert-1", None, text);
         let status = |token: &str| {
-            message_command(
+            one_shot(
                 &account_home,
                 &app,
-                MessageCommand::SendStatus {
-                    group_id: group_id.clone(),
-                    client_token: token.into(),
+                &alice,
+                crate::Command::Message {
+                    command: MessageCommand::SendStatus {
+                        group_id: group_id.clone(),
+                        client_token: token.into(),
+                    },
                 },
-                Some(alice.clone()),
             )
         };
 
@@ -1689,20 +1675,22 @@ mod tests {
         assert_eq!(twin["status"], "completed");
         assert_ne!(twin["message_id"], first["message_id"]);
 
-        let listed = message_command(
+        let listed = one_shot(
             &account_home,
             &app,
-            MessageCommand::List {
-                group_id: Some(group_id.clone()),
-                group: None,
-                kinds: vec![9],
-                before: None,
-                before_message_id: None,
-                after: None,
-                after_message_id: None,
-                limit: None,
+            &alice,
+            crate::Command::Message {
+                command: MessageCommand::List {
+                    group_id: Some(group_id.clone()),
+                    group: None,
+                    kinds: vec![9],
+                    before: None,
+                    before_message_id: None,
+                    after: None,
+                    after_message_id: None,
+                    limit: None,
+                },
             },
-            Some(alice),
         )
         .await
         .unwrap();
@@ -1751,33 +1739,25 @@ mod tests {
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
         let app =
             MarmotApp::with_relay_and_config(home.path(), relay.url().await.to_string(), config);
-        let created = crate::commands::groups::group_command(
-            &account_home,
-            &app,
-            crate::GroupCommand::Create {
-                name: "alerts".into(),
-                members: Vec::new(),
-                description: None,
-            },
-            Some(alice.clone()),
-            crate::commands::groups::AcceptedGroupChangeRisks::default(),
-        )
-        .await
-        .unwrap();
+        let created = one_shot(&account_home, &app, &alice, create_group("alerts"))
+            .await
+            .unwrap();
         let group_id = created.json["group_id"].as_str().unwrap().to_owned();
         let send = |stdin_text: Option<&str>, args: &[&str]| {
-            message_command(
+            one_shot(
                 &account_home,
                 &app,
-                MessageCommand::Send {
-                    group_flag: Some(group_id.clone()),
-                    reply_to: None,
-                    client_token: None,
-                    text_stdin: true,
-                    stdin_text: stdin_text.map(str::to_owned),
-                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                &alice,
+                crate::Command::Message {
+                    command: MessageCommand::Send {
+                        group_flag: Some(group_id.clone()),
+                        reply_to: None,
+                        client_token: None,
+                        text_stdin: true,
+                        stdin_text: stdin_text.map(str::to_owned),
+                        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                    },
                 },
-                Some(alice.clone()),
             )
         };
         let code = |err: WnError| crate::wn_error_json(&err)["code"].clone();
@@ -1798,20 +1778,22 @@ mod tests {
             "text_stdin_after_message_text"
         );
 
-        let listed = message_command(
+        let listed = one_shot(
             &account_home,
             &app,
-            MessageCommand::List {
-                group_id: Some(group_id.clone()),
-                group: None,
-                kinds: vec![9],
-                before: None,
-                before_message_id: None,
-                after: None,
-                after_message_id: None,
-                limit: None,
+            &alice,
+            crate::Command::Message {
+                command: MessageCommand::List {
+                    group_id: Some(group_id.clone()),
+                    group: None,
+                    kinds: vec![9],
+                    before: None,
+                    before_message_id: None,
+                    after: None,
+                    after_message_id: None,
+                    limit: None,
+                },
             },
-            Some(alice),
         )
         .await
         .unwrap();

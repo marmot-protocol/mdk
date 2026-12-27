@@ -1,18 +1,13 @@
 //! `relay-stats` command namespace handlers and aggregate telemetry rendering.
 
 use marmot_app::{
-    DurationHistogramSnapshot, MarmotApp, MarmotAppRuntime, RelayDeliverySpread,
-    RelayDeliveryStats, RelayLatencyStats, RelayRecoveryStats, RelaySyncSnapshot,
-    RelayTelemetrySnapshot,
+    DurationHistogramSnapshot, MarmotAppRuntime, RelayDeliverySpread, RelayDeliveryStats,
+    RelayLatencyStats, RelayRecoveryStats, RelaySyncSnapshot, RelayTelemetrySnapshot,
 };
 
 use crate::{CommandOutput, WnError};
 
-pub(crate) async fn relay_stats_command(app: &MarmotApp) -> Result<CommandOutput, WnError> {
-    relay_stats_output(app.relay_telemetry().await)
-}
-
-pub(crate) async fn relay_stats_command_with_runtime(
+pub(crate) async fn relay_stats_command(
     runtime: &MarmotAppRuntime,
 ) -> Result<CommandOutput, WnError> {
     relay_stats_output(

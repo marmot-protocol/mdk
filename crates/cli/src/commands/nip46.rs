@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::args::{Nip46Command, Nip46PairArgs};
+use crate::commands::CommandContext;
 use crate::commands::account::{
     AccountCommandContext, apply_global_relay_defaults, map_account_setup_error,
 };
@@ -180,6 +181,8 @@ pub(crate) async fn nip46_command(
     result
 }
 
+/// The commands that pair with a signer, `login` and `register`. The others
+/// are refused: a pairing request to the daemon can carry any command.
 pub(crate) async fn nip46_command_with_runtime<'a>(
     account_home: &AccountHome,
     app: &MarmotApp,
@@ -230,11 +233,8 @@ pub(crate) async fn nip46_command_with_runtime<'a>(
             )
             .await
         }
-        Nip46Command::Status { account } => {
-            nip46_status_command(account_home, context.account_flag, account)
-        }
-        Nip46Command::Remove { account } => {
-            nip46_remove_with_runtime(account_home, runtime, context.account_flag, account).await
+        Nip46Command::Status { .. } | Nip46Command::Remove { .. } => {
+            Err(WnError::MissingNip46Mode { command: "nip46" })
         }
     }
 }
@@ -397,19 +397,20 @@ pub(crate) fn nip46_status_command(
     })
 }
 
-pub(crate) async fn nip46_remove_with_runtime(
-    account_home: &AccountHome,
-    runtime: &MarmotAppRuntime,
-    account_flag: Option<String>,
+pub(crate) async fn nip46_remove_command(
+    ctx: &CommandContext<'_>,
     target_account: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(account_home, target_account.or(account_flag))?;
+    let account = resolve_account(
+        ctx.account_home,
+        target_account.or_else(|| ctx.account_flag.clone()),
+    )?;
     if !account.external_signing {
         return Err(WnError::Nip46RequiresExternalAccount(
             account.account_id_hex,
         ));
     }
-    runtime.nip46_remove(&account.account_id_hex).await?;
+    ctx.runtime.nip46_remove(&account.account_id_hex).await?;
     let npub = npub_for_account_id(&account.account_id_hex)?;
     Ok(CommandOutput {
         plain: format!("removed NIP-46 session for {npub} (encrypted history preserved)"),
@@ -709,6 +710,56 @@ mod tests {
                 WnError::Nip46PermissionApprovalRequired { .. }
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn removing_a_signer_needs_no_daemon() {
+        use nostr::prelude::Keys;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = AccountHome::open(dir.path());
+        let account = home
+            .add_external_signer_account(&Keys::generate().public_key().to_hex())
+            .expect("external account");
+        let client = Keys::generate();
+        home.store_nip46_session(
+            &account.label,
+            &client,
+            &Nip46SessionRecord {
+                version: 1,
+                user_public_key: account.account_id_hex.clone(),
+                remote_signer_public_key: Keys::generate().public_key().to_hex(),
+                client_public_key: client.public_key().to_hex(),
+                relays: vec!["ws://127.0.0.1:9".to_owned()],
+                name: DEFAULT_NIP46_CLIENT_NAME.to_owned(),
+                permission_version: 1,
+                permissions: vec!["sign_event:450".to_owned()],
+            },
+        )
+        .expect("store the pairing");
+
+        let output = crate::run_from([
+            "wn",
+            "--json",
+            "--home",
+            dir.path().to_str().expect("utf8 path"),
+            "--secret-store",
+            "file",
+            "accounts",
+            "nip46",
+            "remove",
+            &account.account_id_hex,
+        ])
+        .await;
+
+        assert_eq!(output.code, 0, "{output:?}");
+        let answer: Value = serde_json::from_str(&output.stdout).expect("JSON answer");
+        assert_eq!(answer["result"]["removed"], true, "{answer}");
+        assert!(
+            home.load_nip46_session(&account.label)
+                .expect("read the pairing")
+                .is_none()
+        );
     }
 
     #[test]

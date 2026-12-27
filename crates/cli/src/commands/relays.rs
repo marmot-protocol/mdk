@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cgka_traits::TransportEndpoint;
-use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayHealth, AccountRelayListState, AccountRelayListStatus, AccountRelayWarning,
     AppError, MarmotApp, MarmotAppRuntime, RelayCapabilitiesSummary, RelayHealthFault,
@@ -17,10 +16,11 @@ use marmot_app::{
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::commands::{CommandContext, RuntimeHost};
 use crate::{
     CommandOutput, RelayRepairScopeArg, RelaysCommand, WnError, ensure_signing_capable,
     ensure_signing_ready, npub_for_account_id, relay_endpoints, relay_lists_json,
-    replaceable_list_inconclusive, resolve_account, terminal_safe_text, validate_relay_url,
+    replaceable_list_inconclusive, terminal_safe_text, validate_relay_url,
 };
 
 #[derive(Default)]
@@ -43,47 +43,27 @@ impl RelayListEdits {
     }
 }
 
-pub(crate) async fn relays_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    command: RelaysCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result = match command {
-        RelaysCommand::Health { check: true } => {
-            check_relay_health_one_shot(account_home, app, &runtime, account_flag).await
-        }
-        other => {
-            relays_command_with_runtime(
-                account_home,
-                app,
-                &runtime,
-                other,
-                account_flag,
-                relay,
-                None,
-            )
-            .await
-        }
-    };
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
+/// Held while an account's relay lists are read, changed and published. `wnd`
+/// runs commands side by side; a one-shot command has its process to itself.
+async fn relay_list_edit(
+    ctx: &CommandContext<'_>,
+    account_id: &str,
+) -> Option<OwnedMutexGuard<()>> {
+    match ctx.host {
+        RuntimeHost::Daemon(edits) => Some(edits.lock(account_id).await),
+        RuntimeHost::OneShot => None,
+    }
 }
 
-pub(crate) async fn relays_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
+pub(crate) async fn relays_command(
+    ctx: &CommandContext<'_>,
     command: RelaysCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
-    edits: Option<&RelayListEdits>,
 ) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(account_home, account_flag)?;
+    if let (RuntimeHost::OneShot, RelaysCommand::Health { check: true }) = (ctx.host, &command) {
+        return check_relay_health_one_shot(ctx).await;
+    }
+    let CommandContext { app, runtime, .. } = *ctx;
+    let account = ctx.account()?;
     let (url, relay_type, add) = match command {
         RelaysCommand::List { relay_type } => {
             ensure_signing_capable(&account)?;
@@ -133,10 +113,7 @@ pub(crate) async fn relays_command_with_runtime(
                 .filter(|value| !value.is_empty())
                 .ok_or(WnError::App(AppError::StaleRelayRepairProposal))?;
             ensure_signing_ready(runtime, &account).await?;
-            let _edit = match edits {
-                Some(edits) => Some(edits.lock(&account.account_id_hex).await),
-                None => None,
-            };
+            let _edit = relay_list_edit(ctx, &account.account_id_hex).await;
             let proposal = runtime
                 .propose_relay_repair(&account.label, repair_scope)
                 .await?;
@@ -162,11 +139,17 @@ pub(crate) async fn relays_command_with_runtime(
     ensure_signing_ready(runtime, &account).await?;
     // A replaceable event replaces the entire list. Hold the account's edit
     // lock until publication and the local directory update both finish.
-    let _edit = match edits {
-        Some(edits) => Some(edits.lock(&account.account_id_hex).await),
-        None => None,
-    };
-    update_relay_list(app, runtime, account, relay, relay_type, url, add).await
+    let _edit = relay_list_edit(ctx, &account.account_id_hex).await;
+    update_relay_list(
+        app,
+        runtime,
+        account,
+        ctx.relay.clone(),
+        relay_type,
+        url,
+        add,
+    )
+    .await
 }
 
 /// Upper bound for waiting on one bounded NIP-11 warming pass during
@@ -174,13 +157,9 @@ pub(crate) async fn relays_command_with_runtime(
 /// capabilities before shutting down the worker without hanging indefinitely.
 const ONE_SHOT_NIP11_WARM_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn check_relay_health_one_shot(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(account_home, account_flag)?;
+async fn check_relay_health_one_shot(ctx: &CommandContext<'_>) -> Result<CommandOutput, WnError> {
+    let CommandContext { app, runtime, .. } = *ctx;
+    let account = ctx.account()?;
     ensure_signing_ready(runtime, &account).await?;
     runtime.reconcile_accounts().await?;
     match runtime.check_account_relays(&account.label).await {
@@ -978,6 +957,8 @@ fn relay_repair_tag_change_plain(change: &RelayRepairTagChange) -> String {
 
 #[cfg(test)]
 mod tests {
+    use marmot_account::AccountHome;
+
     use super::*;
 
     #[test]
@@ -1686,10 +1667,12 @@ mod tests {
             .unwrap();
 
         let observer = app.runtime();
-        let check = relays_command(
+        let check = crate::commands::run_one_shot(
             &account_home,
             &app,
-            RelaysCommand::Health { check: true },
+            crate::Command::Relays {
+                command: RelaysCommand::Health { check: true },
+            },
             Some(account.account_id_hex.clone()),
             None,
         );
