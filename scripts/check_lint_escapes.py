@@ -34,7 +34,7 @@ import tomllib
 from pathlib import Path
 
 from check_test_timing_ratchet import (
-    brace_pairs, child_modules, rust_files, strip_comments_and_strings, test_ranges)
+    _in_merged, _merge_ranges, brace_pairs, child_modules, rust_files, strip_comments_and_strings, test_ranges)
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "lint_escape_baseline.json"
@@ -44,6 +44,7 @@ ENFORCING_LEVELS = {"warn", "deny", "forbid"}
 # One `expect(...)` or `allow(...)` lint list naming a ban, whether written as
 # `#[...]`, `#![...]` or inside `cfg_attr(...)`. Counted once per list.
 BAN_ESCAPE = re.compile(r"\b(?:expect|allow)\s*\([^()]*\bclippy\s*::\s*disallowed_(?:methods|types)\b")
+DISALLOWED_LINT = re.compile(r"disallowed_(?:methods|types)\b")
 # Members that implement what the root clippy.toml bans, and why.
 SHARED_BAN_EXEMPT = {"crates/fs-private": "implements the owner-only file, directory and socket creation"}
 TARGET_ROOT = re.compile(r"(?:^|/)(?:src/bin/[^/]+|src/main\.rs|src/lib\.rs|build\.rs)$|(?:^|/)src/bin/[^/]+/main\.rs$")
@@ -149,11 +150,27 @@ def scan(root: Path) -> dict[str, int]:
         if owner is None or "disallowed_" not in sources[path]:
             continue
         code = strip_comments_and_strings(sources[path])
-        tests = test_ranges(path, code, brace_pairs(code), path in test_only)
-        found = sum(1 for match in BAN_ESCAPE.finditer(code)
-                    if not any(start <= match.start() < end for start, end in tests))
-        if found:
-            counts[owner] = counts.get(owner, 0) + found
+        if not DISALLOWED_LINT.search(code):
+            continue
+        starts, ends = _merge_ranges(test_ranges(path, code, brace_pairs(code), path in test_only))
+        # Find each `disallowed_*` hit first (fast literal scan) and verify its
+        # enclosing `expect(...)`/`allow(...)` once per list.
+        seen_lists: set[int] = set()
+        for hit in DISALLOWED_LINT.finditer(code):
+            open_paren = code.rfind("(", 0, hit.start())
+            if open_paren == -1 or open_paren in seen_lists:
+                continue
+            kw_end = open_paren
+            while kw_end > 0 and code[kw_end - 1].isspace():
+                kw_end -= 1
+            window_start = max(0, kw_end - 8)
+            match = BAN_ESCAPE.search(code, window_start, hit.end())
+            if match is None or match.start() in seen_lists:
+                continue
+            seen_lists.add(open_paren)
+            seen_lists.add(match.start())
+            if not _in_merged(match.start(), starts, ends):
+                counts[owner] = counts.get(owner, 0) + 1
     return counts
 
 

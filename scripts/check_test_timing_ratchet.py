@@ -33,6 +33,7 @@ wait, and review catches the rest.
 from __future__ import annotations
 
 import argparse
+import bisect
 import functools
 import json
 import os
@@ -46,10 +47,11 @@ BASELINE = ROOT / "scripts" / "test_timing_baseline.json"
 KINDS = ("sleep", "short_timeout")
 UPDATE_HINT = "python3 scripts/check_test_timing_ratchet.py --update"
 
-# A path-qualified call such as `tokio::time::sleep(` matches at `sleep`.
-SLEEP = re.compile(r"(?<![\w.])sleep\s*\(")
+# Literal-prefixed patterns let Python's C regex engine skip non-matching code
+# at memory bandwidth; word/dot boundaries are checked on each match instead.
+SLEEP = re.compile(r"sleep\s*\(")
 TIMEOUT = re.compile(
-    r"(?<![\w.])timeout\s*\(\s*"
+    r"timeout\s*\(\s*"
     r"(?:(?:std|core)\s*::\s*time\s*::\s*)?Duration\s*::\s*"
     r"(from_secs|from_millis|from_micros|from_nanos|from_secs_f32|from_secs_f64)\s*\(\s*"
     # The literal may carry a type suffix and a trailing comma, and must be
@@ -72,21 +74,18 @@ ITEM_AFTER_ATTR = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)
 # Or an `impl` or `trait` block, whose methods are all test code.
 BLOCK_AFTER_ATTR = re.compile(
     r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^;{}]*\{")
-MOD_PREFIX = r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*"
-MOD_DECL = re.compile(r"(?<![\w])" + MOD_PREFIX + ";")
-INLINE_MOD = re.compile(r"\bmod\s+(\w+)\s*\{")
+SIMPLE_MOD_DECL = re.compile(r"mod\s+(?P<name>\w+)\s*;")
+VIS_BEFORE_MOD = re.compile(r"(?<![\w])pub(?:\([^)]*\))?\s+\Z")
+ATTR_TOKEN = re.compile(r"#\s*\[[^\]]*\]\s*")
+INLINE_MOD = re.compile(r"mod\s+(\w+)\s*\{")
 PATH_ATTR = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
 PAUSED_ATTR = re.compile(r"#\s*\[\s*tokio\s*::\s*test\s*\([^\]]*start_paused\s*=\s*true[^\]]*\)\s*\]")
 FN_OPEN = re.compile(r"\bfn\s+\w+[^;{]*\{")
-# The leftmost of: a line comment, a block comment's opening, a raw string, a
-# string, or a char literal (a lifetime such as `'a` has no closing quote).
-LITERAL_OR_COMMENT = re.compile(
-    r"(?P<line>//[^\n]*)"
-    r"|(?P<block>/\*)"
-    r"|(?<![\w])[bc]?r(?P<hashes>#*)\"[\s\S]*?\"(?P=hashes)"
-    r"|[bc]?\"(?:\\[\s\S]|[^\"\\])*\""
-    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|[^\n])|[^\\'\n])'")
-NOT_NEWLINE = re.compile(r"[^\n]")
+FN_AFTER_ATTR = re.compile(r"[^;{}]*\bfn\s+\w+[^;{]*\{")
+# Anchor token scanning on the three characters that start a Rust comment,
+# string, or char literal so the regex engine skips plain code in C.
+LITERAL_OR_COMMENT_TRIGGER = re.compile(r'//|/\*|"|\'')
+CHAR_LITERAL_TAIL = re.compile(r"(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|[^\n])|[^\\'\n])'")
 BRACE = re.compile(r"[{}]")
 # `time::pause()`, or a bare `pause()` imported from `tokio::time`.
 PAUSE_CALL = re.compile(r"(?:\btime\s*::\s*|(?<![\w.:]))pause\s*\(\s*\)")
@@ -98,27 +97,115 @@ BINDS_SLEEP = re.compile(r"\bsleep\b(?!\s*as\b)")
 THREAD_SLEEP_IMPORT = re.compile(r"\bthread\s*::\s*(?:sleep\b|\{[^}]*\bsleep\b)")
 
 
+def _at_word_start(text: str, offset: int) -> bool:
+    return offset == 0 or not (text[offset - 1].isalnum() or text[offset - 1] == "_")
+
+
+def _at_free_call_start(text: str, offset: int) -> bool:
+    if offset == 0:
+        return True
+    prev = text[offset - 1]
+    return prev != "." and not (prev.isalnum() or prev == "_")
+
+
+def _blank_preserving_newlines(span: str) -> str:
+    if "\n" not in span:
+        return " " * len(span)
+    return "\n".join(" " * len(line) for line in span.split("\n"))
+
+
 @functools.lru_cache(maxsize=None)
 def strip_comments_and_strings(source: str) -> str:
     """Blank out comments and string/char literals, keeping offsets and newlines."""
-    pieces, position = [], 0
-    while (token := LITERAL_OR_COMMENT.search(source, position)) is not None:
-        end = token.end()
-        if token.group("block"):
-            depth, end = 1, token.end()
-            while depth and end < len(source):
-                if source.startswith("/*", end):
-                    depth, end = depth + 1, end + 2
-                elif source.startswith("*/", end):
-                    depth, end = depth - 1, end + 2
+    pieces: list[str] = []
+    position = 0
+    length = len(source)
+    search = LITERAL_OR_COMMENT_TRIGGER.search
+    while (match := search(source, position)) is not None:
+        index = match.start()
+        token = match.group(0)
+        if token == "//":
+            nl = source.find("\n", index + 2)
+            end = length if nl == -1 else nl
+            pieces.append(source[position:index])
+            pieces.append(" " * (end - index))
+            position = end
+            continue
+        if token == "/*":
+            depth, end = 1, index + 2
+            while depth and end < length:
+                next_open = source.find("/*", end)
+                next_close = source.find("*/", end)
+                if next_close == -1:
+                    end = length
+                    break
+                if next_open != -1 and next_open < next_close:
+                    depth += 1
+                    end = next_open + 2
                 else:
-                    end += 1
-        pieces += [source[position:token.start()], NOT_NEWLINE.sub(" ", source[token.start():end])]
-        position = end
+                    depth -= 1
+                    end = next_close + 2
+            pieces.append(source[position:index])
+            pieces.append(_blank_preserving_newlines(source[index:end]))
+            position = end
+            continue
+        if token == '"':
+            start = index
+            end = -1
+            if index > position:
+                prev = source[index - 1]
+                if prev == "#" or prev == "r":
+                    k = index - 1
+                    while k >= position and source[k] == "#":
+                        k -= 1
+                    if k >= position and source[k] == "r":
+                        raw_start = k - 1 if k > position and source[k - 1] in ("b", "c") else k
+                        if raw_start == 0 or not (source[raw_start - 1].isalnum() or source[raw_start - 1] == "_"):
+                            closer = '"' + source[k + 1:index]
+                            found = source.find(closer, index + 1)
+                            if found != -1:
+                                start = raw_start
+                                end = found + len(closer)
+                elif prev in ("b", "c"):
+                    start = index - 1
+            if end == -1:
+                cursor = index + 1
+                while cursor < length:
+                    quote = source.find('"', cursor)
+                    if quote == -1:
+                        break
+                    backslashes = 0
+                    k = quote - 1
+                    while k > index and source[k] == "\\":
+                        backslashes += 1
+                        k -= 1
+                    if backslashes % 2 == 0:
+                        end = quote + 1
+                        break
+                    cursor = quote + 1
+                if end == -1:
+                    pieces.append(source[position:index + 1])
+                    position = index + 1
+                    continue
+            pieces.append(source[position:start])
+            pieces.append(_blank_preserving_newlines(source[start:end]))
+            position = end
+            continue
+        char_tail = CHAR_LITERAL_TAIL.match(source, index + 1)
+        if char_tail is not None:
+            start = index - 1 if index > position and source[index - 1] == "b" else index
+            end = char_tail.end()
+            pieces.append(source[position:start])
+            pieces.append(" " * (end - start))
+            position = end
+        else:
+            pieces.append(source[position:index + 1])
+            position = index + 1
     pieces.append(source[position:])
     return "".join(pieces)
 
 
+@functools.lru_cache(maxsize=None)
 def brace_pairs(code: str) -> dict[int, int]:
     """Map each `{` offset to the offset just past its closing `}`."""
     pairs, stack = {}, []
@@ -132,6 +219,27 @@ def brace_pairs(code: str) -> dict[int, int]:
     return pairs
 
 
+def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    if not ranges:
+        return [], []
+    ordered = sorted(ranges)
+    starts = [ordered[0][0]]
+    ends = [ordered[0][1]]
+    for start, end in ordered[1:]:
+        if start <= ends[-1]:
+            if end > ends[-1]:
+                ends[-1] = end
+        else:
+            starts.append(start)
+            ends.append(end)
+    return starts, ends
+
+
+def _in_merged(offset: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, offset) - 1
+    return idx >= 0 and offset < ends[idx]
+
+
 def paused_ranges(code: str, pairs: dict[int, int]) -> list[tuple[int, int]]:
     """Spans where the Tokio clock is paused.
 
@@ -141,19 +249,21 @@ def paused_ranges(code: str, pairs: dict[int, int]) -> list[tuple[int, int]]:
     after that branch.
     """
     ranges = []
-    for attr in PAUSED_ATTR.finditer(code):
-        function = FN_OPEN.search(code, attr.end())
-        if function:
-            end = pairs[function.end() - 1]
-            resume = RESUME_CALL.search(code, function.end(), end)
-            ranges.append((function.start(), resume.start() if resume else end))
-    for call in PAUSE_CALL.finditer(code):
-        # The innermost block holding the call.
-        ends = [end for start, end in pairs.items() if start < call.start() < end]
-        if ends:
-            block_end = min(ends)
-            resume = RESUME_CALL.search(code, call.end(), block_end)
-            ranges.append((call.start(), resume.start() if resume else block_end))
+    if "start_paused" in code:
+        for attr in PAUSED_ATTR.finditer(code):
+            function = FN_OPEN.search(code, attr.end())
+            if function:
+                end = pairs[function.end() - 1]
+                resume = RESUME_CALL.search(code, function.end(), end)
+                ranges.append((function.start(), resume.start() if resume else end))
+    if "pause" in code:
+        for call in PAUSE_CALL.finditer(code):
+            # The innermost block holding the call.
+            ends = [end for start, end in pairs.items() if start < call.start() < end]
+            if ends:
+                block_end = min(ends)
+                resume = RESUME_CALL.search(code, call.end(), block_end)
+                ranges.append((call.start(), resume.start() if resume else block_end))
     return ranges
 
 
@@ -162,12 +272,15 @@ def sleep_imports(code: str, pairs: dict[int, int]) -> list[tuple[int, int, bool
 
     The scope is the innermost block holding the `use`, or the whole file.
     """
+    if "sleep" not in code or "use" not in code:
+        return []
     found = []
     for use in USE_DECL.finditer(code):
-        if BINDS_SLEEP.search(use.group()):
+        text = use.group()
+        if "sleep" in text and BINDS_SLEEP.search(text):
             scope = max(((start, end) for start, end in pairs.items() if start < use.start() < end),
                         default=(0, len(code)))
-            found.append((*scope, THREAD_SLEEP_IMPORT.search(use.group()) is not None))
+            found.append((*scope, THREAD_SLEEP_IMPORT.search(text) is not None))
     return found
 
 
@@ -223,15 +336,16 @@ def test_attributes(code: str) -> list[tuple[int, int]]:
     return sorted(found)
 
 
-def test_items(code: str, pairs: dict[int, int]) -> tuple[list[tuple[int, int]], list[int]]:
-    """Ranges of test items (including attributes), and offsets of test-only `mod x;`."""
+@functools.lru_cache(maxsize=None)
+def _test_items_cached(code: str) -> tuple[tuple[tuple[int, int], ...], frozenset[int]]:
+    pairs = brace_pairs(code)
     ranges = [(module.start(), pairs[module.end() - 1]) for module in INLINE_MOD.finditer(code)
-              if module.group(1) == "test_support"]
-    declarations = []
+              if _at_word_start(code, module.start()) and module.group(1) == "test_support"]
+    declarations: set[int] = set()
     attrs = test_attributes(code)
     if not attrs:
-        return ranges, declarations
-    preceding = {attr.end(): attr.start() for attr in re.finditer(r"#\s*\[[^\]]*\]\s*", code)}
+        return tuple(ranges), frozenset(declarations)
+    preceding = {attr.end(): attr.start() for attr in ATTR_TOKEN.finditer(code)}
     for start, end in attrs:
         while start in preceding:
             start = preceding[start]
@@ -245,20 +359,19 @@ def test_items(code: str, pairs: dict[int, int]) -> tuple[list[tuple[int, int]],
                 ranges.append((start, pairs[module.end() - 1]))
             else:
                 ranges.append((start, module.end()))
-                declarations.append(module.start(1))
+                declarations.add(module.start(1))
             continue
-        function = FN_OPEN.search(code, end)
-        # The attribute belongs to the function only if nothing but other
-        # attributes and qualifiers lies between them.
-        if function and not re.search(r"[;{}]", code[end:function.start()]):
+        function = FN_AFTER_ATTR.match(code, end)
+        if function:
             ranges.append((start, pairs[function.end() - 1]))
-    return ranges, declarations
+    return tuple(ranges), frozenset(declarations)
 
 
 def test_ranges(path: str, code: str, pairs: dict[int, int], test_only: bool = False) -> list[tuple[int, int]]:
+    del pairs
     if test_only or TEST_PATH.search(path):
         return [(0, len(code))]
-    return test_items(code, pairs)[0]
+    return list(_test_items_cached(code)[0])
 
 
 def is_short(method: str, amount: str) -> bool:
@@ -277,16 +390,18 @@ def count_waits(path: str, source: str, test_only: bool = False) -> dict[str, in
     if not (test_only or TEST_PATH.search(path) or MAYBE_TEST_CODE.search(source)):
         return {}
     code = strip_comments_and_strings(source)
-    if not (SLEEP.search(code) or TIMEOUT.search(code)):
+    has_sleep = "sleep" in code and any(_at_free_call_start(code, m.start()) for m in SLEEP.finditer(code))
+    has_timeout = "timeout" in code and any(_at_free_call_start(code, m.start()) for m in TIMEOUT.finditer(code))
+    if not (has_sleep or has_timeout):
         return {}
     pairs = brace_pairs(code)
-    inside = test_ranges(path, code, pairs, test_only)
-    paused = paused_ranges(code, pairs)
+    inside = _merge_ranges(test_ranges(path, code, pairs, test_only))
+    paused = _merge_ranges(paused_ranges(code, pairs))
 
-    def within(offset: int, ranges: list[tuple[int, int]]) -> bool:
-        return any(start <= offset < end for start, end in ranges)
+    def within(offset: int, merged: tuple[list[int], list[int]]) -> bool:
+        return _in_merged(offset, merged[0], merged[1])
 
-    imports = sleep_imports(code, pairs)
+    imports = sleep_imports(code, pairs) if has_sleep else []
 
     def blocks(offset: int) -> bool:
         """Paused Tokio time stops Tokio's waits only; `thread::sleep` still blocks."""
@@ -297,12 +412,16 @@ def count_waits(path: str, source: str, test_only: bool = False) -> dict[str, in
         in_scope = [binding for binding in imports if binding[0] <= offset < binding[1]]
         return max(in_scope)[2] if in_scope else False
 
-    counts = {"sleep": sum(1 for match in SLEEP.finditer(code)
-                           if within(match.start(), inside) and not is_definition(code, match.start())
-                           and (not within(match.start(), paused) or blocks(match.start()))),
-              "short_timeout": sum(1 for match in TIMEOUT.finditer(code)
-                                   if within(match.start(), inside) and not within(match.start(), paused)
-                                   and is_short(match.group(1), match.group(2)))}
+    counts = {
+        "sleep": sum(1 for match in SLEEP.finditer(code)
+                     if _at_free_call_start(code, match.start())
+                     and within(match.start(), inside) and not is_definition(code, match.start())
+                     and (not within(match.start(), paused) or blocks(match.start()))) if has_sleep else 0,
+        "short_timeout": sum(1 for match in TIMEOUT.finditer(code)
+                             if _at_free_call_start(code, match.start())
+                             and within(match.start(), inside) and not within(match.start(), paused)
+                             and is_short(match.group(1), match.group(2))) if has_timeout else 0,
+    }
     return {kind: count for kind, count in counts.items() if count}
 
 
@@ -317,27 +436,49 @@ def child_modules(path: str, source: str, test_only: bool, production: bool = Fa
     whole = test_only or TEST_PATH.search(path) is not None
     if production and whole:
         return set()
-    if not ((production or whole or MAYBE_TEST_CODE.search(source)) and MOD_DECL.search(source)):
+    if not any(_at_word_start(source, m.start()) for m in SIMPLE_MOD_DECL.finditer(source)):
+        return set()
+    if not (production or whole or MAYBE_TEST_CODE.search(source)):
         return set()
     code = strip_comments_and_strings(source)
+    declarations = [m for m in SIMPLE_MOD_DECL.finditer(code) if _at_word_start(code, m.start())]
+    if not declarations:
+        return set()
     pairs = brace_pairs(code)
-    inside, gated = test_items(code, pairs)
     if whole:
-        inside = [(0, len(code))]
+        inside_starts, inside_ends, gated = [0], [len(code)], frozenset()
+    else:
+        inside_ranges, gated = _test_items_cached(code)
+        inside_starts, inside_ends = _merge_ranges(list(inside_ranges))
+    preceding = {attr.end(): attr.start() for attr in ATTR_TOKEN.finditer(code)}
+    inline_mods = [(module.start(), pairs[module.end() - 1], module.group(1))
+                   for module in INLINE_MOD.finditer(code)
+                   if _at_word_start(code, module.start())]
     parent = Path(path)
     base = parent.parent if parent.name in {"lib.rs", "main.rs", "mod.rs"} else parent.parent / parent.stem
     children = set()
-    for declaration in MOD_DECL.finditer(code):
+    for declaration in declarations:
+        decl_start = declaration.start()
+        vis_search_start = max(
+            code.rfind(";", 0, decl_start),
+            code.rfind("{", 0, decl_start),
+            code.rfind("}", 0, decl_start),
+            code.rfind("]", 0, decl_start),
+        ) + 1
+        vis = VIS_BEFORE_MOD.search(code, vis_search_start, decl_start)
+        if vis:
+            decl_start = vis.start()
+        while decl_start in preceding:
+            decl_start = preceding[decl_start]
         in_test = (declaration.start("name") in gated
-                   or any(start <= declaration.start() < end for start, end in inside))
+                   or _in_merged(decl_start, inside_starts, inside_ends))
         if in_test == production:
             continue
-        nested = [module.group(1) for module in INLINE_MOD.finditer(code, 0, declaration.start())
-                  if pairs[module.end() - 1] > declaration.start()]
+        nested = [name for start, end, name in inline_mods if start < decl_start < end]
         # String contents are blanked in `code`; read the path from the source.
         # A `#[path]` is relative to the file's directory, or inside inline
         # modules to the directory their names would give.
-        explicit = PATH_ATTR.search(source, declaration.start(), declaration.start("name"))
+        explicit = PATH_ATTR.search(source, decl_start, declaration.start("name"))
         if explicit:
             directory = base.joinpath(*nested) if nested else parent.parent
             children.add(os.path.normpath(directory / explicit.group(1)))

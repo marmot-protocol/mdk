@@ -238,7 +238,7 @@ class RatchetTests(unittest.TestCase):
             mod boundary;
             #[cfg(all(test, unix))]
             #[path = "probes/acquire.rs"]
-            mod acquisition;
+            pub(in crate::very::deeply::nested::module::hierarchy::path::exceeding_sixty_four_chars) mod acquisition;
         """)
         source("crates/b/src/runtime.rs", textwrap.dedent("""\
             #[cfg(all(test, any(unix, windows)))]
@@ -286,6 +286,34 @@ class RatchetTests(unittest.TestCase):
         self.write("crates/a/tests/new.rs", 0)
         self.assertEqual(self.main("--update"), 0)
         self.assertEqual(self.recorded(), {"crates/a/tests/old.rs": {"sleep": 1}})
+
+    def test_strip_comments_and_strings_edge_cases(self):
+        source = (
+            "fn f<'a>(x: &'a str) {\n"
+            "    let a = b'\\n';\n"
+            "    let b = \"esc \\\"quote\\\" sleep(1)\";\n"
+            "    let c = r#\"raw \"sleep(1)\" /* not comment */\"#;\n"
+            "    let d = br##\"bytes #\"sleep(1)\"#\"##;\n"
+            "    let e = cr\"cstr\";\n"
+            "    /* outer /* nested sleep(1) */ still comment */\n"
+            "    // line comment sleep(1)\n"
+            "    tokio::time::sleep(D).await;\n"
+            "}\n"
+        )
+        stripped = ratchet.strip_comments_and_strings(source)
+        self.assertEqual(len(stripped), len(source))
+        self.assertEqual(stripped.count("\n"), source.count("\n"))
+        self.assertEqual(stripped.count("sleep"), 1)
+        self.assertIn("fn f<'a>(x: &'a str)", stripped)
+
+    def test_identifier_ending_in_use_does_not_swallow_blocking_sleep_import(self):
+        source = (
+            "#[tokio::test(start_paused = true)]\n"
+            "async fn paused_with_cause_ident() {\n"
+            "    match cause { A => { use std::thread::sleep; sleep(D); } _ => {} }\n"
+            "}\n"
+        )
+        self.assertEqual(ratchet.count_waits("crates/a/tests/t.rs", source), {"sleep": 1})
 
 
 if __name__ == "__main__":

@@ -32,7 +32,11 @@ def check(root: Path) -> list[str]:
         if path.suffix not in TEXT_SUFFIXES or posix.startswith(SKIP_PREFIX) or not (root / path).is_file():
             continue
         patterns = (ANCHORED, RELATIVE) if posix.startswith(f"{DOCS}/") else (ANCHORED,)
-        for number, line in numbered_lines(root / path):
+        full = root / path
+        raw = full.read_text(encoding="utf-8", errors="replace")
+        if "further-context/" not in raw and "review/" not in raw:
+            continue
+        for number, line in numbered_lines(full):
             if PINNED.search(line):
                 continue
             seen = set()

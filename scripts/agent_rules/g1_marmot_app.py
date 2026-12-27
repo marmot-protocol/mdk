@@ -90,6 +90,13 @@ def check_tokio_test_flavor(root: Path) -> list[str]:
     violations = []
     for rel in repo_files(root, *_rust_specs(f"{CRATE}/src", f"{CRATE}/tests")):
         path = root / rel
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        if (
+            "tokio::test" not in raw
+            and "new_current_thread" not in raw
+            and "run_composed_app_runtime_test_on_one_thread" not in raw
+        ):
+            continue
         lines = [line for _, line in numbered_lines(path)]
         for index, line in enumerate(lines):
             message = None
@@ -136,7 +143,10 @@ def check_rust_min_stack(root: Path) -> list[str]:
                     "(crate::client::boxed) instead [marmot-app-rust-min-stack]"
                 )
     for rel in repo_files(root, f"{CRATE}/*.toml", *_rust_specs(CRATE), f"{CRATE}/**/*.toml"):
-        for number, line in numbered_lines(root / rel):
+        path = root / rel
+        if "RUST_MIN_STACK" not in path.read_text(encoding="utf-8", errors="replace"):
+            continue
+        for number, line in numbered_lines(path):
             if "RUST_MIN_STACK" in line:
                 violations.append(
                     f"{rel.as_posix()}:{number}: marmot-app sets RUST_MIN_STACK; box deep futures "
@@ -165,6 +175,9 @@ def check_cursor_seal(root: Path) -> list[str]:
     violations = []
     for rel in repo_files(root, *_rust_specs(f"{CRATE}/src")):
         if _is_test_path(rel):
+            continue
+        raw = (root / rel).read_text(encoding="utf-8", errors="replace")
+        if "checkpointed_transport_timestamp" not in raw:
             continue
         lines = [line for _, line in numbered_lines(root / rel)]
         for number, line in production_lines(root / rel):

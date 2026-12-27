@@ -256,16 +256,26 @@ def _tamarin_scenario_grep(root: Path) -> list[str]:
     lemmas = _tamarin_lemmas(root)
     if not lemmas:
         return []
-    corpus = "\n".join(
-        (root / rel).read_text(encoding="utf-8", errors="replace")
-        for rel in repo_files(root, ":(glob)crates/**/*.rs", f":(glob){VECTORS}/**/*.json", f"{TAMARIN}/policy_cases.json")
-    )
+    executables = [
+        (name, name[: -len("_executable")], rel, number)
+        for name, (rel, number) in sorted(lemmas.items())
+        if name.endswith("_executable")
+    ]
+    if not executables:
+        return []
+    remaining = {stem: stem.replace("_", "-") for _, stem, _, _ in executables}
+    found_stems: set[str] = set()
+    for rel in repo_files(root, ":(glob)crates/**/*.rs", f":(glob){VECTORS}/**/*.json", f"{TAMARIN}/policy_cases.json"):
+        text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        matched = [stem for stem, dashed in remaining.items() if stem in text or dashed in text]
+        for stem in matched:
+            found_stems.add(stem)
+            del remaining[stem]
+        if not remaining:
+            break
     out = []
-    for name, (rel, number) in sorted(lemmas.items()):
-        if not name.endswith("_executable"):
-            continue
-        stem = name[: -len("_executable")]
-        found = stem in corpus or stem.replace("_", "-") in corpus
+    for _, stem, rel, number in executables:
+        found = stem in found_stems
         if stem in LEGACY_UNGREPPABLE_SCENARIOS:
             if found:
                 out.append(f"{rel}:{number}: {stem} now has a Rust or fixture counterpart; drop it from LEGACY_UNGREPPABLE_SCENARIOS [tamarin-scenario-grep]")

@@ -141,32 +141,7 @@ def _check_white_noise_loopback(path: Path, raw: str, code: str, test_only: bool
 
 def check(root: Path) -> list[str]:
     errors = []
-    names = set()
-    rust = {}
-    for path in files(root, ":(glob)crates/**/*.rs", ":(glob)fuzz/**/*.rs"):
-        full = root / path
-        if not full.is_file():
-            continue
-        raw = full.read_text(encoding="utf-8")
-        text = strip_comments_and_strings(raw)
-        rust[path] = (raw, text)
-        names.update(FUNCTION.findall(text))
-        for match in (*BARE_ATTRIBUTE.finditer(text), *SHARED_TEMP_FILE.finditer(text)):
-            line = text.count("\n", 0, match.start()) + 1
-            errors.append(f"{path}:{line}: {REMEDY[match[1]]}")
-
-    by_posix = {path.as_posix(): raw for path, (raw, _) in rust.items()}
-    test_only: set[str] = set()
-    pending = [(posix, False) for posix in by_posix]
-    while pending:
-        posix, whole = pending.pop()
-        for child in child_modules(posix, by_posix[posix], whole):
-            if child in by_posix and child not in test_only:
-                test_only.add(child)
-                pending.append((child, True))
-    for path, (raw, text) in rust.items():
-        errors.extend(_check_white_noise_loopback(path, raw, text, path.as_posix() in test_only))
-
+    exact_filters: list[tuple[Path, int, str, str]] = []
     for path in files(root, "Justfile", ".config/nextest.toml", ".github/workflows"):
         full = root / path
         if not full.is_file():
@@ -175,8 +150,54 @@ def check(root: Path) -> list[str]:
             if line.lstrip().startswith("#"):
                 continue
             for name, leaf in EXACT_FILTER.findall(line):
-                if leaf not in names:
-                    errors.append(f"{path}:{number}: no Rust function named {leaf} for exact filter {name}")
+                exact_filters.append((path, number, name, leaf))
+    needed_leaves = {leaf for _, _, _, leaf in exact_filters}
+    unfound_leaves = set(needed_leaves)
+
+    by_posix: dict[str, str] = {}
+    loopback_candidates: list[tuple[Path, str, str]] = []
+    for path in files(root, ":(glob)crates/**/*.rs", ":(glob)fuzz/**/*.rs"):
+        full = root / path
+        if not full.is_file():
+            continue
+        raw = full.read_text(encoding="utf-8")
+        by_posix[path.as_posix()] = raw
+        check_bare = "should_panic" in raw or "ignore" in raw
+        check_temp = "NamedTempFile" in raw
+        check_loopback = "white_noise" in raw and "allow_loopback_blob_endpoints" in raw
+        check_leaves = any(leaf in raw for leaf in unfound_leaves)
+        if not (check_bare or check_temp or check_loopback or check_leaves):
+            continue
+        text = strip_comments_and_strings(raw)
+        if check_leaves:
+            for name in FUNCTION.findall(text):
+                unfound_leaves.discard(name)
+        if check_bare:
+            for match in BARE_ATTRIBUTE.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path}:{line}: {REMEDY[match[1]]}")
+        if check_temp:
+            for match in SHARED_TEMP_FILE.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path}:{line}: {REMEDY[match[1]]}")
+        if check_loopback:
+            loopback_candidates.append((path, raw, text))
+
+    if loopback_candidates:
+        test_only: set[str] = set()
+        pending = [(posix, False) for posix in by_posix]
+        while pending:
+            posix, whole = pending.pop()
+            for child in child_modules(posix, by_posix[posix], whole):
+                if child in by_posix and child not in test_only:
+                    test_only.add(child)
+                    pending.append((child, True))
+        for path, raw, text in loopback_candidates:
+            errors.extend(_check_white_noise_loopback(path, raw, text, path.as_posix() in test_only))
+
+    for path, number, name, leaf in exact_filters:
+        if leaf in unfound_leaves:
+            errors.append(f"{path}:{number}: no Rust function named {leaf} for exact filter {name}")
     return errors
 
 
