@@ -571,26 +571,22 @@ naming-gate:
     #!/usr/bin/env bash
     set -euo pipefail
     ./scripts/check_legacy_naming.sh
-    is_milestone_path() {
-        local lowercase
-        lowercase="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-        [[ "$lowercase" == *milestone* ]]
-    }
-    is_milestone_path "docs/milestone-5/design.md"
-    is_milestone_path "docs/design-milestone.md"
-    is_milestone_path "docs/MileStone-6/design.md"
-    ! is_milestone_path "docs/capability/design.md"
-    tracked_milestone_paths=()
-    while IFS= read -r -d '' path; do
-        if is_milestone_path "$path"; then
-            tracked_milestone_paths+=("$path")
-        fi
-    done < <(git ls-files -z)
-    if (( ${#tracked_milestone_paths[@]} > 0 )); then
-        echo "tracked paths must use capability names, not milestone names:" >&2
-        printf '%s\n' "${tracked_milestone_paths[@]}" >&2
-        exit 1
-    fi
+    python3 - <<'PY'
+    import subprocess, sys
+    def is_milestone_path(path: str) -> bool:
+        return "milestone" in path.lower()
+    assert is_milestone_path("docs/milestone-5/design.md")
+    assert is_milestone_path("docs/design-milestone.md")
+    assert is_milestone_path("docs/MileStone-6/design.md")
+    assert not is_milestone_path("docs/capability/design.md")
+    raw = subprocess.check_output(["git", "ls-files", "-z"])
+    bad = [p for p in raw.decode("utf-8", errors="surrogateescape").split("\0") if p and is_milestone_path(p)]
+    if bad:
+        print("tracked paths must use capability names, not milestone names:", file=sys.stderr)
+        for p in bad:
+            print(p, file=sys.stderr)
+        sys.exit(1)
+    PY
 
 # Generate the C header from crates/marmot-c.
 c-header:
@@ -699,10 +695,19 @@ apple-privacy-gate:
 release-profile-gate:
     python3 crates/marmot-uniffi/test-release-profile.py
 
+# Run the non-cargo static and contract gates concurrently (used by `fast-ci` and `ci`).
+static-gates-fast:
+    python3 scripts/run_static_gates.py fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate
+    python3 scripts/test_run_static_gates.py
+
+static-gates-full:
+    python3 scripts/run_static_gates.py fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate
+    python3 scripts/test_run_static_gates.py
+
 # Workspace-wide static gate: formatting, the script gates, CI's two clippy
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin
+fast-ci: static-gates-fast c-parity-gate clippy check-engine-no-default-features test-convergence-policy-pin
 
-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin test
+ci: static-gates-full c-parity-gate clippy check-engine-no-default-features test-convergence-policy-pin test
