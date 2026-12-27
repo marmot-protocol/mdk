@@ -3421,9 +3421,9 @@ async fn download_prepare_stays_local() {
     assert_eq!(relay.subscription_count(), subscriptions);
 
     // Past the five-epoch anchor horizon nothing on the device holds it.
-    while client.runtime.group_record(&group).unwrap().epoch.0 < reference.source_epoch + 6 {
+    for step in 0..5 {
         client
-            .update_group_profile(&group, Some("advanced media again"), None)
+            .update_group_profile(&group, Some(&format!("advanced media {step}")), None)
             .await
             .unwrap();
     }

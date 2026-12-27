@@ -395,7 +395,7 @@ pub fn generate_admin_churn_case(seed: u64, case_index: u64) -> GeneratedScenari
     }
     GeneratedScenarioCase {
         family_name: "admin-churn/v1".into(),
-        generator_version: "1".into(),
+        generator_version: "2".into(),
         seed,
         case_index,
         workload_profile: None,
@@ -1963,8 +1963,14 @@ fn bounded_convergence_pressure_case(
 fn admin_churn_scenario(
     case_index: u64,
     clients: Vec<String>,
-    steps: Vec<ScenarioStep>,
+    mut steps: Vec<ScenarioStep>,
 ) -> ScenarioSpec {
+    // Without a list, everyone who acts as an admin later starts as one, and
+    // making them an admin would change nothing.
+    let ScenarioStep::CreateGroup { initial_admins, .. } = &mut steps[0] else {
+        unreachable!("every arm starts by creating its group");
+    };
+    *initial_admins = Some(labels(["alice"]));
     ScenarioSpec {
         name: format!("admin-churn/v1/case-{case_index}"),
         spec_version: "2".into(),

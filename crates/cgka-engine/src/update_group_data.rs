@@ -490,6 +490,25 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
 
+        // Updates to what the group already holds change nothing. They pass a
+        // commit's checks first: a group also holds values that no update may
+        // set, such as its whole device roster or the origin of its ReInit.
+        if removals.is_empty()
+            && updates.iter().all(|update| {
+                crate::app_components::app_component_bytes_of_extensions(
+                    mls_group.extensions(),
+                    update.component_id,
+                ) == Some(update.data.as_slice())
+            })
+        {
+            let unchanged = updates
+                .into_iter()
+                .map(|update| AppDataUpdateProposal::update(update.component_id, update.data))
+                .collect::<Vec<_>>();
+            crate::app_components::validate_app_data_update_batch(&mls_group, &unchanged)?;
+            return Ok(SendResult::NoChange { group_id });
+        }
+
         let pre_commit_epoch = EpochId(mls_group.epoch().as_u64());
         let pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
         let pre_commit_ctx =

@@ -7306,12 +7306,16 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
     let initial_admins = alice_cli.run(&["groups", "admins", group_id]);
     assert_eq!(admin_accounts(&initial_admins), sorted_accounts([&alice]));
 
+    let not_an_admin = alice_cli.run(&["groups", "demote", group_id, &bob]);
+    assert_eq!(not_an_admin["published"], 0);
     let promoted = alice_cli.run(&["groups", "promote", group_id, &bob]);
     assert_eq!(promoted["published"], 1);
     assert_eq!(
         promoted["group"]["admin_policy"]["admins"],
         serde_json::json!(sorted_accounts([&alice, &bob]))
     );
+    let already_an_admin = alice_cli.run(&["groups", "promote", group_id, &bob]);
+    assert_eq!(already_an_admin["published"], 0);
 
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
     sync_until_admins(
@@ -8741,9 +8745,10 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     );
 
     // Endpoint policy is signed group state: admins replace it, others cannot.
-    let denied = bob_cli.error(&["media", "set-endpoints", group_id, blossom.url()]);
+    let server = "https://blossom.example";
+    let denied = bob_cli.error(&["media", "set-endpoints", group_id, server]);
     assert_eq!(denied["code"], "not_group_admin");
-    let replaced = alice_cli.run(&["media", "set-endpoints", group_id, blossom.url()]);
+    let replaced = alice_cli.run(&["media", "set-endpoints", group_id, server]);
     assert_eq!(replaced["published"], 1);
     let endpoints = replaced["encrypted_media"]["default_blob_endpoints"]
         .as_array()
@@ -8753,7 +8758,7 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     assert!(
         endpoints[0]["base_url"]
             .as_str()
-            .is_some_and(|url| url.trim_end_matches('/') == blossom.url().trim_end_matches('/'))
+            .is_some_and(|url| url.trim_end_matches('/') == server)
     );
 }
 

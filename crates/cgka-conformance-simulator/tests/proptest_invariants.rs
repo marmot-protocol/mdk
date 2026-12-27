@@ -347,8 +347,9 @@ async fn setup_group(
     for c in clients.iter_mut().take(active).skip(1) {
         invite_kps.push(c.fresh_key_package().await);
     }
+    // The hyphen keeps generated labels from ever repeating this name.
     let (_gid, pending) = clients[0]
-        .create_group_with_admins("prop", invite_kps, vec![], initial_admins)
+        .create_group_with_admins("prop-group", invite_kps, vec![], initial_admins)
         .await;
     clients[0].confirm(pending).await;
     deliver_founding_welcomes(&mut clients, active, bus).await;
@@ -1482,9 +1483,14 @@ async fn drive_intents(
                 if !still_member[idx] || !clients[idx].has_active_group() {
                     continue;
                 }
+                let name = format!("prop-g-{name_suffix}");
+                if clients[idx].group_name() == name {
+                    // The group already has this name, so there is nothing to commit.
+                    continue;
+                }
                 let is_admin = local_is_admin(&clients[idx]);
                 let res = clients[idx]
-                    .try_update_group_profile(Some(format!("prop-g-{name_suffix}")), None)
+                    .try_update_group_profile(Some(name), None)
                     .await;
                 if !is_admin {
                     assert!(
