@@ -1336,6 +1336,19 @@ impl<R: DirectoryResources> Directory<R> {
             if replace_key_package && let Some(existing) = current.as_mut() {
                 existing.key_package = None;
             }
+            // A profile dated beyond the future limit comes from a wrong clock, then
+            // or now. The recency merge must not put it back over one dated within it.
+            let limit = freshness.max_created_at;
+            if proposed
+                .profile
+                .as_ref()
+                .is_some_and(|saved| saved.created_at <= limit)
+                && let Some(existing) = current.as_mut()
+            {
+                existing
+                    .profile
+                    .take_if(|profile| profile.created_at > limit);
+            }
             let proposed = hydrate_directory_record(proposed, &local_accounts)?;
             // Preserve the existing component-wise recency merge: an explicit
             // local candidate wins equality, but cannot drag older siblings

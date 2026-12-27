@@ -2139,6 +2139,67 @@ async fn clock_correction_hides_future_cached_relay_lists_and_allows_eligible_re
     plane.shutdown().await;
 }
 
+/// A profile dated beyond the future limit gives way to a save dated within it,
+/// and to nothing else. This device's own saves can be dated beyond it as well:
+/// they follow the last one it signed, and two of them can end in reverse order.
+#[tokio::test]
+async fn a_profile_beyond_the_future_limit_gives_way_only_to_a_save_within_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let account = Keys::generate().public_key().to_hex();
+    let cache = open_cache(&temp, 0x3e);
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let plane = MarmotRelayPlane::full_history();
+    let now = 2_000_000_000;
+    let directory = Directory::new(
+        Resources::new(&account, &cache, &shared),
+        DirectoryConfig {
+            test_clock: Some(Arc::new(now.into())),
+            ..config()
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+    let beyond = directory.directory_freshness().max_created_at + 1;
+    let profile = |name: &str, created_at| UserProfileMetadata {
+        name: Some(name.into()),
+        created_at,
+        ..UserProfileMetadata::default()
+    };
+    let stored = || {
+        let cached = cache.entry(&account).unwrap().unwrap();
+        let shared = shared.public_directory_user(&account).unwrap().unwrap();
+        let shared = user_directory_record_from_public(shared).unwrap();
+        [cached, shared].map(|entry| entry.profile.unwrap().name.unwrap())
+    };
+
+    directory
+        .remember_directory_profile(&account, &profile("second save", beyond + 1))
+        .unwrap();
+    directory
+        .remember_directory_profile(&account, &profile("first save", beyond))
+        .unwrap();
+    assert_eq!(stored(), ["second save"; 2]);
+
+    directory
+        .remember_directory_relay_lists(&account, &relay_lists(now))
+        .unwrap();
+    assert_eq!(stored(), ["second save"; 2], "after another part's write");
+
+    directory
+        .remember_directory_profile_if_newer(&account, &profile("from a relay", now))
+        .unwrap();
+    assert_eq!(stored(), ["second save"; 2], "after an older relay copy");
+
+    directory
+        .remember_directory_profile(&account, &profile("within the limit", now))
+        .unwrap();
+    assert_eq!(stored(), ["within the limit"; 2]);
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}
+
 #[tokio::test]
 async fn profiles_for_account_ids_with_handles_matches_unbatched_and_bounds_sql_statements() {
     use nostr::prelude::Keys;
