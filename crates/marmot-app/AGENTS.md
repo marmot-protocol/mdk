@@ -85,7 +85,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   storage-answered expiry/unread scan, per-group outcome orchestration, and decision tests), `chat_history.rs` (a
   chat's history exported as sealed bundles and a sibling's bundle imported with its attachment keys, never for a device group), `history_delivery.rs` (owing from the engine's sibling adds, sending inline or through Blossom, parking, fetching and importing sealed history deliveries), `backup_writer.rs` (the backup pass: the pointer fetch, the archive upload, retention, condemned-blob deletes and takeover), `history_imports.rs` (the host surface of imported history: the per-chat state query and the device names storage resolves rows' sources against), `history_recovery/history_notices.rs` ("history may be incomplete"
   notices, their worker-owned dismissal and the notice-change baseline; the public DTOs and opaque id codec live
-  in the crate-root `src/history_notices.rs`), and `audit.rs` (audit-context construction, the local/observed
+  in the crate-root `src/history_notices.rs`), `inbox_sealer.rs` (the account's inbox sealer: one decode per gift
+  wrap, the blocked-sender policy for Welcomes, the hand-over of pairing messages, and the `PeelSlot` that tells the
+  client what the wrap held), and `audit.rs` (audit-context construction, the local/observed
   `human_action` recorders, and the `ObservedHumanActionAudit` descriptor). Private items referenced across these files
   are widened to `pub(crate)`; `pub` items keep stable `marmot_app::...` paths via the crate-root re-export.
   Steady-state sync passes must not rescan full retained state (no full `MlsGroup::load` sweeps, no full
@@ -968,11 +970,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `AuditLogSource` metadata, salted-hash identity derivation, and the `MarmotApp` methods for audit settings,
   recorder open/build, file enumeration, and path validation/resolution/removal. Audit-log unit tests live in its own
   `#[cfg(test)] mod tests`. Recorded rows leave the device only through v5 OTLP delivery; there is no file upload.
-- Keep the bounded live v5 Welcome capture in `src/client/audit_v5_probe.rs`. It records receipt/peel, app
-  join/checkpoint, and bounded stored-group snapshots through the installed recorder; the sender's Welcome rows,
-  founding and invite alike, are the account runtime's (`marmot-session` `runtime/welcome_audit.rs`), never the probe's;
-  tests retain an in-memory probe for focused product-boundary assertions. Do not infer ACKs, recipient joins, or
-  durable writes from another boundary. See `tests/audit-v5-welcome-probe.md` for historical subset measurements.
+- Keep the bounded live v5 Welcome capture in `src/client/audit_v5_probe.rs`, and product decisions out of it. It
+  records receipt/peel, app join/checkpoint, and bounded stored-group snapshots through the installed recorder; the
+  sender's Welcome rows, founding and invite alike, are the account runtime's (`marmot-session`
+  `runtime/welcome_audit.rs`), never the probe's; tests retain an in-memory probe for focused product-boundary
+  assertions. Do not infer ACKs, recipient joins, or durable writes from another boundary. See
+  `tests/audit-v5-welcome-probe.md` for historical subset measurements.
 - Keep the v5-only recovery-owner and transport-cursor audit rows in `src/client/audit_recovery.rs`
   (`recovery_need_changed`, `transport_cursor_advanced`). Record at owner seams only: loss import through
   `synchronize_recovery_loss` (never call the storage import directly from client code), the notice publication seam

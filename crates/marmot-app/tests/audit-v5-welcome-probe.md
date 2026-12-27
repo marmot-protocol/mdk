@@ -13,15 +13,16 @@ Run the bounded scenarios (also included in ordinary library tests):
 cargo test -p marmot-app --lib audit_v5_probe -- --nocapture --test-threads=1
 ```
 
-Every session wraps its Nostr inbox sealer in the delegating `ProbeSealer`, and a
+Every session wraps its Nostr inbox sealer in the delegating `AccountInboxSealer`
+(`src/client/inbox_sealer.rs`), which leaves the peel result in a `PeelSlot`, and a
 session with an enabled v5 recorder installs `WelcomeProbe::live`. The live probe
 queues at most 128 pending events and flushes them to the installed recorder,
 which assigns source, session and sequence alongside the engine audit rows and
 validates each record. The audit-enable setting is the only switch; delivery uses
-the v5 OTLP sender (see `docs/marmot-architecture/audit-logging.md`). Per-label
-peel-slot selection, the checkpoint fault injection and the in-memory capture
-mode stay `#[cfg(test)]`. The scenarios check that every row in the accounts'
-audit files carries the v5 schema version.
+the v5 OTLP sender (see `docs/marmot-architecture/audit-logging.md`). The
+checkpoint fault injection and the in-memory capture mode stay `#[cfg(test)]`.
+The scenarios check that every row in the accounts' audit files carries the v5
+schema version.
 
 Authenticated recovery and pairing controls produce neither Welcome evidence
 nor Welcome product analytics. A dismissed or duplicate delivery that never
@@ -53,10 +54,9 @@ it wraps each Welcome for. The probe records the new group's baseline after the
 first post-canonical idempotency binding, before repairable app indexing and
 publication. The sender and recipient use distinct synthetic source/session
 identities.
-Each session installs one bounded peel slot when it opens; tests can pre-select
-the slot for a labeled client. The app arms that slot after policy prechecks and
-just before engine ingress, consumes the peeler result immediately afterward, and
-records through the existing probe's source, session and sequence. The production trait method returns the same peeled
+Each session installs one bounded peel slot when it opens. The app arms that slot
+after policy prechecks and just before engine ingress, consumes the peeler result
+immediately afterward, and records through the existing probe's source, session and sequence. The production trait method returns the same peeled
 message and errors as before; the concrete peeler also has a narrow provenance
 return for the wrapper. The SDK verifies the signed gift wrap and seal but
 does not verify an optional ID on its unsigned rumor, so the probe references the
