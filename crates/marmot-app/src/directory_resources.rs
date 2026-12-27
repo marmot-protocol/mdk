@@ -301,8 +301,8 @@ impl MarmotApp {
         local_signing: bool,
     ) -> Result<DirectoryCache, AppError> {
         self.ensure_storage_open("directory cache")?;
-        let context = self.account_context(label);
-        let cached = || lock(&context.open.directory).clone();
+        // Looked up each time: a removal this open waits for gives the label a new context.
+        let cached = || lock(&self.account_context(label).open.directory).clone();
         if let Some(cache) = cached() {
             return Ok(cache);
         }
@@ -343,6 +343,7 @@ impl MarmotApp {
         // Registering under `lifecycle` is what keeps this cache reachable by
         // a later `close_storage`; see `MarmotApp::begin_storage_open`.
         self.inner.root_closers.register(&lifecycle, cache.closer());
+        let context = self.account_context(label);
         Ok(lock(&context.open.directory).get_or_insert(cache).clone())
     }
 

@@ -482,12 +482,15 @@ pub struct TimelineWindowHandle {
 pub(super) struct TimelineWindowSource {
     pub(super) context: Arc<crate::account_context::AccountContext>,
     pub(super) storage: storage_sqlite::SqliteAccountStorage,
-    pub(super) policy: Arc<crate::TimelineReadPolicy>,
     pub(super) hydrate_preview: Arc<dyn Fn(&mut ChatListRow) + Send + Sync>,
     pub(super) turn: RwLock<()>,
 }
 
 impl TimelineWindowSource {
+    pub(super) fn policy(&self) -> &crate::TimelineReadPolicy {
+        &self.context.timeline_read_policy
+    }
+
     fn lock_current(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, Option<storage_sqlite::SqliteAccountStorage>>, AppError>
@@ -539,10 +542,10 @@ impl TimelineWindowHandle {
         let _turn = self.source.turn.read().await;
         loop {
             let (query_fn, query, head_query, generation, revision, rebuild, revalidate) = {
-                let _pruning = self.source.policy.pin_for_publication().await;
+                let _pruning = self.source.policy().pin_for_publication().await;
                 let _current = self.source.lock_current()?;
                 let window = self.lock();
-                let revision = self.source.policy.revision();
+                let revision = self.source.policy().revision();
                 let lineage_changed = window.revision.lineage != revision.lineage;
                 let rebuild = window.revision != revision
                     || (window.page.messages.is_empty()
@@ -591,8 +594,8 @@ impl TimelineWindowHandle {
                 })
             })
             .await?;
-            let _pruning = self.source.policy.pin_for_publication().await;
-            if self.source.policy.revision() != revision {
+            let _pruning = self.source.policy().pin_for_publication().await;
+            if self.source.policy().revision() != revision {
                 continue;
             }
             let _current = self.source.lock_current()?;
@@ -865,7 +868,7 @@ impl RuntimeTimelineMessagesSubscription {
                     }
                     guard = async {
                         read.complete().await;
-                        let policy = &self.window.source.policy;
+                        let policy = self.window.source.policy();
                         let commit = policy.block_commit.lock().await;
                         let pruning = policy.pin_for_publication().await;
                         (commit, pruning)
@@ -882,7 +885,7 @@ impl RuntimeTimelineMessagesSubscription {
                 // The writer holds the same lock from before the commit until
                 // the new revision is visible, so we cannot apply in that gap.
                 let policy_changed = self.block_revision() != self.read_policy_revision;
-                let revision = self.window.source.policy.revision();
+                let revision = self.window.source.policy().revision();
                 let lineage_changed = revision.lineage != self.published_revision.lineage;
                 let revised_during_read = revision != self.read_revision;
                 match result {
@@ -1031,10 +1034,11 @@ impl RuntimeTimelineMessagesSubscription {
             } else if let Some(kind) = self.priority_refresh {
                 kind.signal()
             } else if self.published_revision.lineage
-                != self.window.source.policy.revision().lineage
+                != self.window.source.policy().revision().lineage
             {
                 TimelineSubscriptionSignal::LineageRefresh
-            } else if self.published_revision.prune != self.window.source.policy.revision().prune {
+            } else if self.published_revision.prune != self.window.source.policy().revision().prune
+            {
                 TimelineSubscriptionSignal::PruneRepair
             } else if let Some(signal) = self.deferred_signal.take() {
                 signal
@@ -1050,7 +1054,7 @@ impl RuntimeTimelineMessagesSubscription {
                 }
             };
             self.read_policy_revision = self.block_revision();
-            self.read_revision = self.window.source.policy.revision();
+            self.read_revision = self.window.source.policy().revision();
             // Keep the task on the subscription so canceling recv() cannot
             // drop a signal that was already removed from the queue.
             self.pending_read = Some(match signal {
@@ -1855,12 +1859,14 @@ impl MarmotAppRuntime {
         let account_label = account.label;
         let mut group_id_hex = query.group_id_hex.clone();
         let app = self.accounts.app.clone();
-        let policy = app.timeline_read_policy(&account_label);
-        let policy_for_init = policy.clone();
         let mut events = self.events.subscribe();
         let mut block_changes = app.inner.block_list_updates.subscribe();
         let subscription_block_changes = block_changes.clone();
         let open_permit = self.subscription_open_permit(&account_id_hex, &account_label)?;
+        // One context for the whole window. If the account is replaced before its storage
+        // opens below, that storage is not current here and the window reads as closed.
+        let context = app.account_context(&account_label);
+        let policy = context.timeline_read_policy.clone();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let mut snapshot_query = query.clone();
         let app_for_init = app.clone();
@@ -1875,8 +1881,8 @@ impl MarmotAppRuntime {
             resolved_group_hex,
         ) = blocking_app_task(move || {
             let _permit = open_permit;
-            let _pruning = policy_for_init.pin_before_pruning();
-            let snapshot_revision = policy_for_init.revision();
+            let _pruning = policy.pin_before_pruning();
+            let snapshot_revision = policy.revision();
             let storage = app_for_init.account_storage(&account_label_for_init)?;
             let resolved_hex = if let Some(hex) = &snapshot_query.group_id_hex {
                 let head =
@@ -1931,7 +1937,7 @@ impl MarmotAppRuntime {
             .len()
             .max(query.pagination.limit.unwrap_or(50))
             .min(TIMELINE_WINDOW_LIMIT);
-        let revision_changes = policy.subscribe();
+        let revision_changes = context.timeline_read_policy.subscribe();
         let preview_app = app.clone();
         let window = TimelineWindowHandle {
             inner: Arc::new(StdMutex::new(TimelineWindow {
@@ -1944,9 +1950,8 @@ impl MarmotAppRuntime {
                 pruned_upper_bound: None,
             })),
             source: Arc::new(TimelineWindowSource {
-                context: app.account_context(&account_label),
+                context,
                 storage: policy_storage.clone(),
-                policy,
                 hydrate_preview: Arc::new(move |row| preview_app.hydrate_chat_list_row(Some(row))),
                 turn: RwLock::new(()),
             }),

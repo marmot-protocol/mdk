@@ -17,8 +17,8 @@ use crate::{AccountMediaStore, AccountOpenProgress, MarmotApp, TimelineReadPolic
 /// keyed by account id on `MarmotAppInner` instead: one identity can be stored
 /// under two labels.
 ///
-/// Created on first use; it then stays until the process ends, also when the
-/// account is removed.
+/// Created on first use. Removing the account drops it, so that the next account
+/// under the label starts with a fresh one.
 #[derive(Default)]
 pub(crate) struct AccountContext {
     /// Held for one change of the block list, and for one join, which decides by
@@ -130,5 +130,196 @@ impl MarmotApp {
             return context.clone();
         }
         contexts.entry(label.to_owned()).or_default().clone()
+    }
+
+    /// Give `label` a fresh context once its account is deleted. Call it with the
+    /// account's databases blocked, so that a waiting opener finds the fresh one.
+    ///
+    /// `deleted` says that the deletion succeeded. One that failed can have deleted the
+    /// account all the same, so then its folder decides. The folder is not asked first: a
+    /// login can already have put the account back.
+    ///
+    /// Only the edit locks stay: an edit that is still running keeps the next account's
+    /// edits waiting.
+    pub(crate) fn drop_deleted_account_context(&self, label: &str, deleted: bool) {
+        if !deleted && !matches!(self.account_dir(label).try_exists(), Ok(false)) {
+            return;
+        }
+        if let Some(context) = lock(&self.inner.account_contexts).get_mut(label) {
+            *context = Arc::new(AccountContext {
+                block_list_edit: context.block_list_edit.clone(),
+                sticker_edit: context.sticker_edit.clone(),
+                emoji_set_edit: context.emoji_set_edit.clone(),
+                ..AccountContext::default()
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use marmot_account::{AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase};
+
+    use super::*;
+
+    fn app_with_alice(dir: &tempfile::TempDir) -> (MarmotApp, AccountHome) {
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let home = app.account_home();
+        home.create_account("alice").unwrap();
+        (app, home)
+    }
+
+    fn locked_vault() -> AccountHomeError {
+        AccountHomeError::SecretStore("locked".into())
+    }
+
+    /// The label's next account must not meet what the last one left, such as a report
+    /// fence its teardown still holds. An account that stays needs all of it.
+    #[test]
+    fn only_an_account_that_is_gone_gives_up_its_context() {
+        type Deletion = fn(&MarmotApp);
+        let deletions: [(&str, Deletion, bool); 6] = [
+            (
+                "removed",
+                |app| {
+                    app.evict_and_remove_account("alice", |home| home.remove_account("alice"))
+                        .unwrap();
+                },
+                true,
+            ),
+            (
+                "removed, and added again at once",
+                |app| {
+                    app.evict_and_remove_account("alice", |home| {
+                        home.remove_account("alice")?;
+                        home.create_account("alice").map(drop)
+                    })
+                    .unwrap();
+                },
+                true,
+            ),
+            (
+                "removed, but its secret could not be deleted",
+                |app| {
+                    app.evict_and_remove_account("alice", |home| {
+                        home.remove_account("alice")?;
+                        Err::<(), _>(locked_vault())
+                    })
+                    .unwrap_err();
+                },
+                true,
+            ),
+            (
+                "not removed",
+                |app| {
+                    app.evict_and_remove_account("alice", |_| Err::<(), _>(locked_vault()))
+                        .unwrap_err();
+                },
+                false,
+            ),
+            (
+                "setup rolled back",
+                |app| {
+                    let home = app.account_home();
+                    let alice = home.account("alice").unwrap();
+                    home.begin_account_setup_with(
+                        &alice,
+                        false,
+                        AccountSetupKind::GeneratedIdentity,
+                        AccountSetupPhase::LocalStateCreated,
+                    )
+                    .unwrap();
+                    app.rollback_unpublished_account_setup(&alice).unwrap();
+                },
+                true,
+            ),
+            (
+                "no setup to roll back",
+                |app| {
+                    let alice = app.account_home().account("alice").unwrap();
+                    app.rollback_unpublished_account_setup(&alice).unwrap();
+                },
+                false,
+            ),
+        ];
+        for (case, delete, gone) in deletions {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, _home) = app_with_alice(&dir);
+            let edit_locks = || {
+                let context = app.account_context("alice");
+                [
+                    context.block_list_edit.clone(),
+                    context.sticker_edit.clone(),
+                    context.emoji_set_edit.clone(),
+                ]
+            };
+            let before = app.account_context("alice");
+            let _running_edits = edit_locks().map(|edit| edit.try_lock_owned().unwrap());
+
+            delete(&app);
+
+            let now = app.account_context("alice");
+            assert_eq!(
+                [
+                    Arc::ptr_eq(&before, &now),
+                    Arc::ptr_eq(&before.timeline_read_policy, &now.timeline_read_policy),
+                    Arc::ptr_eq(&before.open_progress, &now.open_progress),
+                    Arc::ptr_eq(&before.moderation_reports, &now.moderation_reports),
+                ],
+                [!gone; 4],
+                "{case}"
+            );
+            for edit in edit_locks() {
+                assert!(
+                    edit.try_lock().is_err(),
+                    "{case}: a running edit keeps the next one waiting"
+                );
+            }
+        }
+    }
+
+    /// An opener can wait for a removal and get the lock once the label has a new
+    /// account. Its handle must go where that account's callers look, or they open a
+    /// second one and nothing ever evicts the first.
+    #[test]
+    fn an_opener_that_waited_for_a_removal_opens_for_the_next_account() {
+        type Open = fn(&MarmotApp);
+        type Cached = fn(&MarmotApp) -> bool;
+        let openers: [(&str, Open, Cached); 2] = [
+            (
+                crate::SESSION_DB_FILE,
+                |app| drop(app.account_storage("alice").unwrap()),
+                |app| app.account_storage_cached_for_test("alice"),
+            ),
+            (
+                crate::APP_CACHE_DB_FILE,
+                |app| {
+                    let alice = app.account_home().account("alice").unwrap();
+                    drop(app.directory_cache_for_account(&alice).unwrap());
+                },
+                |app| app.directory_cache_cached_for_test("alice"),
+            ),
+        ];
+        for (database, open, cached) in openers {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, home) = app_with_alice(&dir);
+            let lock =
+                crate::sqlcipher::database_open_lock(&home.account_dir("alice").join(database));
+            std::thread::scope(|scope| {
+                app.evict_and_remove_account("alice", |home| {
+                    let opener = scope.spawn(|| open(&app));
+                    // It has looked for a cached handle once it shares the lock with the
+                    // removal and this test.
+                    while Arc::strong_count(&lock) < 3 {
+                        assert!(!opener.is_finished(), "{database}: the opener never waited");
+                        std::thread::yield_now();
+                    }
+                    home.remove_account("alice")?;
+                    home.create_account("alice").map(drop)
+                })
+                .unwrap();
+            });
+            assert!(cached(&app), "{database}");
+        }
     }
 }

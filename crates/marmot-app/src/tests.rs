@@ -14188,11 +14188,16 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
     assert!(context.open.ready.load(Ordering::SeqCst));
     assert!(context.open.chat_list.lock().unwrap().is_current());
     let evicted = app.account_storage(&alice.label).unwrap();
+    let migration = app.legacy_media_migration(&alice.label);
 
     app.drop_account_caches(&alice.label);
 
     assert!(!app.account_storage_cached_for_test(&alice.label));
     assert!(!app.directory_cache_cached_for_test(&alice.label));
+    assert!(!Arc::ptr_eq(
+        &migration,
+        &app.legacy_media_migration(&alice.label)
+    ));
     assert!(!context.open.ready.load(Ordering::SeqCst));
     // Eviction advances the chat-list generation rather than dropping it,
     // so the next incarnation's first read rebuilds (mdk#2923), also after a
