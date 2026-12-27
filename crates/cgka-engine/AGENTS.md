@@ -648,10 +648,11 @@ sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retai
   application messages from one device in one group in one second can lose their oldest during catch-up, a
   documented limit (mdk#3036). A send ahead of the queue also lets a membership change overtake a message sent before
   it. A drained message keeps its `created_at`: it is the inner event's, part of its id, and the Nostr binding stamps
-  the outer event with it. A queued intent that drains to `NoChange` is retired at once, since no confirmation will; a
-  failed delete leaves it for the next drain and keeps what the pass prepared. Pinned by
-  `tests/engine/distributed_convergence/queued_send_order.rs` and
-  `tests/engine/record_write_atomicity.rs::a_queued_no_change_whose_retirement_fails_keeps_the_pass`.
+  the outer event with it. A queued intent that drains to `NoChange` is retired at once, since no confirmation will. A
+  failed delete ends the pass and keeps what it prepared, and the intent goes first again in the next drain: sent after
+  a later edit, it would undo that edit. Pinned by `tests/engine/distributed_convergence/queued_send_order.rs`,
+  `tests/engine/record_write_atomicity.rs::a_queued_no_change_whose_retirement_fails_keeps_the_pass` and
+  `::a_queued_no_change_whose_retirement_fails_does_not_undo_a_later_edit`.
 - **A held publication and an unresolved convergence input are mutually exclusive**, which is why
   `converge_stored_openmls_messages*` needs no held-publication gate. Outbound: `should_queue_outbound_intent` settles
   convergence before staging, so an unresolved input diverts the intent to the retention queue and `begin_pending` is

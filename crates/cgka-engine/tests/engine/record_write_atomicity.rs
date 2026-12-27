@@ -3532,6 +3532,53 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
     assert!(queued_intents(&storage, &group_id).is_empty());
 }
 
+/// Edits queued behind an unchanged one wait while it cannot be retired. Were
+/// one of them sent meanwhile, the older edit would differ from the group by
+/// the next drain, and would undo it.
+#[test]
+fn a_queued_no_change_whose_retirement_fails_does_not_undo_a_later_edit() {
+    let faults = FaultStorage::in_memory();
+    let storage = faults.inner.clone();
+    let termination_fault = faults.termination_fault.clone();
+    let mut engine = signed_builder(faults, b"no-change-order")
+        .peeler(Box::new(RECORD_PEELER))
+        .build()
+        .unwrap();
+    let (group_id, _) = engine
+        .create_group(group_request("first name", vec![]))
+        .unwrap();
+    for name in ["first name", "second name"] {
+        storage
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: MessageId::new(name),
+                group_id: group_id.clone(),
+                intent: SendIntent::UpdateGroupData {
+                    group_id: group_id.clone(),
+                    name: Some(name.into()),
+                    description: None,
+                },
+                created_at_ms: 0,
+                reissue_attempts: 0,
+            })
+            .unwrap();
+    }
+
+    termination_fault.arm_on_write(1);
+    for now_ms in 1_000_000..1_000_003 {
+        let drained = engine
+            .converge_and_drain_queued_outbound_intents(&group_id, now_ms)
+            .unwrap();
+        for result in drained {
+            if let SendResult::GroupEvolution { pending, .. } = result {
+                engine.confirm_published(pending).unwrap();
+            }
+        }
+    }
+    assert_eq!(termination_fault.remaining(), 0);
+    assert!(queued_intents(&storage, &group_id).is_empty());
+    assert_eq!(storage.get_group(&group_id).unwrap().name, "second name");
+}
+
 #[test]
 fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
     for fail_on_write in 1..=2 {
