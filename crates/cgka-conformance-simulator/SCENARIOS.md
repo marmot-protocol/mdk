@@ -586,7 +586,8 @@ These are real simulator scenarios that are still tied to Rust harness details.
   to a fixed point and settles the recovered pass whenever it comes due, which erases the exact-deadline evidence —
   with it appended, shortening the settle tick to 900ms still passes. Ticking manually costs nothing under
   `--strict-oracle`: `VirtualTimeAdvance` recommends `OracleBehavior::QuiescenceState` *or*
-  `OracleBehavior::NoPendingWorkObserved`, and this scenario asserts `NoPendingWork`.
+  `OracleBehavior::NoPendingWorkObserved` after the last `AdvanceTime`, and this scenario runs `ObserveExact` after
+  its final `AdvanceTime` and asserts `NoPendingWork`.
 - Mutation evidence: deleting the durable pass on reopen, or ignoring the quiescence cutoff, both turn this scenario
   red. Shortening the post-restart settle tick from 300ms to 200ms — landing at 900ms instead of the recovered pass's
   original 1000ms deadline — leaves Carol with an unresolved convergence input and one epoch behind, which is the direct

@@ -2690,6 +2690,22 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
             self.assertIn(f"-p {crate}", script)
         for suite in suites:
             self.assertIn("--locked", suite["run"])
+        engine_run = suites[1]["run"]
+        engine_modules = sorted(
+            {
+                token.split("::", 1)[0]
+                for token in engine_run.split()
+                if "::" in token and not token.startswith("-")
+            }
+        )
+        self.assertGreaterEqual(len(engine_modules), 16)
+        for module in engine_modules:
+            src_root = ROOT / "crates/cgka-engine/src"
+            self.assertTrue(
+                (src_root / f"{module}.rs").is_file()
+                or (src_root / module / "mod.rs").is_file(),
+                f"Miri cgka-engine filter {module}:: has no matching source module under {src_root}",
+            )
 
 
 def _load_workflow_yaml(rel_path: str) -> dict:

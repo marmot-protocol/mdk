@@ -421,8 +421,10 @@ struct StepTimeline {
     stimuli: BTreeSet<ScenarioStimulus>,
     last_stimulus_step: BTreeMap<ScenarioStimulus, usize>,
     last_advance_time_step: Option<usize>,
-    last_observe_step_by_client: BTreeMap<String, usize>,
+    last_legacy_observe_step_by_client: BTreeMap<String, usize>,
     last_exact_observe_step_by_client: BTreeMap<String, usize>,
+    observation_slots: Vec<(usize, String, bool)>,
+    probe_steps: Vec<usize>,
     last_decryptability_probe_step: BTreeMap<BTreeSet<String>, usize>,
     quiescence_steps: Vec<usize>,
     declared_assert_behaviors: Vec<(usize, OracleBehavior)>,
@@ -434,8 +436,10 @@ impl StepTimeline {
             stimuli: BTreeSet::new(),
             last_stimulus_step: BTreeMap::new(),
             last_advance_time_step: None,
-            last_observe_step_by_client: BTreeMap::new(),
+            last_legacy_observe_step_by_client: BTreeMap::new(),
             last_exact_observe_step_by_client: BTreeMap::new(),
+            observation_slots: Vec::new(),
+            probe_steps: Vec::new(),
             last_decryptability_probe_step: BTreeMap::new(),
             quiescence_steps: Vec::new(),
             declared_assert_behaviors: Vec::new(),
@@ -502,6 +506,7 @@ impl StepTimeline {
                     sends += clients.len();
                     record(ScenarioStimulus::AppMessage);
                     record(ScenarioStimulus::BidirectionalDecryptabilityProbe);
+                    timeline.probe_steps.push(step_index);
                     let client_set: BTreeSet<String> = clients.iter().cloned().collect();
                     if clients.len() >= 2 && client_set.len() == clients.len() {
                         timeline
@@ -573,18 +578,21 @@ impl StepTimeline {
                 ScenarioStep::Observe { clients } => {
                     for client in clients {
                         timeline
-                            .last_observe_step_by_client
+                            .last_legacy_observe_step_by_client
                             .insert(client.clone(), step_index);
+                        timeline
+                            .observation_slots
+                            .push((step_index, client.clone(), false));
                     }
                 }
                 ScenarioStep::ObserveExact { clients } => {
                     for client in clients {
                         timeline
-                            .last_observe_step_by_client
-                            .insert(client.clone(), step_index);
-                        timeline
                             .last_exact_observe_step_by_client
                             .insert(client.clone(), step_index);
+                        timeline
+                            .observation_slots
+                            .push((step_index, client.clone(), true));
                     }
                 }
                 ScenarioStep::Assert { assertion } => {
@@ -637,20 +645,27 @@ impl StepTimeline {
         for expectation in expected_outcomes {
             match expectation {
                 TraceExpectation::ClientsConverged { clients, .. }
-                    if all_clients_observed_after(
-                        &self.last_observe_step_by_client,
-                        clients,
-                        cutoff,
-                    ) =>
+                    if has_at_least_two_unique_clients(clients)
+                        && clients.iter().all(|client| {
+                            // Mirror `vector.rs::client_legacy_observation`:
+                            // prefer the latest non-exact `Observe`, falling
+                            // back to `ObserveExact` only when no legacy
+                            // observation exists for that client.
+                            self.last_legacy_observe_step_by_client
+                                .get(client)
+                                .or_else(|| self.last_exact_observe_step_by_client.get(client))
+                                .is_some_and(|&step| step > cutoff)
+                        }) =>
                 {
                     behaviors.insert(OracleBehavior::ClientConvergence);
                 }
                 TraceExpectation::ClientsExactlyEquivalent { clients }
-                    if all_clients_observed_after(
-                        &self.last_exact_observe_step_by_client,
-                        clients,
-                        cutoff,
-                    ) =>
+                    if has_at_least_two_unique_clients(clients)
+                        && all_clients_observed_after(
+                            &self.last_exact_observe_step_by_client,
+                            clients,
+                            cutoff,
+                        ) =>
                 {
                     behaviors.insert(OracleBehavior::ClientConvergence);
                     behaviors.insert(OracleBehavior::ExactStateEquivalence);
@@ -688,37 +703,87 @@ impl StepTimeline {
             }
         }
         if let Some(trace) = expected_trace {
-            let trace_set = trace_behavior_set(trace, &behavior_evidence(trace));
-            let observed_after = self
-                .last_observe_step_by_client
-                .values()
-                .filter(|&&step| step > cutoff)
-                .count();
-            let exact_after = self
-                .last_exact_observe_step_by_client
-                .values()
-                .filter(|&&step| step > cutoff)
-                .count();
-            if trace_set.contains(&OracleBehavior::ClientConvergence) && observed_after >= 2 {
-                behaviors.insert(OracleBehavior::ClientConvergence);
-            }
-            if trace_set.contains(&OracleBehavior::ExactStateEquivalence) && exact_after >= 2 {
-                behaviors.insert(OracleBehavior::ClientConvergence);
-                behaviors.insert(OracleBehavior::ExactStateEquivalence);
-            }
-            if trace_set.contains(&OracleBehavior::NoPendingWorkObserved) && exact_after >= 1 {
-                behaviors.insert(OracleBehavior::NoPendingWorkObserved);
-            }
-            if trace_set.contains(&OracleBehavior::BidirectionalDecryptabilityObserved)
-                && self
-                    .last_decryptability_probe_step
-                    .values()
-                    .any(|&step| step > cutoff)
-            {
-                behaviors.insert(OracleBehavior::BidirectionalDecryptabilityObserved);
-            }
+            self.add_expected_trace_behaviors_after(trace, cutoff, &mut behaviors);
         }
         behaviors
+    }
+
+    fn add_expected_trace_behaviors_after(
+        &self,
+        trace: &ScenarioTrace,
+        cutoff: usize,
+        behaviors: &mut BTreeSet<OracleBehavior>,
+    ) {
+        if trace.observations.len() == self.observation_slots.len()
+            && trace.observations.iter().zip(&self.observation_slots).all(
+                |(observation, (_, client, is_exact))| {
+                    observation.client == *client
+                        && observation.canonical_state.is_some() == *is_exact
+                },
+            )
+        {
+            let post_observations: Vec<_> = trace
+                .observations
+                .iter()
+                .zip(&self.observation_slots)
+                .filter_map(|(observation, (step, _, _))| (*step > cutoff).then_some(observation))
+                .collect();
+
+            let mut latest_by_client = BTreeMap::new();
+            let mut latest_exact_by_client = BTreeMap::new();
+            for observation in &post_observations {
+                latest_by_client.insert(observation.client.as_str(), *observation);
+                if observation.canonical_state.is_some() {
+                    latest_exact_by_client.insert(observation.client.as_str(), *observation);
+                }
+            }
+
+            if latest_by_client.len() >= 2 {
+                let mut iter = latest_by_client.values();
+                if let Some(first) = iter.next()
+                    && iter.all(|observation| {
+                        observation.epoch == first.epoch
+                            && observation.member_count == first.member_count
+                            && observation.group_name == first.group_name
+                            && observation.group_description == first.group_description
+                    })
+                {
+                    behaviors.insert(OracleBehavior::ClientConvergence);
+                }
+            }
+            if latest_exact_by_client.len() >= 2 {
+                let mut iter = latest_exact_by_client
+                    .values()
+                    .filter_map(|observation| observation.canonical_state.as_ref());
+                if let (Some(first), Some(second)) = (iter.next(), iter.next())
+                    && first == second
+                    && iter.all(|snapshot| snapshot == first)
+                {
+                    behaviors.insert(OracleBehavior::ClientConvergence);
+                    behaviors.insert(OracleBehavior::ExactStateEquivalence);
+                }
+            }
+            if !latest_exact_by_client.is_empty()
+                && latest_exact_by_client.values().all(|observation| {
+                    observation
+                        .pending_work
+                        .as_ref()
+                        .is_some_and(|pending| pending.is_empty())
+                })
+            {
+                behaviors.insert(OracleBehavior::NoPendingWorkObserved);
+            }
+        }
+
+        if trace.decryptability_probes.len() == self.probe_steps.len()
+            && trace
+                .decryptability_probes
+                .iter()
+                .zip(&self.probe_steps)
+                .any(|(probe, &step)| step > cutoff && probe.succeeded())
+        {
+            behaviors.insert(OracleBehavior::BidirectionalDecryptabilityObserved);
+        }
     }
 
     fn latest_cutoff_with_step(
@@ -744,6 +809,10 @@ impl StepTimeline {
             .filter(|&cutoff| declared_steps.clone().any(|step| step > cutoff))
             .max()
     }
+}
+
+fn has_at_least_two_unique_clients(clients: &[String]) -> bool {
+    clients.iter().collect::<BTreeSet<_>>().len() >= 2
 }
 
 fn all_clients_observed_after(
@@ -788,10 +857,14 @@ fn positive_assertion_behaviors(
         {
             &[OracleBehavior::DeliveredPayload]
         }
-        crate::ScenarioPredicateV2::PublicGroupState { clients, .. } if clients.len() >= 2 => {
+        crate::ScenarioPredicateV2::PublicGroupState { clients, .. }
+            if has_at_least_two_unique_clients(clients) =>
+        {
             &[OracleBehavior::ClientConvergence]
         }
-        crate::ScenarioPredicateV2::ClientsExactlyEquivalent { clients } if !clients.is_empty() => {
+        crate::ScenarioPredicateV2::ClientsExactlyEquivalent { clients }
+            if has_at_least_two_unique_clients(clients) =>
+        {
             &[
                 OracleBehavior::ClientConvergence,
                 OracleBehavior::ExactStateEquivalence,
@@ -1027,15 +1100,23 @@ fn add_expectation_behaviors(
         TraceExpectation::GroupCiphersuite { .. } => {
             behaviors.insert(OracleBehavior::GroupCiphersuiteObserved);
         }
-        TraceExpectation::ClientsConverged { member_count, .. } => {
-            behaviors.insert(OracleBehavior::ClientConvergence);
+        TraceExpectation::ClientsConverged {
+            clients,
+            member_count,
+            ..
+        } => {
+            if has_at_least_two_unique_clients(clients) {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+            }
             if member_count.is_some_and(|count| count >= 20) {
                 behaviors.insert(OracleBehavior::LargeGroupObserved);
             }
         }
-        TraceExpectation::ClientsExactlyEquivalent { .. } => {
-            behaviors.insert(OracleBehavior::ClientConvergence);
-            behaviors.insert(OracleBehavior::ExactStateEquivalence);
+        TraceExpectation::ClientsExactlyEquivalent { clients } => {
+            if has_at_least_two_unique_clients(clients) {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+                behaviors.insert(OracleBehavior::ExactStateEquivalence);
+            }
         }
         TraceExpectation::ClientsNotEquivalent { .. } => {
             behaviors.insert(OracleBehavior::ExactStateNonEquivalence);
@@ -1241,6 +1322,7 @@ fn recommended_behaviors(stimulus: ScenarioStimulus) -> &'static [OracleBehavior
         | ScenarioStimulus::QueueDelay
         | ScenarioStimulus::QueueReorder => &[
             OracleBehavior::ClientConvergence,
+            OracleBehavior::ClientState,
             OracleBehavior::DeliveredPayload,
             OracleBehavior::AppInvalidated,
         ],
@@ -1808,6 +1890,26 @@ mod tests {
                     sync: crate::ScenarioRelaySyncModeV2::FullHistory,
                 },
             ),
+            (
+                ScenarioStimulus::OfflineReconnect,
+                ScenarioStep::ReconnectClient {
+                    client: "alice".into(),
+                },
+            ),
+            (
+                ScenarioStimulus::RelayHistoryControl,
+                ScenarioStep::ConfigureRelay {
+                    relay: "relay:shared".into(),
+                    order: crate::ScenarioRelayOrderV2::Natural,
+                    duplicate_copies: 1,
+                },
+            ),
+            (
+                ScenarioStimulus::RelayHistoryReconciliation,
+                ScenarioStep::ReconcileRelayHistories {
+                    relays: vec!["relay:a".into(), "relay:b".into()],
+                },
+            ),
         ]
     }
 
@@ -1864,24 +1966,6 @@ mod tests {
 
     #[test]
     fn post_fault_stimuli_require_post_fault_step_order() {
-        let pre_fault_only = bare_spec(
-            "oracle/pre-fault-only",
-            &["alice", "bob"],
-            vec![
-                ScenarioStep::ObserveExact {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
-                ScenarioStep::ProbeBidirectionalDecryptability {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
-                ScenarioStep::AwaitQuiescence {
-                    policy: Default::default(),
-                },
-                ScenarioStep::RestartClient {
-                    client: "alice".into(),
-                },
-            ],
-        );
         let outcomes = vec![
             TraceExpectation::ClientsConverged {
                 clients: vec!["alice".into(), "bob".into()],
@@ -1898,57 +1982,135 @@ mod tests {
                 clients: vec!["alice".into(), "bob".into()],
             },
         ];
-        let report = build_scenario_oracle_report(
-            &pre_fault_only,
-            None,
-            &outcomes,
-            &trace(Vec::new()),
-            &[],
-            &[],
+
+        for (stimulus, fault_step) in post_fault_step_cases() {
+            let pre_fault_only = bare_spec(
+                &format!("oracle/pre-fault-only-{stimulus:?}"),
+                &["alice", "bob"],
+                vec![
+                    ScenarioStep::ObserveExact {
+                        clients: vec!["alice".into(), "bob".into()],
+                    },
+                    ScenarioStep::ProbeBidirectionalDecryptability {
+                        clients: vec!["alice".into(), "bob".into()],
+                    },
+                    ScenarioStep::AwaitQuiescence {
+                        policy: Default::default(),
+                    },
+                    fault_step,
+                ],
+            );
+            let report = build_scenario_oracle_report(
+                &pre_fault_only,
+                None,
+                &outcomes,
+                &trace(Vec::new()),
+                &[],
+                &[],
+            );
+            assert!(
+                report
+                    .weak_oracle_warnings
+                    .iter()
+                    .any(|warning| warning.stimulus == stimulus),
+                "pre-fault observations/probes/quiescence must not satisfy {stimulus:?}: {:#?}",
+                report.weak_oracle_warnings
+            );
+
+            let mut partial_post_fault = pre_fault_only.clone();
+            partial_post_fault.steps.push(ScenarioStep::ObserveExact {
+                clients: vec!["alice".into()],
+            });
+            let partial_report = build_scenario_oracle_report(
+                &partial_post_fault,
+                None,
+                &[
+                    TraceExpectation::ClientsExactlyEquivalent {
+                        clients: vec!["alice".into(), "bob".into()],
+                    },
+                    TraceExpectation::NoPendingWork {
+                        clients: vec!["alice".into(), "bob".into()],
+                    },
+                ],
+                &trace(Vec::new()),
+                &[],
+                &[],
+            );
+            assert!(
+                partial_report
+                    .weak_oracle_warnings
+                    .iter()
+                    .any(|warning| warning.stimulus == stimulus),
+                "post-fault ObserveExact covering only alice must not satisfy bob's expectation for {stimulus:?}: {:#?}",
+                partial_report.weak_oracle_warnings
+            );
+
+            let mut complete_post_fault = pre_fault_only;
+            complete_post_fault.steps.push(ScenarioStep::ObserveExact {
+                clients: vec!["alice".into(), "bob".into()],
+            });
+            let complete_report = build_scenario_oracle_report(
+                &complete_post_fault,
+                None,
+                &outcomes,
+                &trace(Vec::new()),
+                &[],
+                &[],
+            );
+            assert!(
+                complete_report
+                    .weak_oracle_warnings
+                    .iter()
+                    .all(|warning| warning.stimulus != stimulus),
+                "post-fault ObserveExact covering all clients must satisfy {stimulus:?}: {:#?}",
+                complete_report.weak_oracle_warnings
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_observe_before_fault_is_not_credited_as_post_fault_convergence_after_observe_exact() {
+        // `ClientsConverged` evaluates against `client_legacy_observation`,
+        // which prefers the latest non-exact `Observe` and ignores a later
+        // `ObserveExact`. A pre-fault `Observe` + post-fault `ObserveExact`
+        // must therefore NOT let `ClientsConverged` satisfy the fault.
+        let spec = bare_spec(
+            "oracle/legacy-observe-before-restart",
+            &["alice", "bob"],
+            vec![
+                ScenarioStep::Observe {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+                ScenarioStep::RestartClient {
+                    client: "alice".into(),
+                },
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+            ],
         );
+        let outcomes = vec![TraceExpectation::ClientsConverged {
+            clients: vec!["alice".into(), "bob".into()],
+            epoch: None,
+            member_count: Some(2),
+        }];
+        let report =
+            build_scenario_oracle_report(&spec, None, &outcomes, &trace(Vec::new()), &[], &[]);
         assert!(
             report
                 .weak_oracle_warnings
                 .iter()
                 .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
-            "pre-fault observations/probes/quiescence must not satisfy Restart: {:#?}",
+            "ClientsConverged bound to pre-restart Observe must not satisfy Restart: {:#?}",
             report.weak_oracle_warnings
         );
 
-        let mut partial_post_fault = pre_fault_only.clone();
-        partial_post_fault.steps.push(ScenarioStep::ObserveExact {
-            clients: vec!["alice".into()],
-        });
-        let partial_report = build_scenario_oracle_report(
-            &partial_post_fault,
-            None,
-            &[
-                TraceExpectation::ClientsExactlyEquivalent {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
-                TraceExpectation::NoPendingWork {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
-            ],
-            &trace(Vec::new()),
-            &[],
-            &[],
-        );
-        assert!(
-            partial_report
-                .weak_oracle_warnings
-                .iter()
-                .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
-            "post-fault ObserveExact covering only alice must not satisfy bob's expectation: {:#?}",
-            partial_report.weak_oracle_warnings
-        );
-
-        let mut complete_post_fault = pre_fault_only;
-        complete_post_fault.steps.push(ScenarioStep::ObserveExact {
+        let mut with_post_legacy = spec;
+        with_post_legacy.steps.push(ScenarioStep::Observe {
             clients: vec!["alice".into(), "bob".into()],
         });
-        let complete_report = build_scenario_oracle_report(
-            &complete_post_fault,
+        let post_report = build_scenario_oracle_report(
+            &with_post_legacy,
             None,
             &outcomes,
             &trace(Vec::new()),
@@ -1956,12 +2118,157 @@ mod tests {
             &[],
         );
         assert!(
-            complete_report
+            post_report
                 .weak_oracle_warnings
                 .iter()
                 .all(|warning| warning.stimulus != ScenarioStimulus::Restart),
-            "post-fault ObserveExact covering all clients must satisfy Restart: {:#?}",
-            complete_report.weak_oracle_warnings
+            "post-restart Observe must satisfy ClientsConverged: {:#?}",
+            post_report.weak_oracle_warnings
+        );
+    }
+
+    #[test]
+    fn single_client_convergence_or_equivalence_does_not_satisfy_post_fault_recovery() {
+        let base_steps = vec![
+            ScenarioStep::RestartClient {
+                client: "alice".into(),
+            },
+            ScenarioStep::ObserveExact {
+                clients: vec!["alice".into()],
+            },
+        ];
+        for (label, outcomes) in [
+            (
+                "single-client ClientsConverged",
+                vec![TraceExpectation::ClientsConverged {
+                    clients: vec!["alice".into()],
+                    epoch: Some(1),
+                    member_count: Some(2),
+                }],
+            ),
+            (
+                "duplicate single-client ClientsConverged",
+                vec![TraceExpectation::ClientsConverged {
+                    clients: vec!["alice".into(), "alice".into()],
+                    epoch: Some(1),
+                    member_count: Some(2),
+                }],
+            ),
+            (
+                "single-client ClientsExactlyEquivalent",
+                vec![TraceExpectation::ClientsExactlyEquivalent {
+                    clients: vec!["alice".into()],
+                }],
+            ),
+        ] {
+            let spec = bare_spec(label, &["alice", "bob"], base_steps.clone());
+            let report =
+                build_scenario_oracle_report(&spec, None, &outcomes, &trace(Vec::new()), &[], &[]);
+            assert!(
+                report
+                    .weak_oracle_warnings
+                    .iter()
+                    .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
+                "{label} must not satisfy Restart: {:#?}",
+                report.weak_oracle_warnings
+            );
+        }
+
+        let single_client_assert_spec = bare_spec(
+            "oracle/single-client-exact-assert",
+            &["alice", "bob"],
+            vec![
+                ScenarioStep::RestartClient {
+                    client: "alice".into(),
+                },
+                ScenarioStep::Assert {
+                    assertion: crate::ScenarioAssertionV2::Exactly {
+                        predicate: crate::ScenarioPredicateV2::ClientsExactlyEquivalent {
+                            clients: vec!["alice".into()],
+                        },
+                    },
+                },
+            ],
+        );
+        let assert_report = build_scenario_oracle_report(
+            &single_client_assert_spec,
+            None,
+            &[],
+            &trace(Vec::new()),
+            &[],
+            &[],
+        );
+        assert!(
+            assert_report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::Restart),
+            "single-client ClientsExactlyEquivalent assert must not satisfy Restart: {:#?}",
+            assert_report.weak_oracle_warnings
+        );
+    }
+
+    #[test]
+    fn expected_trace_pending_work_after_advance_time_does_not_satisfy_virtual_time() {
+        let spec = bare_spec(
+            "oracle/expected-trace-pending-after-advance",
+            &["alice"],
+            vec![
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into()],
+                },
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into()],
+                },
+            ],
+        );
+        let mut pre_idle = observation("alice", 1, 1, "g");
+        pre_idle.canonical_state = Some(ConformanceCanonicalStateSnapshot::Live(Box::default()));
+        pre_idle.pending_work = Some(crate::PendingWorkObservation::default());
+
+        let mut post_busy = observation("alice", 1, 1, "g");
+        post_busy.canonical_state = Some(ConformanceCanonicalStateSnapshot::Live(Box::default()));
+        let busy = crate::PendingWorkObservation {
+            scenario_inputs_pending: 1,
+            ..Default::default()
+        };
+        post_busy.pending_work = Some(busy);
+
+        let busy_expected_trace = trace(vec![pre_idle.clone(), post_busy]);
+        let busy_report = build_scenario_oracle_report(
+            &spec,
+            Some(&busy_expected_trace),
+            &[],
+            &busy_expected_trace,
+            &[],
+            &[],
+        );
+        assert!(
+            busy_report
+                .weak_oracle_warnings
+                .iter()
+                .any(|warning| warning.stimulus == ScenarioStimulus::VirtualTimeAdvance),
+            "pre-advance empty pending_work must not satisfy AdvanceTime when post-advance snapshot still has pending work: {:#?}",
+            busy_report.weak_oracle_warnings
+        );
+
+        let idle_expected_trace = trace(vec![pre_idle.clone(), pre_idle]);
+        let idle_report = build_scenario_oracle_report(
+            &spec,
+            Some(&idle_expected_trace),
+            &[],
+            &idle_expected_trace,
+            &[],
+            &[],
+        );
+        assert!(
+            idle_report
+                .weak_oracle_warnings
+                .iter()
+                .all(|warning| warning.stimulus != ScenarioStimulus::VirtualTimeAdvance),
+            "post-advance idle exact snapshot in expected_trace must satisfy AdvanceTime: {:#?}",
+            idle_report.weak_oracle_warnings
         );
     }
 
