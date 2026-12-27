@@ -826,8 +826,8 @@ fn seed_group_maps(runtime: &mut UnitRuntime, groups: &[&GroupId]) {
             .component_migration_checked_at
             .insert(gid.clone(), Duration::from_secs(1));
         runtime
-            .account_devices_activation_due
-            .insert(gid.clone(), cgka_traits::Timestamp(50));
+            .account_devices_activation
+            .schedule(gid, cgka_traits::Timestamp(50));
         runtime.unread_welcome_groups.push(gid.clone());
         runtime.unread_expiry_groups.push(gid.clone());
     }
@@ -979,12 +979,8 @@ async fn forget_group_local_clears_all_group_scoped_runtime_maps() {
             .contains_key(&forgotten)
     );
     assert!(runtime.component_migration_checked_at.contains_key(&kept));
-    assert!(
-        !runtime
-            .account_devices_activation_due
-            .contains_key(&forgotten)
-    );
-    assert!(runtime.account_devices_activation_due.contains_key(&kept));
+    assert!(!runtime.account_devices_activation.is_scheduled(&forgotten));
+    assert!(runtime.account_devices_activation.is_scheduled(&kept));
     assert_eq!(runtime.unread_welcome_groups, vec![kept.clone()]);
     assert_eq!(runtime.unread_expiry_groups, vec![kept.clone()]);
     assert_eq!(
@@ -1143,7 +1139,7 @@ async fn forget_group_chain_local_scrubs_predecessor_and_head_in_one_wipe() {
     for hop in [&g1, &g2] {
         assert!(!runtime.pending_leaf_reconciliations.contains_key(hop));
         assert!(!runtime.component_migration_checked_at.contains_key(hop));
-        assert!(!runtime.account_devices_activation_due.contains_key(hop));
+        assert!(!runtime.account_devices_activation.is_scheduled(hop));
     }
     assert!(runtime.pending_leaf_reconciliations.contains_key(&kept));
     assert_eq!(runtime.unread_welcome_groups, vec![kept.clone()]);

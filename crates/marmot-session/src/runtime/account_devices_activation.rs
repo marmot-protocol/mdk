@@ -22,6 +22,8 @@
 //! on the component recheck's interval, except for a group that already has a
 //! due time, which is read on every pass until it is activated or refused.
 
+use std::collections::HashMap;
+
 use cgka_traits::engine::SendIntent;
 use cgka_traits::{EngineError, GroupId, Timestamp, TransportAdapter};
 
@@ -37,6 +39,36 @@ use crate::routing::TransportRoutingPolicy;
 /// together are paced across passes.
 const MAX_ACCOUNT_DEVICES_ACTIVATIONS_PER_PASS: usize = 1;
 
+/// Whether this device activates account-devices in eligible groups on its
+/// own, and when each group found eligible is due. In memory only.
+#[derive(Default)]
+pub(super) struct AccountDevicesActivation {
+    /// The host turns it on; off by default.
+    enabled: bool,
+    /// By the wall clock. Empty while it is off.
+    due: HashMap<GroupId, Timestamp>,
+}
+
+impl AccountDevicesActivation {
+    pub(super) fn schedule(&mut self, group_id: &GroupId, at: Timestamp) {
+        self.due.insert(group_id.clone(), at);
+    }
+
+    pub(super) fn is_scheduled(&self, group_id: &GroupId) -> bool {
+        self.due.contains_key(group_id)
+    }
+
+    pub(super) fn forget_group(&mut self, group_id: &GroupId) {
+        self.due.remove(group_id);
+    }
+
+    /// Forget every group that is not one of `live_groups`.
+    pub(super) fn retain_groups(&mut self, live_groups: &[GroupId]) {
+        self.due
+            .retain(|group_id, _| live_groups.contains(group_id));
+    }
+}
+
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
     A: TransportAdapter,
@@ -47,15 +79,15 @@ where
     /// Off forgets every due time; a group still eligible when it is turned
     /// on again draws a new delay.
     pub fn set_account_devices_auto_activation(&mut self, enabled: bool) {
-        self.account_devices_auto_activation = enabled;
+        self.account_devices_activation.enabled = enabled;
         if !enabled {
-            self.account_devices_activation_due.clear();
+            self.account_devices_activation.due.clear();
         }
     }
 
     /// Whether automatic account-devices activation is on.
     pub fn account_devices_auto_activation(&self) -> bool {
-        self.account_devices_auto_activation
+        self.account_devices_activation.enabled
     }
 
     /// Note `group_id`'s eligibility, read on the component recheck
@@ -69,8 +101,8 @@ where
         now: Timestamp,
         recheck: bool,
     ) -> AccountResult<()> {
-        if !self.account_devices_auto_activation
-            || (!recheck && !self.account_devices_activation_due.contains_key(group_id))
+        if !self.account_devices_activation.enabled
+            || (!recheck && !self.account_devices_activation.is_scheduled(group_id))
         {
             return Ok(());
         }
@@ -81,7 +113,7 @@ where
             return Ok(());
         };
         if group.is_terminal() || group.unrecoverable {
-            self.account_devices_activation_due.remove(group_id);
+            self.account_devices_activation.forget_group(group_id);
             return Ok(());
         }
         let Some(refusal) = skips_group_this_tick(
@@ -93,21 +125,20 @@ where
             return Ok(());
         };
         if refusal.is_some() {
-            self.account_devices_activation_due.remove(group_id);
+            self.account_devices_activation.forget_group(group_id);
             return Ok(());
         }
         // A group that cannot take a commit from this device now, its own
         // activation still pending included, is noticed on a later recheck,
         // so an activation given up after a long wait gets a full new delay.
-        if !self.account_devices_activation_due.contains_key(group_id)
+        if !self.account_devices_activation.is_scheduled(group_id)
             && self.device_group_takes_commit(group_id, &[])?
         {
             let delay_ms = self
                 .entropy
                 .sample_inclusive(0, self.maintenance_timing.activation_delay_max_ms());
             let at = Timestamp(now.0.saturating_add(delay_ms.div_ceil(1_000)));
-            self.account_devices_activation_due
-                .insert(group_id.clone(), at);
+            self.account_devices_activation.schedule(group_id, at);
         }
         Ok(())
     }
@@ -122,12 +153,13 @@ where
         held: &[GroupId],
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if !self.account_devices_auto_activation || self.maintenance_is_paused() {
+        if !self.account_devices_activation.enabled || self.maintenance_is_paused() {
             return Ok(());
         }
         let now = self.wall_clock.now();
         let mut due: Vec<_> = self
-            .account_devices_activation_due
+            .account_devices_activation
+            .due
             .iter()
             .filter(|(_, at)| **at <= now)
             .map(|(group_id, at)| (*at, group_id.clone()))
@@ -143,7 +175,7 @@ where
             if !staying || !self.device_group_takes_commit(&group_id, held)? {
                 continue;
             }
-            self.account_devices_activation_due.remove(&group_id);
+            self.account_devices_activation.forget_group(&group_id);
             sent += 1;
             let result = boxed(|| {
                 self.send(SendIntent::EnableAccountDevices {
@@ -174,10 +206,10 @@ where
         held: &[(GroupId, Timestamp)],
         due: &mut MaintenanceDue,
     ) {
-        if !self.account_devices_auto_activation {
+        if !self.account_devices_activation.enabled {
             return;
         }
-        for (group_id, at) in &self.account_devices_activation_due {
+        for (group_id, at) in &self.account_devices_activation.due {
             if matches!(self.departure_pending(group_id), Ok(true)) {
                 continue;
             }
