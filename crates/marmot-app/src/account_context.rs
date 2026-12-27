@@ -4,11 +4,23 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nostr_directory::DirectoryCache;
-use storage_sqlite::SqliteAccountStorage;
+use storage_sqlite::{SqliteAccountStorage, StorageWorkObserver};
+use tokio::sync::watch;
 
 use crate::media::legacy_migration::SharedLegacyMigration;
 use crate::moderation_reports::AccountSlot;
 use crate::{AccountMediaStore, AccountOpenProgress, MarmotApp, TimelineReadPolicy, lock};
+
+/// Monotonic per-account counters bumped strictly post-commit when SQLite
+/// triggers observe new `attachment_worker_demand` rows or `media_files` /
+/// `attachment_partial` deletions (mdk#2923, mdk#3265). Monotonic counters let
+/// concurrent commits across the account's connections coalesce without losing
+/// either class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StorageWorkCounters {
+    pub(crate) attachment_demand: u64,
+    pub(crate) media_cleanup: u64,
+}
 
 /// What this process holds in memory for one account of its home. New state of
 /// one account is a field here, not another map on `MarmotAppInner`.
@@ -33,6 +45,9 @@ pub(crate) struct AccountContext {
     /// See [`MarmotApp::account_open_progress`].
     pub(crate) open_progress: Arc<AccountOpenProgress>,
     pub(crate) moderation_reports: Arc<AccountSlot>,
+    /// Coalesced post-commit storage-work wakeup channel for this account's
+    /// worker (mdk#2923, mdk#3265).
+    pub(crate) storage_work: watch::Sender<StorageWorkCounters>,
     pub(crate) open: OpenAccount,
 }
 
@@ -153,6 +168,40 @@ impl MarmotApp {
                 ..AccountContext::default()
             });
         }
+    }
+
+    /// Post-commit observer wired onto every `SqliteAccountStorage` opened for
+    /// `label`. Never locks SQLite or blocks; only advances the per-account
+    /// monotonic watch counters.
+    pub(crate) fn storage_work_observer(&self, label: &str) -> StorageWorkObserver {
+        let sender = self.account_context(label).storage_work.clone();
+        Arc::new(move |signal| {
+            if signal.is_empty() {
+                return;
+            }
+            sender.send_modify(|counters| {
+                if signal.attachment_demand {
+                    counters.attachment_demand = counters.attachment_demand.wrapping_add(1);
+                }
+                if signal.media_cleanup {
+                    counters.media_cleanup = counters.media_cleanup.wrapping_add(1);
+                }
+            });
+        })
+    }
+
+    pub(crate) fn subscribe_storage_work(
+        &self,
+        label: &str,
+    ) -> watch::Receiver<StorageWorkCounters> {
+        self.account_context(label).storage_work.subscribe()
+    }
+
+    pub(crate) fn storage_work_media_cleanup(&self, label: &str) -> u64 {
+        self.account_context(label)
+            .storage_work
+            .borrow()
+            .media_cleanup
     }
 }
 

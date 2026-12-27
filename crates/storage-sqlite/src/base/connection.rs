@@ -160,16 +160,27 @@ fn sqlite_error_kind(error: &rusqlite::Error) -> &'static str {
 /// that the slot is occupied, so the deref is infallible for the guard's
 /// lifetime.
 pub struct ConnectionGuard<'a> {
-    guard: MutexGuard<'a, Option<rusqlite::Connection>>,
+    guard: Option<MutexGuard<'a, Option<rusqlite::Connection>>>,
     hooks: &'a OnceLock<ConnectionHooks>,
 }
+
+/// Callback returned by [`ReleaseHook`] to run immediately after the
+/// connection mutex is unlocked.
+pub(crate) type PostReleaseCallback = Box<dyn FnOnce()>;
+
+/// Hook run while the connection is still held just before a [`ConnectionGuard`]
+/// releases it.
+pub(crate) type ReleaseHook =
+    Box<dyn Fn(&rusqlite::Connection) -> Option<PostReleaseCallback> + Send + Sync>;
 
 /// What a connection runs on the side of its work; see
 /// [`CloseableConnection::set_hooks`]. Each runs with the connection still
 /// held and must not lock it.
 pub(crate) struct ConnectionHooks {
-    /// Each time a guard releases the connection.
-    pub(crate) release: Box<dyn Fn(&rusqlite::Connection) + Send + Sync>,
+    /// Each time a guard releases the connection (with the connection still
+    /// held). May return a post-release callback that runs immediately after
+    /// the connection mutex is unlocked.
+    pub(crate) release: ReleaseHook,
     /// For each [`HooklessMove`] the connection makes, before any check on
     /// another connection can see it: just before a truncate, just after a
     /// `VACUUM` (with the guard still held), and in a drop before the
@@ -201,8 +212,14 @@ pub(crate) enum HooklessMove {
 
 impl Drop for ConnectionGuard<'_> {
     fn drop(&mut self) {
-        if let (Some(hooks), Some(connection)) = (self.hooks.get(), self.guard.as_ref()) {
-            (hooks.release)(connection);
+        let after_unlock = self
+            .hooks
+            .get()
+            .zip(self.guard.as_ref().and_then(|guard| guard.as_ref()))
+            .and_then(|(hooks, connection)| (hooks.release)(connection));
+        drop(self.guard.take());
+        if let Some(callback) = after_unlock {
+            callback();
         }
     }
 }
@@ -247,6 +264,7 @@ impl Deref for ConnectionGuard<'_> {
     fn deref(&self) -> &Self::Target {
         self.guard
             .as_ref()
+            .and_then(|guard| guard.as_ref())
             .expect("connection guard outlived its checked slot")
     }
 }
@@ -255,6 +273,7 @@ impl DerefMut for ConnectionGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.guard
             .as_mut()
+            .and_then(|guard| guard.as_mut())
             .expect("connection guard outlived its checked slot")
     }
 }
@@ -398,7 +417,7 @@ impl CloseableConnection {
             return Err(StorageError::Closed(self.closed_detail.to_string()));
         }
         Ok(Some(ConnectionGuard {
-            guard,
+            guard: Some(guard),
             hooks: &self.hooks,
         }))
     }
@@ -419,7 +438,7 @@ impl CloseableConnection {
             return Err(StorageError::Closed(self.closed_detail.to_string()));
         }
         Ok(Some(ConnectionGuard {
-            guard,
+            guard: Some(guard),
             hooks: &self.hooks,
         }))
     }
@@ -438,7 +457,7 @@ impl CloseableConnection {
             return Err(StorageError::Closed(self.closed_detail.to_string()));
         }
         Ok(ConnectionGuard {
-            guard,
+            guard: Some(guard),
             hooks: &self.hooks,
         })
     }

@@ -910,11 +910,19 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   legacy bodies or legacy uploads, no database-held avatars, the startup truncate, an incremental database), keyed to
   `connection_serial` so another opened database derives it again. Deferred outcomes never latch: keep-media `more`
   reruns the batch on the next tick, an owed WAL truncate is retried hourly or after a media-row deletion
-  (`media_cleanup_epoch`), and the compaction check runs on every batch while a migration is owed, otherwise hourly or
-  after a deletion. The startup truncate runs on the first batch. The media sweep runs to completion at ownership, then
-  only after a deletion on this connection, another connection's commit (`foreign_commit_version`), a failed
-  best-effort unlink (`MediaStore::take_sweep_owed`, which restarts the pass from the start, since its file may lie
-  behind the cursor) or an unfinished batch. A failed batch owes a full rescan from
+  (`media_cleanup_epoch` or the per-account post-commit `storage_work` counter across any account connection), and the
+  compaction check runs on every batch while a migration is owed, otherwise hourly or after a deletion. The startup
+  truncate runs on the first batch. Both `account_storage` and `engine_storage` install the post-commit storage-work
+  observer (`SqliteAccountStorage::set_storage_work_observer`) into `AccountContext::storage_work` so committed
+  `attachment_worker_demand` inserts/updates wake `AttachmentPass` and committed `media_files` / `attachment_partial`
+  deletions wake `AttachmentPass` and (when maintenance is not paused) `Housekeeping`. The media sweep runs to
+  completion at ownership, then only after a deletion on this connection, a per-account post-commit media deletion,
+  another connection's commit (`foreign_commit_version`), a failed best-effort unlink (`MediaStore::take_sweep_owed`,
+  which restarts the pass from the start, since its file may lie behind the cursor) or an unfinished batch; a new
+  deletion or foreign commit arriving while a bounded pass is unfinished lets the current pass finish first and queues
+  one follow-up pass from the start once it completes (preserving forward progress on busy accounts and the hourly
+  limit on failed rescans; after a failed batch, the owed hourly rescan covers files in already-visited shards). A
+  failed batch owes a full rescan from
   the start (`MediaStore::restart_sweep`) on the next hourly recheck, never a retry every tick. Keep new idle paths
   read-only until they find work.
 - `media/handoff.rs` owns handoff leases (mdk#2314 step 4): the only plaintext attachment files MDK writes, decrypted from a

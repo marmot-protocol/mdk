@@ -216,12 +216,25 @@ pub(super) struct HousekeepingLatches {
     /// The deletion count the last housekeeping batch saw: a deletion frees
     /// pages, so reclaim checks again.
     batch_cleanup_seen: Option<i64>,
+    /// The per-account post-commit media-cleanup counter last observed by the
+    /// housekeeping batch, covering deletions across any connection to this
+    /// account's database (mdk#2923, mdk#3265).
+    batch_storage_work_seen: u64,
     /// The deletion count, and the other-connection commit count, the last
     /// media sweep started from. `None` means a sweep is owed.
     sweep_cleanup_seen: Option<i64>,
     sweep_foreign_seen: Option<i64>,
+    /// The per-account post-commit media-cleanup counter last observed by the
+    /// media sweep.
+    sweep_storage_work_seen: u64,
     /// The last sweep batch did not reach the end of the store, or failed.
     sweep_unfinished: Arc<std::sync::atomic::AtomicBool>,
+    /// A deletion or foreign commit arrived while a bounded sweep pass was
+    /// already in progress. Let the current pass finish for guaranteed forward
+    /// progress, then run one fresh full pass from the start (since
+    /// `MediaStore::sweep` resets its cursor at `report.complete`) so files in
+    /// already-visited shards are reached without resetting `sweep_rescan`.
+    sweep_again: Arc<std::sync::atomic::AtomicBool>,
     /// A batch failed. Its cursor may have moved past what it failed on, so
     /// a full pass from the start is owed. Finishing the current pass does
     /// not clear it; only starting that rescan does.
@@ -251,17 +264,41 @@ impl HousekeepingLatches {
     fn done(flag: &std::sync::atomic::AtomicBool) -> bool {
         flag.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    pub(in crate::runtime::account_worker) fn needs_sweep_for_storage_work(
+        &self,
+        media_cleanup: u64,
+    ) -> bool {
+        self.sweep_cleanup_seen.is_none() || self.sweep_storage_work_seen != media_cleanup
+    }
+
+    pub(in crate::runtime::account_worker) fn needs_housekeeping_for_storage_work(
+        &self,
+        media_cleanup: u64,
+    ) -> bool {
+        self.batch_cleanup_seen.is_none() || self.batch_storage_work_seen != media_cleanup
+    }
 }
 
 /// Starts a media sweep on the blocking pool unless one is still running:
 /// to completion when the worker takes ownership, otherwise one batch, and
 /// then only while something may have left work for it (mdk#2923 §4):
-/// - this connection deleted a `media_files` or `attachment_partial` row,
-///   which can leave a file with no row;
+/// - this connection deleted a `media_files` or `attachment_partial` row
+///   (`media_cleanup_epoch`), or any connection to this account's database
+///   committed such a deletion (`storage_work_cleanup`), which can leave a
+///   file with no row;
 /// - another connection or process committed (`PRAGMA data_version`);
 /// - the media store reports a best-effort unlink, truncate or abandon that
 ///   failed;
 /// - the last batch did not reach the end of the store, or failed.
+///
+/// If a new deletion or foreign commit arrives while an earlier bounded pass
+/// is still unfinished, the current pass finishes first (so busy accounts
+/// always make forward progress) and one follow-up pass runs from the start
+/// once it completes so files in already-visited shards are not stranded
+/// behind the cursor. After a failed batch (which clears `sweep_unfinished`
+/// and schedules a full rescan on the hourly recheck), the owed hourly rescan
+/// covers files in already-visited shards without breaking the hourly limit.
 ///
 /// A crash leaves its orphans to the sweep that runs when the next worker
 /// takes ownership.
@@ -269,6 +306,7 @@ fn spawn_media_sweep(
     admission: &mut Admission,
     storage: &SqliteAppStorage,
     media: AccountMediaStore,
+    storage_work_cleanup: u64,
     until_complete: bool,
     telemetry: &marmot_observability::PerformanceRecorder,
 ) {
@@ -299,27 +337,38 @@ fn spawn_media_sweep(
     // A failed unlink, truncate or abandon may have left its file behind the
     // cursor of a pass in progress, so it owes a pass from the start.
     let store_owed = media.take_sweep_owed();
+    let unfinished = latches.sweep_unfinished.load(Ordering::Acquire);
+    let deletion_or_foreign_changed = (cleanup.is_none() || cleanup != latches.sweep_cleanup_seen)
+        || (foreign.is_none() || foreign != latches.sweep_foreign_seen)
+        || (latches.sweep_storage_work_seen != storage_work_cleanup);
     let owed = until_complete
         | rescan_now
         | store_owed
-        | latches.sweep_unfinished.load(Ordering::Acquire)
+        | unfinished
         | latches.sweep_cleanup_seen.is_none()
-        | (cleanup.is_none() || cleanup != latches.sweep_cleanup_seen)
-        | (foreign.is_none() || foreign != latches.sweep_foreign_seen);
+        | deletion_or_foreign_changed;
     if !owed {
         return;
     }
     latches.sweep_cleanup_seen = cleanup;
     latches.sweep_foreign_seen = foreign;
-    // Each is a full pass from the start, which is what was owed. The
-    // cursor restart takes the store's sweep lock, which an earlier batch
-    // may still hold, so it runs on the blocking pool with the sweep.
+    latches.sweep_storage_work_seen = storage_work_cleanup;
+    // Each of these three requires an immediate restart from the start of the
+    // store. The cursor restart takes the store's sweep lock, which an earlier
+    // batch may still hold, so it runs on the blocking pool with the sweep.
+    // A deletion or foreign commit arriving mid-pass instead queues one
+    // follow-up pass once the current pass finishes, preserving forward
+    // progress on busy accounts and keeping `sweep_rescan`'s hourly limit.
     let restart = rescan_now || until_complete || store_owed;
     if restart {
         latches.sweep_rescan.store(false, Ordering::Release);
         latches.sweep_rescan_due = None;
+        latches.sweep_again.store(false, Ordering::Release);
+    } else if unfinished && deletion_or_foreign_changed {
+        latches.sweep_again.store(true, Ordering::Release);
     }
     let unfinished = latches.sweep_unfinished.clone();
+    let sweep_again = latches.sweep_again.clone();
     let rescan = latches.sweep_rescan.clone();
     let cancel = admission.tasks.token();
     // Timed on the blocking pool (mdk#2923); a batch that never runs or
@@ -340,7 +389,12 @@ fn spawn_media_sweep(
             match media.sweep(MEDIA_SWEEP_BATCH) {
                 Ok(report) if until_complete && !report.complete => {}
                 Ok(report) => {
-                    unfinished.store(!report.complete, Ordering::Release);
+                    let still_unfinished = if report.complete {
+                        sweep_again.swap(false, Ordering::AcqRel)
+                    } else {
+                        true
+                    };
+                    unfinished.store(still_unfinished, Ordering::Release);
                     break TelemetryOutcome::Success;
                 }
                 Err(_) => {
@@ -348,6 +402,7 @@ fn spawn_media_sweep(
                     // repeat every 15 s. A full rescan is owed instead, on
                     // the next recheck.
                     unfinished.store(false, Ordering::Release);
+                    sweep_again.store(false, Ordering::Release);
                     rescan.store(true, Ordering::Release);
                     tracing::warn!(target: "marmot_app::runtime", method = "media_sweep",
                         "media store sweep deferred");
@@ -473,13 +528,19 @@ pub(super) fn spawn_legacy_migration(
     let recheck = !maintenance_paused
         && (was_paused_interrupted || latches.recheck_due.is_none_or(|due| now >= due));
     // A deletion frees pages: reclaim checks again. A failed read counts as
-    // one, so the batch still runs. While paused, leave `batch_cleanup_seen`
-    // untouched so deletions during pause are still noticed on resume.
+    // one, so the batch still runs. Sample the per-account counter before
+    // reading `media_cleanup_epoch` so a concurrent commit landing in between
+    // stays unseen. While paused, leave both untouched so deletions during
+    // pause are still noticed on resume.
+    let storage_work_cleanup =
+        (!maintenance_paused).then(|| client.app.storage_work_media_cleanup(&client.state.label));
     let cleanup = (!maintenance_paused)
         .then(|| app_storage.media_cleanup_epoch().ok())
         .flatten();
-    let deleted =
-        !maintenance_paused && (cleanup.is_none() || cleanup != latches.batch_cleanup_seen);
+    let deleted = !maintenance_paused
+        && (cleanup.is_none()
+            || cleanup != latches.batch_cleanup_seen
+            || storage_work_cleanup.is_some_and(|seen| seen != latches.batch_storage_work_seen));
     // An owed WAL truncate is not a trigger of its own: every batch retries
     // it, so it waits for the hourly recheck or a deletion. A reader that
     // keeps blocking it then costs one batch per recheck, not one per tick.
@@ -492,6 +553,9 @@ pub(super) fn spawn_legacy_migration(
     }
     if !maintenance_paused {
         latches.batch_cleanup_seen = cleanup;
+        if let Some(seen) = storage_work_cleanup {
+            latches.batch_storage_work_seen = seen;
+        }
     }
     if recheck {
         latches.recheck_due = Some(now + HOUSEKEEPING_RECHECK_INTERVAL);
@@ -1127,12 +1191,15 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
         task.as_ref().is_some_and(|task| !task.is_finished())
     };
     let latches = &admission.latches;
-    // A media sweep batch wakes nothing when it ends, and a failed sweep
-    // batch owes a rescan the next pass schedules: poll for those. An upload
-    // promotion's completion wakes the worker itself (#3374).
+    let storage_work_cleanup = client.app.storage_work_media_cleanup(&client.state.label);
+    // A media sweep batch wakes nothing when it ends, a deletion that arrived
+    // while a sweep was running still owes a sweep after it finishes, and a
+    // failed sweep batch owes a rescan the next pass schedules: poll for those.
+    // An upload promotion's completion wakes the worker itself (#3374).
     let polling = work.polling
         || running(&admission.media_sweep)
         || latches.sweep_unfinished.load(Ordering::Acquire)
+        || latches.sweep_storage_work_seen != storage_work_cleanup
         || (latches.sweep_rescan.load(Ordering::Acquire) && latches.sweep_rescan_due.is_none());
     PassWork {
         now: scheduler_now(client),
@@ -1201,7 +1268,8 @@ pub(super) fn pass_owed_now(client: &AppClient, admission: &Admission) -> bool {
 /// flagged compaction or a running batch needs the next look in 15 s, as the
 /// tick gave it; `at` for the earliest deadline (the keep-media sweep, the
 /// hourly recheck, a compaction retry), due now when not yet set (a fresh
-/// worker); and `cleanup_changed` when this connection deleted media rows
+/// worker); and `cleanup_changed` when this connection (`media_cleanup_epoch`)
+/// or any account connection (`storage_work_media_cleanup`) deleted media rows
 /// since the last batch. `None` when the batch cannot run (cursors frozen);
 /// storage that cannot be opened polls, so the job retries.
 struct HousekeepingWork {
@@ -1263,8 +1331,10 @@ fn housekeeping_work(
     .flatten()
     .min();
     // A failed read counts as a change, as the batch counts it.
-    let cleanup_changed =
-        storage.app_storage().media_cleanup_epoch().ok() != latches.batch_cleanup_seen;
+    let storage_work_cleanup = client.app.storage_work_media_cleanup(&client.state.label);
+    let cleanup_changed = storage.app_storage().media_cleanup_epoch().ok()
+        != latches.batch_cleanup_seen
+        || latches.batch_storage_work_seen != storage_work_cleanup;
     Some(HousekeepingWork {
         poll,
         at,
@@ -1292,7 +1362,7 @@ pub(super) fn housekeeping_reason(client: &AppClient, admission: &Admission) -> 
         "migration_running={} keep_media_more={} legacy_bodies_owed={} \
          database_avatars_owed={} startup_wal_owed={} compaction_flagged={} \
          keep_media_due={:?} recheck_due={:?} compaction_retry={:?} \
-         cleanup_epoch_changed={}",
+         cleanup_epoch_changed={}, storage_work_cleanup_changed={}",
         admission
             .legacy_migration
             .as_ref()
@@ -1311,6 +1381,8 @@ pub(super) fn housekeeping_reason(client: &AppClient, admission: &Admission) -> 
             .map_or(true, |storage| {
                 storage.app_storage().media_cleanup_epoch().ok() != latches.batch_cleanup_seen
             }),
+        latches.batch_storage_work_seen
+            != client.app.storage_work_media_cleanup(&client.state.label),
     )
 }
 
@@ -1416,12 +1488,14 @@ fn maintain(
         });
     }
     // Reclaim whatever a crash left in the media store before new work.
+    let storage_work_cleanup = client.app.storage_work_media_cleanup(&client.state.label);
     spawn_media_sweep(
         admission,
         &app_storage,
         client
             .app
             .account_media_store(&client.state.label, storage)?,
+        storage_work_cleanup,
         first_sweep,
         shared.observer.performance(),
     );

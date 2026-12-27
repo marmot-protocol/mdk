@@ -1234,6 +1234,9 @@ async fn run_app_runtime_account_worker(
         .inner
         .presentation_signals
         .subscribe_account_work(&account_label);
+    let mut storage_work_wakeups = app.subscribe_storage_work(&account_label);
+    let mut storage_work_open = true;
+    let mut seen_storage_work = *storage_work_wakeups.borrow_and_update();
     let mut presentation_due = true;
     let mut avatar_due = true;
     // Recovery and post-join work run on their own wakes and deadlines;
@@ -3348,6 +3351,9 @@ async fn run_app_runtime_account_worker(
                             RetainedSendWake::BelowQuorum,
                             "reopen_retained_send_wake",
                         );
+                        storage_work_wakeups = app.subscribe_storage_work(&account_label);
+                        storage_work_open = true;
+                        seen_storage_work = *storage_work_wakeups.borrow_and_update();
                         let submission_woke =
                             local_submission_wakeups.has_changed().unwrap_or(false);
                         if submission_woke {
@@ -3424,6 +3430,45 @@ async fn run_app_runtime_account_worker(
                     presentation_due = true;
                     avatar_due = true;
                     schedule.wake(schedule::Job::AttachmentPass);
+                }
+            }
+            result = storage_work_wakeups.changed(), if storage_work_open => {
+                match result {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        client.note_read_state_wake();
+                        let current = *storage_work_wakeups.borrow_and_update();
+                        let attachment_demand =
+                            current.attachment_demand != seen_storage_work.attachment_demand;
+                        let media_cleanup =
+                            current.media_cleanup != seen_storage_work.media_cleanup;
+                        seen_storage_work = current;
+                        if attachment_demand {
+                            schedule.wake(schedule::Job::AttachmentPass);
+                        }
+                        if media_cleanup && !startup_draining {
+                            if attachment_admission
+                                .latches
+                                .needs_sweep_for_storage_work(current.media_cleanup)
+                            {
+                                schedule.wake(schedule::Job::AttachmentPass);
+                            }
+                            if !maintenance_paused
+                                && attachment_admission
+                                    .latches
+                                    .needs_housekeeping_for_storage_work(current.media_cleanup)
+                            {
+                                schedule.wake(schedule::Job::Housekeeping);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Removing the account replaces its AccountContext
+                        // (mdk#5087) and drops this sender while the worker is
+                        // tearing down; stop polling the closed receiver so the
+                        // select loop cannot spin before cancellation fires.
+                        storage_work_open = false;
+                    }
                 }
             }
             _ = tokio::task::yield_now(), if presentation_due => {
@@ -10471,6 +10516,7 @@ mod tests {
     mod selective_history_tests;
     #[cfg(feature = "test-policy-overrides")]
     mod sign_in_read_tests;
+    mod storage_work_wake_tests;
     mod welcome_route_lookup_tests;
     pub(super) mod welcome_wave_tests;
     mod worker_recovery_resume_tests;
