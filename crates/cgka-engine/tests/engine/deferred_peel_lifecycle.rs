@@ -36,7 +36,7 @@ use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::storage::{
     ConvergencePassStorage, DeferredPeelGeneration, DeferredPeelGenerationStorage, MessageStorage,
-    OutboundIntentStorage, StorageError,
+    OutboundIntentStorage, StorageError, StorageProvider,
 };
 use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -1946,13 +1946,15 @@ fn peel_deferred_rows_capped_per_group_under_flood() {
         "overflow input must not be persisted"
     );
 
-    // While the cap remains full, same-id redelivery re-attempts the peel and
-    // is cap-dropped again; it is not poisoned as terminal AlreadySeen.
+    // While the cap remains full under unchanged state, same-id redelivery
+    // skips re-peeling and is cap-refused again; it is not poisoned as terminal
+    // AlreadySeen (mdk#3591).
     let attempts_before_redelivery = carol_peeler.attempts_for(&overflow.id);
     assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
     assert_eq!(
         carol_peeler.attempts_for(&overflow.id),
-        attempts_before_redelivery + 1
+        attempts_before_redelivery
     );
 
     // Catch up to the sender epoch and drain the retained backlog. The exact
@@ -2658,6 +2660,76 @@ fn live_peel_cache_invalidation() {
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), epoch);
     assert_eq!(carol.group_context(&group_id).unwrap().epoch(), epoch);
+
+    // Same-name anchor replacement (with genuinely different bytes: replacing a
+    // past-epoch anchor with the current live state) and anchor pruning must
+    // invalidate the per-group capacity-refusal cache for the exact same
+    // refused transport id while capacity stays full (mdk#3591).
+    let (mut carol, storage, group_id, parked, _) = carol_parked_behind_withheld_epochs(1, 1);
+    let epoch = carol.epoch(&group_id).unwrap();
+    let anchors: Vec<_> = storage
+        .list_group_snapshots(&group_id)
+        .unwrap()
+        .into_iter()
+        .filter(|name| {
+            name.strip_prefix("openmls-retained-anchor-")
+                .and_then(|suffix| suffix.parse::<u64>().ok())
+                .is_some_and(|anchor_epoch| anchor_epoch < epoch.0)
+        })
+        .collect();
+    assert!(!anchors.is_empty());
+
+    let retained_rows = deferred_rows(&storage, &group_id).len();
+    carol.set_deferred_peel_limits_for_tests(retained_rows, usize::MAX, usize::MAX);
+
+    let mut refused = parked[0].clone();
+    refused.id = hash_id(b"same-refused-id-across-anchor-mutations");
+    assert!(capacity_refused(carol.ingest(refused.clone()).unwrap()));
+    let after_first_refusal = carol.engine_metrics().past_peel_context_derivations;
+
+    // Unchanged state: redelivering the exact same id skips peeling.
+    assert!(capacity_refused(carol.ingest(refused.clone()).unwrap()));
+    assert_eq!(
+        carol.engine_metrics().past_peel_context_derivations,
+        after_first_refusal
+    );
+
+    // Replace the past-epoch anchor under the SAME name with the current epoch's
+    // bytes while capacity stays full: the exact same refused id must re-peel
+    // and re-derive the replaced anchor.
+    storage
+        .create_group_state_snapshot(&group_id, &anchors[0])
+        .unwrap();
+    assert!(capacity_refused(carol.ingest(refused.clone()).unwrap()));
+    let after_refused_replacement = carol.engine_metrics().past_peel_context_derivations;
+    assert_eq!(
+        after_refused_replacement - after_first_refusal,
+        1,
+        "same-name anchor replacement must re-peel and re-derive for the exact same refused id"
+    );
+
+    // Pruning the anchor while full must also invalidate the cached refusal.
+    storage
+        .release_group_snapshot(&group_id, &anchors[0])
+        .unwrap();
+    assert!(capacity_refused(carol.ingest(refused.clone()).unwrap()));
+    assert_eq!(
+        carol.engine_metrics().past_peel_context_derivations,
+        after_refused_replacement,
+        "pruning drops the released anchor without re-deriving it"
+    );
+
+    // Re-adding the anchor under the same name proves the pruned-state refusal
+    // was re-stamped against the pruned anchor set and re-peels on change.
+    storage
+        .create_group_state_snapshot(&group_id, &anchors[0])
+        .unwrap();
+    assert!(capacity_refused(carol.ingest(refused).unwrap()));
+    assert_eq!(
+        carol.engine_metrics().past_peel_context_derivations,
+        after_refused_replacement + 1,
+        "re-adding an anchor must invalidate the pruned-state refusal cache"
+    );
 }
 
 /// Advancing the canonical epoch captures one new retained anchor and leaves
@@ -5429,5 +5501,519 @@ fn deferred_peel_unattempted_row_at_same_epoch_tries_peel_before_residence_evict
     assert_eq!(
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
         None
+    );
+}
+
+/// Regression test for mdk#3591: while a stalled group sits at deferred-peel
+/// capacity under unchanged group state, redelivering an already-refused event
+/// returns `ResourceRefused` with `last_ingest_left_object_unpersisted() == true`
+/// without calling the peeler again. Unseen events (such as the missing
+/// unlocking commit) still peel normally, and recovery-context/policy
+/// invalidation or epoch advance re-enables peeling for the refused id.
+#[test]
+fn capacity_refused_redelivery_skips_peeler_until_epoch_or_recovery_context_changes() {
+    let (mut alice, mut carol, carol_storage, carol_peeler, group_id, commit2, commit3) =
+        carol_behind_two_epochs();
+    carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
+
+    let first = send_app(&mut alice, &group_id, "fills-row-cap");
+    assert_deferred(carol.ingest(first).unwrap());
+
+    let overflow = send_app(&mut alice, &group_id, "refused-at-cap");
+    for attempt in 0..10 {
+        let outcome = carol.ingest(overflow.clone()).unwrap();
+        assert!(
+            capacity_refused(outcome),
+            "delivery {attempt} at full cap must return ResourceRefused"
+        );
+        assert!(
+            carol.last_ingest_left_object_unpersisted(),
+            "delivery {attempt} must preserve retryable-unpersisted contract"
+        );
+        assert!(matches!(
+            carol_storage.get_message(&overflow.id),
+            Err(StorageError::NotFound)
+        ));
+    }
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow.id),
+        1,
+        "10 deliveries under unchanged state must peel the refused event only once"
+    );
+
+    // Invalidating recovery/candidate contexts without advancing the epoch must
+    // clear the refusal cache so the next delivery peels again.
+    carol
+        .set_group_convergence_policy(
+            &group_id,
+            CanonicalizationPolicy {
+                settlement_quiescence_ms: 0,
+                ..CanonicalizationPolicy::default()
+            },
+        )
+        .unwrap();
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow.id),
+        2,
+        "invalidating recovery contexts must re-enable peeling for the refused id"
+    );
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow.id),
+        2,
+        "re-refusal under the new unchanged state must re-cache the id"
+    );
+
+    // Adding and pruning a retained anchor without touching
+    // `invalidate_deferred_peel_candidate_cache` must invalidate the refusal
+    // cache and re-peel the exact same refused id (same-name byte replacement
+    // is covered in `live_peel_cache_invalidation`).
+    let anchor_name = "openmls-retained-anchor-0";
+    carol_storage
+        .create_group_state_snapshot(&group_id, anchor_name)
+        .unwrap();
+    let attempts_before_anchor_add = carol_peeler.attempts_for(&overflow.id);
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    let attempts_after_anchor_add = carol_peeler.attempts_for(&overflow.id);
+    assert!(
+        attempts_after_anchor_add > attempts_before_anchor_add,
+        "adding a retained anchor must re-peel the exact same refused id"
+    );
+    // Re-cached with the new anchor set.
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow.id),
+        attempts_after_anchor_add
+    );
+
+    // Prune the anchor while still at capacity.
+    carol_storage
+        .release_group_snapshot(&group_id, anchor_name)
+        .unwrap();
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    let attempts_after_anchor_prune = carol_peeler.attempts_for(&overflow.id);
+    assert!(
+        attempts_after_anchor_prune > attempts_after_anchor_add,
+        "pruning a retained anchor must re-peel the exact same refused id"
+    );
+
+    // Moving `mls_group_write_generation` out of band (e.g. via a rolled-back
+    // transaction without explicit invalidation) must also invalidate the cache.
+    let _: Result<(), StorageError> = carol_storage
+        .with_transaction(|_| Err(StorageError::Backend("force mls generation bump".into())));
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    let attempts_after_gen_bump = carol_peeler.attempts_for(&overflow.id);
+    assert_eq!(
+        attempts_after_gen_bump,
+        attempts_after_anchor_prune + 1,
+        "moving mls_group_write_generation must re-peel the refused id"
+    );
+
+    // While the group is still at capacity with `overflow` cached, an unseen
+    // unlocking commit must still be peeled and applied normally.
+    assert!(matches!(
+        carol.ingest(commit2.clone()).unwrap(),
+        IngestOutcome::Processed
+    ));
+    assert_eq!(carol_peeler.attempts_for(&commit2.id), 1);
+
+    // Advancing to epoch 3 invalidates the refusal cache and lets the exact
+    // previously refused event peel and process normally.
+    assert!(matches!(
+        carol.ingest(commit3).unwrap(),
+        IngestOutcome::Processed
+    ));
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(matches!(
+        carol.ingest(overflow.clone()).unwrap(),
+        IngestOutcome::Processed
+    ));
+    assert!(!carol.last_ingest_left_object_unpersisted());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow.id),
+        attempts_after_gen_bump + 1,
+        "epoch advance must allow the previously refused id to peel again"
+    );
+}
+
+/// Regression test for mdk#3591: releasing a deferred row — either in the same
+/// group or in another group that frees shared account-wide byte capacity —
+/// invalidates cached capacity refusals so the refused event peels again,
+/// while ordinary traffic in an unrelated healthy group leaves the cache hot.
+#[test]
+fn capacity_refused_cache_clears_when_local_or_account_deferred_row_releases() {
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let (mut alice, mut carol, carol_storage, carol_peeler, group_a, _commit2, _commit3) =
+        carol_behind_two_epochs_with(clocked_carol(storage, clock.clone()));
+    carol.set_deferred_peel_residence_ms(1_000);
+    carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
+
+    // Part 1: local deferred-row release via residence expiry.
+    let template_a = send_app(&mut alice, &group_a, "group-a-traffic");
+    let first_a = rewrap(template_a.clone(), "group-a-first");
+    assert_deferred(carol.ingest(first_a).unwrap());
+
+    let overflow_a = rewrap(template_a.clone(), "group-a-overflow");
+    assert!(capacity_refused(carol.ingest(overflow_a.clone()).unwrap()));
+    assert!(capacity_refused(carol.ingest(overflow_a.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_a.id),
+        1,
+        "cached local-cap refusal must skip the peeler on redelivery"
+    );
+
+    clock.advance_ms(1_500);
+    carol.retry_deferred_peels(&group_a).unwrap();
+    assert_deferred(carol.ingest(overflow_a.clone()).unwrap());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_a.id),
+        2,
+        "retiring a local deferred row must re-enable peeling for the refused id"
+    );
+
+    // Part 2: another group releasing shared account-wide byte capacity.
+    let bytes_a = carol_storage
+        .get_message(&overflow_a.id)
+        .unwrap()
+        .payload
+        .len();
+    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol);
+    let template_b = send_app(&mut alice, &group_b, "group-b-traffic");
+    let first_b = rewrap(template_b.clone(), "group-b-first");
+    carol.set_deferred_peel_limits_for_tests(64, usize::MAX, usize::MAX);
+    let bytes_b = defer_and_measure(&mut carol, &carol_storage, first_b);
+
+    // Also create a healthy group C at current epoch so we can verify that
+    // unrelated traffic in another group does not thrash group B's refusal cache.
+    let carol_kp_c = carol.fresh_key_package().unwrap();
+    let (group_c, welcomes_c) = create_owned_group(&mut alice, "healthy-group-c", vec![carol_kp_c]);
+    join_raw(&mut carol, welcome_for(&welcomes_c, b"carol")).unwrap();
+    carol.drain_events();
+
+    // Tight account byte cap: group A + group B fill it, while group B still
+    // has ample local row and group-byte headroom.
+    carol.set_deferred_peel_limits_for_tests(64, usize::MAX, bytes_a + bytes_b);
+
+    let overflow_b = rewrap(template_b, "group-b-overflow");
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b.id),
+        1,
+        "cached account-cap refusal must skip the peeler on redelivery"
+    );
+
+    // Normal message in unrelated healthy group C AND another group deferring
+    // a row (growing account_bytes without freeing capacity) must NOT evict
+    // group B's refusal cache.
+    let healthy_msg = send_app(&mut alice, &group_c, "unrelated-healthy-message");
+    assert!(matches!(
+        carol.ingest(healthy_msg).unwrap(),
+        IngestOutcome::Processed
+    ));
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b.id),
+        1,
+        "unrelated traffic in another group must not thrash a stalled group's refusal cache"
+    );
+
+    // Group D defers a row while group B is pinned at its local row cap:
+    // account-wide byte growth cannot make group B's refused id fit, and
+    // retiring a deferred row in an unrelated group (group D) also must NOT
+    // flush group B's local `RowsPerGroup` refusal cache.
+    let group_d = add_group_two_epochs_ahead(&mut alice, &mut carol);
+    let deferred_d = send_app(
+        &mut alice,
+        &group_d,
+        "group-d-deferred-padding-so-forgetting-group-d-frees-enough-bytes-for-overflow-b",
+    );
+    let group_b_rows = deferred_rows(&carol_storage, &group_b).len();
+    carol.set_deferred_peel_limits_for_tests(group_b_rows, usize::MAX, usize::MAX);
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(carol_peeler.attempts_for(&overflow_b.id), 2);
+    assert_deferred(carol.ingest(deferred_d.clone()).unwrap());
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b.id),
+        2,
+        "another group deferring a row must not flush a stalled group's refusal cache"
+    );
+
+    // Expire and retire group D's deferred row while group B is still refused
+    // only on its local `RowsPerGroup` limit: group B's refusal cache must
+    // stay hot (0 extra peels).
+    clock.advance_ms(1_500);
+    carol.retry_deferred_peels(&group_d).unwrap();
+    assert!(matches!(
+        carol_storage.get_message(&deferred_d.id),
+        Err(StorageError::NotFound)
+    ));
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b.id),
+        2,
+        "another group retiring a deferred row must not flush a RowsPerGroup refusal cache"
+    );
+
+    // Re-defer `deferred_d` in group D (with fresh residence deadline) so we
+    // can test cross-group `BytesPerAccount` invalidation below.
+    assert_deferred(carol.ingest(deferred_d).unwrap());
+
+    // Restore tight account byte cap: group A + group B + group D fill it while
+    // group B has ample local row and byte headroom.
+    let bytes_d = deferred_rows(&carol_storage, &group_d)[0].payload.len();
+    carol.set_deferred_peel_limits_for_tests(64, usize::MAX, bytes_a + bytes_b + bytes_d);
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(carol_peeler.attempts_for(&overflow_b.id), 3);
+    assert!(capacity_refused(carol.ingest(overflow_b.clone()).unwrap()));
+    assert_eq!(carol_peeler.attempts_for(&overflow_b.id), 3);
+
+    // Forgetting group D frees its account-wide bytes without changing limits
+    // and must invalidate group B's refusal cache so `overflow_b` peels and is
+    // admitted (`reset_for_recount` is also isolated directly in unit tests).
+    carol.forget_group_local(&group_d).unwrap();
+    assert_deferred(carol.ingest(overflow_b.clone()).unwrap());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b.id),
+        4,
+        "forgetting another group holding deferred bytes must invalidate group B's refusal cache"
+    );
+
+    // Now fill the account cap again with group A + group B (2 rows) and
+    // verify retiring group A's deferred row via residence expiry also
+    // invalidates group B's refusal cache without changing limits.
+    let overflow_b2 = rewrap(overflow_b, "group-b-overflow-2");
+    assert!(capacity_refused(carol.ingest(overflow_b2.clone()).unwrap()));
+    assert!(capacity_refused(carol.ingest(overflow_b2.clone()).unwrap()));
+    assert_eq!(carol_peeler.attempts_for(&overflow_b2.id), 1);
+
+    clock.advance_ms(1_500);
+    carol.retry_deferred_peels(&group_a).unwrap();
+    assert!(matches!(
+        carol_storage.get_message(&overflow_a.id),
+        Err(StorageError::NotFound)
+    ));
+
+    // Group B's previously refused id must now peel again and be admitted.
+    assert_deferred(carol.ingest(overflow_b2.clone()).unwrap());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b2.id),
+        2,
+        "another group releasing account-wide bytes must invalidate group B's refusal cache"
+    );
+
+    // Part 3: replacing an existing deferred row in group A with a smaller
+    // encoded payload frees account-wide bytes without retiring any row and
+    // must invalidate group B's refusal cache so its refused event is admitted.
+    let mut padded_a = rewrap(template_a, "group-a-shrinkable");
+    padded_a.causal_deps = (0..64)
+        .map(|i| hash_id(format!("shrink-dep-{i}").as_bytes()))
+        .collect();
+    carol.set_deferred_peel_limits_for_tests(64, usize::MAX, usize::MAX);
+    let padded_a_bytes = defer_and_measure(&mut carol, &carol_storage, padded_a.clone());
+    let group_b_total_bytes: usize = deferred_rows(&carol_storage, &group_b)
+        .iter()
+        .map(|row| row.payload.len())
+        .sum();
+    carol.set_deferred_peel_limits_for_tests(64, usize::MAX, padded_a_bytes + group_b_total_bytes);
+
+    let overflow_b3 = rewrap(overflow_b2, "group-b-overflow-3");
+    assert!(capacity_refused(carol.ingest(overflow_b3.clone()).unwrap()));
+    assert!(capacity_refused(carol.ingest(overflow_b3.clone()).unwrap()));
+    assert_eq!(carol_peeler.attempts_for(&overflow_b3.id), 1);
+
+    // Same transport id with fewer causal_deps encodes smaller, freeing
+    // account-wide bytes while keeping the row in PeelDeferred.
+    let mut shrunk_a = padded_a;
+    shrunk_a.causal_deps.clear();
+    assert_deferred(carol.ingest(shrunk_a.clone()).unwrap());
+    let shrunk_a_bytes = carol_storage
+        .get_message(&shrunk_a.id)
+        .unwrap()
+        .payload
+        .len();
+    assert!(
+        shrunk_a_bytes < padded_a_bytes,
+        "replacement row must encode strictly smaller"
+    );
+
+    // Group B's previously refused id must now peel again and be admitted.
+    assert_deferred(carol.ingest(overflow_b3.clone()).unwrap());
+    assert_eq!(
+        carol_peeler.attempts_for(&overflow_b3.id),
+        2,
+        "shrinking a deferred row replacement must invalidate other groups' refusal caches"
+    );
+}
+
+/// Regression test for mdk#3591 TOCTOU protection: if a retained anchor is
+/// mutated concurrently during the peel of a capacity-refused event, the
+/// ingest path must not associate the stale refusal with the new generation,
+/// so the next redelivery of the exact same id peels again.
+#[test]
+fn capacity_refused_peel_does_not_cache_when_anchor_changes_mid_peel() {
+    #[derive(Clone)]
+    struct MidPeelAnchorMutatingPeeler {
+        storage: SqliteAccountStorage,
+        group_id: Arc<Mutex<Option<GroupId>>>,
+        target_id: Arc<Mutex<Option<MessageId>>>,
+        mutated: Arc<AtomicBool>,
+        attempts: Arc<Mutex<HashMap<MessageId, u64>>>,
+    }
+
+    impl TransportPeeler for MidPeelAnchorMutatingPeeler {
+        fn peel_group_message(
+            &self,
+            msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+            ctx: &GroupContextSnapshot,
+        ) -> Result<PeeledMessage, PeelerError> {
+            *self
+                .attempts
+                .lock()
+                .unwrap()
+                .entry(msg.message.id.clone())
+                .or_insert(0) += 1;
+            if self.target_id.lock().unwrap().as_ref() == Some(&msg.message.id)
+                && !self.mutated.swap(true, Ordering::SeqCst)
+                && let Some(group_id) = self.group_id.lock().unwrap().as_ref()
+            {
+                self.storage
+                    .create_group_state_snapshot(group_id, "openmls-retained-anchor-0")
+                    .unwrap();
+            }
+            EpochGatePeeler.peel_group_message(msg, ctx)
+        }
+
+        fn wrap_group_message(
+            &self,
+            payload: &EncryptedPayload,
+            ctx: &GroupContextSnapshot,
+        ) -> Result<TransportMessage, PeelerError> {
+            EpochGatePeeler.wrap_group_message(payload, ctx)
+        }
+    }
+
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let peeler = MidPeelAnchorMutatingPeeler {
+        storage: storage.clone(),
+        group_id: Arc::default(),
+        target_id: Arc::default(),
+        mutated: Arc::new(AtomicBool::new(false)),
+        attempts: Arc::default(),
+    };
+    let carol = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone()).peeler(Box::new(peeler.clone())),
+    );
+    let (mut alice, mut carol, _storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with((carol, storage, peeler));
+    carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
+
+    let first = send_app(&mut alice, &group_id, "fills-cap-before-race");
+    assert_deferred(carol.ingest(first).unwrap());
+
+    let overflow = send_app(&mut alice, &group_id, "raced-during-peel");
+    *peeler.group_id.lock().unwrap() = Some(group_id.clone());
+    *peeler.target_id.lock().unwrap() = Some(overflow.id.clone());
+
+    // First delivery mutates a retained anchor mid-peel, so pre/post
+    // generations disagree and the refusal must NOT be cached.
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert!(peeler.mutated.load(Ordering::SeqCst));
+    let attempts_after_first = peeler
+        .attempts
+        .lock()
+        .unwrap()
+        .get(&overflow.id)
+        .copied()
+        .unwrap_or(0);
+    assert!(attempts_after_first >= 1);
+
+    // Second delivery must peel again against the new anchor state (and then
+    // caches cleanly once generations are stable).
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    let attempts_after_second = peeler
+        .attempts
+        .lock()
+        .unwrap()
+        .get(&overflow.id)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        attempts_after_second > attempts_after_first,
+        "a refusal raced by a mid-peel anchor mutation must not be cached"
+    );
+
+    // Third delivery with stable state hits the cache.
+    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
+    assert_eq!(
+        peeler
+            .attempts
+            .lock()
+            .unwrap()
+            .get(&overflow.id)
+            .copied()
+            .unwrap_or(0),
+        attempts_after_second,
+        "once stable, the second refusal must cache normally"
+    );
+}
+
+/// Regression test for mdk#3591: keying the refusal cache on the full delivery
+/// digest (not bare `msg.id`) guarantees that a smaller, byte-eligible delivery
+/// sharing the same `msg.id` (e.g. fewer `causal_deps` under an unchanged byte
+/// limit) is NOT short-circuited by an earlier refusal of a larger delivery.
+#[test]
+fn capacity_refused_smaller_same_id_redelivery_is_admitted_normally() {
+    let (mut alice, mut carol, carol_storage, carol_peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+
+    let template = send_app(&mut alice, &group_id, "same-id-size-sensitive");
+    let first = rewrap(template.clone(), "occupies-baseline-bytes");
+    let first_bytes = defer_and_measure(&mut carol, &carol_storage, first);
+
+    // Measure the exact encoded size of a compact delivery and a padded
+    // delivery sharing the same transport id.
+    let compact = rewrap(template, "same-id-compact-vs-padded");
+    let mut padded = compact.clone();
+    padded.causal_deps = (0..64)
+        .map(|i| hash_id(format!("same-id-dep-{i}").as_bytes()))
+        .collect();
+
+    // Set the group byte budget to fit `first + compact` (with modest slack)
+    // while refusing `first + padded`.
+    let group_byte_limit = first_bytes.saturating_mul(2).saturating_add(128);
+    carol.set_deferred_peel_limits_for_tests(64, group_byte_limit, usize::MAX);
+
+    // Larger delivery is refused at the byte limit and cached; identical
+    // redelivery hits the cache without calling the peeler again.
+    assert!(capacity_refused(carol.ingest(padded.clone()).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
+    assert!(capacity_refused(carol.ingest(padded).unwrap()));
+    assert!(carol.last_ingest_left_object_unpersisted());
+    assert_eq!(
+        carol_peeler.attempts_for(&compact.id),
+        1,
+        "identical larger redelivery must hit the refusal cache"
+    );
+
+    // Under the exact same group state and limits, a smaller delivery with the
+    // SAME `msg.id` must miss the refusal cache, peel, and be admitted.
+    assert_deferred(carol.ingest(compact.clone()).unwrap());
+    assert_eq!(
+        carol_peeler.attempts_for(&compact.id),
+        2,
+        "smaller byte-eligible delivery with the same id must not be short-circuited"
+    );
+    assert_eq!(
+        carol_storage.get_message(&compact.id).unwrap().state,
+        MessageState::PeelDeferred
     );
 }

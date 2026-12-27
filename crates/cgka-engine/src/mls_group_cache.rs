@@ -135,6 +135,14 @@ impl MlsGroupCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(group_id)
     }
+
+    pub(crate) fn peek_taken(&self, group_id: &GroupId) -> Option<u64> {
+        self.taken
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(group_id)
+            .copied()
+    }
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -207,6 +215,8 @@ impl<S: StorageProvider> Engine<S> {
             if let Some(group) = self.mls_group_cache.take_current(group_id, generation) {
                 return Ok(Some(group));
             }
+        } else {
+            self.mls_group_cache.taken_at(group_id);
         }
         self.load_mls_group_in(self.storage.mls_storage(), group_id)
     }
