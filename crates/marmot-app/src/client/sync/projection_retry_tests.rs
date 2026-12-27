@@ -301,11 +301,14 @@ async fn cancelled_drain_checkpoint_retains_progress_and_notifications() {
     {
         let observe = client.observe_drained_session_events(&effects);
         tokio::pin!(observe);
-        tokio::select! {
-            result = &mut observe => panic!("checkpoint should block: {result:?}"),
-            _ = relay.wait_for_blocked_subscribe() => {},
-            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("checkpoint never reached subscription"),
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut observe => panic!("checkpoint should block: {result:?}"),
+                _ = relay.wait_for_blocked_subscribe() => {},
+            }
+        })
+        .await
+        .expect("checkpoint never reached subscription");
         // Drop the future exactly as a maintenance timeout does.
     }
     assert_eq!(client.pending_applied_effects.len(), 1);
@@ -391,11 +394,14 @@ async fn cancelled_commit_keeps_output() {
                 }
             };
             tokio::pin!(observe);
-            tokio::select! {
-                result = &mut observe => panic!("{observer:?} returned before subscription blocked: {result:?}"),
-                _ = relay.wait_for_blocked_subscribe() => {},
-                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("{observer:?} never reached subscription"),
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut observe => panic!("{observer:?} returned before subscription blocked: {result:?}"),
+                    _ = relay.wait_for_blocked_subscribe() => {},
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{observer:?} never reached subscription"));
         }
         let mut repaired = retry_drain(&mut client).await;
         repaired
@@ -514,7 +520,7 @@ async fn committed_cleanup_retries_conversion_without_sweeping_new_sends() {
     assert!(summary.projection_updates.iter().flat_map(|update| &update.timeline_changes).any(|change| matches!(change, crate::TimelineMessageChange::Upsert { message, .. } if message.message_id_hex == old.message_id_hex && message.invalidation_status.is_some())), "the original cleanup notification must survive conversion failure");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn cancelling_public_waits_keeps_repaired_notifications() {
     for next_event in [false, true] {
         let (_dir, account, relay, app) = scripted_account("wss://relay.example");
@@ -552,11 +558,14 @@ async fn cancelling_public_waits_keeps_repaired_notifications() {
             relay.block_next_subscribe();
             let observe = client.next_event();
             tokio::pin!(observe);
-            tokio::select! {
-                result = &mut observe => panic!("subscription should block: {result:?}"),
-                _ = relay.wait_for_blocked_subscribe() => {},
-                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("subscription never started"),
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut observe => panic!("subscription should block: {result:?}"),
+                    _ = relay.wait_for_blocked_subscribe() => {},
+                }
+            })
+            .await
+            .expect("subscription never started");
         } else {
             assert!(
                 tokio::time::timeout(Duration::from_millis(20), client.sync_sdk_relay(None))
@@ -1477,14 +1486,6 @@ fn assert_receives_not_held<'a>(
     case: &'a str,
 ) -> impl Future<Output = ()> + 'a {
     crate::client::boxed(move || async move {
-        // With nothing retained, the next event waits on transport for a
-        // delivery instead of failing on the quarantined group.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), client.next_event())
-                .await
-                .is_err(),
-            "{case}: next_event must reach the transport read"
-        );
         let before = relay.published_event_ids().len();
         client.send(healthy, b"healthy outgoing").await.unwrap();
         assert!(relay.published_event_ids().len() > before, "{case}");
@@ -1507,7 +1508,7 @@ fn assert_receives_not_held<'a>(
 /// retained projection queue. Covers both entries that used to retain them
 /// (a locally deleted group, and a healthy send before the first drain),
 /// repeated retries, a restart, and recovery that keeps the delete intact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn quarantined_group_events_do_not_retain_account_projection() {
     use cgka_traits::storage::MessageStorage;
 
@@ -1558,6 +1559,14 @@ async fn quarantined_group_events_do_not_retain_account_projection() {
                     .unwrap();
                 assert!(!client.has_pending_effect_projections(), "{case}");
             }
+            // With nothing retained, the next event waits on transport for a
+            // delivery instead of failing on the quarantined group.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), client.next_event())
+                    .await
+                    .is_err(),
+                "{case}: next_event must reach the transport read"
+            );
             assert_receives_not_held(
                 &mut client,
                 &relay,
@@ -1606,7 +1615,7 @@ async fn quarantined_group_events_do_not_retain_account_projection() {
 /// mdk#2318 hardening: a path that still reads a quarantined group strictly
 /// defers that group's events instead of retaining the batch at the head of
 /// the account queue, where it would hold every conversation's receives.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn strict_quarantined_group_read_defers_instead_of_holding_receives() {
     for (locally_deleted, outgoing_first) in [(true, false), (false, true), (true, true)] {
         let case = format!("locally_deleted={locally_deleted} outgoing_first={outgoing_first}");
@@ -1640,6 +1649,14 @@ async fn strict_quarantined_group_read_defers_instead_of_holding_receives() {
                 "{case}: a deferred event still reaches subscribers"
             );
         }
+        // With nothing retained, the next event waits on transport for a
+        // delivery instead of failing on the quarantined group.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client.next_event())
+                .await
+                .is_err(),
+            "{case}: next_event must reach the transport read"
+        );
         assert_receives_not_held(
             &mut client,
             &relay,

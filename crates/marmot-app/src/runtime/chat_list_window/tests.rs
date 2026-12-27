@@ -491,7 +491,7 @@ async fn archive_and_anchor_loss_recover_neighbors_then_reset_without_stale_spli
 
 // Overflows the invalidation broadcast without yielding so the window must
 // recover from lag; only one thread guarantees it cannot drain meanwhile.
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn lag_and_cancelled_receiver_recover_without_new_events() {
     let f = Fixture::new(20);
     let mut sub = f.open(ChatListView::Chats, 10).await;
@@ -1119,8 +1119,10 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
     home.create_account("alice").unwrap();
     let bob = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = ManualSessionClock::from_system_now();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+        .with_test_relay_client(relay.clone())
+        .with_session_clock_for_test(clock.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let plane = MarmotRelayPlane::new(None, relay.clone());
     // This scripted participant has no socket forwarder to report EOSE.
@@ -1166,8 +1168,10 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
         .unwrap();
     assert!(chats.snapshot.rows.is_empty());
     assert_eq!(ids(&left.snapshot), [id.as_str()]);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client.runtime.group_record(&group).unwrap().removed {
+    for _ in 0..300 {
+        if bob_client.runtime.group_record(&group).unwrap().removed {
+            break;
+        }
         alice.sync().await.unwrap();
         alice.retry_group_convergence(&group).await.unwrap();
         bob_client.sync().await.unwrap();
@@ -1175,9 +1179,12 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
             .advance_convergence_after_runtime_sync(&group)
             .await
             .unwrap();
-        assert!(tokio::time::Instant::now() < deadline, "leave must settle");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.advance_ms(100);
     }
+    assert!(
+        bob_client.runtime.group_record(&group).unwrap().removed,
+        "leave must settle"
+    );
     bob_client.rotate_key_package().await.unwrap();
     alice
         .invite_members(&group, &[&bob.account_id_hex])

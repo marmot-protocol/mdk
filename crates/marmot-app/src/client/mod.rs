@@ -10441,7 +10441,7 @@ mod post_canonical_create_tests {
         assert_eq!(successful, 7);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn bounded_create_group_lookups_scale_for_cached_and_delayed_sources() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10499,7 +10499,7 @@ mod post_canonical_create_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn bounded_create_group_work_reports_errors_in_input_order() {
         use tokio::time::{Duration, sleep};
 
