@@ -1,9 +1,9 @@
-# MDK 0.24.0 → 0.25.0-rc.5 Integration Guide
+# MDK 0.24.0 → 0.25.0-rc.6 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.24.0` (`17ed88612429cab69d16886fd2660a4572bbfd75`)
-- **Target:** `0.25.0-rc.5` (`9ec3bd72c78d12e94660b0de78a6d613ff70a1c3`)
+- **Target:** `0.25.0-rc.6` (`92218ec792fb602e07b869f4dd97d23fea2f255e`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
@@ -12,7 +12,7 @@
 - C ABI breaking changes (15): changed C signature `marmot_create_identity`, changed C signature `marmot_create_identity_with_initial_profile`, changed C signature `marmot_create_identity_with_profile`, changed C signature `marmot_login`, changed C signature `marmot_login_recovering_incomplete_setup`
 - SQLite storage migrations (95): migrations.rs, migrations.rs, 0011_chat_list_avatar_url.rs, 0072_chat_list_pages.rs, 0073_message_draft_revisions.rs
 - Pending changelog.d fragment contains `### Breaking changes`
-- Commit trailer `Release-Impact: minor` (22): ffbfe8f85 (feat(app,bindings): expose active group encryption status (#4516)), 3cb8a00c0 (Keep the local relay and property generators out of production builds (#4575)), cb1103ec5 (Remove 47,645 lines of dead code, v4 schemas, and fixture bloat (#4534))
+- Commit trailer `Release-Impact: minor` (23): ffbfe8f85 (feat(app,bindings): expose active group encryption status (#4516)), 3cb8a00c0 (Keep the local relay and property generators out of production builds (#4575)), cb1103ec5 (Remove 47,645 lines of dead code, v4 schemas, and fixture bloat (#4534))
 
 ## Storage migrations (required upgrade coordination)
 
@@ -119,6 +119,11 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ### Breaking changes
 
 - `RuntimePerformanceOperation` gains `ConversationPresentationIdentityHydration` and `ConversationPresentationRemaining` for conversation presentation phase latency diagnostics; exhaustive Rust matches on `RuntimePerformanceOperation` must add these two arms (`#1967`).
+- `transport-nostr`, `transport-nostr-adapter`, and `marmot-app`: `RelayTelemetrySnapshot` adds
+  `recovery: Vec<RelayRecoveryStats>` (omitted when empty in JSON; older snapshots still deserialize),
+  `RelayRollupEntry` adds `recovery_failures`, `recovery_cooldown_escalations`, and `recovery_unit_breaks`, and
+  `rollup_from_snapshots` now takes `recovery: Vec<RelayRecoveryStats>` between `sync` and `metrics`. Update Rust
+  struct literals (or use `..Default::default()`) and direct `rollup_from_snapshots` callers (mdk#2257).
 - `ChatNotificationSettings`, `ChatNotificationSettingsFfi`, and the C `MarmotChatNotificationSettings` gain a `mode` field (changing the C struct layout). Rebuild C callers against the regenerated `marmot.h` and matching library; regenerate the UniFFI Swift and Kotlin bindings and pair them with the matching native library.
 - Added `capabilities: RelayCapabilitiesSummary` (with `RelayNip11Status`: `Unknown`, `Available`, `Unavailable`, `Malformed`) to `RelayHealthRow`, and appended three `RelayWarningKind` variants (`RelayEventLimitTooSmall`, `InboxRelayRestrictsSenders`, `RelayRequiresHighPow`) (`#4637`).
 - Expanded `AccountRelayHealth`, `RelayHealthRow`, `AccountRelayWarning`, `RelayWarningKind`, `RelayRepairAction`, and `AppError` with persisted reachability fields (`last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`), flat optional warning metrics (`observed_value`, `recommended_value`), dismissal fields (`dismissed`, `affected_relays_fingerprint`, `dismissed_until_unix`, `active_highest_severity`), `AppError::RelayWarningNotDismissible`, three repair actions (`RemoveNip65Relay`, `TrimInboxRelays`, `TrimRelays`), and six warning kinds (`TooManyInboxRelays`, `TooManyRelays`, `InboxRelayUnreachable`, `AllInboxRelaysUnreachable`, `Nip65RelayUnreachable`, `Nip65RelaysNotAllowed`) (`#4637`).
@@ -148,6 +153,13 @@ This release advances the SQLite account schema. Downgrade across these migratio
   `NostrSdkRelayClient::record_notification_gap`, and the types `NostrNotificationLoss`, `NostrNotificationLossError`
   and `NostrNotificationLossScope`. A gap still arrives as `NotificationUpdate::Lagged` on the client's notification
   stream, and `NostrSdkRelayClient::notification_loss_bounds` still gives its bounds (mdk#4936).
+- `transport-nostr` and `marmot-app`: removed the four `account_delivery_recovery_*` counters from `RelayPlaneHealth`.
+  Nothing has raised them since #4534, so they always read zero (mdk#4936).
+- `transport-nostr`, `marmot-observability` and `marmot-app`: removed `EngineReorgMetrics`,
+  `RelayTelemetryRollup::engine`, `RelayTelemetryRollup::observed_reorg_rate` and the four `relay_*` export metrics they
+  fed. No host ever passed engine metrics in, so the export never contained them. `telemetry_rollup`,
+  `rollup_from_snapshots` and the `RelayTelemetryExporter` methods lose their `engine` parameter: drop the `None`.
+  `Engine::engine_metrics()` still reports the same numbers locally (mdk#4936).
 - `cgka-conformance-simulator` no longer exports `proptest_support`. Tests that imported its strategies must define their own. The simulator keeps its generators in `tests/support/proptest_support.rs`.
 - `marmot-session`: Replace `AccountDeviceRuntime::set_reinit_phase2_by_host`, `set_reinit_phase2_tree_by_reference`, and `reinit_phase2_tree_by_reference` with `set_ratchet_tree_uploader` / `with_ratchet_tree_uploader` and `has_deployment_ratchet_tree_upload_endpoints` (backed by `cgka_traits::RatchetTreeBlobUploader`).
 - Removed the `pq-ciphersuites-experimental` Cargo feature; OpenMLS `draft-ietf-mls-pq-ciphersuites` support is now enabled unconditionally while runtime ciphersuite selection continues via `EngineBuilder::supported_ciphersuites`.
@@ -157,6 +169,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `CatchUpAccountsSummary` now includes `catch_up_id: u64`.
 - Added `AppGroupEncryptionStatus` (`Unavailable`, `Classical`, `PostQuantum`; default `Unavailable`) and `AppGroupMlsState.encryption_status` (defaulting to `Unavailable` when omitted in JSON) to expose MDK's engine-derived encryption classification for active groups, returning `Unavailable` for terminal records (removed, disbanded, or reinitialized) or missing/unrecognized live MLS ciphersuites (`#4504`).
 - `AccountSetupRequest` and `OnboardingOptions` have a new `selected_relays_only` field, and `MarmotAppRuntime::nip46_login` takes it as a new last argument (#4671). `false` keeps the previous behavior.
+- `DeviceLinkOp` gains `ReportMismatch` and `ReportPromptMismatch`; exhaustive Rust matches must add them. No public function takes or returns this type.
 - `transport_nostr_adapter::network_proxy::nostr_builder` still accepts a proxy snapshot, but now installs it when no process policy is set and fails closed on conflict with an installed policy. Use `set_network_policy` before constructing clients. `ProxyConfig` gains `tor_egress`, and `NetworkPolicy::Required` wraps a `ProxyConfig`. `WN_SOCKS5_TOR` values other than empty, `0` or `1` are now a configuration error instead of silently disabling Tor resolution. Combined SOCKS5 username and password length is capped at 234 UTF-8 bytes to stay within the HTTP SOCKS5 connector's handshake buffer on IPv4 and IPv6.
 - Externally coordinated Rust hosts using `MarmotApp::with_relays_and_account_home` or `with_relays_and_account_home_and_config` must handle an error if MDK cannot prepare the installation root at construction. The root for shared storage is no longer resolved at first use.
 - `marmot_send_message_draft` and `marmot_send_message_draft_with_client_token` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes, failing with `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.
@@ -183,6 +196,15 @@ This release advances the SQLite account schema. Downgrade across these migratio
 
 ### Added
 
+- Escalate persistent per-relay history recovery failures separately from group stall notices (mdk#2257):
+  - `marmot_app::recovery_runner` emits transition-only, privacy-safe `tracing::warn!` logs (closed fields only, no
+    relay URLs, group IDs, or account IDs) when a required relay enters or steps up persistent recovery cooldown, when
+    a `(route, relay)` unit transitions into `Broken(NoProgress | Refused)`, or when a broken unit exhausts timed
+    probes.
+  - Per-relay history recovery failure, cooldown-escalation, and unit-break counters are recorded under opaque
+    `RelayIndex` in `RelayTelemetrySnapshot.recovery` (and rendered in `wn relay-stats`), aggregated into
+    `RelayTelemetryRollup`, and exported under the sole `relay` label behind opt-in `RelayExportConsent` as
+    `relay_recovery_failures`, `relay_recovery_cooldown_escalations`, and `relay_recovery_unit_breaks`.
 - Added `marmot_session::AccountDeviceRuntime::key_package_maintenance_catch_up_plan` (returning `marmot_session::KeyPackageCatchUpPlan`) to evaluate KeyPackage catch-up readiness, its earliest actionable future deadline, and whether any secondary suite read was incomplete from a single wall-clock sample and lifecycle snapshot (`#3265`).
 - Bare `ws://` and `wss://` URLs in messages are now recognized as autolinks by `marmot-markdown` and classified as `LinkDestinationKind::Web`, so clients can highlight and copy complete relay addresses (`#4137`).
 - Durable per-chat notification mode (`ChatNotificationMode`) stored on this device and set through UniFFI or the C ABI. An unmuted chat can notify on all messages or only direct mentions, both live and during background wake collection. The mode follows the chat across a ReInit and is removed with the chat. `wn chats mute` and `unmute` include the mode in their JSON output.
@@ -214,6 +236,9 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - NIP-46 session JSON reports login progress, signer activity, KeyPackage publication, and completed NIP-44 decryptions in Rust, UniFFI, and C.
 - Replace an existing NIP-46 signer without removing the pairing first. Local account and communication-key conflicts are distinct from a full request queue.
    Older MDK versions cannot resume a pairing stored in the alternate key slot after replacement.
+- `wn relay-stats` now displays per-relay history recovery failure counters (`failures`, `cooldown_escalations`,
+  `unit_breaks`) under opaque device-local `relay#<index>` rows, and `wn relay-stats --json` includes them in
+  `recovery` (omitted when empty) (mdk#2257).
 - Extended `wn relays health` (`--json` and plain output) with per-row NIP-11 `capabilities` (concise human capability pills for size limit, PoW, restrictions, negentropy, and `terminal_safe_text`-sanitized `name`/`software`/`version`) and the three NIP-11 warning kinds (`relay_event_limit_too_small`, `inbox_relay_restricts_senders`, `relay_requires_high_pow`) (`#4637`).
 - Added `wn relays repair` (alias `wn relay repair`) with `--scope all|inbox|nip65` (default `all`), preview-only
   default diff output displaying `proposal_id`, `--apply --proposal-id <id>` for consent-bound revalidation,
@@ -231,6 +256,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `MarmotAppRuntime::subscribe_notification_events` opts in to `NotificationSubscriptionEvent` (`Notification` and `DrainedThrough { catch_up_id }`) via `recv_event`. Hosts can release push wake locks as soon as their catch-up batch resolves. `subscribe_notifications` keeps delivering notification candidates alone (`#3863`).
 - `selected_relays_only` keeps an account's setup, later relay-list and profile edits, and relay repair off the deployment's public indexers. It is saved with the account, and only `MarmotApp::set_account_selected_relays_only` lifts it. Publishing or rotating a restricted account's KeyPackage while its relay lists are not known locally fails with `MissingRelayLists` instead of asking, or publishing, the app's relays. `MarmotApp::account_setup_destinations` previews the relays setup may contact (#4671).
 - `submit_tagged_poll` durably admits a poll with a client token and returns its message id before relay publication. The token recovers the same poll after a lost response or restart (`#4831`).
+- `report_device_link_mismatch` on the new device and `report_device_link_prompt_mismatch` on the one already signed in, for a user who says that the emoji differ while linking. Both devices then show `CodesDiffer`; after `cancel_device_link` or `decline_device_link` the other device shows only `CancelledElsewhere`.
 - `AppError::privacy_safe_kind` is public: a stable name for each error, without ids or text. `wn` reports it for an error it has no code of its own for (#4936).
 - Hosts can install an Off/Required network policy before opening a runtime. MDK persists the policy in the installation's shared store with a durable commit, seals proxy credentials there under one per-root key kept in the platform keyring, and every process loads it before constructing clients. An unreadable policy, a missing key or credentials that fail to open fail closed with `AppError::NetworkPolicyUnavailable`; an invalid policy is `AppError::InvalidNetworkPolicy`. With no saved policy, client construction still reads `WN_SOCKS5_*` and fails with `InvalidInput` on invalid values; that failure installs nothing, so a host can save a valid policy and open again without restarting.
 - Explicit Tor egress enables Tor RESOLVE for HTTP destinations; MDK validates and pins the returned address. Generic SOCKS5 retains local resolve/vet/pin behavior.
@@ -247,6 +273,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   `MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL` (`142`) (`#4637`).
 - Added `MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY` (`4`), `marmot_account_selected_relays_only`, `marmot_set_account_selected_relays_only`, `marmot_account_setup_destinations` with `MarmotAccountSetupDestination` and `MarmotAccountSetupDestinationList`, and `marmot_account_setup_destination_list_free` (#4671).
 - `marmot_submit_tagged_poll` durably admits a poll with a client token and returns `MarmotLocalSendAcceptance` before relay publication (`#4831`).
+- `marmot_report_device_link_mismatch` on the new device and `marmot_report_device_link_prompt_mismatch` on the one already signed in, for a user who says that the emoji differ while linking. Both devices then show `CodesDiffer`; after `marmot_cancel_device_link` or `marmot_decline_device_link` the other device shows only `CancelledElsewhere`.
 - Installation-wide network policy controls: `marmot_set_network_policy`, `marmot_client_set_network_policy`, `marmot_load_network_policy`, `marmot_client_load_network_policy`, `marmot_network_status`, and `marmot_check_network_policy`, with owned status records and deep frees. Saved credentials are never returned. `marmot_load_network_policy(root_path, out_policy)` reports the saved policy, including whether it has credentials, reading them from the keychain service that saved them; `marmot_network_status` reports only a policy already installed in this process, and NULL when none is, and never installs one. `marmot_set_network_policy` writes a `MarmotNetworkPolicySave`: `INSTALLED`, or `SAVED_FOR_RESTART` when this process already has a different policy installed, or no usable one because an invalid `WN_SOCKS5_*` environment was latched. `marmot_check_network_policy` reports an invalid candidate as the `INVALID_CANDIDATE` outcome, as UniFFI does. An invalid policy passed to `marmot_set_network_policy` returns `MARMOT_STATUS_INVALID_NETWORK_POLICY`; a storage or keyring failure while reading or saving returns `MARMOT_STATUS_NETWORK_POLICY_UNAVAILABLE`. `marmot_client_new` returns the same two statuses for a saved policy it cannot read or install (except after an invalid `WN_SOCKS5_*` environment was already latched in the process, which keeps failing as an invalid configuration, as on master), and still fails on invalid `WN_SOCKS5_*` values when no policy is saved.
 - Added `marmot_nip46_replace`, `MARMOT_STATUS_NIP46_ACCOUNT_BOUND` (143), `MARMOT_STATUS_NIP46_CLIENT_KEY_IN_USE` (144), and corresponding `MarmotNip46Error` values. Use matching headers and libraries.
 - `Marmot::catch_up_accounts_with_id` runs catch-up and returns the ID used by drain markers (`#3863`).
@@ -261,6 +288,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - Let a host keep an account off the deployment's public indexers from before its first setup request (#4671). `create_identity`, `create_identity_with_profile`, `create_identity_with_initial_profile`, `login`, `login_recovering_incomplete_setup`, `login_external_signer` and `nip46_login` take a trailing `selected_relays_only` (default `false`), and `OnboardingOptionsFfi` has the same field. The choice is saved with the account and covers retries, resumed setup, later relay-list and profile edits, and relay repair. `account_selected_relays_only` and `set_account_selected_relays_only` read and change it. A restricted sign-in never publishes relay lists it could not find without approval.
 - Added `account_setup_destinations`, which lists every relay setup may contact and why, without network I/O (#4671).
 - `submit_tagged_poll` durably admits a poll with a client token and returns `LocalSendAcceptanceFfi` before relay publication, so a host can close its poll editor at once. `local_send_status` or an identical call recovers the poll id after a lost response or restart (`#4831`).
+- `report_device_link_mismatch` on the new device and `report_device_link_prompt_mismatch` on the one already signed in, for a user who says that the emoji differ while linking. Both devices then show `CodesDiffer`; after `cancel_device_link` or `decline_device_link` the other device shows only `CancelledElsewhere`.
 - Installation-wide Off/Required SOCKS5 network policy: free `set_network_policy`, `load_network_policy`, `network_status` and `check_network_policy`, with `NetworkPolicyFfi`, `NetworkStatusFfi`, `NetworkModeFfi`, `NetworkPolicySaveFfi` and `NetworkCheckOutcomeFfi`. The free save and load refuse while a client is open on the root; with a client open, use `Marmot::set_network_policy` and `Marmot::load_network_policy`, which `shutdown_and_close` waits for. Credentials are sealed in the root's shared store under one per-root key kept in the platform keychain, and are never returned.
 - Use `Marmot::nip46_replace` to switch pairings. Handle the new `Nip46ErrorFfi` cases `AccountBound` and `ClientKeyInUse` separately from `Busy`.
 - Added `SqliteAppStorage::foreign_app_write_epoch` (backed by once-per-transaction `TEMP` triggers updating durable `app_chat_list_write_epoch` and per-connection `temp._mdk_own_chat_list_write_epoch`, plus the `PRAGMA data_version` fallback for unattributed writers) so protocol-only engine commits leave warmed chat-list projections intact while foreign app-table writes from sibling `SqliteAccountStorage` connections or independent MDK processes always invalidate them (`#4517`).
@@ -274,6 +302,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 
 - Muted chats now suppress direct mention notifications as well. Mutes sync across linked devices. Clearing a mute or letting it expire restores each device's own mode. Pending group invites still notify.
 - Persist parsed NIP-11 relay capability documents for root-path public relay URLs (including `payment_required`, `restricted_writes`, `max_event_tags`, `created_at_lower_limit`, bounded `supported_nips`, sanitized `name`/`software`/`version`, and negative `Unavailable`/`Malformed` outcomes) and runtime-learned `TooLarge` / `pow:` bounds in `shared.sqlite3` (`relay_nip11_cache`), lazily hydrated on warming, capability inspection, and `> 64 KiB` lookups; apply learned `TooLarge` upper bounds to tighten `> 64 KiB` publish and preflight admission without weakening unknown-limit safeguards, and add bounded proactive NIP-11 warming (`#4637`).
+- `nostr-directory`: `DirectoryCache` (`app-cache.sqlite3`) now opens in bounded WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA wal_autocheckpoint = 250`, `PRAGMA journal_size_limit = 1048576`), matching `SqliteSharedStorage` (`shared.sqlite3`) to avoid per-write rollback-journal fsyncs on directory, preview, availability, and relay-health cache updates.
 - Lower `RATCHET_TREE_INLINE_THRESHOLD_BYTES` from 1 MiB to 64 KiB so `0xF2E1`-capable Welcomes above 64 KiB — including both post-quantum (`0x0020`) groups / `ReInit` Phase 2 successors and ordinary `0x0001` groups of modest size (typically four or more members with `0x8011` account-identity proofs) — deliver their ratchet tree via Blossom when upload endpoints are configured, falling back to inline on upload failure only when every eligible target relay explicitly advertises room.
 - Unify out-of-band ratchet-tree delivery across all five Welcome producers (founding create, direct/plan invites, engine-drained queued `Invite` and `AddOwnAccountDevices` commits, `ReInit` Phase 2, and direct `AddOwnAccountDevices`) inside `marmot-session` via an injected `RatchetTreeBlobUploader` trait, replacing duplicated app-layer threshold/upload paths.
 - Session-level callers requesting `OutboundRatchetTreeMode::ExternalReference` for `Invite` or empty-forwarded `AddOwnAccountDevices` while a group is unsettled now receive `SendResult::Queued` instead of an immediate `InvalidTransition` error (without an injected uploader, the queued intent drains inline and falls through normal relay size refusal checks).
@@ -304,12 +333,18 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ### Removed
 
 - Removed dead experiments (`experiments/relay-backend-probe`), historical/superseded architecture plans and reviews, abandoned CI measurement/experiment workflows, dead Odin install steps and markdown benchmark harnesses, `marmot-c/examples/nip46_smoke.rs`, unused simulator/campaign-runner tooling (`scenario_authoring`, `reference_subject`, `failure_corpus`, unbacked `VirtualMachine` backend), and redundant SQL DDL / repetitive seed bloat in `fuzz/`.
+- `wn daemon status --json` and `wn relay-stats --json` no longer list the four `account_delivery_recovery_*` counters
+  under relay health. They always read zero.
 - MDK no longer imports two files of development builds from before 0.9.0: the app database `accounts/<label>/app.sqlite3` and the plaintext directory cache `app-cache.sqlite3` in the root directory. It also no longer converts the directory records that such builds kept as JSON in the table `user_directory_records`. No release wrote any of these, so upgrading from a release is unaffected. 0.9.12 is now the oldest version that must upgrade directly.
 
 ### Fixed
 
 - Batch conversation window identity hydration in `nostr-directory` (`Directory::profile_summaries_for_account_ids_with_handles` / `DirectoryProfileSummary`) and `MarmotApp::conversation_window_presentation` so bounded windows issue `O(stores * ceil(ids / 900))` chunked profile-summary queries instead of per-identity follow/key-package/profile SQL fan-out, bound peak memory by discarding unused `extra` metadata per chunk, tolerate corrupt non-profile directory columns during presentation hydration, and record privacy-safe phase diagnostics (`#1967`).
+- Kept healthy idle write-only publish relays warm for 10 minutes (`SDK_PUBLISH_RELAY_IDLE_WAIT`, up from 60 seconds), preserved slower already-`Connected` relays across quorum cancellation on the isolated anonymous publish pools instead of discarding and cold-dialing them on sparse mobile sends, and evicted idle publish sockets on `ConnectivityRestored` so network transitions dial fresh (`#2267`).
+- Raised the publish relay cold-dial connect budget (`SDK_RELAY_CONNECT_WAIT`) from 5 seconds to 10 seconds, aligned the overall single-event publish deadline (`SDK_RELAY_PUBLISH_OVERALL_WAIT`) to 25 seconds, and budgeted mid-publish reconnects against remaining send attempts so mobile cold dials do not time out prematurely while keeping send retries inside the outer ceiling (`#2267`).
+- Fixed publish-during-connect and post-connect/pre-send disconnect races by waking sleeping `Disconnected` relays before dialing (preserving `Background` reconnect ownership for READ-capable relays), retrying with remaining connect budget when joining an earlier expiring or woken attempt, verifying `Connected` status before sending so pre-send drops reconnect cleanly or report `pre_send` `RetryableUnavailable` instead of `PossiblyExposed`, and adding privacy-safe connect-phase tracing (`#2267`).
 - Included `current_not_after` and secondary-suite advertisement dwell deadlines in `marmot_session::AccountDeviceRuntime::key_package_maintenance_next_due`, and excluded consumed, slot-only, or pending-replacement suites before taking the minimum so an older suite never masks a future eligible refresh (`#3265`).
+- Cache per-group deferred-peel capacity refusals in a bounded in-memory set of fixed 32-byte delivery digests in `cgka-engine`, skipping redundant live and recovery-context peel attempts when the same refused delivery is redelivered while the group's peel state, retained anchors, and deferred-peel capacity are unchanged, while still re-evaluating smaller or modified same-ID redeliveries (`#3591`). `EngineMetricsSnapshot::deferred_peel_*_capacity_refusals` now counts evaluated capacity refusals and omits cached fast-path redeliveries.
 - Skipped future-dated profile and relay declarations during existing-key onboarding with an advisory `FutureDated` finding instead of stalling on `RetryableFailure`, while preserving signed-inbox observation evidence so automatic inbox creation never overwrites a seen list, and cleared future-dated cached relay lists after backward clock corrections in `nostr-directory` so eligible records can replace them (`#3726`).
 - Distinguished device connectivity loss from dead declared relays during onboarding by re-checking a discovery relay that just answered before emitting `DeclaredRoute / NoUsableRoute` and offering relay edits (`#3728`).
 - Persisted manual onboarding relay-repair acknowledgments before local directory ingestion so a post-ACK ingestion error or restart resumes local completion without re-publishing (`#3730`).
@@ -322,23 +357,38 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - Adjusted `RelayEventLimitTooSmall` and `propose_relay_repair` event-size floor comparisons for the 10-byte `["EVENT",…]` WebSocket message framing and applied a 64 KiB (`Warning`-only) floor to NIP-65-only relays instead of the 128 KiB / 512 KiB commit/inbox thresholds, so working NIP-65 relays advertising strfry's default `131_072`-byte `max_message_length` (such as `nos.lol` and `whitenoise.nostrdev.com`) no longer trigger warnings or removal proposals (`#4947`).
 - Refresh all engine-owned group fields (including the admin list, profile, and routing metadata) from MLS when reconciling already-projected groups on account open, instead of only member counts, so reopening an account repairs stale group projections rather than persisting an old admin list (`#4993`).
 - Queue a compensating push token share and arm worker retry when leaving a group fails during push token removal, so push notifications keep working for groups the member did not leave (`#4994`).
+- The audit log now says what a convergence pass decided about each message, why a pass failed, and which of 13 more engine errors occurred. It wrote all of these as `unclassified`.
+- `storage-sqlite`, `marmot-app`: Stop raising a peer key alert for a contact's KeyPackage that carries no post-quantum key when another of the contact's KeyPackages is used. An old install or a device not yet updated no longer warns about a contact whose invite went through. The KeyPackage without the key is still left out, a contact left with no usable KeyPackage still alerts, and a changed key always does.
 - Honor NIP-11 `limitation.max_content_length` and exclude `auth_required` relays from unauthenticated Welcome size admission across preflight and publish checks.
 - Trigger a paced refresh-only `kind 10050` inbox-route lookup when a Welcome publish fails across all cached recipient relays so stale inbox lists recover without discarding existing routes.
 - A signer that ignores `switch_relays` no longer holds a verified connection open until the request times out.
 - External-signer setup publishes the initial KeyPackage before the worker opens older inbox messages.
 - Reject signed Nostr events with an event ID or public key longer or shorter than 32 bytes during verification. KeyPackage references can still be 48 bytes.
 - An account whose maintenance is paused, or that is leaving or disbanding a chat, no longer wakes every 15 seconds to look at key refreshes and account-devices activations it cannot do yet.
+- A group change that went through is no longer reported as failed when only deleting its stored delivery record fails afterwards. MDK deletes the record on a later pass.
 - Keep unstitched reinitialized chats visible in `Chats`/`Archived` until their successor group stitches or the user explicitly dismisses the `NotReceived` notice (migration `0265` adds `account_groups.reinit_dismissed`, backfills dismissed tombstones, and clears premature kind-1210 `group_reinitialized` rows from `app_events`; a one-shot `reinit_unstitched_divider_cleanup` cache pass cleans matching `message_timeline` cache rows on open).
 - Defer projecting the kind-1210 `group_reinitialized` system divider until `G_old -> G_new` continuity actually stitches, with durable same-session retry and reopen reconciliation, so awaiting chats never display contradictory "was upgraded" and "is upgrading" states at the same time.
 - A group that still uses the legacy account-proof format (`0xf2f1`) no longer starts the post-quantum upgrade. The
   upgrade ended the old chat and then could not create the new one. Upgrade requests, offers and ReInit Commits for such
   a group are now refused.
+- **A removed account's folder no longer comes back (`marmot-account`)**: four writers of account files did not wait for
+  a removal under way. One that had already found the account could write after the removal and create the deleted folder
+  again, with an onboarding, relay-list or key-handling file in it. They now wait, then report the account as unknown
+  (mdk#4936).
+- `marmot-app`: encrypted attachment uploads no longer fail at once when Blossom servers have brief HTTP or connection errors. When no server takes the body, the upload retries those servers after pauses of 1, 3, and 8 seconds.
 - The simulator's property coverage matrix now lists the post-quantum tests for varied delivery, multi-device convergence, and restart equivalence.
 - Queue unsettled `Invite` and empty-forwarded `AddOwnAccountDevices` sends cleanly into `queued_outbound_intents` in a single engine admission pass, re-evaluate live Policy A for resumed durable `Inline` invite-plan batches, upgrade drained queued intents to out-of-band `0xF2E1` ratchet-tree delivery at drain time, and apply bounded in-memory per-process exponential backoff (pausing follow-up queued intents in that group for up to ~75 s + jitter across 5 attempts while keeping inbound convergence live) with durable retirement (`ratchet_tree_blob_upload_failed`) if Blossom upload remains unavailable without explicit relay room for inline fallback.
+- `marmot-app`: in-memory Blossom attachment uploads now stop when a server goes silent; before, a silent server held them until the 15-minute deadline. Slow file uploads are no longer cut off after a 30-second pause. In-memory and file uploads share an idle limit of 61-124 seconds depending on bytes handed over. File uploads to a stalled server take that long to move to the next server.
 - Reading pending invites, and finding Welcomes still to seal, no longer reads and decodes the account's chat messages, so the cost no longer grows with received history (`#4839`).
 - A group member can now apply a removal commit that arrived before the leave proposal it references. The engine retries the commit when the proposal arrives.
+- Undoing a commit that no relay accepted no longer reports an error once the commit is undone. A storage error in the work that follows, such as replaying the messages that had waited for the commit, was returned as if the rollback had failed. The caller could not repeat it, because the commit was gone, and the app never learned that its change had been undone (mdk#4936).
 - The engine now checks every commit it creates against the same rules the other members check it against, before publishing it. A commit they would refuse is refused with an error, instead of leaving this device alone on its own branch. If it is the automatic commit of a member's departure, the departure waits and other sends go on.
 - After concurrent commits, a client comparing the resulting branches in slices no longer re-reads and re-hashes all retained group state on every slice. In a 50-member race this cut the group's CPU time by about a quarter.
+- Setting something a group already has, such as making an admin an admin again, no longer sends a commit that every
+  member has to process. Nothing is published, and `wn` reports `published=0`.
+- One account that cannot be opened no longer stops `wnd` from serving the others. Every command used to fail with "relay URL is required", for healthy accounts too. Now only commands for that account fail, and they say why.
+- `wn` finds the daemon of its home when `wnd` uses a socket of its own. Without `--socket`, `wn` used to look only at the default path, so every command ran beside that daemon on the same files, and `wn daemon stop` could not reach it.
+- A `wn` command no longer runs beside a daemon that it cannot reach, for example because the socket may not be opened, and `wn daemon start` starts none beside it. Both fail with `daemon_unavailable`. Without a daemon, commands run on their own, as before.
 - `wn groups management` no longer says that you can invite, manage members or disband while your invitation is unaccepted, your leave is pending or the group is unrecoverable. It now uses the same rules as the apps (#4936).
 - An account can log in again after `wn logout`. Logout left files behind that made every later login for that account fail, and a running `wnd` kept using the deleted database. The daemon now removes the account itself, so `wn logout --socket` works too. For an account that is already stuck, run `wn logout` once more and then log in.
 - `wn messages subscribe` no longer shows messages from people the account blocked, and shows no more history than
@@ -348,6 +398,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   and `users search` no longer fail with "unknown account" in a home whose account is stored under a label instead of
   its account id, as homes made by another host are.
 - Batch conversation window identity hydration in `MarmotApp::conversation_window_presentation` using chunked per-store `O(stores * ceil(ids / 900))` profile-summary reads (`Directory::profile_summaries_for_account_ids_with_handles` / `DirectoryProfileSummary`) instead of per-identity directory entry lookups, eliminating `identities x stores` SQL fan-out, discarding unused `extra` profile metadata per chunk to bound peak memory, ensuring corrupt non-profile directory columns (follow tables, relay lists, key-package evidence) no longer fail conversation presentation hydration, and recording privacy-safe phase timing diagnostics (`#1967`).
+- Deferred automatic push-registration gossip retries behind account startup drain, catch-up completion, and worker reconnect durable-send handoff so pending push gossip cannot preempt or stall durable local sends (`#2188`).
 - A sync no longer tries, fails and warns about encrypted media keys for every group this device has left, such as a declined invite. The remaining warnings now carry a privacy-safe `error_kind` (`#2701`).
 - Eliminated remaining account-worker missed wakes across `post_join`, `key_package_catch_up`, and `session_maintenance` by reconciling schedule signals after pre-`select!` admission seams, waking `PostJoin` for joins published through `applied_summary` and ratchet-tree settlement, re-reading maintenance due times after local submissions / retained projection retries / onboarding and relay-list replication transitions, reading the watchdog wall clock before `try_maintenance_due`, keeping fractional-second epoch-gap holds aligned with their rounded wall deadline, and preserving earlier plans on transient due-read errors (`#2923`, `#3265`).
 - Kept open-time secondary KeyPackage maintenance behind `marmot-session`'s 5–25 second consumption-replacement jitter when a Welcome consumes the current `0x0020` KeyPackage during startup catch-up, while preserving immediate explicit publication and urgent replacements (`#4462`).
@@ -378,10 +429,12 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `delete_group_local` now also drains a pending push share that restores a token retired by this device's own removal before wiping local projection data, while continuing to wipe ordinary pending shares without blocking offline or dead-relay deletes.
 - A conversation opened while its account worker is busy no longer stays unable to send for as long as the worker keeps a queue. The window waits only 50 ms for each request before it shows stored messages, and the worker used to throw away the live state it could have given a request it reached later than that. The window now gets it.
 - When a background catch-up hit its time limit, the messages it had already saved were announced only by the next catch-up, even if the user had deleted their chat by then. They are now announced as soon as the catch-up stops (#4936).
+- A device making a link of its own ignored a cancel from another device it was comparing codes with, and went on showing the code until time ran out. The prompt now ends with the reason the other device sent.
 - **The import's legacy-setup check no longer caches the database of an account that is being removed (`marmot-app`)**: The check at the start of an import opened the account database without `worker_transactions`, so a removal that had evicted the caches but not yet renamed the account directory could have its deleted handle cached again, and the next sign-in under that label reused it. The check now runs under `worker_transactions`, the lock is released before the rest of the import, and nothing the check decides changes. Other unlocked storage opens are listed in #4484.
 - Deleting a KeyPackage by hand now reaches every relay. The first relay to accept used to cancel the requests to the
   others, which could keep offering the KeyPackage. The number returned is how many relays accepted, where it used to be
   1 at most.
+- After a device's clock was set back, a profile stored with a date in the future no longer replaces the one just saved, so changing the profile twice no longer undoes the first change.
 - Saving a profile no longer brings back an older banner or custom field when a newer version from another device or app arrives while the save waits for a relay.
 - An access to an account's storage reads the account's record file once instead of twice.
 - When an account was removed, or an unfinished or failed setup was undone, another call reading that account at the same moment could reopen its database just before the files were deleted, and MDK kept using the deleted file. If the account was then added again without a restart, settings and other data saved to it were lost at the next start. The other call now waits and reports an unknown account (#4484).
@@ -429,6 +482,10 @@ This release advances the SQLite account schema. Downgrade across these migratio
   through the hardened linked-secret reader (`O_NOFOLLOW | O_NONBLOCK`, regular-file check, `0600` mode check,
   64 KiB cap, and zeroized buffer) rather than raw `fs::read_to_string`; legacy files with permissive modes such as
   `0644` are now rejected with `PermissionDenied` until restricted to `0600` (`#4636`).
+- On Linux and the BSDs, account keys are now stored through `zbus-secret-service-keyring-store` 2, whose `zbus` 6.9 is
+  past RUSTSEC-2026-0724: any program on the same D-Bus session could cut MDK off from the desktop's key store with a
+  single message, so that keys could no longer be read or saved until a restart. Keys that are already stored stay where
+  they are and are found as before.
 - Plain CLI and daemon text rendering (`terminal_safe_text` / `terminal_safe_json_display`) now also strips the
   unconditionally invisible Unicode `Default_Ignorable_Code_Point` nonspacing marks (`U+034F`, `U+17B4`–`U+17B5`)
   as well as standalone or misplaced Mongolian free variation selectors (`U+180B`–`U+180D`, `U+180F`), while
@@ -439,7 +496,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.24.0` (`17ed88612429cab69d16886fd2660a4572bbfd75`)
-- **Target:** `9ec3bd72c78d12e94660b0de78a6d613ff70a1c3` (classified `minor`, target `0.25.0`)
+- **Target:** `92218ec792fb602e07b869f4dd97d23fea2f255e` (classified `minor`, target `0.25.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
@@ -491,6 +548,8 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `Marmot::load_network_policy`: `pub fn load_network_policy(&self) -> Result<Option<crate::NetworkStatusFfi>, MarmotKitError>`
 - `Marmot::nip46_replace`: `pub async fn nip46_replace( &self, current: Arc<Nip46SessionFfi>, replacement: Arc<Nip46SessionFfi>, ) -> Result<(), MarmotKitError>`
 - `Marmot::propose_relay_repair`: `pub async fn propose_relay_repair( &self, account_ref: String, scope: conversions::RelayRepairScopeFfi, ) -> Result<conversions::RelayRepairProposalFfi, MarmotKitError>`
+- `Marmot::report_device_link_mismatch`: `pub async fn report_device_link_mismatch( &self, account_ref: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>`
+- `Marmot::report_device_link_prompt_mismatch`: `pub async fn report_device_link_prompt_mismatch( &self, account_ref: String, prompt_id: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>`
 - `Marmot::set_account_selected_relays_only`: `pub fn set_account_selected_relays_only( &self, account_ref: String, selected_relays_only: bool, ) -> Result<(), MarmotKitError>`
 - `Marmot::set_chat_notification_mode`: `pub fn set_chat_notification_mode( &self, account_ref: String, group_id_hex: String, mode: ChatNotificationModeFfi, ) -> Result<ChatNotificationSettingsFfi, MarmotKitError>`
 - `Marmot::set_network_policy`: `pub fn set_network_policy( &self, policy: crate::NetworkPolicyFfi, ) -> Result<crate::NetworkPolicySaveFfi, MarmotKitError>`
@@ -580,6 +639,8 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `marmot_propose_relay_repair`: `MarmotStatus marmot_propose_relay_repair(const struct MarmotClient *client, const char *account_ref, uint32_t scope, struct MarmotRelayRepairProposal **out);`
 - `marmot_relay_repair_apply_outcome_free`: `void marmot_relay_repair_apply_outcome_free(struct MarmotRelayRepairApplyOutcome *ptr);`
 - `marmot_relay_repair_proposal_free`: `void marmot_relay_repair_proposal_free(struct MarmotRelayRepairProposal *ptr);`
+- `marmot_report_device_link_mismatch`: `MarmotStatus marmot_report_device_link_mismatch(const struct MarmotClient *client, const char *account_ref, struct MarmotDeviceLinkSnapshot **out);`
+- `marmot_report_device_link_prompt_mismatch`: `MarmotStatus marmot_report_device_link_prompt_mismatch(const struct MarmotClient *client, const char *account_ref, const char *prompt_id, struct MarmotDeviceLinkSnapshot **out);`
 - `marmot_set_account_selected_relays_only`: `MarmotStatus marmot_set_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, uint8_t selected_relays_only);`
 - `marmot_set_chat_notification_mode`: `MarmotStatus marmot_set_chat_notification_mode(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint32_t mode, struct MarmotChatNotificationSettings **out);`
 - `marmot_set_network_policy`: `MarmotStatus marmot_set_network_policy(const char *root_path, const char *keychain_service, const struct MarmotNetworkPolicy *policy, enum MarmotNetworkPolicySave *out_saved);`

@@ -118,6 +118,16 @@
           "source": "crates/marmot-c/abi.json"
         },
         {
+          "name": "marmot_report_device_link_mismatch",
+          "signature": "MarmotStatus marmot_report_device_link_mismatch(const struct MarmotClient *client, const char *account_ref, struct MarmotDeviceLinkSnapshot **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_report_device_link_prompt_mismatch",
+          "signature": "MarmotStatus marmot_report_device_link_prompt_mismatch(const struct MarmotClient *client, const char *account_ref, const char *prompt_id, struct MarmotDeviceLinkSnapshot **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
           "name": "marmot_set_account_selected_relays_only",
           "signature": "MarmotStatus marmot_set_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, uint8_t selected_relays_only);",
           "source": "crates/marmot-c/abi.json"
@@ -428,7 +438,7 @@
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.25.0",
-  "target_sha": "9ec3bd72c78d12e94660b0de78a6d613ff70a1c3",
+  "target_sha": "92218ec792fb602e07b869f4dd97d23fea2f255e",
   "uniffi": {
     "breaking": [
       "changed UniFFI signature `Marmot::create_identity`",
@@ -495,6 +505,16 @@
           "name": "Marmot::propose_relay_repair",
           "signature": "pub async fn propose_relay_repair( &self, account_ref: String, scope: conversions::RelayRepairScopeFfi, ) -> Result<conversions::RelayRepairProposalFfi, MarmotKitError>",
           "source": "src/commands/relay.rs#L148"
+        },
+        {
+          "name": "Marmot::report_device_link_mismatch",
+          "signature": "pub async fn report_device_link_mismatch( &self, account_ref: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>",
+          "source": "src/commands/device_link.rs#L53"
+        },
+        {
+          "name": "Marmot::report_device_link_prompt_mismatch",
+          "signature": "pub async fn report_device_link_prompt_mismatch( &self, account_ref: String, prompt_id: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>",
+          "source": "src/commands/device_link.rs#L98"
         },
         {
           "name": "Marmot::set_account_selected_relays_only",
