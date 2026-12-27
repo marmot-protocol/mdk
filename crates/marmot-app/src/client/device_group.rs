@@ -71,6 +71,7 @@ use rand::rngs::OsRng;
 use std::collections::BTreeMap;
 use storage_sqlite::{DeviceActivityRecord, DeviceGroupRecord, DeviceGroupTrust};
 
+use super::backups::BackupEligibility;
 use super::device_heartbeats::sibling_inactive;
 use super::device_pairing::DeviceLinkChoices;
 use super::device_renames::fresh_rename_id;
@@ -1079,13 +1080,13 @@ impl AppClient {
     /// What decides whether backups are configured: the trusted roster's
     /// group and epoch (a roster changes only with a commit), or with none
     /// whether this device keeps a recovery key. `None` when a read fails.
-    pub(crate) fn backup_eligibility(&self) -> Option<super::BackupEligibility> {
+    pub(crate) fn backup_eligibility(&self) -> Option<BackupEligibility> {
         match self.rostered_device_group().ok()? {
             Some(group_id) => {
                 let epoch = self.stored_group(&group_id).ok()??.epoch.0;
-                Some(super::BackupEligibility::Roster { group_id, epoch })
+                Some(BackupEligibility::Roster { group_id, epoch })
             }
-            None => Some(super::BackupEligibility::KeptKey(
+            None => Some(BackupEligibility::KeptKey(
                 self.app
                     .account_storage(&self.state.label)
                     .ok()?

@@ -87,8 +87,29 @@ pub struct BackupSettings {
     pub this_device_writes: bool,
 }
 
+/// What decides whether an account's backups are configured (mdk#2923):
+/// the trusted roster's group and epoch, or with no roster whether this
+/// device keeps a recovery key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackupEligibility {
+    Roster { group_id: GroupId, epoch: u64 },
+    KeptKey(bool),
+}
+
+/// What this client keeps in memory of its account's backups.
+#[derive(Default)]
+pub(crate) struct Backups {
+    /// Recovery words shown and not yet confirmed (mdk#2628 4.4a), until they
+    /// are confirmed or cancelled, or the client closes.
+    words: Option<Box<PendingRecoveryWords>>,
+    /// What decided it when the backup pass last found backups off; `None`
+    /// when it found them on or has not looked yet. History dispatch counts
+    /// no backup deadlines for as long as this has not changed (mdk#2923).
+    pub(super) found_off: Option<BackupEligibility>,
+}
+
 /// Recovery words shown and not yet confirmed.
-pub(crate) struct PendingRecoveryWords {
+struct PendingRecoveryWords {
     entropy: Zeroizing<[u8; RECOVERY_V2_ENTROPY_LEN]>,
     /// The 0-based positions of the words the user types back, ascending.
     confirm: [usize; CONFIRM_WORD_COUNT],
@@ -154,13 +175,13 @@ impl AppClient {
                 .map(|&at| u32::try_from(at + 1).expect("a word position fits"))
                 .collect(),
         };
-        self.pending_recovery_words = Some(Box::new(pending));
+        self.backups.words = Some(Box::new(pending));
         Ok(shown)
     }
 
     /// Forget the recovery words not yet confirmed, if any.
     pub(crate) fn cancel_recovery_words(&mut self) {
-        self.pending_recovery_words = None;
+        self.backups.words = None;
     }
 
     /// Confirm the recovery words [`Self::begin_recovery_words`] made with
@@ -182,7 +203,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("roster_unsupported"));
         }
-        let Some(pending) = &self.pending_recovery_words else {
+        let Some(pending) = &self.backups.words else {
             return Err(AppError::DeviceGroupRefused("recovery_words_not_started"));
         };
         if !pending.confirmed_by(answers) {
@@ -204,7 +225,7 @@ impl AppClient {
                 .account_storage(&self.state.label)?
                 .app_storage()
                 .keep_recovery_key(&public_key)?;
-            self.pending_recovery_words = None;
+            self.backups.words = None;
             return Ok(());
         };
         let held = self.wait_for_own_commits(&group_id)?;
@@ -213,7 +234,7 @@ impl AppClient {
             self.change_account_entry(&group_id, Some(public_key), read, &held)
                 .await?;
         }
-        self.pending_recovery_words = None;
+        self.backups.words = None;
         Ok(())
     }
 

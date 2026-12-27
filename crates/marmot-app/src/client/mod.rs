@@ -1147,15 +1147,6 @@ pub(crate) type CursorSealProbe = Box<dyn FnMut(CursorSeal) + Send>;
 /// Each of a group's routes with the relays the recovery runner carries on it.
 pub(crate) type CarriedRoutes = Vec<(storage_sqlite::TransportReconciliationRoute, Vec<String>)>;
 
-/// What decides whether an account's backups are configured (mdk#2923):
-/// the trusted roster's group and epoch, or with no roster whether this
-/// device keeps a recovery key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BackupEligibility {
-    Roster { group_id: GroupId, epoch: u64 },
-    KeptKey(bool),
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct PendingStitchedReInitDivider {
     pub(crate) predecessor_group_id_hex: String,
@@ -1311,9 +1302,7 @@ pub struct AppClient {
     /// Advisory claims and only the chats whose sibling membership needs a
     /// check (mdk#2628 3.5e). Transient: a restart checks known chats anew.
     pub(crate) sibling_chat_gaps: Box<sibling_chat_gaps::SiblingChatGaps>,
-    /// Recovery words shown and not yet confirmed (mdk#2628 4.4a): in memory
-    /// only, until they are confirmed or cancelled, or the client closes.
-    pub(crate) pending_recovery_words: Option<Box<backups::PendingRecoveryWords>>,
+    pub(crate) backups: backups::Backups,
     pub(crate) backup_restore: Box<backup_restore::BackupRestore>,
     /// The last overdue-refresh answer a maintenance pass computed, and
     /// whether hosts owe a `KeyPackageRefreshOverdueChanged`. The flag starts
@@ -1721,10 +1710,6 @@ pub struct AppClient {
             Vec<cgka_traits::ratchet_tree_reference::RatchetTreeLocator>,
         ),
     >,
-    /// Whether the backup pass last found backups configured, and what
-    /// decided it then. History dispatch counts backup deadlines only while
-    /// they may be (mdk#2923).
-    pub(crate) backups_configured: Option<(BackupEligibility, bool)>,
     /// Per-group (in-memory) epoch at which the warm pass last confirmed the
     /// authoritative encrypted-media component is NOT required. A group's
     /// signed component can only change with a commit, and a commit always
