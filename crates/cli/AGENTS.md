@@ -83,7 +83,12 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - `wn daemon start` should spawn `wnd` with the selected home, socket, secret store, keychain service, and
   daemon-configured relay defaults. Keep `wn daemon start` and direct `wnd` setup flags aligned, including
   `--data-dir`, `--logs-dir`, `--discovery-relays`, and `--default-account-relays`.
-- Normal commands may forward to `wnd` when a socket exists for the selected home. Daemon control commands handle daemon
+- Every command finds the daemon of its home with `find_daemon`: by `--socket`/`WN_SOCKET`, by the socket that the
+  daemon recorded in the home, or at the default path. A killed daemon leaves its record behind, and that socket can be
+  another home's by now. So a recorded daemon first has to name this home, and then only that process gets a request.
+- A command runs without the daemon, and `daemon start` starts one, only when `DaemonClientError::daemon_is_gone`. One
+  that is busy, silent, out of reach or just replaced by another process can still be using the home's files.
+- Normal commands may forward to `wnd` when a daemon serves the selected home. Daemon control commands handle daemon
   access directly. Resolve caller-relative file inputs and output destinations in the client
   (`resolve_relative_paths`) before forwarding: the daemon's working directory is unrelated to the caller's.
 - `logout` removes the account through the runtime that hosts it, never with `AccountHome::remove_account`: that leaves

@@ -728,13 +728,11 @@ async fn start_test_server(home: &Path) -> (PathBuf, ServerTask) {
 }
 
 async fn stop_test_server(socket: &Path, server: ServerTask) {
-    let shutdown_output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(socket, &DaemonRequest::Shutdown),
-    )
-    .await
-    .expect("shutdown request should not time out")
-    .expect("shutdown request should succeed");
+    let shutdown_output =
+        tokio::time::timeout(Duration::from_secs(5), DaemonClient::new(socket).shutdown())
+            .await
+            .expect("shutdown request should not time out")
+            .expect("shutdown request should succeed");
     assert_eq!(shutdown_output.code, 0);
 
     tokio::time::timeout(Duration::from_secs(5), server)
@@ -762,7 +760,7 @@ async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
 
     let ping = tokio::time::timeout(
         Duration::from_millis(250),
-        send_request(&socket, &DaemonRequest::Ping),
+        send_request(&DaemonClient::new(&socket), &DaemonRequest::Ping),
     )
     .await;
     drop(stalled);
@@ -873,7 +871,7 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
         nsec.to_owned(),
     )));
 
-    let recover = send_execute(&socket, cli, import_nsec, None)
+    let recover = send_execute(&DaemonClient::new(&socket), cli, import_nsec, None)
         .await
         .expect_err("connect to missing socket must be recoverable");
 
@@ -1627,14 +1625,10 @@ async fn serve_gated_daemon(
 }
 
 async fn status_of(socket: &Path) -> DaemonStatus {
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(socket, &DaemonRequest::Status),
-    )
-    .await
-    .expect("status answers while the runtime starts")
-    .expect("status request succeeds");
-    serde_json::from_str(output.stdout.trim()).expect("status JSON")
+    tokio::time::timeout(Duration::from_secs(5), DaemonClient::new(socket).status())
+        .await
+        .expect("status answers while the runtime starts")
+        .expect("status request succeeds")
 }
 
 #[tokio::test]
@@ -1654,7 +1648,8 @@ async fn daemon_status_reports_starting_until_its_runtime_has_started() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    send_request(&defaults.socket, &DaemonRequest::Shutdown)
+    DaemonClient::new(&defaults.socket)
+        .shutdown()
         .await
         .expect("shutdown request succeeds");
     tokio::time::timeout(Duration::from_secs(10), server)
@@ -1672,7 +1667,7 @@ async fn daemon_stop_during_startup_shuts_down_the_runtime_it_was_starting() {
 
     let output = tokio::time::timeout(
         Duration::from_secs(5),
-        send_request(&defaults.socket, &DaemonRequest::Shutdown),
+        DaemonClient::new(&defaults.socket).shutdown(),
     )
     .await
     .expect("stop answers while the runtime starts")
@@ -1791,6 +1786,37 @@ async fn a_start_that_one_account_fails_serves_the_others_and_completes_without_
     host.abort_all().await;
 }
 
+/// The daemon on record can be this home's, so no command may run beside it.
+#[tokio::test]
+async fn a_recorded_daemon_that_is_busy_or_silent_is_an_error() {
+    let cli = Cli::try_parse_from(["wn", "--json", "whoami"]).expect("command");
+    for code in [DAEMON_SERVER_BUSY_CODE, "daemon_unavailable"] {
+        let busy = code == DAEMON_SERVER_BUSY_CODE;
+        let home = tempfile::tempdir().expect("tempdir");
+        let socket = home.path().join("custom.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the socket");
+        record_socket(home.path(), &socket).expect("record the socket");
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("client");
+            read_daemon_request(&mut stream).await.expect("request");
+            if busy {
+                write_daemon_server_busy(stream).await;
+            } else {
+                tokio::time::pause();
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let output = find_daemon(&cli, home.path())
+            .await
+            .expect_err("no daemon to use");
+
+        let error: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON");
+        assert_eq!(error["error"]["code"], code);
+        daemon.abort();
+    }
+}
+
 struct AbortDaemonTaskOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortDaemonTaskOnDrop {
@@ -1846,6 +1872,47 @@ async fn observe_readiness_deadline<T>(probe: &mut JoinHandle<T>) -> Option<T> {
     }
 }
 
+async fn start_daemon_on(socket: &Path, home: &Path) -> CliOutput {
+    let relays = vec!["wss://relay.example".to_owned()];
+    let cli = daemon_test_cli(crate::Command::Daemon {
+        command: DaemonCommand::Start {
+            data_dir: None,
+            discovery_relays: relays.clone(),
+            default_account_relays: Vec::new(),
+            logs_dir: None,
+        },
+    });
+    let root = PreparedMarmotRoot::prepare(home).unwrap();
+    let daemon = DaemonClient::new(socket);
+    start_daemon(&cli, &root, &daemon, relays, Vec::new(), None).await
+}
+
+/// Without a clear answer a daemon can be alive on the socket.
+#[tokio::test]
+async fn daemon_start_spawns_nothing_beside_a_daemon_that_is_busy_or_hangs_up() {
+    for code in [DAEMON_SERVER_BUSY_CODE, "daemon_unavailable"] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let socket = home.path().join("wnd.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the socket");
+        let daemon = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("client");
+                read_daemon_request(&mut stream).await.expect("request");
+                if code == DAEMON_SERVER_BUSY_CODE {
+                    write_daemon_server_busy(stream).await;
+                }
+            }
+        });
+        let _daemon_guard = AbortDaemonTaskOnDrop(daemon.abort_handle());
+
+        let output = start_daemon_on(&socket, home.path()).await;
+
+        let error: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON");
+        assert_eq!(error["error"]["code"], code);
+        assert!(!default_log_path(home.path()).exists());
+    }
+}
+
 #[tokio::test]
 async fn daemon_start_bounds_an_existing_unresponsive_peer_without_spawning() {
     use std::os::unix::fs::MetadataExt;
@@ -1858,24 +1925,7 @@ async fn daemon_start_bounds_an_existing_unresponsive_peer_without_spawning() {
     let mut start = {
         let home = home.path().to_owned();
         let socket = socket.clone();
-        tokio::spawn(async move {
-            start_daemon(
-                &daemon_test_cli(crate::Command::Daemon {
-                    command: DaemonCommand::Start {
-                        data_dir: None,
-                        discovery_relays: vec!["wss://relay.example".to_owned()],
-                        default_account_relays: Vec::new(),
-                        logs_dir: None,
-                    },
-                }),
-                &PreparedMarmotRoot::prepare(&home).unwrap(),
-                &socket,
-                vec!["wss://relay.example".to_owned()],
-                Vec::new(),
-                None,
-            )
-            .await
-        })
+        tokio::spawn(async move { start_daemon_on(&socket, &home).await })
     };
     let _start_guard = AbortDaemonTaskOnDrop(start.abort_handle());
     let request = tokio::time::timeout(Duration::from_secs(5), entered)
@@ -2031,22 +2081,7 @@ async fn daemon_existing_socket_checks_distinguish_ready_refused_and_absent() {
     let socket = socket_dir.join("ready.sock");
     let peer = fake_daemon_status(&socket, Some(std::process::id()), 0);
     let _peer_guard = AbortDaemonTaskOnDrop(peer.abort_handle());
-    let output = start_daemon(
-        &daemon_test_cli(crate::Command::Daemon {
-            command: DaemonCommand::Start {
-                data_dir: None,
-                discovery_relays: vec!["wss://relay.example".to_owned()],
-                default_account_relays: Vec::new(),
-                logs_dir: None,
-            },
-        }),
-        &PreparedMarmotRoot::prepare(home.path()).unwrap(),
-        &socket,
-        vec!["wss://relay.example".to_owned()],
-        Vec::new(),
-        None,
-    )
-    .await;
+    let output = start_daemon_on(&socket, home.path()).await;
     assert_eq!(output.code, 0, "{output:?}");
     let value: serde_json::Value = serde_json::from_str(output.stdout.trim()).expect("start JSON");
     assert_eq!(value["result"]["running"], true, "{value}");
@@ -2373,6 +2408,33 @@ async fn spawned_daemon_reports_another_daemon_that_holds_the_socket() {
     );
 }
 
+/// Two daemons can serve one home on different sockets. The record names the later one.
+#[tokio::test]
+async fn a_daemon_that_stops_leaves_the_record_of_a_later_one() {
+    for later in [false, true] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let (defaults, gate) = gated_daemon(home.path());
+        let (server, _workers) = serve_gated_daemon(&defaults, &gate).await;
+        record_socket(home.path(), &defaults.socket).expect("record the socket");
+        let later_socket = later.then(|| home.path().join("later.sock"));
+        if let Some(socket) = &later_socket {
+            record_socket(home.path(), socket).expect("record the later socket");
+        }
+
+        DaemonClient::new(&defaults.socket)
+            .shutdown()
+            .await
+            .expect("shutdown request succeeds");
+        server
+            .await
+            .expect("server task does not panic")
+            .expect("server shuts down cleanly");
+
+        let recorded = recorded_socket(home.path()).expect("read the record");
+        assert_eq!(recorded, later_socket);
+    }
+}
+
 fn stop_output_json(output: &CliOutput) -> serde_json::Value {
     serde_json::from_str(output.stdout.trim()).expect("stop output JSON")
 }
@@ -2390,7 +2452,8 @@ async fn daemon_stop_reports_stopped_once_the_daemon_exits() {
     let mut child = child;
     let reaper = std::thread::spawn(move || child.wait());
 
-    let output = stop_daemon_within(true, &socket, Duration::from_secs(30)).await;
+    let output =
+        stop_daemon_within(true, &DaemonClient::new(&socket), Duration::from_secs(30)).await;
 
     server.abort();
     let exit = reaper.join().expect("reaper").expect("wait for sleep");
@@ -2410,7 +2473,8 @@ async fn daemon_stop_counts_an_exited_daemon_its_parent_has_not_reaped_as_stoppe
         .expect("spawn sh");
     let server = fake_daemon_status(&socket, Some(child.id()), 0);
 
-    let output = stop_daemon_within(true, &socket, Duration::from_secs(20)).await;
+    let output =
+        stop_daemon_within(true, &DaemonClient::new(&socket), Duration::from_secs(20)).await;
 
     server.abort();
     child.wait().expect("reap sh");
@@ -2426,7 +2490,12 @@ async fn daemon_stop_reports_a_daemon_still_running_after_the_timeout() {
     // The stop request is the only one answered; the pid comes from its answer.
     let server = fake_daemon_status(&socket, Some(child.id()), 0);
 
-    let output = stop_daemon_within(true, &socket, Duration::from_millis(300)).await;
+    let output = stop_daemon_within(
+        true,
+        &DaemonClient::new(&socket),
+        Duration::from_millis(300),
+    )
+    .await;
 
     server.abort();
     let still_running = child.try_wait().expect("try_wait").is_none();
@@ -2476,12 +2545,18 @@ async fn daemon_stop_without_a_pid_waits_for_the_socket_to_be_removed() {
     let socket = dir.path().join("wnd.sock");
 
     let server = fake_daemon_without_stop_pid(&socket, true);
-    let output = stop_daemon_within(true, &socket, Duration::from_secs(20)).await;
+    let output =
+        stop_daemon_within(true, &DaemonClient::new(&socket), Duration::from_secs(20)).await;
     server.abort();
     assert_eq!(output.code, 0, "{output:?}");
 
     let server = fake_daemon_without_stop_pid(&socket, false);
-    let output = stop_daemon_within(true, &socket, Duration::from_millis(300)).await;
+    let output = stop_daemon_within(
+        true,
+        &DaemonClient::new(&socket),
+        Duration::from_millis(300),
+    )
+    .await;
     server.abort();
     assert_eq!(output.code, 1, "{output:?}");
     assert_eq!(

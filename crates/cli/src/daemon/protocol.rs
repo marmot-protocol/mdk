@@ -25,6 +25,21 @@ pub enum DaemonClientError {
     ServerBusy,
 }
 
+impl DaemonClientError {
+    /// Whether there is no daemon on the socket: nobody listens, or the path leads to no socket.
+    /// After any other failure one can be alive, and then no command may run beside it.
+    pub(crate) fn daemon_is_gone(&self) -> bool {
+        let Self::Connect { source, .. } = self else {
+            return false;
+        };
+        // A file that is no socket gives `ENOTSOCK` on macOS and `ConnectionRefused` on Linux.
+        matches!(
+            source.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::ConnectionRefused
+        ) || source.raw_os_error() == Some(libc::ENOTSOCK)
+    }
+}
+
 /// Failed daemon execute with the original `Cli` and stdin secret sidecars when
 /// the client can safely retry locally (for example connect refused).
 pub(crate) struct RecoverableDaemonExecute {
@@ -162,7 +177,7 @@ impl DaemonStreamResponse {
 }
 
 pub(crate) async fn send_execute(
-    socket: &Path,
+    daemon: &DaemonClient,
     cli: Cli,
     import_nsec: Option<crate::secret::ImportNsec>,
     import_bunker: Option<crate::secret::ImportBunkerUri>,
@@ -172,7 +187,7 @@ pub(crate) async fn send_execute(
         import_nsec,
         import_bunker,
     };
-    match send_request(socket, &request).await {
+    match send_request(daemon, &request).await {
         Ok(output) => Ok(output),
         Err(err) => {
             let DaemonRequest::Execute {
@@ -194,20 +209,14 @@ pub(crate) async fn send_execute(
 }
 
 pub(crate) async fn send_nip46_pair(
-    socket: &Path,
+    daemon: &DaemonClient,
     cli: Cli,
 ) -> Result<CliOutput, RecoverableDaemonExecute> {
     let json_output = cli.json;
     let request = DaemonRequest::Nip46Pair { cli: Box::new(cli) };
     let result = async {
         let bytes = encode_daemon_request(&request)?;
-        let mut stream =
-            UnixStream::connect(socket)
-                .await
-                .map_err(|source| DaemonClientError::Connect {
-                    socket: socket.to_owned(),
-                    source,
-                })?;
+        let mut stream = daemon.connect().await?;
         stream.write_all(&bytes).await?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -265,12 +274,15 @@ pub(crate) async fn send_nip46_pair(
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
     pub(crate) socket: PathBuf,
+    /// The only process to talk to, once this client is settled on one.
+    process: Option<libc::pid_t>,
 }
 
 impl DaemonClient {
     pub fn new(socket: impl AsRef<Path>) -> Self {
         Self {
             socket: socket.as_ref().to_path_buf(),
+            process: None,
         }
     }
 
@@ -279,15 +291,44 @@ impl DaemonClient {
     }
 
     pub async fn status(&self) -> Result<DaemonStatus, DaemonClientError> {
-        let output = send_request(&self.socket, &DaemonRequest::Status).await?;
-        if output.code != 0 {
-            return Err(DaemonClientError::EmptyResponse);
-        }
-        serde_json::from_str(output.stdout.trim()).map_err(DaemonClientError::Json)
+        decode_daemon_status(send_request(self, &DaemonRequest::Status).await?)
+    }
+
+    /// Ask for the status, and from then on talk only to the process that gave it. The kernel says
+    /// which one that is: a daemon in a container knows itself by another pid.
+    pub(crate) async fn settle(&mut self) -> Result<DaemonStatus, DaemonClientError> {
+        let mut stream = self.connect().await?;
+        // Linux says 0 for a process that is not in the caller's pid namespace.
+        let Some(process) = stream.peer_cred()?.pid().filter(|pid| *pid > 0) else {
+            let unknown = "the system does not say which process serves this socket";
+            return Err(std::io::Error::new(ErrorKind::Unsupported, unknown).into());
+        };
+        let request = encode_daemon_request(&DaemonRequest::Status)?;
+        let output = exchange_daemon_request(&mut stream, &request).await?;
+        self.process = Some(process);
+        decode_daemon_status(output)
     }
 
     pub async fn shutdown(&self) -> Result<CliOutput, DaemonClientError> {
-        send_request(&self.socket, &DaemonRequest::Shutdown).await
+        send_request(self, &DaemonRequest::Shutdown).await
+    }
+
+    /// Connect to a daemon of this user, and to no other process than the one this client is settled
+    /// on. Once a daemon has gone, any process can take over a socket that is outside its home.
+    async fn connect(&self) -> Result<UnixStream, DaemonClientError> {
+        let failed = |source| DaemonClientError::Connect {
+            socket: self.socket.clone(),
+            source,
+        };
+        let stream = UnixStream::connect(&self.socket).await.map_err(failed)?;
+        authorize_daemon_peer(&stream).map_err(failed)?;
+        if let Some(process) = self.process
+            && stream.peer_cred().map_err(failed)?.pid() != Some(process)
+        {
+            let taken = "another process has taken over this socket";
+            return Err(failed(std::io::Error::new(ErrorKind::AddrInUse, taken)));
+        }
+        Ok(stream)
     }
 }
 
@@ -449,17 +490,11 @@ pub(crate) fn encode_daemon_request(
 }
 
 pub(crate) async fn send_request(
-    socket: &Path,
+    daemon: &DaemonClient,
     request: &DaemonRequest,
 ) -> Result<CliOutput, DaemonClientError> {
     let bytes = encode_daemon_request(request)?;
-    let mut stream =
-        UnixStream::connect(socket)
-            .await
-            .map_err(|source| DaemonClientError::Connect {
-                socket: socket.to_owned(),
-                source,
-            })?;
+    let mut stream = daemon.connect().await?;
     exchange_daemon_request(&mut stream, &bytes).await
 }
 
@@ -486,6 +521,13 @@ where
     decode_daemon_output(&response)
 }
 
+fn decode_daemon_status(output: CliOutput) -> Result<DaemonStatus, DaemonClientError> {
+    if output.code != 0 {
+        return Err(DaemonClientError::EmptyResponse);
+    }
+    Ok(serde_json::from_str(output.stdout.trim())?)
+}
+
 pub(crate) fn decode_daemon_output(response: &[u8]) -> Result<CliOutput, DaemonClientError> {
     let response: serde_json::Value = serde_json::from_slice(response)?;
     if response
@@ -499,18 +541,12 @@ pub(crate) fn decode_daemon_output(response: &[u8]) -> Result<CliOutput, DaemonC
 }
 
 pub(crate) async fn stream_request(
-    socket: &Path,
+    daemon: &DaemonClient,
     request: &DaemonRequest,
     json_output: bool,
 ) -> Result<CliOutput, DaemonClientError> {
     let bytes = encode_daemon_request(request)?;
-    let mut stream =
-        UnixStream::connect(socket)
-            .await
-            .map_err(|source| DaemonClientError::Connect {
-                socket: socket.to_owned(),
-                source,
-            })?;
+    let mut stream = daemon.connect().await?;
     stream.write_all(&bytes).await?;
 
     let mut reader = BufReader::new(stream);

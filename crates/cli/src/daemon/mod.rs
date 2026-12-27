@@ -173,6 +173,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     write_pid_file(&pid_path)?;
+    record_socket(root.as_path(), &socket)?;
     let defaults = DaemonDefaults {
         root,
         socket,
@@ -194,7 +195,7 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
 }
 
 /// Serve `listener` until a client asks the daemon to stop, then shut down and
-/// remove the socket and pid file.
+/// remove the socket, its record and the pid file.
 ///
 /// The accept loop starts before the app runtime has opened its accounts,
 /// which the runtime allows 45 s. Until then status, ping and stop answer at
@@ -295,6 +296,7 @@ async fn serve_daemon(
     let mut workers = workers.lock().await;
     workers.abort_all().await;
     let _ = std::fs::remove_file(&defaults.socket);
+    remove_socket_record(defaults.root.as_path(), &defaults.socket);
     let _ = std::fs::remove_file(&defaults.pid_path);
     shutdown_result
 }
