@@ -331,13 +331,7 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// engine. The per-tick sweep reads them at most every
     /// [`COMPONENT_MIGRATION_RECHECK`] unless a stored due time arrived.
     component_migration_checked_at: HashMap<GroupId, Duration>,
-    /// Whether maintenance activates account-devices in eligible groups on
-    /// its own (`runtime/account_devices_activation.rs`). The host turns it
-    /// on; off by default.
-    account_devices_auto_activation: bool,
-    /// When each group found eligible is due its automatic account-devices
-    /// activation, by the wall clock. In memory only.
-    account_devices_activation_due: HashMap<GroupId, Timestamp>,
+    account_devices_activation: account_devices_activation::AccountDevicesActivation,
     /// Which groups this device upgrades with an automatic `ReInit`
     /// (`runtime/reinit_auto_upgrade.rs`). The host sets it; off by default.
     reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers,
@@ -520,8 +514,7 @@ where
             maintenance_quiet_monotonic: HashMap::new(),
             rearmed_stale_jitter: HashSet::new(),
             component_migration_checked_at: HashMap::new(),
-            account_devices_auto_activation: false,
-            account_devices_activation_due: HashMap::new(),
+            account_devices_activation: Default::default(),
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::default(),
             post_quantum_upgrade_hold: None,
             reinit_offers_owed: HashMap::new(),
@@ -754,7 +747,7 @@ where
         for hop in &all_hops {
             self.pending_leaf_reconciliations.remove(hop);
             self.component_migration_checked_at.remove(hop);
-            self.account_devices_activation_due.remove(hop);
+            self.account_devices_activation.forget_group(hop);
             self.reinit_offers_owed.remove(hop);
         }
         self.unread_welcome_groups

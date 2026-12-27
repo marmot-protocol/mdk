@@ -1202,8 +1202,7 @@ where
         live_groups: &[GroupId],
         active_obligations: &mut Vec<MaintenanceObligation>,
     ) -> AccountResult<()> {
-        self.account_devices_activation_due
-            .retain(|group_id, _| live_groups.contains(group_id));
+        self.account_devices_activation.retain_groups(live_groups);
         for group_id in live_groups {
             if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
