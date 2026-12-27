@@ -1666,6 +1666,10 @@ pub enum GroupPendingCommitState {
     Stuck,
 }
 
+/// Minimum time budget honored by [`MarmotAppRuntime::catch_up_group`]
+/// (mdk#2283). Smaller caller values (including zero) are clamped to this floor.
+pub const MIN_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_millis(1);
+
 /// Default time budget for a caller-triggered single-group catch-up
 /// (`MarmotAppRuntime::catch_up_group`, mdk#2283).
 pub const DEFAULT_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_secs(5);
@@ -1675,12 +1679,12 @@ pub const DEFAULT_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_secs(5);
 pub const MAX_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_secs(30);
 
 /// Clamp an optional caller budget for [`MarmotAppRuntime::catch_up_group`] to
-/// `[0, MAX_GROUP_CATCH_UP_BUDGET]`, defaulting to
+/// `[MIN_GROUP_CATCH_UP_BUDGET, MAX_GROUP_CATCH_UP_BUDGET]`, defaulting to
 /// [`DEFAULT_GROUP_CATCH_UP_BUDGET`] when `None`.
 pub(crate) fn clamp_group_catch_up_budget(budget: Option<Duration>) -> Duration {
     budget
         .unwrap_or(DEFAULT_GROUP_CATCH_UP_BUDGET)
-        .min(MAX_GROUP_CATCH_UP_BUDGET)
+        .clamp(MIN_GROUP_CATCH_UP_BUDGET, MAX_GROUP_CATCH_UP_BUDGET)
 }
 
 /// Result of a bounded, targeted single-group catch-up attempt

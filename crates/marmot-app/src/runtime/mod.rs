@@ -3743,7 +3743,9 @@ impl MarmotAppRuntime {
     /// route, relay-cooldown, local-failure, and account-breaker backoffs for
     /// that group alone. `budget` defaults to
     /// [`crate::DEFAULT_GROUP_CATCH_UP_BUDGET`] (5 s) and is clamped to
-    /// [`crate::MAX_GROUP_CATCH_UP_BUDGET`] (30 s). Returns
+    /// `[crate::MIN_GROUP_CATCH_UP_BUDGET, crate::MAX_GROUP_CATCH_UP_BUDGET]`
+    /// (1 ms..30 s). The deadline starts at API entry (bounding worker queue
+    /// wait as well as runner execution) and returns
     /// [`crate::GroupCatchUpOutcome::CaughtUp`] as soon as the group's epoch
     /// advances or its epoch-gap hold clears, so the caller can re-invoke the
     /// normal group change once without acknowledging fork risk.

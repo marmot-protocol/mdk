@@ -1041,7 +1041,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   recoverable. The one exception is a rejoin (a replacement install, mdk#2660 row 11): it decides
   the retirement, and the copy's standing floor only bounds it (`settle_recovery_rejoins`). It logs aggregate counts only.
 - Keep the recovery runner in `src/client/history_recovery/recovery_runner.rs` and its `admission`, `select`, `quantum`, `compare`,
-  `recheck`, `epoch_gap`, `repair`, `policy`, `tails` and `host` modules (mdk#2660 phase 4). It owns every history
+  `recheck`, `epoch_gap`, `repair`, `catch_up`, `policy`, `tails` and `host` modules (mdk#2660 phase 4). It owns every history
   fetch for every account; there is no other owner and no switch back. `prepare_runner_ownership` converts and
   imports loss and enables live fences before any subscription activates. A
   counted live REQ is held until the runner answers it (`fence_live_frames`); test fixtures that need a caught-up

@@ -2139,7 +2139,7 @@ pub(super) fn begin_catch_up_unit(
     let is_inbox = matches!(candidate.key.route, TransportReconciliationRoute::Inbox);
     let current_relay_observed_cap =
         relay_observed_cap_for_current_routes(app, turn.routes, is_inbox, relay)?;
-    let (rearmed_caps, begun) = app.with_transaction(|| {
+    let begun = app.with_transaction(|| {
         let has_route = turn.routes.iter().any(|route| {
             route.route == candidate.key.route
                 && !suspended(route)
@@ -2148,15 +2148,12 @@ pub(super) fn begin_catch_up_unit(
                     .any(|(r, effort)| r == relay && effort == candidate.best_effort)
         });
         if !has_route {
-            return Ok((None, None));
+            return Ok(None);
         }
-        let rearmed = if let Some(read) = caps {
-            let rearmed = app.record_recovery_relay_caps(relay, Some(recovery_caps(read)), now)?;
-            admission.invalidate_debt();
-            Some(rearmed)
-        } else {
-            None
-        };
+        // Intentionally do NOT call `record_recovery_relay_caps` here: that
+        // scans every broken/saturated unit sharing `relay` across all groups
+        // and re-arms them. Use discovered `caps` strictly for this target
+        // group's plan so unrelated groups' units stay untouched.
         let Some(plan) = plan_unit(
             turn,
             admission,
@@ -2171,22 +2168,14 @@ pub(super) fn begin_catch_up_unit(
             true,
         )?
         else {
-            return Ok((rearmed, None));
+            return Ok(None);
         };
         if !plan.best_effort {
             let planned: Option<RecoveryRelayCaps> = plan.caps.map(recovery_caps);
             app.begin_recovery_unit_attempt(&plan.key.route, &plan.key.relay, planned, now)?;
         }
-        Ok::<_, cgka_traits::storage::StorageError>((rearmed, Some(plan)))
+        Ok::<_, cgka_traits::storage::StorageError>(Some(plan))
     })?;
-    if let Some(rearmed) = rearmed_caps {
-        super::audit::rearmed(
-            turn.audit,
-            RecoveryRunnerChange::CapsRearmed,
-            Some(relay),
-            rearmed as u64,
-        );
-    }
     Ok(begun)
 }
 

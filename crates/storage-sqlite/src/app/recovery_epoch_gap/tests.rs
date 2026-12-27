@@ -450,7 +450,7 @@ fn given_up_epoch_gaps_tracks_parked_and_retired_and_respects_epoch_advance() {
 }
 
 #[test]
-fn begin_now_and_refresh_visit_bypass_backoff_only_for_target_group() {
+fn uncover_for_catch_up_preserves_visit_budget_and_schedule_only_for_target_group() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let target_group = [11u8; 16];
@@ -508,7 +508,6 @@ fn begin_now_and_refresh_visit_bypass_backoff_only_for_target_group() {
         app.finish_recovery_epoch_gap_retry(other_gap.ticket, 1, 1_000, 600, false)
             .unwrap()
     );
-    // Re-cover both routes so we can verify uncovering.
     for route in [&target_route, &other_route] {
         record(
             &app,
@@ -526,15 +525,18 @@ fn begin_now_and_refresh_visit_bypass_backoff_only_for_target_group() {
         !app.begin_recovery_epoch_gap_retry_scoped(target_gap.ticket, &target_scope, 1_050)
             .unwrap()
     );
-    // Immediate begin bypasses backoff only for target_group.
+    // Catch-up uncover reopens only target_group's route without spending a
+    // visit, flipping in_progress, or shifting next_retry_at_seconds.
     assert!(
-        app.begin_recovery_epoch_gap_retry_now_scoped(target_gap.ticket, &target_scope, 1_050)
+        app.uncover_recovery_epoch_gap_for_catch_up_scoped(target_gap.ticket, &target_scope)
             .unwrap()
     );
-    let after_begin = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
-    assert!(after_begin.in_progress);
-    assert_eq!(after_begin.visits, 2);
-    assert_eq!(after_begin.visit_until_seconds, 1_050);
+    let after_backoff_uncover = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
+    assert!(!after_backoff_uncover.in_progress);
+    assert_eq!(after_backoff_uncover.visits, 1);
+    assert_eq!(after_backoff_uncover.next_retry_at_seconds, 1_600);
+    assert_eq!(after_backoff_uncover.visit_until_seconds, 1_000);
+    assert!(!after_backoff_uncover.exhausted);
     assert!(
         !app.recovery_coverage_covers(&target_route, &relays, 800, 1_050)
             .unwrap()
@@ -548,32 +550,46 @@ fn begin_now_and_refresh_visit_bypass_backoff_only_for_target_group() {
             .unwrap()
     );
 
-    // Re-cover target and refresh the already-in-progress visit without burning visit 3.
+    // Works for an already in-progress visit too without altering visit_until_seconds.
+    assert!(
+        app.begin_recovery_epoch_gap_retry_scoped(target_gap.ticket, &target_scope, 1_600)
+            .unwrap()
+    );
     record(
         &app,
         &target_route,
         &relay,
         800,
-        1_060,
+        1_650,
         RecoveryCoverageProof::SweepSlice,
-        1_060,
+        1_650,
     );
     assert!(
-        app.refresh_recovery_epoch_gap_visit_scoped(after_begin.ticket, &target_scope, 1_060)
+        app.uncover_recovery_epoch_gap_for_catch_up_scoped(target_gap.ticket, &target_scope)
             .unwrap()
     );
-    let after_refresh = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
-    assert!(after_refresh.in_progress);
-    assert_eq!(after_refresh.visits, 2);
-    assert!(after_refresh.ticket == after_begin.ticket);
-    assert_eq!(after_refresh.visit_until_seconds, 1_060);
+    let after_in_progress = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
+    assert!(after_in_progress.in_progress);
+    assert_eq!(after_in_progress.visits, 2);
+    assert_eq!(after_in_progress.visit_until_seconds, 1_600);
     assert!(
-        !app.recovery_coverage_covers(&target_route, &relays, 800, 1_060)
+        !app.recovery_coverage_covers(&target_route, &relays, 800, 1_650)
             .unwrap()
     );
-    // Refresh refuses a non-in-progress row.
+
+    // Refuses exhausted/parked tickets and stale revisions.
     assert!(
-        !app.refresh_recovery_epoch_gap_visit_scoped(other_after.ticket, &other_scope, 1_060)
+        app.finish_recovery_epoch_gap_retry(target_gap.ticket, 2, 1_660, 30, true)
+            .unwrap()
+    );
+    assert!(
+        !app.uncover_recovery_epoch_gap_for_catch_up_scoped(target_gap.ticket, &target_scope)
+            .unwrap()
+    );
+    let mut stale_ticket = other_after.ticket;
+    stale_ticket.revision = stale_ticket.revision.saturating_add(1);
+    assert!(
+        !app.uncover_recovery_epoch_gap_for_catch_up_scoped(stale_ticket, &other_scope)
             .unwrap()
     );
 }

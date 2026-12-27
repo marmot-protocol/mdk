@@ -59,11 +59,12 @@ const CONVERGENCE_CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl AppClient {
     /// Hand the account's recovery runner one bounded single-group catch-up
-    /// within `budget`, returning immediately when `group_id` is not behind.
+    /// until `deadline`, returning immediately when `group_id` is not behind.
     pub(crate) async fn catch_up_group_through_runner(
         &mut self,
         group_id: &GroupId,
-        budget: Duration,
+        deadline: Instant,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         cancelled: &(dyn Fn() -> bool + Sync),
         spawned: Option<&mut SpawnedRunner>,
     ) -> Result<GroupCatchUpOutcome, AppError> {
@@ -76,10 +77,13 @@ impl AppClient {
         if cancelled() {
             return Ok(GroupCatchUpOutcome::Cancelled);
         }
+        if Instant::now() >= deadline {
+            return Ok(GroupCatchUpOutcome::TimedOut);
+        }
         if !self.repairs_through_runner(spawned.as_deref()) {
             return Ok(GroupCatchUpOutcome::StillBehind);
         }
-        let bound = PassBound::within(budget);
+        let bound = PassBound::until(deadline);
         // Refresh route state before handing off to the runner, mirroring
         // `repair_full_history_through_runner`.
         self.refresh_sync_routes_recording_pending_refresh()?;
@@ -100,7 +104,7 @@ impl AppClient {
                 // Settle active convergence passes and drain ready local work
                 // for `group_id` within the remaining budget so an immediate
                 // retry by the caller publishes directly instead of queuing.
-                self.settle_group_convergence_within(&group_id, &bound, cancelled)
+                self.settle_group_convergence_within(&group_id, &bound, shutdown, cancelled)
                     .await
             }
             CatchUpEnd::TimedOut => Ok(GroupCatchUpOutcome::TimedOut),
@@ -113,6 +117,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         bound: &PassBound,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
@@ -143,11 +148,34 @@ impl AppClient {
             let pass_delay = self.runtime.prepare_convergence_cutoff_delay_ms(group_id)?;
             match self.convergence_schedule_state(group_id)? {
                 ConvergenceScheduleState::Ready => {
+                    // Yield dispensable secondary relay retries as soon as the
+                    // catch-up deadline expires, the pass stops, or runtime
+                    // shutdown begins; mandatory below-quorum / MLS
+                    // confirmation still follows the session's convergence
+                    // boundary.
+                    let stop = bound.stop.clone();
+                    let deadline = bound.deadline;
+                    let mut shutdown_rx = shutdown.clone();
+                    let yield_requested = async move {
+                        let shutdown_wait = async move {
+                            match shutdown_rx.as_mut() {
+                                Some(rx) => {
+                                    let _ = rx.wait_for(|stopping| *stopping).await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::select! {
+                            () = stop.cancelled() => {}
+                            () = tokio::time::sleep_until(deadline) => {}
+                            () = shutdown_wait => {}
+                        }
+                    };
                     let outcome = self
                         .advance_convergence_pass_with_projection_progress_and_yield(
                             group_id,
                             None,
-                            std::future::pending(),
+                            yield_requested,
                         )
                         .await?;
                     let progressed = outcome.made_progress
@@ -505,6 +533,10 @@ fn prepare_group_catch_up(
         .collect::<StorageResult<Vec<_>>>()?;
 
     if !gap.in_progress {
+        // Un-cover only this group's eligible required relays without touching
+        // the automatic epoch-gap visit budget (`visits`, `in_progress`,
+        // `next_retry_at_seconds`, `exhausted`), so repeated caller catch-ups
+        // can never exhaust automatic retries or lift `GroupCatchingUp`.
         let scopes = servable_relays
             .iter()
             .zip(&floors)
@@ -514,23 +546,33 @@ fn prepare_group_catch_up(
                 relays: relays.as_slice(),
             })
             .collect::<Vec<_>>();
-        if app.begin_recovery_epoch_gap_retry_now_scoped(gap.ticket, &scopes, turn.now)? {
+        if app.uncover_recovery_epoch_gap_for_catch_up_scoped(gap.ticket, &scopes)? {
             admission.invalidate_debt();
         }
     } else {
         // An in-progress visit may already have covered some healthy relays
-        // before the missing Commit landed (e.g. while waiting on a failed
-        // sibling). Re-open only already-covered eligible required relays so
-        // relays with remaining cursor progress keep resuming from their cursor.
+        // through its original `visit_until_seconds` before a missing Commit
+        // landed (e.g. while waiting on a stalled sibling). Compare each relay
+        // against the original visit boundary (matching `epoch_gap::advance`)
+        // rather than `turn.now`, so elapsed time past `visit_until_seconds`
+        // never prevents refreshing a relay that already finished the visit,
+        // while relays with remaining cursor progress keep resuming in place.
+        let copy_floor = app.recovery_copy_floor(group_id)?.unwrap_or(0);
         let mut refresh_entries: Vec<(&TransportReconciliationRoute, u64, Vec<String>)> =
             Vec::new();
         for ((route, relays), (_, since)) in servable_relays.iter().zip(&floors) {
-            let checked_until = turn.checked_until(route);
+            let effective_since = (*since).max(copy_floor);
+            let visit_until = gap.visit_until_seconds.max(effective_since);
             let mut covered_relays = Vec::new();
             for relay in relays {
-                if app
-                    .recovery_unit_debt(&route.route, relay, checked_until)?
-                    .is_empty()
+                let ceiling = turn.owed_until(route, relay).min(visit_until);
+                if effective_since <= ceiling
+                    && app.recovery_coverage_covers(
+                        &route.route,
+                        std::slice::from_ref(relay),
+                        effective_since,
+                        ceiling,
+                    )?
                 {
                     covered_relays.push(relay.clone());
                 }
@@ -548,7 +590,7 @@ fn prepare_group_catch_up(
                     relays: relays.as_slice(),
                 })
                 .collect::<Vec<_>>();
-            if app.refresh_recovery_epoch_gap_visit_scoped(gap.ticket, &scopes, turn.now)? {
+            if app.uncover_recovery_epoch_gap_for_catch_up_scoped(gap.ticket, &scopes)? {
                 admission.invalidate_debt();
             }
         }

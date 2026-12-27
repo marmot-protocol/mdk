@@ -373,3 +373,144 @@ async fn runtime_catch_up_group_returns_not_behind_and_cancels_on_shutdown() {
     );
     relay.shutdown();
 }
+
+#[test]
+fn clamp_group_catch_up_budget_enforces_default_floor_and_ceiling() {
+    assert_eq!(
+        crate::clamp_group_catch_up_budget(None),
+        crate::DEFAULT_GROUP_CATCH_UP_BUDGET
+    );
+    assert_eq!(
+        crate::clamp_group_catch_up_budget(Some(Duration::ZERO)),
+        crate::MIN_GROUP_CATCH_UP_BUDGET
+    );
+    assert_eq!(
+        crate::clamp_group_catch_up_budget(Some(Duration::from_millis(500))),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        crate::clamp_group_catch_up_budget(Some(Duration::from_secs(60))),
+        crate::MAX_GROUP_CATCH_UP_BUDGET
+    );
+}
+
+/// Regression for #2283 review: `MarmotAppRuntime::catch_up_group` must start
+/// its budget at API entry so a request queued behind a deliberately held
+/// worker times out promptly at its own budget instead of waiting up to
+/// `APP_WAIT` (120 s) and then receiving a fresh budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_bounds_queue_wait_from_api_entry() {
+    let sweeps = HoldGroupSweeps::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(sweeps.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_unvouched_relay_replies_for_test();
+
+    let runtime = app.runtime();
+    runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &acc.label)
+        .await
+        .unwrap();
+
+    let group_id = runtime
+        .create_group(&acc.label, "queue-budget-test", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    // Arm an epoch gap so the first `catch_up_group` holds the worker inside a
+    // relay sweep while a second caller queues behind it.
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: 10,
+        }])
+        .unwrap();
+    let gap = storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .unwrap();
+    let route_bytes: [u8; 32] = hex::decode(
+        app.group(&acc.label, &hex::encode(group_id.as_slice()))
+            .unwrap()
+            .expect("group record")
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let route = storage_sqlite::TransportReconciliationRoute::Group(route_bytes);
+    storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+
+    sweeps.hold.store(true, Ordering::SeqCst);
+    let first_runtime = runtime.clone();
+    let first_label = acc.label.clone();
+    let first_gid = group_id.clone();
+    let first_call = tokio::spawn(async move {
+        first_runtime
+            .catch_up_group(&first_label, &first_gid, Some(Duration::from_secs(30)))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), sweeps.reached.notified())
+        .await
+        .expect("first catch-up holds the worker on the relay sweep");
+
+    // Issue a second catch_up_group with a short 250 ms budget while the worker
+    // is held by the first call: it must return `TimedOut` promptly from API
+    // entry without waiting for the first call to finish.
+    let started = tokio::time::Instant::now();
+    let queued_outcome = runtime
+        .catch_up_group(&acc.label, &group_id, Some(Duration::from_millis(250)))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(queued_outcome, GroupCatchUpOutcome::TimedOut);
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "queued catch_up_group must honor API-entry budget promptly, elapsed={elapsed:?}"
+    );
+
+    // Release the first sweep; the worker finishes it and discards the already-
+    // timed-out queued command cleanly without running a second sweep.
+    sweeps.hold.store(false, Ordering::SeqCst);
+    sweeps.release.notify_waiters();
+    let first_outcome = tokio::time::timeout(Duration::from_secs(10), first_call)
+        .await
+        .expect("first catch-up finishes after release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_outcome, GroupCatchUpOutcome::StillBehind);
+
+    runtime.shutdown().await;
+    relay.shutdown();
+}

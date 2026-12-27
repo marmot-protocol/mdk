@@ -933,18 +933,27 @@ fn handle_group_command<'a>(
         }
         GroupCommand::CatchUpGroup {
             group_id,
-            budget,
+            deadline,
             respond,
         } => crate::client::boxed(move || async move {
+            if respond.is_closed() || shared.lifecycle().is_stopping() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                diagnostics.respond(respond, Ok(crate::GroupCatchUpOutcome::TimedOut), client);
+                return true;
+            }
             let _unit = unit.enter(WorkerUnit::CatchUp);
             let published = publish_before_unit(client);
             let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
+            let shutdown = shared.lifecycle().subscribe_shutdown();
             let result = crate::client::boxed(|| {
                 defer_commands_until(
                     published,
-                    client.catch_up_group_cancellable(
+                    client.catch_up_group_until_cancellable(
                         &group_id,
-                        budget,
+                        deadline,
+                        Some(shutdown),
                         &cancelled,
                         recovery_runner,
                     ),

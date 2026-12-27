@@ -2229,15 +2229,62 @@ impl AccountManager {
         group_id: &GroupId,
         budget: Option<Duration>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        self.send_command(account_ref, |respond| {
-            GroupCommand::CatchUpGroup {
-                group_id: group_id.clone(),
-                budget,
-                respond,
+        let deadline = tokio::time::Instant::now() + crate::clamp_group_catch_up_budget(budget);
+        if self.shared.lifecycle().is_stopping() {
+            return Ok(crate::GroupCatchUpOutcome::Cancelled);
+        }
+        let mut shutdown = self.shared.lifecycle().subscribe_shutdown();
+        let commands = tokio::select! {
+            result = self.worker_commands(account_ref) => result?,
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(crate::GroupCatchUpOutcome::TimedOut);
             }
-            .into()
-        })
-        .await
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                return Ok(crate::GroupCatchUpOutcome::Cancelled);
+            }
+        };
+        let (respond, response) = oneshot::channel();
+        let command = GroupCommand::CatchUpGroup {
+            group_id: group_id.clone(),
+            deadline,
+            respond,
+        }
+        .into();
+        tokio::select! {
+            result = commands.send(command) => {
+                if result.is_err() {
+                    return if self.shared.lifecycle().is_stopping() {
+                        Ok(crate::GroupCatchUpOutcome::Cancelled)
+                    } else {
+                        Err(AppError::TransportClosed)
+                    };
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(crate::GroupCatchUpOutcome::TimedOut);
+            }
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                return Ok(crate::GroupCatchUpOutcome::Cancelled);
+            }
+        }
+        tokio::select! {
+            result = response => match result {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    if self.shared.lifecycle().is_stopping() {
+                        Ok(crate::GroupCatchUpOutcome::Cancelled)
+                    } else {
+                        Err(AppError::TransportClosed)
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                Ok(crate::GroupCatchUpOutcome::TimedOut)
+            }
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                Ok(crate::GroupCatchUpOutcome::Cancelled)
+            }
+        }
     }
 
     pub async fn acknowledge_group_commit_undelivered(

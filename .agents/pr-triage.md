@@ -11,9 +11,10 @@ that the decision did not consider, say so on the pull request or on an issue.
 
 - **No manual "re-sync member" for admins.** We find out why devices get stuck, and make the automatic rejoin reliable
   instead (#4107, #4133).
-- **No retries in the callers of a group change that was refused with `GroupCatchingUp`.** The attempt was too fragile
-  (#3868). First we want to know whether these refusals still happen in normal use. If they do, #2283 describes what to
-  build instead: one bounded catch-up inside the recovery.
+- **Bounded catch-up before `GroupCatchingUp`, never shadow preflights or `RetryTicket`s.** Do not re-introduce the
+  fragile `#3868` pattern (shadow preflight probes, `RetryTicket`, `task_local!`, or `automatic_retry` fields threaded
+  through group-change commands). Callers that receive `GroupCatchingUp` should run one bounded `catch_up_group`
+  (`#2283`) and re-invoke the normal group-change command once if it returns `CaughtUp` or `NotBehind`.
 - **The title of an agent session does not go into an MLS commit.** It changes too often for that. Each member sends it
   in an internal application message, and MDK keeps the latest one of each member (#3912).
 - **No query for the latest message of every member until its use is clear.** #4089 has the questions to answer first,

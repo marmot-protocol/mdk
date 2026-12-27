@@ -746,8 +746,13 @@ pub(crate) struct PassBound {
 impl PassBound {
     /// A bound only its deadline ends.
     pub(crate) fn within(budget: Duration) -> Self {
+        Self::until(Instant::now() + budget)
+    }
+
+    /// A bound ending at an already-established monotonic `deadline`.
+    pub(crate) fn until(deadline: Instant) -> Self {
         Self {
-            deadline: Instant::now() + budget,
+            deadline,
             stop: CancellationToken::new(),
             repair_until: None,
         }

@@ -8664,19 +8664,20 @@ impl AppClient {
         group_id: &GroupId,
         budget: Option<Duration>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        self.catch_up_group_cancellable(group_id, budget, &|| false, None)
+        let deadline = tokio::time::Instant::now() + crate::clamp_group_catch_up_budget(budget);
+        self.catch_up_group_until_cancellable(group_id, deadline, None, &|| false, None)
             .await
     }
 
-    pub(crate) async fn catch_up_group_cancellable(
+    pub(crate) async fn catch_up_group_until_cancellable(
         &mut self,
         group_id: &GroupId,
-        budget: Option<Duration>,
+        deadline: tokio::time::Instant,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         cancelled: &(dyn Fn() -> bool + Sync),
         spawned: Option<&mut history_recovery::recovery_runner::host::SpawnedRunner>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        let budget = crate::clamp_group_catch_up_budget(budget);
-        self.catch_up_group_through_runner(group_id, budget, cancelled, spawned)
+        self.catch_up_group_through_runner(group_id, deadline, shutdown, cancelled, spawned)
             .await
     }
 

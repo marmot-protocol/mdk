@@ -4,7 +4,9 @@
 
 #[cfg(test)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::{GroupId, SecretBytes};
@@ -299,7 +301,7 @@ pub(crate) enum GroupCommand {
     },
     CatchUpGroup {
         group_id: GroupId,
-        budget: Option<Duration>,
+        deadline: tokio::time::Instant,
         respond: oneshot::Sender<Result<crate::GroupCatchUpOutcome, AppError>>,
     },
     AcknowledgeGroupCommitUndelivered {

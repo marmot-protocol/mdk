@@ -661,4 +661,377 @@ async fn catch_up_group_returns_still_behind_timed_out_and_cancelled_determinist
             "background reconnect probe must remain armed after catch_up_group preemption"
         );
     }
+
+    // 4. Cooling relay returning `Unreachable` during catch-up must return
+    //    `StillBehind` and preserve the armed background reconnect probe.
+    {
+        let (account, clock, now, route) = epoch_group();
+        let target_group = vec![0x0au8];
+        let policy = test_policy();
+        account.goal(&route, now - 120);
+        account
+            .app
+            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(&target_group),
+                stalled_epoch: 1,
+            }])
+            .unwrap();
+        for step in 0..policy.unit.cooldown_after_unreachable {
+            let at = now - 10 + u64::from(step);
+            account
+                .app
+                .begin_recovery_unit_attempt(&route, RELAY, None, at)
+                .unwrap();
+            account
+                .app
+                .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, at)
+                .unwrap();
+        }
+        let spell_since = account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .and_then(|h| h.cooldown)
+            .map(|(since, _)| since)
+            .expect("cooldown spell active");
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .unreachable()
+            .build();
+        let mut owned = epoch_route(&route, &[RELAY], 0x0a);
+        owned.local_epoch = Some(1);
+        let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+        let (mut owner, _) = runner(&host, policy);
+        owner
+            .memory
+            .relay_reconnected(RELAY, Some((spell_since, true)));
+
+        let end = owner
+            .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+            .await;
+        assert!(matches!(end, CatchUpEnd::StillBehind));
+        assert_eq!(relay.requests(), 1);
+        let probe_candidate = Candidate {
+            key: UnitKey {
+                route: route.clone(),
+                relay: RELAY.to_owned(),
+            },
+            group_id: Some(target_group),
+            best_effort: false,
+            fetch_until: None,
+            owed_seconds: 60,
+            position: now - 60,
+            first_until: now,
+            last_served_at: None,
+            due_at: 0,
+            route_demoted: false,
+            route_due_at: 0,
+            relay_unreachable_streak: policy.unit.cooldown_after_unreachable,
+            relay_cooldown: Some((spell_since, now + 60)),
+            blocked: false,
+            recheck: false,
+        };
+        assert_eq!(
+            owner.memory.probe_since(&probe_candidate),
+            Some(spell_since),
+            "cooling relay Unreachable during catch-up must not spend background reconnect probe"
+        );
+        let health = account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .expect("relay health");
+        assert_eq!(
+            health.cooldown.map(|(since, _)| since),
+            Some(spell_since),
+            "cooldown spell must stay intact when cooling relay answers Unreachable"
+        );
+    }
+}
+
+/// Regression for #2283 review: discovering fresh NIP-11 relay capabilities
+/// during `catch_up_group` must NOT call relay-wide `record_recovery_relay_caps`
+/// and re-arm unrelated groups' `Broken` units sharing that relay.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_does_not_rearm_unrelated_broken_unit_on_same_relay() {
+    let (account, clock, now) = timed_account();
+    let policy = test_policy();
+    let target_group = vec![0x0au8];
+    let target_route = group(0x0a);
+    let other_route = group(0x0b);
+
+    account.goal(&target_route, now - 300);
+    account.goal(&other_route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    // Park `other_group`'s unit on RELAY as Broken(Refused) under older caps
+    // (max_limit = 100, negentropy = false), while RELAY now advertises fresh
+    // NIP-11 caps (max_limit = 500, negentropy = true).
+    let old_caps = storage_sqlite::RecoveryRelayCaps {
+        max_limit: Some(100),
+        negentropy: false,
+    };
+    account
+        .app
+        .begin_recovery_unit_attempt(&other_route, RELAY, Some(old_caps), now - 30)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &other_route,
+            RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            now - 30,
+        )
+        .unwrap();
+    let other_before = account.unit(&other_route, RELAY);
+    assert!(matches!(other_before.state, RecoveryUnitState::Broken(_)));
+    assert!(!other_before.probe);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let mut owned_target = epoch_route(&target_route, &[RELAY], 0x0a);
+    owned_target.local_epoch = Some(1);
+    let mut owned_other = epoch_route(&other_route, &[RELAY], 0x0b);
+    owned_other.local_epoch = Some(1);
+    let host = TestHost::new(&account, &clock, vec![owned_target, owned_other], &[&relay]);
+    let (mut owner, _) = runner(&host, policy);
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+    assert!(relay.requests() >= 1);
+
+    let other_after = account.unit(&other_route, RELAY);
+    assert_eq!(
+        other_after.state, other_before.state,
+        "catch_up_group must not re-arm an unrelated group's Broken unit on the same relay"
+    );
+    assert!(!other_after.probe);
+    assert_eq!(other_after.planned_caps, Some(old_caps));
+}
+
+/// Regression for #2283 review: repeated caller `catch_up_group` calls against
+/// an empty relay must NOT consume the automatic epoch-gap visit budget, park
+/// the gap, push back `next_retry_at_seconds`, or lift the `GroupCatchingUp`
+/// gate even after more than `break_after_no_progress` calls with runner
+/// surveys in between.
+#[tokio::test(start_paused = true)]
+async fn repeated_catch_up_group_calls_do_not_exhaust_visit_budget_or_lift_gate() {
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let initial_gap = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .unwrap();
+    let relays = [RELAY.to_owned()];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                initial_gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &route,
+                    since_seconds: now - 300,
+                    relays: &relays,
+                }],
+                now - 10,
+            )
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .finish_recovery_epoch_gap_retry(initial_gap.ticket, 1, now - 10, 600, false)
+            .unwrap()
+    );
+    let expected_next_retry = (now - 10) + 600;
+    record_boundary(&account.app, &route, RELAY, now - 300, now, now);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let mut owned = epoch_route(&route, &[RELAY], 0x0a);
+    owned.local_epoch = Some(1);
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    let (mut owner, _) = runner(&host, policy);
+
+    let attempts = policy.unit.break_after_no_progress as usize + 2;
+    for _ in 0..attempts {
+        let end = owner
+            .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+            .await;
+        assert!(matches!(end, CatchUpEnd::StillBehind));
+        // Run an ordinary background survey (`epoch_gap::advance`) between calls.
+        let step = owner
+            .debt_turn(None, move |turn, admission| {
+                crate::client::history_recovery::recovery_runner::epoch_gap::advance(
+                    turn,
+                    &policy,
+                    &admission::Stalled::default(),
+                    admission,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!step.started, "automatic visit must remain in backoff");
+    }
+
+    let gap_after = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .expect("epoch gap must remain active");
+    assert_eq!(gap_after.visits, 1, "caller catch-up must not spend visits");
+    assert!(!gap_after.in_progress);
+    assert!(!gap_after.exhausted, "epoch gap must not park/exhaust");
+    assert!(gap_after.parked_at_ms.is_none());
+    assert_eq!(
+        gap_after.next_retry_at_seconds, expected_next_retry,
+        "automatic retry schedule must remain unchanged"
+    );
+    assert!(
+        !account
+            .app
+            .epoch_gap_recovery_given_up(&target_group, 1)
+            .unwrap(),
+        "GroupCatchingUp gate must stay armed after repeated StillBehind catch-ups"
+    );
+    assert!(
+        account
+            .app
+            .epoch_gap_recovery_open_since(&target_group, 1)
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Regression for #2283 review: when an automatic visit is `in_progress` with
+/// original `visit_until_seconds < now` and a healthy relay already covered
+/// through `visit_until_seconds` while a sibling stalled, `catch_up_group` must
+/// compare against the original `visit_until_seconds` (not `now`), re-open the
+/// healthy relay, and fetch a late-arriving commit timestamped before
+/// `visit_until_seconds`.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_refreshes_in_progress_visit_covered_through_original_visit_end() {
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    let visit_until = now - 20;
+    let commit_ts = now - 30;
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let gap = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .unwrap();
+    const RELAY_B: &str = "wss://b.example";
+    let relays = [RELAY.to_owned(), RELAY_B.to_owned()];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &route,
+                    since_seconds: now - 300,
+                    relays: &relays,
+                }],
+                visit_until,
+            )
+            .unwrap()
+    );
+    // Healthy RELAY already covered through `visit_until` (`now - 20`), leaving
+    // `[visit_until + 1, now]` uncovered at `now`; RELAY_B stalled into
+    // cooldown (off the admission frontier) and stays uncovered.
+    record_boundary(
+        &account.app,
+        &route,
+        RELAY,
+        now - 300,
+        visit_until,
+        visit_until,
+    );
+    for step in 0..policy.unit.cooldown_after_unreachable {
+        let at = visit_until + u64::from(step);
+        account
+            .app
+            .begin_recovery_unit_attempt(&route, RELAY_B, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&route, RELAY_B, Outcome::Unreachable, &policy.unit, at)
+            .unwrap();
+    }
+
+    let missing_commit = every([1u8; 32], commit_ts, commit_ts + 1, 1).pop().unwrap();
+    let trigger_id = missing_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![missing_commit])
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: trigger_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "expected CaughtUp after refreshing healthy relay covered through original visit_until"
+    );
+    assert!(
+        admitted_order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ts, id)| *ts == commit_ts && id == &trigger_id),
+        "late-arriving commit dated before visit_until must be fetched and admitted"
+    );
+    // Original in-progress visit metadata must not have been mutated.
+    let gap_after = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gap_after.visits, 1);
+    assert_eq!(gap_after.visit_until_seconds, visit_until);
 }

@@ -2173,105 +2173,132 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             // In order; an event the engine kept no trace of, or a failure,
             // ends the turn, so nothing newer of its group goes ahead of it.
             // One it refused for resources does not: it is let go of.
-            let settled_routes: BTreeSet<TransportReconciliationRoute> = batch
-                .events
-                .iter()
-                .map(|(_, event)| event.route.clone())
-                .collect();
-            let (keys, deliveries): (Vec<_>, Vec<_>) = batch
-                .events
-                .into_iter()
-                .map(|(group, event)| {
-                    (
-                        (group, event.delivery.message.id.as_slice().to_vec()),
-                        event.delivery,
-                    )
-                })
-                .unzip();
-            let Some(outcomes) = self.host.admit_staged(deliveries).await else {
-                return Err(PrepareExit::Stopped);
-            };
-            let mut groups = Vec::with_capacity(outcomes.len());
-            let mut settled = Vec::with_capacity(outcomes.len());
-            let mut failure = None;
-            let mut refused = 0usize;
-            for ((group, id), admitted) in keys.into_iter().zip(outcomes) {
-                groups.push(group);
-                let settlement = if matches!(admitted, Ok(Admitted::Refused)) {
-                    refused += 1;
-                    StagedRecoverySettlement::Refused
-                } else {
-                    StagedRecoverySettlement::Admitted
-                };
-                settled.push((id, settlement));
-                if matches!(admitted, Ok(Admitted::NoTrace) | Err(_)) {
-                    failure = admitted.err();
-                    break;
-                }
-            }
-            // One transaction: a failure lets no row of the batch go, and the
-            // next admission settles each again.
-            let removed = match self
-                .host
-                .scoped_turn(settled_routes.clone(), move |turn| {
-                    let settled = settled
-                        .iter()
-                        .map(|(event_id, settlement)| (event_id.as_slice(), *settlement))
-                        .collect::<Vec<_>>();
-                    turn.app.settle_staged_recovery_events(&settled)
-                })
-                .await
+            let settled = match self
+                .settle_admitted_batch(batch, "admit", "admission_settle")
+                .await?
             {
-                None => return Err(PrepareExit::Stopped),
-                Some(Ok(removed)) => removed,
-                Some(Err(error)) => {
-                    let kind = AppError::from(error).privacy_safe_kind();
-                    let now = self.host.now_seconds();
-                    return Ok(self
-                        .admission
-                        .failed("admission_settle", kind, now, &self.policy));
-                }
+                Ok(settled) => settled,
+                Err(drained) => return Ok(drained),
             };
-            let now = self.host.now_seconds();
-            // A row whose event is not in the seen index after its ingest
-            // stays staged, and its group waits behind it.
-            let mut kept_back = BTreeSet::new();
-            let mut moved = BTreeSet::new();
-            let mut events = 0usize;
-            for (group, removed) in groups.into_iter().zip(removed) {
-                if removed {
-                    events += 1;
-                    moved.insert(group);
-                } else {
-                    kept_back.insert(group);
-                }
-            }
-            if events > 0 {
-                self.admission
-                    .pending_fence_reconcile
-                    .extend(settled_routes);
-            }
-            tracing::debug!(
-                target: TARGET,
-                method = "admit",
-                events = events,
-                refused = refused,
-                groups_admitted = moved.len(),
-                groups_held = kept_back.len(),
-            );
-            for group in moved.difference(&kept_back) {
-                self.admission.held.clear(group);
-            }
-            for group in kept_back {
-                self.admission.hold(group, now, &self.policy);
-            }
-            if let Some(kind) = failure {
-                return Ok(self
-                    .admission
-                    .failed("admission_ingest", kind, now, &self.policy));
+            if let Some(kind) = settled.failure {
+                return Ok(self.admission.failed(
+                    "admission_ingest",
+                    kind,
+                    settled.now,
+                    &self.policy,
+                ));
             }
             self.admission.failures = 0;
         }
+    }
+
+    async fn settle_admitted_batch(
+        &mut self,
+        batch: Batch,
+        method: &'static str,
+        settle_stage: &'static str,
+    ) -> Result<Result<SettledBatch, Drained>, PrepareExit> {
+        let settled_routes: BTreeSet<TransportReconciliationRoute> = batch
+            .events
+            .iter()
+            .map(|(_, event)| event.route.clone())
+            .collect();
+        let (keys, deliveries): (Vec<_>, Vec<_>) = batch
+            .events
+            .into_iter()
+            .map(|(group, event)| {
+                (
+                    (group, event.delivery.message.id.as_slice().to_vec()),
+                    event.delivery,
+                )
+            })
+            .unzip();
+        let Some(outcomes) = self.host.admit_staged(deliveries).await else {
+            return Err(PrepareExit::Stopped);
+        };
+        let mut groups = Vec::with_capacity(outcomes.len());
+        let mut settled = Vec::with_capacity(outcomes.len());
+        let mut failure = None;
+        let mut refused = 0usize;
+        for ((group, id), admitted) in keys.into_iter().zip(outcomes) {
+            groups.push(group);
+            let settlement = if matches!(admitted, Ok(Admitted::Refused)) {
+                refused += 1;
+                StagedRecoverySettlement::Refused
+            } else {
+                StagedRecoverySettlement::Admitted
+            };
+            settled.push((id, settlement));
+            if matches!(admitted, Ok(Admitted::NoTrace) | Err(_)) {
+                failure = admitted.err();
+                break;
+            }
+        }
+        // One transaction: a failure lets no row of the batch go, and the
+        // next admission settles each again.
+        let removed = match self
+            .host
+            .scoped_turn(settled_routes.clone(), move |turn| {
+                let settled = settled
+                    .iter()
+                    .map(|(event_id, settlement)| (event_id.as_slice(), *settlement))
+                    .collect::<Vec<_>>();
+                turn.app.settle_staged_recovery_events(&settled)
+            })
+            .await
+        {
+            None => return Err(PrepareExit::Stopped),
+            Some(Ok(removed)) => removed,
+            Some(Err(error)) => {
+                let kind = AppError::from(error).privacy_safe_kind();
+                let now = self.host.now_seconds();
+                return Ok(Err(self.admission.failed(
+                    settle_stage,
+                    kind,
+                    now,
+                    &self.policy,
+                )));
+            }
+        };
+        let now = self.host.now_seconds();
+        // A row whose event is not in the seen index after its ingest
+        // stays staged, and its group waits behind it.
+        let mut kept_back = BTreeSet::new();
+        let mut moved = BTreeSet::new();
+        let mut events = 0usize;
+        for (group, removed) in groups.into_iter().zip(removed) {
+            if removed {
+                events += 1;
+                moved.insert(group);
+            } else {
+                kept_back.insert(group);
+            }
+        }
+        if events > 0 {
+            self.admission
+                .pending_fence_reconcile
+                .extend(settled_routes);
+        }
+        tracing::debug!(
+            target: TARGET,
+            method = method,
+            events = events,
+            refused = refused,
+            groups_admitted = moved.len(),
+            groups_held = kept_back.len(),
+        );
+        for group in moved.difference(&kept_back) {
+            self.admission.held.clear(group);
+        }
+        let had_kept_back = !kept_back.is_empty();
+        for group in kept_back {
+            self.admission.hold(group, now, &self.policy);
+        }
+        Ok(Ok(SettledBatch {
+            now,
+            had_kept_back,
+            failure,
+        }))
     }
 
     /// Admit up to one bounded batch of ready staged events for `group_id`
@@ -2338,99 +2365,23 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             if batch.events.is_empty() {
                 return Ok(AdmitGroupBatch::Empty);
             }
-            let settled_routes: BTreeSet<TransportReconciliationRoute> = batch
-                .events
-                .iter()
-                .map(|(_, event)| event.route.clone())
-                .collect();
-            let (keys, deliveries): (Vec<_>, Vec<_>) = batch
-                .events
-                .into_iter()
-                .map(|(group, event)| {
-                    (
-                        (group, event.delivery.message.id.as_slice().to_vec()),
-                        event.delivery,
-                    )
-                })
-                .unzip();
-            let Some(outcomes) = self.host.admit_staged(deliveries).await else {
-                return Err(PrepareExit::Stopped);
-            };
-            let mut groups = Vec::with_capacity(outcomes.len());
-            let mut settled = Vec::with_capacity(outcomes.len());
-            let mut failure = None;
-            let mut refused = 0usize;
-            for ((group, id), admitted) in keys.into_iter().zip(outcomes) {
-                groups.push(group);
-                let settlement = if matches!(admitted, Ok(Admitted::Refused)) {
-                    refused += 1;
-                    StagedRecoverySettlement::Refused
-                } else {
-                    StagedRecoverySettlement::Admitted
-                };
-                settled.push((id, settlement));
-                if matches!(admitted, Ok(Admitted::NoTrace) | Err(_)) {
-                    failure = admitted.err();
-                    break;
-                }
-            }
-            let removed = match self
-                .host
-                .scoped_turn(settled_routes.clone(), move |turn| {
-                    let settled = settled
-                        .iter()
-                        .map(|(event_id, settlement)| (event_id.as_slice(), *settlement))
-                        .collect::<Vec<_>>();
-                    turn.app.settle_staged_recovery_events(&settled)
-                })
-                .await
+            let settled = match self
+                .settle_admitted_batch(batch, "admit_group_batch", "catch_up_admission_settle")
+                .await?
             {
-                None => return Err(PrepareExit::Stopped),
-                Some(Ok(removed)) => removed,
-                Some(Err(error)) => {
-                    let kind = AppError::from(error).privacy_safe_kind();
-                    let now = self.host.now_seconds();
-                    let _ =
-                        self.admission
-                            .failed("catch_up_admission_settle", kind, now, &self.policy);
-                    return Ok(AdmitGroupBatch::Stalled);
-                }
+                Ok(settled) => settled,
+                Err(_) => return Ok(AdmitGroupBatch::Stalled),
             };
-            let now = self.host.now_seconds();
-            let mut kept_back = BTreeSet::new();
-            let mut moved = BTreeSet::new();
-            let mut events = 0usize;
-            for (group, removed) in groups.into_iter().zip(removed) {
-                if removed {
-                    events += 1;
-                    moved.insert(group);
-                } else {
-                    kept_back.insert(group);
-                }
-            }
-            if events > 0 {
-                self.admission
-                    .pending_fence_reconcile
-                    .extend(settled_routes);
-            }
-            tracing::debug!(
-                target: TARGET,
-                method = "admit_group_batch",
-                events = events,
-                refused = refused,
-                groups_held = kept_back.len(),
-            );
-            for group in moved.difference(&kept_back) {
-                self.admission.held.clear(group);
-            }
-            let stalled = !kept_back.is_empty() || failure.is_some();
-            for group in kept_back {
-                self.admission.hold(group, now, &self.policy);
-            }
-            if let Some(kind) = failure {
-                let _ = self
-                    .admission
-                    .failed("catch_up_admission_ingest", kind, now, &self.policy);
+            let stalled = settled.had_kept_back || settled.failure.is_some();
+            if let Some(kind) = settled.failure {
+                let _ = self.admission.failed(
+                    "catch_up_admission_ingest",
+                    kind,
+                    settled.now,
+                    &self.policy,
+                );
+            } else {
+                self.admission.failures = 0;
             }
             return Ok(if stalled {
                 AdmitGroupBatch::Stalled
@@ -2439,6 +2390,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             });
         }
     }
+}
+
+struct SettledBatch {
+    now: u64,
+    had_kept_back: bool,
+    failure: Option<&'static str>,
 }
 
 /// Outcome of admitting one bounded staged batch for a single group during
