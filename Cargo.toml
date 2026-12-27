@@ -190,19 +190,27 @@ libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1a
 # out of linked binaries (`split-debuginfo`, set in flake.nix because
 # Windows' MSVC target accepts only `packed`).
 #
-# Incremental compilation is on for the three crates that dominate rebuilds:
+# Incremental compilation is on for the five crates that dominate rebuilds:
 # after a marmot-app edit the land-change checks compile in about 3.5 minutes
-# instead of 10. With every crate incremental, a whole-workspace run leaves a
-# 54 GB target/, past the 50 GB at which the dev shell deletes it. Set
-# CARGO_INCREMENTAL=0 on a small disk. CI sets it because it builds cold.
+# instead of 10, and marmot-session / cgka-conformance-simulator edits avoid
+# full non-incremental recompiles. With every crate incremental, a
+# whole-workspace run leaves a 54 GB target/, past the 50 GB at which the dev
+# shell deletes it. Set CARGO_INCREMENTAL=0 on a small disk. CI sets it because
+# it builds cold.
 [profile.dev]
 debug = "line-tables-only"
 incremental = false
+
+[profile.dev.package.cgka-conformance-simulator]
+incremental = true
 
 [profile.dev.package.cgka-engine]
 incremental = true
 
 [profile.dev.package.marmot-app]
+incremental = true
+
+[profile.dev.package.marmot-session]
 incremental = true
 
 [profile.dev.package.storage-sqlite]
