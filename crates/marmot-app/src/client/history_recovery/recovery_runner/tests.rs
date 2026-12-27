@@ -28,14 +28,15 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use transport_nostr_adapter::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
 use transport_nostr_adapter::sweep::{
-    ClosedReason, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SecondReply, SliceQuery,
-    SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
+    ClosedReason, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay, SecondReply,
+    SliceQuery, SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute,
+    UnreachableKind,
 };
 
 use super::admission::{Admission, Drained, LiveFence, Stalled};
 use super::policy::{
-    RUNNER_BACKOFF_BASE_SECS, RUNNER_PROBE_BASE_SECS, RUNNER_QUANTUM, RUNNER_RECHECK_INTERVAL_SECS,
-    RUNNER_REQUEST_TIMEOUT, RUNNER_UNREACHABLE_RETRY_SECS,
+    RUNNER_BACKOFF_BASE_SECS, RUNNER_COMPARE_QUANTUM, RUNNER_PROBE_BASE_SECS, RUNNER_QUANTUM,
+    RUNNER_RECHECK_INTERVAL_SECS, RUNNER_REQUEST_TIMEOUT, RUNNER_UNREACHABLE_RETRY_SECS,
 };
 use super::quantum::{SinkStop, classify};
 use super::select::{Survey, survey};
@@ -808,6 +809,8 @@ struct ModelRelay {
     negentropy: bool,
     events: Vec<Event>,
     reachable: AtomicBool,
+    /// Its socket is still opening: reachable once waited for.
+    connecting: AtomicBool,
     /// Requests, by index, that get `rate-limited:` back.
     limited: Range<usize>,
     /// Event bytes each request reads before it waits out the gate, as a
@@ -820,6 +823,8 @@ struct ModelRelay {
     /// Bytes read that `take_fetched_bytes` has not reported yet.
     unreported: AtomicU64,
     latency: Duration,
+    /// What a comparison takes on top of `latency`.
+    comparison_latency: Duration,
     requests: AtomicUsize,
     queries: Mutex<Vec<SliceQuery>>,
     seconds: Mutex<Vec<u64>>,
@@ -838,6 +843,8 @@ struct ModelRelay {
     refusing_inbox: bool,
     /// How many second fetches still find a listed id gone.
     withholding: AtomicUsize,
+    /// Its connection ends each time it is asked to prove a second.
+    drops_on_seconds: bool,
     /// Opt-in multi-`#h` quiet-sweep batching support for batching tests.
     group_batching: bool,
     batch_queries: Mutex<Vec<GroupBatchSliceQuery>>,
@@ -859,12 +866,14 @@ impl ModelRelay {
             negentropy: caps.negentropy,
             events: Vec::new(),
             reachable: AtomicBool::new(true),
+            connecting: AtomicBool::new(false),
             limited: 0..0,
             read_before_reply: 0,
             interruptible: false,
             read_until_cut: 0,
             unreported: AtomicU64::new(0),
             latency: Duration::ZERO,
+            comparison_latency: Duration::ZERO,
             requests: AtomicUsize::new(0),
             queries: Mutex::new(Vec::new()),
             seconds: Mutex::new(Vec::new()),
@@ -876,6 +885,7 @@ impl ModelRelay {
             fetched_ids: Mutex::new(Vec::new()),
             refusing_inbox: false,
             withholding: AtomicUsize::new(0),
+            drops_on_seconds: false,
             group_batching: false,
             batch_queries: Mutex::new(Vec::new()),
             extra_batch_events: Mutex::new(Vec::new()),
@@ -901,6 +911,11 @@ impl ModelRelay {
         self
     }
 
+    fn dropping_on_seconds(mut self) -> Self {
+        self.drops_on_seconds = true;
+        self
+    }
+
     fn refusing_inbox(mut self) -> Self {
         self.refusing_inbox = true;
         self
@@ -914,6 +929,16 @@ impl ModelRelay {
     fn with_latency(mut self, latency: Duration) -> Self {
         self.latency = latency;
         self
+    }
+
+    fn comparing_slower_by(mut self, latency: Duration) -> Self {
+        self.comparison_latency = latency;
+        self
+    }
+
+    fn connecting(self) -> Self {
+        self.connecting.store(true, Ordering::SeqCst);
+        self.unreachable()
     }
 
     fn unreachable(self) -> Self {
@@ -1018,13 +1043,21 @@ impl ModelRelay {
     /// Wait out the gate and the latency, unless `cut` interrupts the wait.
     /// What the relay says instead of an answer, if anything.
     async fn arrive(&self, cut: &CancellationToken) -> Option<ClosedOrUnreachable> {
+        self.arrive_after(self.latency, cut).await
+    }
+
+    async fn arrive_after(
+        &self,
+        latency: Duration,
+        cut: &CancellationToken,
+    ) -> Option<ClosedOrUnreachable> {
         let index = self.requests.fetch_add(1, Ordering::SeqCst);
         self.unreported
             .fetch_add(self.read_before_reply, Ordering::SeqCst);
         let wait = async {
             self.gate.pass(index).await;
-            if !self.latency.is_zero() {
-                tokio::time::sleep(self.latency).await;
+            if !latency.is_zero() {
+                tokio::time::sleep(latency).await;
             }
         };
         tokio::select! {
@@ -1126,7 +1159,9 @@ impl ModelRelay {
             Some(ClosedOrUnreachable::RateLimited) => return SecondReply::Closed(rate_limited()),
             None => {}
         }
-        if !self.negentropy {
+        if self.drops_on_seconds {
+            SecondReply::Unreachable(UnreachableKind::Disconnected)
+        } else if !self.negentropy {
             SecondReply::Unproven
         } else if self
             .withholding
@@ -1153,7 +1188,8 @@ impl ModelRelay {
     ) -> CompareReply {
         let _flight = self.in_flight.enter();
         self.comparisons.lock().unwrap().push(window);
-        match self.arrive(cut).await {
+        let latency = self.latency + self.comparison_latency;
+        match self.arrive_after(latency, cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
                 return CompareReply::Unreachable(UnreachableKind::TimedOut);
             }
@@ -1270,6 +1306,12 @@ impl CompareRelay for PlannedRelay {
         self.caps
     }
 
+    async fn while_connecting(&self) {
+        if self.relay.connecting.swap(false, Ordering::SeqCst) {
+            self.relay.set_reachable(true);
+        }
+    }
+
     async fn compare(
         &self,
         route: SweepRoute,
@@ -1298,6 +1340,8 @@ impl CompareRelay for PlannedRelay {
 
 struct TestHost {
     app: SqliteAppStorage,
+    /// The relay plane has begun shutting down.
+    transport_stopping: AtomicBool,
     clock: Clock,
     routes: Mutex<Vec<RunnerRoute>>,
     tails: TailSource,
@@ -1434,6 +1478,7 @@ impl TestHost {
             routes: Mutex::new(routes),
             tails: TailSource::default(),
             counts: Mutex::default(),
+            transport_stopping: AtomicBool::new(false),
             held_frames: Mutex::default(),
             admitted: admitted.clone(),
             no_trace: Mutex::default(),
@@ -1725,6 +1770,10 @@ impl TestHost {
 
 #[async_trait]
 impl RunnerHost for TestHost {
+    fn transport_stopping(&self) -> bool {
+        self.transport_stopping.load(Ordering::SeqCst)
+    }
+
     async fn turn<T, F>(&self, turn: F) -> Option<T>
     where
         F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
@@ -2737,6 +2786,66 @@ async fn recovery_runner_keeps_fencing_a_second_whose_listed_ids_were_withheld()
     assert!(account.debt(&route, RELAY, requested - 1).is_empty());
     run_until_idle(&mut runner, 10).await;
     assert!(host.fences().await.is_empty());
+}
+
+/// The relay plane's shutdown drops the request in flight, which reads as an
+/// unreachable relay. It is this process's doing: the unit stays due for the
+/// next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_transport_shutdown_cut_costs_its_unit_nothing() {
+    let (account, clock, t0, route) = group_account();
+    let floor = t0 - HOUR;
+    let relay = ModelRelay::new(RELAY, caps(2, true)).unreachable().build();
+    let host = account.live_host(&clock, &route, &relay, floor, t0);
+    host.transport_stopping.store(true, Ordering::SeqCst);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unanswered);
+    assert!(!relay.queries().is_empty(), "the relay was asked");
+    let unit = account.unit(&route, RELAY);
+    assert_eq!(unit.no_progress, 0);
+    assert!(unit.next_attempt_at_seconds <= clock.now());
+    assert_eq!(account.health(RELAY).unreachable_streak, 0);
+}
+
+/// A relay lost while it was proving a second is unreachable, though it had
+/// answered the slice before: the unit takes no strike toward breaking, and
+/// the relay takes one toward its cooldown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_lost_while_proving_a_second_costs_its_unit_no_strike() {
+    let (account, clock, t0, route) = group_account();
+    let floor = t0 - HOUR;
+    let relay = ModelRelay::new(RELAY, caps(2, true))
+        .with_events((0..3).map(|_| event([1; 32], floor)).collect())
+        .dropping_on_seconds()
+        .build();
+    let host = account.live_host(&clock, &route, &relay, floor, t0);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    assert_eq!(relay.seconds(), [floor], "it answered every slice before");
+    assert_eq!(account.unit(&route, RELAY).no_progress, 0);
+    assert_eq!(account.health(RELAY).unreachable_streak, 1);
+}
+
+/// An answer that finished before the shutdown cut anything is the relay's
+/// own: an id it listed and then withheld still counts as no progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withheld_id_during_a_transport_shutdown_is_still_no_progress() {
+    let (account, clock, t0, route) = group_account();
+    let floor = t0 - HOUR;
+    let relay = ModelRelay::new(RELAY, caps(2, true))
+        .with_events((0..3).map(|_| event([1; 32], floor)).collect())
+        .withholding_ids(1)
+        .build();
+    let host = account.live_host(&clock, &route, &relay, floor, t0);
+    host.transport_stopping.store(true, Ordering::SeqCst);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    assert_eq!(ran(runner.step().await).outcome, Outcome::NoProgress);
+    let unit = account.unit(&route, RELAY);
+    assert_eq!(unit.no_progress, 1);
+    assert!(unit.next_attempt_at_seconds > clock.now());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4243,8 +4352,21 @@ fn recovery_runner_policy_holds_the_starting_values() {
         "a cut before any answer is a preemption, never a slow relay"
     );
     assert_eq!(
-        (policy.quantum, policy.request_timeout),
-        (RUNNER_QUANTUM, RUNNER_REQUEST_TIMEOUT)
+        RUNNER_COMPARE_QUANTUM,
+        SdkSweepRelay::comparison_timeout(RUNNER_REQUEST_TIMEOUT) + RUNNER_REQUEST_TIMEOUT,
+        "a slow comparison leaves one fetch its whole timeout"
+    );
+    assert_eq!(
+        (
+            policy.quantum,
+            policy.compare_quantum,
+            policy.request_timeout
+        ),
+        (
+            RUNNER_QUANTUM,
+            RUNNER_COMPARE_QUANTUM,
+            RUNNER_REQUEST_TIMEOUT
+        )
     );
     assert_eq!(
         (
@@ -7582,6 +7704,8 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
 
     let mut policy = test_policy();
     policy.quantum = Duration::from_secs(1);
+    // The inbox in step 5 compares.
+    policy.compare_quantum = policy.quantum;
     policy.request_timeout = Duration::from_millis(800);
     policy.max_concurrent_relay_lanes = 3;
     policy.sweep.initial_delta = 60;

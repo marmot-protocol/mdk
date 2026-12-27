@@ -127,6 +127,89 @@ async fn recovery_runner_compares_a_large_difference_in_prefixes_over_several_qu
     );
 }
 
+/// On a cold start the runner may reach a relay before its socket opens. The
+/// comparison waits for it, so its units are not failed, and the relay not
+/// cooled down, for a handshake about to finish (mdk#4966).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comparison_waits_for_a_relay_still_opening_its_connection() {
+    let (account, clock, t0, route) = group_account();
+    let held = every([1; 32], t0 - HOUR, t0, 60);
+    let missing = every([1; 32], t0 - HOUR + 30, t0, 60);
+    account.hold(&route, &held);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(held.iter().chain(&missing).cloned().collect())
+        .connecting()
+        .build();
+    let host = account.single_host(&clock, &route, &relay);
+    account.goal(&route, t0 - HOUR);
+    account.rechecked(&route, RELAY, t0);
+    host.tails.stand(&route, RELAY, t0);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    assert!(!relay.comparisons().is_empty(), "the unit compared");
+    assert_eq!(
+        relay.fetched_ids().into_iter().collect::<BTreeSet<_>>(),
+        ids(&missing)
+    );
+    assert_eq!(account.health(RELAY).unreachable_streak, 0);
+}
+
+/// A slow comparison leaves the fetch of what it found missing its whole
+/// request timeout, in a debt quantum and in a re-check. Cut at a sweep's
+/// deadline, the answered comparison would count as no progress, and six of
+/// those break the unit (mdk#4966).
+// A paused clock (Tokio allows one only on the current-thread runtime) makes
+// each request take exactly its latency.
+#[tokio::test(start_paused = true)]
+async fn a_slow_comparison_leaves_its_fetch_time_to_finish() {
+    for recheck in [false, true] {
+        let (account, clock, t0, route) = group_account();
+        let floor = t0 - HOUR;
+        let held = every([1; 32], floor, t0, 60);
+        let missing = every([1; 32], floor + 30, t0, 60);
+        account.hold(&route, &held);
+        // 6.5 s for the comparison, then 4 s for the fetch: each within its own
+        // timeout, together past a sweep's deadline.
+        let relay = ModelRelay::new(RELAY, caps(500, true))
+            .with_events(held.iter().chain(&missing).cloned().collect())
+            .with_latency(Duration::from_secs(4))
+            .comparing_slower_by(Duration::from_millis(2_500))
+            .build();
+        let host = account.single_host(&clock, &route, &relay);
+        account.goal(&route, floor);
+        host.tails.stand(&route, RELAY, t0);
+        if recheck {
+            account.live_boundary(&route, RELAY, floor, t0 - 1);
+            record_caps(&account.app, RELAY, caps(500, true), t0);
+        } else {
+            account.rechecked(&route, RELAY, t0);
+        }
+        let (mut runner, _handle) = runner(&host, test_policy());
+        if recheck {
+            idle(runner.step().await);
+            account.recheck_due(&route);
+        }
+
+        let started = Instant::now();
+        let summary = ran(runner.step().await);
+        assert!(started.elapsed() > RUNNER_QUANTUM);
+        assert_eq!(summary.recheck, recheck);
+        assert_eq!(relay.comparisons().len(), 1);
+        assert_eq!(
+            account.staged_events(&route) + account.admitted_events(),
+            missing.len() as u64,
+            "recheck {recheck}: the fetch was cut"
+        );
+        if recheck {
+            let pass = account.unit(&route, RELAY).recheck;
+            assert!(pass.completed_at_seconds.is_some());
+        } else {
+            assert_eq!(summary.outcome, Outcome::Advanced);
+        }
+    }
+}
+
 /// A unit compares only where the account already holds events in the owed
 /// range; with nothing held, a sweep fetches the same events for fewer
 /// requests.
@@ -595,7 +678,7 @@ async fn recovery_runner_charges_the_fetch_a_cut_comparison_was_reading() {
     account.rechecked(&route, RELAY, t0);
     host.tails.stand(&route, RELAY, t0);
     let policy = RecoveryRunnerPolicy {
-        quantum: Duration::from_millis(500),
+        compare_quantum: Duration::from_millis(500),
         ..test_policy()
     };
     let (mut runner, _handle) = runner(&host, policy);

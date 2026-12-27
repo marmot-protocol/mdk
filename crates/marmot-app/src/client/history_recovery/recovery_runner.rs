@@ -1930,7 +1930,11 @@ impl<H: RunnerHost> LaneContext<H> {
         let policy = self.policy;
         let best_effort = candidate.best_effort;
         let started = Instant::now();
-        let deadline = started + policy.quantum;
+        let quantum = match plan.compare {
+            Some(_) => policy.compare_quantum,
+            None => policy.quantum,
+        };
+        let deadline = started + quantum;
         let ranges = plan.ranges.len();
         tracing::debug!(
             target: TARGET,
@@ -2385,7 +2389,7 @@ impl<H: RunnerHost> LaneContext<H> {
         };
 
         let started = Instant::now();
-        let deadline = started + policy.quantum;
+        let deadline = started + policy.compare_quantum;
         let ranges = plan.compare.ranges.len();
         tracing::debug!(
             target: TARGET,

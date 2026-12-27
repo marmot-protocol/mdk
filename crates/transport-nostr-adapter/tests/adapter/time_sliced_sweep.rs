@@ -11,7 +11,9 @@
 //! comparison's fetches too.
 
 use crate::limit_relay;
-use crate::relay_limit_subscriptions::{flush_client_frames, start_upstream};
+use crate::relay_limit_subscriptions::{
+    fast_retry_options, flush_client_frames, start_upstream, wait_connected,
+};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -35,8 +37,8 @@ use transport_nostr_adapter::compare::{
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay,
     SecondReply, SliceProof, SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd,
-    SweepPolicy, SweepRange, SweepRelay, SweepReport, SweepRequest, SweepRoute, SweepSink,
-    SweepSinkError, SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
+    SweepOutcomeKind, SweepPolicy, SweepRange, SweepRelay, SweepReport, SweepRequest, SweepRoute,
+    SweepSink, SweepSinkError, SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
 };
 
 const GROUP: [u8; 32] = [3; 32];
@@ -67,8 +69,13 @@ impl Fixture {
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let (upstream, database) = start_upstream(16_384).await;
         let limit = LimitRelay::start(upstream.url().await.to_string(), config).await;
-        sdk.client().add_relay(limit.url()).await.unwrap();
+        sdk.client()
+            .add_relay(limit.url())
+            .opts(fast_retry_options())
+            .await
+            .unwrap();
         sdk.client().connect().await;
+        wait_connected(&sdk, &limit.url()).await;
         Self {
             _upstream: upstream,
             database,
@@ -334,6 +341,24 @@ async fn a_second_without_relay_metadata_advances_only_after_reconciliation() {
         );
         assert!(sink.slices.is_empty());
     }
+    // Nor does one that hangs up on the NEG-OPEN: it had answered the REQ.
+    fixture.limit.set_neg_fault(NegFault::SilentOpen);
+    let opened = fixture.limit.stats().neg_opens;
+    let (hung_up, ()) = tokio::join!(
+        run_sweep(request(range), &relay, &mut sink, &store, &cancel),
+        async {
+            assert!(
+                fixture
+                    .limit
+                    .wait_for(Duration::from_secs(20), |stats| stats.neg_opens > opened)
+                    .await
+            );
+            fixture.limit.drop_all_connections();
+        }
+    );
+    assert_eq!(hung_up.end, SweepEnd::InconclusiveSecond { second: T0 });
+    assert!(sink.slices.is_empty());
+    wait_connected(&fixture.sdk, &fixture.limit.url()).await;
 
     fixture.limit.set_neg_fault(NegFault::None);
     fixture.limit.withhold_id_fetch_events(1);
@@ -347,6 +372,129 @@ async fn a_second_without_relay_metadata_advances_only_after_reconciliation() {
     assert_eq!(sink.slices.len(), 1);
     assert_eq!(sink.slices[0].proof, SliceProof::Negentropy);
     assert_eq!(sink.events, [event]);
+}
+
+/// A connection lost after the relay began to answer a second's comparison is
+/// lost like any other: the relay takes NIP-77 messages, so its drop refuses
+/// nothing. Its caller must not count it as an answer without progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_the_relay_answered_a_second_reads_as_unreachable() {
+    let fixture = Fixture::new().await;
+    fixture
+        .store(&[group_event(&Keys::generate(), GROUP, T0, 0)])
+        .await;
+    fixture.limit.set_neg_fault(NegFault::StallAfterReply);
+    let relay = SdkSweepRelay::from_optional_caps(
+        &fixture.sdk,
+        RelayUrl::parse(&fixture.limit.url()).unwrap(),
+        None,
+        Duration::from_secs(10),
+    );
+    let range = SweepRange {
+        since: T0,
+        until: T0,
+    };
+    let (mut sink, store, cancel) = (
+        Sink::default(),
+        MemoryStore::default(),
+        CancellationToken::new(),
+    );
+    let (report, ()) = tokio::join!(
+        run_sweep(request(range), &relay, &mut sink, &store, &cancel),
+        async {
+            // The client's next message shows that it read the relay's first.
+            assert!(
+                fixture
+                    .limit
+                    .wait_for(Duration::from_secs(20), |stats| {
+                        stats.neg_fingerprint_rounds > 0
+                    })
+                    .await
+            );
+            fixture.limit.drop_all_connections();
+        }
+    );
+    assert_eq!(
+        report.end,
+        SweepEnd::Unreachable(UnreachableKind::Disconnected)
+    );
+    assert_eq!(report.outcome(), SweepOutcomeKind::RelayUnreachable);
+    assert!(sink.slices.is_empty());
+}
+
+/// This client's own shutdown cuts the exchange of a second as it cuts any
+/// other request: the relay said nothing about the second, document or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_that_cuts_a_second_reads_as_a_lost_connection() {
+    for caps in [None, RelayCaps::from_nip11_json(STRFRY_NIP11).ok()] {
+        let fixture = Fixture::new().await;
+        fixture
+            .store(&[group_event(&Keys::generate(), GROUP, T0, 0)])
+            .await;
+        fixture.limit.set_neg_fault(NegFault::SilentOpen);
+        let relay = SdkSweepRelay::from_optional_caps(
+            &fixture.sdk,
+            RelayUrl::parse(&fixture.limit.url()).unwrap(),
+            caps,
+            Duration::from_secs(10),
+        );
+        let (reply, ()) = tokio::join!(relay.fetch_second(GROUP_ROUTE, T0, None), async {
+            assert!(
+                fixture
+                    .limit
+                    .wait_for(Duration::from_secs(20), |stats| stats.neg_opens > 0)
+                    .await
+            );
+            fixture.sdk.shutdown().await;
+        });
+        assert!(
+            matches!(
+                reply,
+                SecondReply::Unreachable(UnreachableKind::Disconnected)
+            ),
+            "{caps:?}: {reply:?}"
+        );
+    }
+}
+
+/// A saturated second's exchange fits in one request timeout, not the longer
+/// limit of a comparison: a sweep's deadline allows for no more, and would cut
+/// a relay that never converges before it could be held to account. The time
+/// left here is a quarter more than that timeout, as after some four seconds of
+/// slices in production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_that_never_converges_times_out_within_the_sweep_deadline() {
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+    let fixture = Fixture::new().await;
+    fixture
+        .store(&[group_event(&Keys::generate(), GROUP, T0, 0)])
+        .await;
+    fixture.limit.set_neg_fault(NegFault::FingerprintLoop);
+    let relay = SdkSweepRelay::new(
+        &fixture.sdk,
+        RelayUrl::parse(&fixture.limit.url()).unwrap(),
+        RelayCaps {
+            max_limit: Some(1),
+            negentropy: true,
+        },
+        REQUEST_TIMEOUT,
+    );
+    let report = run_sweep(
+        SweepRequest {
+            deadline: Some(tokio::time::Instant::now() + REQUEST_TIMEOUT * 5 / 4),
+            ..request(SweepRange {
+                since: T0,
+                until: T0,
+            })
+        },
+        &relay,
+        &mut Sink::default(),
+        &MemoryStore::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, SweepEnd::Unreachable(UnreachableKind::TimedOut));
+    assert!(fixture.limit.stats().neg_fingerprint_rounds > 1);
 }
 
 /// A NIP-77 relay that answers a busy second inconclusively, by listing its

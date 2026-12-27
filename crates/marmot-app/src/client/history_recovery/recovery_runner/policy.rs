@@ -98,8 +98,23 @@ pub(crate) const RUNNER_MAX_EVENT_BYTES_PER_HOUR: u64 = 256 * 1024 * 1024;
 /// One quantum's network deadline.
 pub(crate) const RUNNER_QUANTUM: Duration = Duration::from_secs(10);
 /// One relay request's own timeout. Shorter than [`RUNNER_QUANTUM`], so a
-/// quantum the deadline cut before any answer was preempted, never slow.
+/// quantum the deadline cut before any answer was preempted, never slow. A
+/// comparison of several rounds may take half as long again in all
+/// (`SdkSweepRelay::comparison_timeout`), under [`RUNNER_COMPARE_QUANTUM`].
 pub(crate) const RUNNER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The network deadline of a quantum that compares: one whole comparison, then
+/// one fetch of what it found missing under its own [`RUNNER_REQUEST_TIMEOUT`].
+/// Cut any sooner, a slow comparison the relay did answer would count as no
+/// progress, and six of those break the unit (mdk#4966).
+///
+/// Waiting for a relay to finish connecting spends the same quantum, up to one
+/// [`RUNNER_REQUEST_TIMEOUT`]. A comparison that then never converges may be
+/// read as preempted once, and as timed out the next time. When the wait and the
+/// comparison together take more than 7.5 s, the fetch has less than its own
+/// timeout; if the deadline cuts it, the answered comparison counts as one
+/// answer without progress in a debt quantum, and as a slow mark on a group's
+/// route in either kind. The next quantum starts connected.
+pub(crate) const RUNNER_COMPARE_QUANTUM: Duration = Duration::from_millis(12_500);
 /// A local failure (staging or a ledger write) holds its unit back in memory,
 /// doubling from the base to the cap, as worker retries do.
 pub(crate) const RUNNER_LOCAL_FAILURE_BACKOFF_BASE_SECS: u64 = 1;
@@ -168,6 +183,8 @@ pub(crate) struct RecoveryRunnerPolicy {
     /// since may be tried again.
     pub(crate) heard_retry_seconds: u64,
     pub(crate) quantum: Duration,
+    /// The deadline of a quantum that compares instead, debt or re-check.
+    pub(crate) compare_quantum: Duration,
     pub(crate) request_timeout: Duration,
     pub(crate) local_failure_backoff_base_seconds: u64,
     pub(crate) local_failure_backoff_cap_seconds: u64,
@@ -216,6 +233,7 @@ impl Default for RecoveryRunnerPolicy {
             },
             heard_retry_seconds: RUNNER_HEARD_RETRY_SECS,
             quantum: RUNNER_QUANTUM,
+            compare_quantum: RUNNER_COMPARE_QUANTUM,
             request_timeout: RUNNER_REQUEST_TIMEOUT,
             local_failure_backoff_base_seconds: RUNNER_LOCAL_FAILURE_BACKOFF_BASE_SECS,
             local_failure_backoff_cap_seconds: RUNNER_LOCAL_FAILURE_BACKOFF_CAP_SECS,

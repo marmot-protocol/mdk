@@ -95,6 +95,7 @@ A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_QUANTA_PER_HOUR
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_EVENT_BYTES_PER_HOUR
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_QUANTUM
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COMPARE_QUANTUM
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_REQUEST_TIMEOUT
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_LOCAL_FAILURE_BACKOFF_BASE_SECS
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_LOCAL_FAILURE_BACKOFF_CAP_SECS

@@ -71,6 +71,8 @@ pub const FLUSH_PREFIX: &str = "limit-relay-flush-";
 /// Negentropy v1 message: version 0x61, one range up to infinity (timestamp
 /// 0, empty id prefix) in Fingerprint mode (1) with a fingerprint no set has.
 const MISMATCHED_NEG_MSG: &str = "61000001ffeeddccbbaa99887766554433221100";
+/// Negentropy v1 message with no ranges left to compare: the relay is done.
+const FINAL_NEG_MSG: &str = "61";
 
 /// Injected misbehaviour for NEG sessions, switchable at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +100,9 @@ pub enum NegFault {
     /// SDK's first-reply timeout nor its idle timeout ends the sync, so the
     /// caller's overall deadline must do so.
     FingerprintLoop,
+    /// As [`NegFault::FingerprintLoop`] for this many paced replies, then a
+    /// reply that ends the comparison: a slow but healthy exchange.
+    FingerprintRounds(usize),
     /// Answer every NEG-OPEN with a NEG-MSG that is not hex: an exchange the
     /// client cannot parse, from a relay that does speak NIP-77.
     MalformedReply,
@@ -543,6 +548,8 @@ enum Verdict {
     Swallow,
     /// Send a paced, mismatched fingerprint reply for this NEG session.
     Fingerprint(String),
+    /// Send a reply that leaves this NEG session nothing to compare.
+    FinishNeg(String),
     /// Reply to the client and optionally tell the upstream to drop a live id.
     Refuse {
         reply: String,
@@ -623,6 +630,18 @@ impl LimitRelay {
                                         tokio::time::sleep(Duration::from_millis(250)).await;
                                         let reply = serde_json::json!([
                                             "NEG-MSG", id, MISMATCHED_NEG_MSG
+                                        ]).to_string();
+                                        if client_write
+                                            .send(Message::Text(reply.into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Verdict::FinishNeg(id) => {
+                                        let reply = serde_json::json!([
+                                            "NEG-MSG", id, FINAL_NEG_MSG
                                         ]).to_string();
                                         if client_write
                                             .send(Message::Text(reply.into()))
@@ -1129,6 +1148,7 @@ fn inspect_client_frame(
                             NegFault::SilentOpen => Verdict::Swallow,
                             NegFault::StallAfterReply
                             | NegFault::FingerprintLoop
+                            | NegFault::FingerprintRounds(_)
                             | NegFault::ErrAfterReply => Verdict::Fingerprint(id),
                             _ => Verdict::Forward,
                         };
@@ -1166,6 +1186,20 @@ fn inspect_client_frame(
             {
                 shared.stats.neg_fingerprint_rounds += 1;
                 Verdict::Fingerprint(id)
+            }
+            "NEG-MSG"
+                if matches!(shared.neg_fault, Some(NegFault::FingerprintRounds(_)))
+                    && shared.states[connection].neg.contains(&id) =>
+            {
+                shared.stats.neg_fingerprint_rounds += 1;
+                match shared.neg_fault {
+                    Some(NegFault::FingerprintRounds(rounds))
+                        if shared.stats.neg_fingerprint_rounds < rounds =>
+                    {
+                        Verdict::Fingerprint(id)
+                    }
+                    _ => Verdict::FinishNeg(id),
+                }
             }
             "NEG-CLOSE" => {
                 shared.stats.neg_closes += 1;

@@ -251,6 +251,13 @@ for reconnect/backoff and relay status mechanics.
   direct bounded uncertified fetch at the narrowing cap) so bursty windows never binary-search thrash, while never
   certifying any window whose missing ids were not all fetched.
   A relay without NIP-77 or a refused comparison proves nothing and ends the call; never read it as an empty set.
+- Never start a NIP-77 exchange on a relay that is not connected, and end one with the connection it began on
+  (mdk#4966). nostr-sdk queues the NEG-OPEN for the next connection and does not watch the socket before the first
+  reply, so either would read as `TimedOut`. A caller waits out an open handshake first
+  (`CompareRelay::while_connecting`), or a cold start fails every comparison and cools the relay down. Keep the whole
+  exchange bounded, not just each reply: replies that never converge would hold the credit forever. A comparison gets
+  `SdkSweepRelay::comparison_timeout`; a sweep's exchange for a saturated second gets one request timeout, or the
+  sweep's deadline cuts it first and a relay that never converges reads as no progress.
 - No NIP-67 hint proves a slice; only counting does. `more` splits, `auth` asks for authentication as an
   `auth-required:` refusal does (the finite request retries once after it; a slice still hinted stays owed), and
   `finish` is never read. A reply retried after authentication joins two pages only when the unauthenticated attempt

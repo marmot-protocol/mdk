@@ -4658,25 +4658,39 @@ struct NegWatch {
     /// A NEG-MSG or missed notifications mean a NEG-ERR may not refuse the
     /// NEG-OPEN. An answer to a concurrent session errs in the same direction.
     answered: bool,
+    /// The connection the NEG-OPEN went out on has ended.
+    disconnected: bool,
 }
 
 impl NegWatch {
-    fn observe(&mut self, update: NotificationUpdate<RelayNotification>) {
+    /// `connection` is the attempt the comparison began on, and `current` the
+    /// one its relay is connected on now.
+    fn observe(
+        &mut self,
+        update: NotificationUpdate<RelayNotification>,
+        connection: usize,
+        current: impl FnOnce() -> Option<usize>,
+    ) {
         let NotificationUpdate::Notification(notification) = update else {
-            // A reply may have gone unseen.
+            // A reply, or the end of the connection, may have gone unseen.
             self.answered = true;
+            self.disconnected |= current() != Some(connection);
             return;
         };
+        // The receiver is older than the connection, so a status can predate it:
+        // a reconnect's own `Connecting`. The relay's state tells.
+        if matches!(
+            &notification,
+            RelayNotification::RelayStatus { status } if *status != RelayStatus::Connected
+        ) {
+            self.disconnected |= current() != Some(connection);
+        }
         self.cap_notice |= is_neg_cap_notice(&notification);
         self.answered |= matches!(
             &notification,
             RelayNotification::Message { message }
                 if matches!(message.as_ref(), RelayMessage::NegMsg { .. })
         );
-    }
-
-    fn settled(&self) -> bool {
-        self.cap_notice && self.answered
     }
 
     fn timeout(&self) -> NegFailure {
@@ -4688,63 +4702,116 @@ impl NegWatch {
             NegFailure::Unreachable(UnreachableKind::TimedOut)
         }
     }
+
+    /// The failure of a comparison whose connection is gone. What the relay
+    /// said before that still counts: an answer, or the NOTICE that refused
+    /// the NEG-OPEN.
+    fn hung_up(&self) -> NegFailure {
+        if self.answered {
+            NegFailure::Unreachable(UnreachableKind::Disconnected)
+        } else if self.cap_notice {
+            self.timeout()
+        } else {
+            NegFailure::HungUp
+        }
+    }
 }
 
-/// Run one endpoint's comparison, watching the relay for the negentropy-cap
-/// NOTICE. nostr-sdk ignores that NOTICE and waits out its first-reply
-/// timeout. The NOTICE carries no session id, so it only explains a sync that
-/// then fails for want of a first reply; a sync that succeeds was not the one
-/// refused.
+/// Wait while `relay` is opening its connection, no longer than `limit`.
+/// Returns at once for a relay in any other state.
+pub(crate) async fn while_connecting(relay: &Relay, limit: Duration) {
+    // Subscribe before reading the status, so no change is missed.
+    let mut updates = crate::with_gaps(relay.notifications());
+    let _ = timeout(limit, async {
+        while relay.status() == RelayStatus::Connecting && updates.next().await.is_some() {}
+    })
+    .await;
+}
+
+/// How long a NIP-77 comparison may take.
+#[derive(Clone, Copy)]
+pub(crate) struct NegBounds {
+    /// The wait for one of the endpoint's comparison credits.
+    pub(crate) credit: tokio::time::Instant,
+    /// The whole comparison, that wait included.
+    pub(crate) exchange: tokio::time::Instant,
+}
+
+/// Run one endpoint's comparison, watching the relay for what nostr-sdk does
+/// not act on before the first reply: the negentropy-cap NOTICE, and the end
+/// of the connection. It waits out its first-reply timeout after either.
+///
+/// The NOTICE carries no session id, so it only explains a sync that then
+/// fails for want of a first reply; a sync that succeeds was not the one
+/// refused. The end of the connection ends the comparison at once: its
+/// session went with it. What the relay said first still names the failure
+/// ([`NegWatch::hung_up`]). A relay that is not connected is not asked at all,
+/// since the SDK would hold the NEG-OPEN for its next connection (mdk#4966).
 async fn sync_watching_neg_cap(
     relay: &Relay,
     filter: Filter,
     items: Vec<(EventId, NostrTimestamp)>,
     options: SyncOptions,
     credits: Arc<Semaphore>,
-    deadline: tokio::time::Instant,
+    bounds: NegBounds,
 ) -> Result<nostr_sdk::relay::SyncSummary, NegFailure> {
-    let _permit = timeout_at(deadline, credits.acquire_owned())
+    if current_connection(relay).is_none() {
+        return Err(NegFailure::HungUp);
+    }
+    let _permit = timeout_at(bounds.credit, credits.acquire_owned())
         .await
         .map_err(|_| NegFailure::Unreachable(UnreachableKind::TimedOut))?
         .map_err(|_| NegFailure::Local)?;
-    if tokio::time::Instant::now() >= deadline {
+    if tokio::time::Instant::now() >= bounds.credit {
         return Err(NegFailure::Unreachable(UnreachableKind::TimedOut));
     }
     // Declare the SDK future after the permit: on cancellation it drops first,
     // spawning SyncCleanup's async close task before releasing the credit.
     // The SDK exposes no completion handle for that task; unlike success, this
     // does not guarantee NEG-CLOSE reaches the socket queue before credit reuse.
-    // Subscribe before the NEG-OPEN goes out, so the answer cannot be missed.
+    // Subscribe before the NEG-OPEN goes out, so the answer cannot be missed,
+    // and before reading the connection, so its end cannot be either.
     let mut notifications = crate::with_gaps(relay.notifications());
+    let Some(connection) = current_connection(relay) else {
+        return Err(NegFailure::HungUp);
+    };
     let sync = relay.sync(filter).items(items).opts(options).into_future();
     tokio::pin!(sync);
-    // Bound the whole comparison by `deadline`, not just permit acquisition:
-    // a relay that keeps sending non-converging NEG-MSG frames resets the
-    // SDK's `idle_timeout` on every round and would otherwise hold the permit
-    // forever.
-    let deadline_sleep = tokio::time::sleep_until(deadline);
+    // Bound the whole comparison, not just each wait for a reply: a relay that
+    // keeps sending non-converging NEG-MSG frames resets the SDK's
+    // `idle_timeout` on every round and would otherwise hold the permit forever.
+    let deadline_sleep = tokio::time::sleep_until(bounds.exchange);
     tokio::pin!(deadline_sleep);
     let mut watch = NegWatch::default();
+    let current = || current_connection(relay);
+    // The sync first: an answer the relay sent before it hung up still counts.
     let result = loop {
         tokio::select! {
+            biased;
             result = &mut sync => break Ok(result),
             () = &mut deadline_sleep => break Err(()),
-            Some(update) = notifications.next(), if !watch.settled() => watch.observe(update),
+            update = notifications.next() => match update {
+                Some(update) => watch.observe(update, connection, current),
+                // The SDK ends the stream of a relay it shut down or banned.
+                None => watch.disconnected = true,
+            },
+        }
+        if watch.disconnected {
+            break Err(());
         }
     };
     // The failure and a message already queued can be ready in the same wake.
     if !matches!(result, Ok(Ok(_))) {
-        while !watch.settled() {
-            match futures::FutureExt::now_or_never(notifications.next()) {
-                Some(Some(update)) => watch.observe(update),
-                _ => break,
-            }
+        while let Some(Some(update)) = futures::FutureExt::now_or_never(notifications.next()) {
+            watch.observe(update, connection, current);
         }
     }
     match result {
         Ok(Ok(summary)) => Ok(summary),
+        Err(()) if watch.disconnected => Err(watch.hung_up()),
         Err(()) => Err(watch.timeout()),
         Ok(Err(error)) => Err(match error.kind() {
+            SdkErrorKind::Timeout if watch.disconnected => watch.hung_up(),
             SdkErrorKind::Timeout => watch.timeout(),
             SdkErrorKind::Rejected => {
                 let reason = ClosedReason::from_message(&error.to_string());
@@ -4757,7 +4824,7 @@ async fn sync_watching_neg_cap(
             // A malformed exchange proves nothing about support for NIP-77.
             SdkErrorKind::Protocol => NegFailure::Inconclusive,
             SdkErrorKind::Unsupported => NegFailure::Unproven,
-            SdkErrorKind::State => NegFailure::Unreachable(UnreachableKind::Disconnected),
+            SdkErrorKind::State => watch.hung_up(),
             _ => NegFailure::Local,
         }),
     }
@@ -4805,10 +4872,10 @@ pub(crate) async fn neg_sync_dry_run(
     items: Vec<(EventId, NostrTimestamp)>,
     options: SyncOptions,
     credits: Arc<Semaphore>,
-    deadline: tokio::time::Instant,
+    bounds: NegBounds,
 ) -> Result<NegCompared, NegFailure> {
     let local = items.len();
-    let summary = sync_watching_neg_cap(relay, filter, items, options, credits, deadline).await?;
+    let summary = sync_watching_neg_cap(relay, filter, items, options, credits, bounds).await?;
     // Every relay item matches a local one or is missing locally.
     Ok(NegCompared {
         relay_set: local.saturating_sub(summary.local.len()) + summary.remote.len(),
@@ -7127,6 +7194,42 @@ mod tests {
             self.run_steps();
             self.seen.set(self.connected_on.get());
             self.status.get()
+        }
+    }
+
+    /// A status ends a comparison only when the connection it began on is gone.
+    /// The receiver is older than that connection, so a status can predate it:
+    /// a reconnect queues its own `Connecting` before it connects.
+    #[test]
+    fn only_losing_its_own_connection_ends_a_comparison() {
+        for (status, current, disconnected) in [
+            (RelayStatus::Connected, Some(3), false),
+            (RelayStatus::Connecting, Some(3), false),
+            (RelayStatus::Disconnected, Some(3), false),
+            (RelayStatus::Disconnected, None, true),
+            (RelayStatus::Connecting, None, true),
+            (RelayStatus::Shutdown, None, true),
+            (RelayStatus::Disconnected, Some(4), true),
+        ] {
+            let mut watch = NegWatch::default();
+            let update =
+                NotificationUpdate::Notification(RelayNotification::RelayStatus { status });
+            watch.observe(update, 3, || current);
+            assert_eq!(watch.disconnected, disconnected, "{status:?} {current:?}");
+            assert!(!watch.answered, "{status:?} {current:?}");
+        }
+    }
+
+    /// A receiver that fell behind may have missed the end of the connection a
+    /// NIP-77 comparison runs on. The relay's own state tells: gone, or
+    /// replaced by a later one that never saw the NEG-OPEN.
+    #[test]
+    fn a_comparison_that_missed_notifications_checks_its_connection() {
+        for (current, disconnected) in [(Some(3), false), (None, true), (Some(4), true)] {
+            let mut watch = NegWatch::default();
+            watch.observe(NotificationUpdate::Lagged { skipped: 1 }, 3, || current);
+            assert_eq!(watch.disconnected, disconnected, "{current:?}");
+            assert!(watch.answered, "a reply may have gone unseen too");
         }
     }
 

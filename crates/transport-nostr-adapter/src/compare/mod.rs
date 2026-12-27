@@ -109,6 +109,12 @@ pub enum IdsReply {
 pub trait CompareRelay: Send + Sync {
     fn caps(&self) -> RelayCaps;
 
+    /// Wait while the relay is opening its connection, no longer than its
+    /// request timeout. A comparison asks only a connected relay, so a caller
+    /// that may start one before the socket opens waits here first. The
+    /// default has nothing to wait for.
+    async fn while_connecting(&self) {}
+
     /// A dry-run NIP-77 comparison of `route`'s events in `window` with
     /// `local`, its filter limited to `limit`.
     async fn compare(
