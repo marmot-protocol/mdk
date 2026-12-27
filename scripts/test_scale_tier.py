@@ -87,6 +87,24 @@ class ScaleTierCommandAndValidationTests(unittest.TestCase):
             "release",
         )
 
+    def test_only_the_legacy_comparison_step_enables_debug_assertions(self) -> None:
+        for lane in scale_tier.LANES:
+            for step in lane.steps:
+                with self.subTest(lane=lane.name, step=step.name):
+                    overrides = [
+                        f"profile.release.package.{name}.debug-assertions=true"
+                        for name in ("cgka-engine", "cgka-conformance-simulator")
+                        if step.name == "cross-route-process-soaks"
+                    ]
+                    for cmd in (
+                        scale_tier.build_nextest_run_cmd(step),
+                        scale_tier.build_nextest_list_cmd(step),
+                    ):
+                        self.assertEqual(
+                            [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--config"],
+                            overrides,
+                        )
+
     def test_strfry_url_and_member_count_validation(self) -> None:
         self.assertEqual(
             scale_tier.validate_strfry_url("ws://127.0.0.1:7777"),
