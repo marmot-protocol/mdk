@@ -287,7 +287,7 @@ def run_command(
 ) -> tuple[int, int | None]:
     """Run `cmd` in its own process group so cancellation tears down children before unlocking."""
     if not hasattr(os, "killpg"):  # pragma: no cover - Windows fallback
-        return subprocess.run(cmd, cwd=cwd).returncode, None
+        return subprocess.run(cmd, cwd=cwd, env=env).returncode, None
 
     proc: subprocess.Popen[bytes] | None = None
     prev_sigterm = signal.getsignal(signal.SIGTERM)

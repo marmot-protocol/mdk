@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from classify_ci_changes import EXECUTABLE_MARKDOWN, EXECUTABLE_MARKDOWN_PREFIXES
 
@@ -228,11 +230,15 @@ def check_commands(
 
 
 def nextest_commands(
-    files: list[str], metadata: dict, features: list[str], *, full: bool = False
+    files: list[str],
+    metadata: dict,
+    features: list[str],
+    *,
+    full: bool = False,
 ) -> list[list[str]]:
     """Return the nextest commands for a change, empty when it touches no testable crate."""
     direct, dependents_only, deps = _selected_packages(files, metadata)
-    selected = sorted(set(direct) | set(dependents_only)) if full else direct
+    selected = sorted((set(direct) | set(dependents_only)) if full else set(direct))
     if not selected:
         return []
 
@@ -247,6 +253,30 @@ def nextest_commands(
     if "wn-cli" in selected:
         commands.append(run(["wn-cli"]) + ["--test", "cli"])
     return commands
+
+
+def _command_has_package(command: list[str], package: str) -> bool:
+    for i, arg in enumerate(command[:-1]):
+        if arg == "-p" and command[i + 1] == package:
+            return True
+    return False
+
+
+def _needs_c_host_tools(checks: list[list[str]], commands: list[list[str]]) -> bool:
+    """True when any check or nextest command builds `marmot-c`."""
+    return any(_command_has_package(command, "marmot-c") for command in (*checks, *commands))
+
+
+def _prepare_c_host_tools_command(output_path: Path) -> list[str]:
+    return [
+        "nice",
+        "-n",
+        "10",
+        sys.executable,
+        "scripts/check_c_binding_parity.py",
+        "--prepare-generated",
+        str(output_path),
+    ]
 
 
 def build_command(command: list[str]) -> list[str]:
@@ -315,7 +345,14 @@ def main(argv: list[str] | None = None) -> int:
     if not commands and not checks:
         print(f"dependents-nextest: no testable crate changed since {base}")
         return 0
+    needs_c_tools = _needs_c_host_tools(checks, commands)
     if args.print:
+        if needs_c_tools:
+            print(
+                "dependents-nextest: "
+                + " ".join(_prepare_c_host_tools_command(Path("<generated-bindings.json>"))),
+                flush=True,
+            )
         for command in checks:
             print("dependents-nextest: " + " ".join(command), flush=True)
         for command in commands:
@@ -327,6 +364,48 @@ def main(argv: list[str] | None = None) -> int:
     # Typecheck reverse dependents (fast mode) and compile every test binary before
     # taking a verify slot so holding a slot never idles the machine on compilation.
     failed = False
+    prebuilt_env: dict[str, str] = {}
+    clear_prebuilt_env = False
+    prebuilt_keys = ("MARMOT_C_PREBUILT_GENERATED_DIR",)
+    fallback_exit_code = 3
+    if needs_c_tools:
+        with tempfile.TemporaryDirectory(prefix="mdk-c-host-tools-") as tmpdir:
+            tools_file = Path(tmpdir) / "generated-bindings.json"
+            prep_cmd = _prepare_c_host_tools_command(tools_file)
+            print("dependents-nextest: " + " ".join(prep_cmd), flush=True)
+            rc, cancelled = run_command(prep_cmd, cwd=ROOT)
+            if cancelled is not None:
+                return rc
+            if rc == fallback_exit_code:
+                # Cargo succeeded, but the host cdylib/metadata probe was
+                # unusable (e.g. `+crt-static` or stripped symbols). Clear any
+                # stale caller env var so `marmot-c/build.rs` falls back cleanly
+                # to isolated `marmot-c-host`.
+                clear_prebuilt_env = True
+                print(
+                    "dependents-nextest: warning: main-target C host artifacts were unusable; "
+                    "falling back to marmot-c's isolated marmot-c-host build",
+                    flush=True,
+                )
+            elif rc != 0:
+                # Cargo compilation or generator error: fail immediately instead
+                # of letting `marmot-c/build.rs` rebuild ~500 crates in
+                # `marmot-c-host` only to hit the same compile error.
+                return rc
+            else:
+                prebuilt_env = json.loads(tools_file.read_text(encoding="utf-8"))
+
+    def child_env(base: dict[str, str] | None = None) -> dict[str, str] | None:
+        if not prebuilt_env and not clear_prebuilt_env:
+            return base
+        merged = dict(os.environ if base is None else base)
+        if clear_prebuilt_env:
+            for key in prebuilt_keys:
+                merged.pop(key, None)
+        merged.update(prebuilt_env)
+        return merged
+
+    cmd_env = child_env()
     if checks:
         print(
             "dependents-nextest: fast mode checks reverse dependents without running their suites "
@@ -335,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     for check in checks:
         print("dependents-nextest: " + " ".join(check), flush=True)
-        rc, cancelled = run_command(check, cwd=ROOT)
+        rc, cancelled = run_command(check, cwd=ROOT, env=cmd_env)
         if cancelled is not None:
             return rc
         failed |= rc != 0
@@ -343,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     for command in commands:
         build = build_command(command)
         print("dependents-nextest: " + " ".join(build), flush=True)
-        rc, cancelled = run_command(build, cwd=ROOT)
+        rc, cancelled = run_command(build, cwd=ROOT, env=cmd_env)
         if cancelled is not None:
             return rc
         if rc == 0:
@@ -353,9 +432,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if runnable:
         with acquire_verify_lock("dependents-nextest"), test_tmpdir("dependents-nextest") as options:
+            run_options = dict(options)
+            updated_env = child_env(run_options.get("env"))
+            if updated_env is not None:
+                run_options["env"] = updated_env
             for command in runnable:
                 print("dependents-nextest: " + " ".join(command), flush=True)
-                rc, cancelled = run_command(command, cwd=ROOT, **options)
+                rc, cancelled = run_command(command, cwd=ROOT, **run_options)
                 if cancelled is not None:
                     return rc
                 failed |= rc != 0

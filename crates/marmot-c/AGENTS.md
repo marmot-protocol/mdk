@@ -31,8 +31,8 @@ across the boundary. That deserves its own focused design + tests rather than a 
 - `marmot-c-bindgen` emits concrete layouts, conversions and deep frees. Keep allocation and release paired in
   `../marmot-c-bindgen/src/fields.rs` for both records and tagged variants. The generated `OUT_DIR/src/types/mod.rs`
   selects families by UniFFI source module. Keep conversion tests in `src/tests/`. Preserve field order,
-  discriminants and free symbols from `abi.json`. cbindgen sees the
-  expanded items because `just c-header` enables macro expansion (`RUSTC_BOOTSTRAP=1` on stable).
+  discriminants and free symbols from `abi.json`. `just c-header` inlines the generated `OUT_DIR` modules for
+  cbindgen directly without Cargo macro expansion or `RUSTC_BOOTSTRAP=1`.
 - For a new conventional `Marmot` command, define the method and DTOs in UniFFI.
   Export new DTOs through `marmot_uniffi::conversions`. Run `just c-generate` to locate the
   [build outputs](../marmot-c-bindgen/README.md). Never commit them. Review argument types,

@@ -1060,9 +1060,8 @@ To produce the header from those bindings:
 just c-header
 ```
 
-The generator writes Rust definitions for records, lists and enums. cbindgen
-expands the macros that select those definitions for each module
-(`RUSTC_BOOTSTRAP=1` on the stable toolchain).
+The generator writes Rust definitions for records, lists and enums. `just c-header`
+inlines those generated modules for cbindgen directly on the stable toolchain.
 CI builds the header and tests it against the library. On pull requests that
 change C declarations, the CI bot links the diff against the tested base commit.
 The notice flags declaration changes; it does not judge ABI compatibility. See the

@@ -19,6 +19,7 @@ mod unions;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
 use heck::ToSnakeCase;
@@ -26,20 +27,44 @@ use owners::Owners;
 use uniffi_bindgen::interface::{AsType, Method, Type};
 use uniffi_bindgen::{ComponentInterface, EmptyCrateConfigSupplier, library_mode};
 
-fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
+/// Distinct exit code for unreadable or missing UniFFI metadata in the host
+/// `marmot-uniffi` library (for example, stripped symbols). Matches
+/// `FALLBACK_EXIT_CODE` in `scripts/check_c_binding_parity.py` so callers only
+/// retry an isolated host build for unusable artifacts, never for ordinary
+/// binding-generation errors.
+const METADATA_UNUSABLE_EXIT_CODE: u8 = 3;
+
+enum RunError {
+    MetadataUnusable(anyhow::Error),
+    Generation(anyhow::Error),
+}
+
+fn load_component_interface(library: &str) -> Result<ComponentInterface> {
+    library_mode::find_components(camino::Utf8Path::new(library), &EmptyCrateConfigSupplier)?
+        .into_iter()
+        .find(|component| component.ci.crate_name() == "marmot_uniffi")
+        .context("library has no marmot_uniffi metadata")
+        .map(|component| component.ci)
+}
+
+fn run_with_args<I, S>(args: I) -> std::result::Result<(), RunError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
     let library = args
         .next()
-        .context("expected the host marmot-uniffi library path")?;
-    let ci =
-        library_mode::find_components(camino::Utf8Path::new(&library), &EmptyCrateConfigSupplier)?
-            .into_iter()
-            .find(|component| component.ci.crate_name() == "marmot_uniffi")
-            .context("library has no marmot_uniffi metadata")?
-            .ci;
+        .context("expected the host marmot-uniffi library path")
+        .map_err(RunError::Generation)?;
+    let ci = load_component_interface(&library).map_err(RunError::MetadataUnusable)?;
+    generate_from_ci(&ci, args).map_err(RunError::Generation)
+}
+
+fn generate_from_ci(ci: &ComponentInterface, args: impl Iterator<Item = String>) -> Result<()> {
     let mut owners = Owners::published(&std::io::read_to_string(std::io::stdin().lock())?)?;
     owners.methods.extend(args);
-    let layouts = layouts::generate(&ci, &mut owners)?;
+    let layouts = layouts::generate(ci, &mut owners)?;
     owners.frees.insert(
         owners
             .mirrors
@@ -48,7 +73,7 @@ fn main() -> Result<()> {
             .clone(),
         "marmot_local_send_status_free".into(),
     );
-    let (mut commands, types, subscriptions) = generate(&ci, &owners)?;
+    let (mut commands, types, subscriptions) = generate(ci, &owners)?;
     commands.push_str(
         r#"
 /// # Safety
@@ -59,20 +84,38 @@ pub unsafe extern "C" fn marmot_string_list_free(list:*mut crate::types::common:
 }
 "#,
     );
-    inputs::generate(&ci, &owners, &mut commands)?;
-    commands::event_verifier(&ci, &mut commands)?;
-    commands::reference_decoder(&ci, &mut commands)?;
-    commands::network_policy(&ci, &mut commands)?;
-    let status = status::generate(&ci)?;
-    let callbacks = callbacks::generate(&ci)?;
-    let handles = handles::generate(&ci, &owners)?;
+    inputs::generate(ci, &owners, &mut commands)?;
+    commands::event_verifier(ci, &mut commands)?;
+    commands::reference_decoder(ci, &mut commands)?;
+    commands::network_policy(ci, &mut commands)?;
+    let status = status::generate(ci)?;
+    let callbacks = callbacks::generate(ci)?;
+    let handles = handles::generate(ci, &owners)?;
     let mut root = bindings::root()?;
-    let deployment = lifecycle::generate(&ci, &owners, &mut root)?;
-    let nip46 = nip46::generate(&ci, &owners)?;
+    let deployment = lifecycle::generate(ci, &owners, &mut root)?;
+    let nip46 = nip46::generate(ci, &owners)?;
     print!(
         "{commands}\0{status}\0{subscriptions}\0{callbacks}\0{handles}\0{root}\0{deployment}\0{nip46}\0{layouts}\0{types}"
     );
     Ok(())
+}
+
+fn exit_code_for_result(result: std::result::Result<(), RunError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(RunError::MetadataUnusable(err)) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::from(METADATA_UNUSABLE_EXIT_CODE)
+        }
+        Err(RunError::Generation(err)) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    exit_code_for_result(run_with_args(env::args().skip(1)))
 }
 
 fn scalar(ty: &Type) -> Option<&'static str> {

@@ -41,6 +41,13 @@ COMPILERS=("$@")
 
 cd "$WORKSPACE_DIR"
 
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# shellcheck source=crates/marmot-c/c-host-tools.sh
+source "$CRATE_DIR/c-host-tools.sh"
+export_marmot_c_host_tools "$WORKSPACE_DIR" "$WORK"
+
 echo "==> Building marmot-c ($PROFILE)"
 FEATURE_ARGS=()
 CFLAGS=(-std=c11 -Wall -Wextra -Werror -I"$CRATE_DIR/include")
@@ -49,9 +56,6 @@ if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-
     CFLAGS+=(-DMARMOT_SMOKE_APP_PERFORMANCE_TELEMETRY)
 fi
 cargo rustc --locked --profile "$PROFILE" -p marmot-c --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
-
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 
 # Darwin has no libdl (dlopen lives in libSystem) and looks up shared
 # libraries through DYLD_LIBRARY_PATH.

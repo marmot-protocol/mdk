@@ -814,6 +814,16 @@ jobs:
         with:
           tool: cbindgen@0.29.4
 
+      - name: Prebuild C host bindings
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          source crates/marmot-c/c-host-tools.sh
+          export_marmot_c_host_tools "$PWD" "$work"
+          if [[ -n "${MARMOT_C_PREBUILT_GENERATED_DIR:-}" ]]; then
+            printf 'MARMOT_C_PREBUILT_GENERATED_DIR=%s\n' "$MARMOT_C_PREBUILT_GENERATED_DIR" >> "$GITHUB_ENV"
+          fi
+
       - name: Check generated C wrappers against the host UniFFI library
         run: |
           python3 scripts/check_c_binding_parity.py
@@ -1231,6 +1241,16 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Prebuild C host bindings
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          source crates/marmot-c/c-host-tools.sh
+          export_marmot_c_host_tools "$PWD" "$work"
+          if [[ -n "${MARMOT_C_PREBUILT_GENERATED_DIR:-}" ]]; then
+            printf 'MARMOT_C_PREBUILT_GENERATED_DIR=%s\n' "$MARMOT_C_PREBUILT_GENERATED_DIR" >> "$GITHUB_ENV"
+          fi
 
       - name: Run doctests
         run: cargo test --workspace --exclude cgka-conformance-simulator --doc --locked
