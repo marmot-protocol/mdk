@@ -161,11 +161,8 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     `note_retained_welcomes` starts the watch after binding. A size refusal records `welcome_withdrawn` only for rows
     its rollback moved from `Sent` to `Failed`, with each Welcome's verdict, and stops their watches. The watcher
     records the same event when a Welcome it already watches settles undelivered. One started/finished pair per relay
-    pass. The attempt that meets a Welcome's policy marks
-    it delivered (`finish_prepared_legacy_publish`, maintenance's retry, or the preparation that finds it already met)
-    before its finished row; never mark it elsewhere. Start a pass
-    (`V5WelcomePass::start`) only where the transport is called, after the last hold check, so a stopped attempt
-    records nothing. Every row of a Welcome carries `welcome_audit_operation_id`.
+    pass. Start a pass (`V5WelcomePass::start`) only where the transport is called, after the last hold check, so a
+    stopped attempt records nothing. Every row of a Welcome carries `welcome_audit_operation_id`.
   - `runtime/welcome_pow.rs` — NIP-13 proof-of-work difficulty pre-check (`target_welcome_pow_difficulty`, bounded by
     `MAX_WELCOME_POW_DIFFICULTY = 22`) and reactive retry on `pow:` relay refusals (`publish_welcome_with_pow_retry`,
     re-wrapping persisted kind-13 seals via `InboxSealer::rewrap_welcome_with_pow` without re-invoking the account
@@ -179,8 +176,10 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     device link's (mdk#2628 D40), or an invite's or founding create's, the engine's window from its staging
     (mdk#3589). A Welcome past its deadline is not owed: the startup pass, `outstanding_welcome_deliveries` and the
     pending list (`welcome_delivery_index`) leave it out. A batch checks that deadline again before it starts each relay attempt, so a
-    detached wave prepared earlier does not send it late. An expired Welcome is never sent again, but it may still close
-    as delivered: a detached pass started before the deadline may be acknowledged, and a saved relay acceptance that
+    detached wave prepared earlier does not send it late. The attempt that meets a Welcome's policy marks it delivered
+    (`settle_met_welcome`, from `finish_prepared_legacy_publish`, maintenance's retry, or the preparation that finds it
+    already met) before its v5 finished row; never mark it elsewhere. An expired Welcome is never sent again, but it may
+    still close as delivered: a detached pass started before the deadline may be acknowledged, and a saved relay acceptance that
     meets its policy is marked (`expired_welcome_may_still_close`, `welcome_still_owes_met_policy`). Only once neither
     can does the watcher mark it expired (`expire_welcome`, `Engine::expire_sent_welcome`) and maintenance drop its
     retry record. The mark is durable and written first; the delivery notice, the `welcome_withdrawn` (`expired`) row
