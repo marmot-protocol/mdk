@@ -6309,21 +6309,30 @@ fn log_in_again_after_logout(with_daemon: bool) {
     assert_eq!(chats["chats"][0]["group_id"], group["group_id"], "{chats}");
 }
 
-/// The daemon cannot start its runtime while an account's database is damaged,
-/// and logging that account out is the way to recover.
+/// A daemon that cannot open one account still serves the others, tells the
+/// damaged account's own error, and can log it out to recover.
 #[test]
-fn a_damaged_account_can_be_logged_out_while_the_daemon_runs() {
+fn a_damaged_account_leaves_the_daemon_to_the_others() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
-    let account = create_local_account_id(home.path());
-    let folder = home.path().join("accounts").join(&account);
+    let healthy = create_local_account_id(home.path());
+    let damaged = create_local_account_id(home.path());
+    let folder = home.path().join("accounts").join(&damaged);
     std::fs::write(folder.join("session.sqlite"), [7; 8192]).expect("damage the database");
     let _daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
+    let healthy = cli(home.path()).account(&healthy);
 
-    let logout = cli(home.path()).run(&["logout", &account]);
+    let group = healthy.run(&["groups", "create", "kept"]);
+    let refused = cli(home.path())
+        .account(&damaged)
+        .error(&["groups", "create", "lost"]);
+    assert_eq!(refused["code"], "storage_backend", "{refused}");
+    let logout = cli(home.path()).run(&["logout", &damaged]);
 
     assert_eq!(logout["logged_out"], true);
     assert!(!folder.exists());
+    let chats = healthy.run(&["chats", "list"]);
+    assert_eq!(chats["chats"][0]["group_id"], group["group_id"], "{chats}");
 }
 
 #[cfg(unix)]

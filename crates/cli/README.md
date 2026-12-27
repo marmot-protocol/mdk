@@ -882,6 +882,8 @@ wn daemon stop
 - `wnd` answers on its socket as soon as it binds it, before it has opened its accounts, which the runtime allows 45
   seconds. Meanwhile `wn daemon status` prints `daemon starting` (`"starting": true` in `--json`), `wn daemon stop`
   stops it, and other commands wait until the accounts are open.
+- An account that cannot be opened, for example because its database is damaged, does not keep `wnd` from serving the
+  others. Commands for that account fail with its own error, and `wn logout <pubkey>` removes it.
 - `wn daemon status --json` includes `device_groups` (false when that `wnd` runs with `WN_DEVICE_GROUPS=0`),
   `last_runtime_activity`, and a redacted `relay_health`
   object with aggregate relay counts and connection-status buckets. It does not include relay URLs, account ids, group

@@ -16,11 +16,12 @@ pub(crate) struct DaemonState {
 
 #[derive(Default)]
 pub(crate) struct AppRuntimeHost {
+    /// Kept from the moment it is open, so that a start that fails for one
+    /// account leaves the others served, and `abort_all` can shut a runtime
+    /// down whose start was cancelled.
     pub(crate) runtime: Option<marmot_app::MarmotAppRuntime>,
-    /// A runtime whose `start` is in progress. If that start is cancelled (a
-    /// stop during startup), the runtime stays here so `abort_all` can shut it
-    /// down.
-    pub(crate) starting: Option<marmot_app::MarmotAppRuntime>,
+    /// Whether `runtime` has started completely. A start ends early at an account that fails.
+    pub(crate) started: bool,
     pub(crate) bridge: Option<JoinHandle<()>>,
     /// Holds a runtime start until the test releases it.
     #[cfg(test)]
@@ -49,9 +50,6 @@ impl Default for StartGate {
 
 impl AppRuntimeHost {
     pub(crate) async fn abort_all(&mut self) {
-        if let Some(runtime) = self.starting.take() {
-            runtime.shutdown().await;
-        }
         if let Some(runtime) = &self.runtime {
             runtime.shutdown().await;
         }
@@ -59,6 +57,7 @@ impl AppRuntimeHost {
             handle.abort();
         }
         self.runtime = None;
+        self.started = false;
     }
 }
 
@@ -110,28 +109,14 @@ pub(crate) fn app_runtime_enabled(defaults: &DaemonDefaults) -> bool {
 /// Reconcile the app runtime under the workers lock and return a cloned runtime handle so the
 /// caller can perform relay I/O WITHOUT holding the lock. The lock is held only for the
 /// host-mutating reconcile (runtime create / bridge spawn / account reconcile), matching the
-/// subscription handlers and fixing the head-of-line blocking in #633. Returns `None` when no
-/// runtime could be brought up (missing relay / open error).
+/// subscription handlers and fixing the head-of-line blocking in #633. Fails when no runtime could
+/// be opened (missing relay / open error).
 pub(crate) async fn reconcile_and_clone_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
-) -> Option<marmot_app::MarmotAppRuntime> {
-    reconcile_runtime_workers(defaults, state, workers)
-        .await
-        .runtime
-        .runtime
-        .clone()
-}
-
-async fn reconcile_runtime_workers<'a>(
-    defaults: &DaemonDefaults,
-    state: Arc<Mutex<DaemonState>>,
-    workers: &'a SharedDaemonWorkers,
-) -> tokio::sync::MutexGuard<'a, DaemonWorkers> {
-    let mut guard = workers.lock().await;
-    reconcile_app_runtime(defaults, state, &mut guard.runtime).await;
-    guard
+) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
+    reconcile_app_runtime(defaults, state, &mut workers.lock().await.runtime).await
 }
 
 pub(crate) async fn handle_app_runtime_nip46_request(
@@ -154,11 +139,9 @@ pub(crate) async fn handle_app_runtime_nip46_request(
             Err(crate::WnError::MissingNip46Mode { command: "nip46" }),
         ));
     }
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
-        return Some(crate::command_output_result(
-            cli.json,
-            Err(crate::WnError::MissingRelay),
-        ));
+    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(runtime) => runtime,
+        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
     let output = dispatch_hosted_nip46_pairing(
         cli,
@@ -192,18 +175,21 @@ pub(crate) async fn handle_nip46_pair_connection(
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
-        let output = crate::command_output_result(cli.json, Err(crate::WnError::MissingRelay));
-        let _ = write_stream_response(
-            stream,
-            &DaemonStreamResponse::ok(serde_json::json!({
-                "type": "cli_output",
-                "output": output,
-            })),
-        )
-        .await;
-        let _ = write_stream_end(stream).await;
-        return Ok(());
+    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let output = crate::command_output_result(cli.json, Err(err));
+            let _ = write_stream_response(
+                stream,
+                &DaemonStreamResponse::ok(serde_json::json!({
+                    "type": "cli_output",
+                    "output": output,
+                })),
+            )
+            .await;
+            let _ = write_stream_end(stream).await;
+            return Ok(());
+        }
     };
     let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<String>();
     let cli_ref = cli.as_ref();
@@ -333,11 +319,9 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
         Ok(None) => return None,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, workers).await else {
-        return Some(crate::command_output_result(
-            cli.json,
-            Err(crate::WnError::MissingRelay),
-        ));
+    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(runtime) => runtime,
+        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
     request.import_nsec = import_nsec.take().map(ImportNsec::into_inner);
     // create_or_import_account drives relay I/O through the cloned runtime handle (internally
@@ -353,9 +337,8 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
 /// Execute-path entry: reconcile under the lock, then dispatch the hosted command off the lock
 /// against a cloned runtime handle (#633). This is the common `wn group|message|chats|…` path.
 ///
-/// Local-only hosted commands (a `wn relays repair` preview without `--apply`, and `wn logout`)
-/// bypass worker reconciliation, so they never start stopped workers or dial relays. Logout also
-/// has to work when a damaged account keeps the runtime from starting.
+/// A local-only hosted command (a `wn relays repair` preview without `--apply`) bypasses worker
+/// reconciliation, so it never starts stopped workers or dials relays.
 pub(crate) async fn handle_app_runtime_command_request(
     cli: &Cli,
     defaults: &DaemonDefaults,
@@ -369,11 +352,7 @@ pub(crate) async fn handle_app_runtime_command_request(
         let (existing_runtime, relay_list_edits) = {
             let guard = workers.lock().await;
             (
-                guard
-                    .runtime
-                    .runtime
-                    .clone()
-                    .or_else(|| guard.runtime.starting.clone()),
+                guard.runtime.runtime.clone(),
                 guard.relay_list_edits.clone(),
             )
         };
@@ -391,17 +370,15 @@ pub(crate) async fn handle_app_runtime_command_request(
         return output;
     }
     let (runtime, relay_list_edits) = {
-        let guard = reconcile_runtime_workers(defaults, state, workers).await;
+        let mut guard = workers.lock().await;
         (
-            guard.runtime.runtime.clone(),
+            reconcile_app_runtime(defaults, state, &mut guard.runtime).await,
             guard.relay_list_edits.clone(),
         )
     };
-    let Some(runtime) = runtime else {
-        return Some(crate::command_output_result(
-            cli.json,
-            Err(crate::WnError::MissingRelay),
-        ));
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
     dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await
 }
@@ -409,10 +386,9 @@ pub(crate) async fn handle_app_runtime_command_request(
 fn is_local_only_hosted_command(cli: &Cli) -> bool {
     matches!(
         &cli.command,
-        crate::Command::Logout { .. }
-            | crate::Command::Relays {
-                command: crate::RelaysCommand::Repair { apply: false, .. },
-            }
+        crate::Command::Relays {
+            command: crate::RelaysCommand::Repair { apply: false, .. },
+        }
     )
 }
 
@@ -755,7 +731,8 @@ pub(crate) async fn refresh_app_runtime(
             let runtime = {
                 let mut guard = workers.lock().await;
                 if guard.runtime.runtime.is_none() {
-                    reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
+                    let _ =
+                        reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
                     None
                 } else {
                     guard.runtime.runtime.clone()
@@ -770,13 +747,12 @@ pub(crate) async fn refresh_app_runtime(
                 }
             } else {
                 // Account not resolvable → reconcile as the original fallback did.
-                let mut guard = workers.lock().await;
-                reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
+                let _ = reconcile_and_clone_runtime(defaults, state, workers).await;
             }
         }
         AppRuntimeRefresh::CatchUpAll => {
             let runtime = reconcile_and_clone_runtime(defaults, state.clone(), workers).await;
-            if let Some(runtime) = runtime
+            if let Ok(runtime) = runtime
                 && let Err(err) = runtime.catch_up_accounts().await
             {
                 record_runtime_activity_error(&state, err.to_string());
@@ -794,25 +770,38 @@ pub(crate) async fn resolve_app_runtime_account_id(
         .map(|account| account.account_id_hex)
 }
 
+/// Bring the daemon's runtime and its accounts' workers up, and return the runtime.
+///
+/// An account that cannot start is recorded as runtime activity and holds nobody else up: its own
+/// commands fail, those of the other accounts work.
 pub(crate) async fn reconcile_app_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     host: &mut AppRuntimeHost,
-) {
+) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
     if !app_runtime_enabled(defaults) {
-        return;
+        return Err(crate::WnError::MissingRelay);
     }
-
-    if host.runtime.is_none() {
-        let runtime = match open_app_runtime(defaults) {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                record_runtime_activity_error(&state, err.to_string());
-                return;
-            }
-        };
-        let receiver = runtime.subscribe();
-        host.starting = Some(runtime.clone());
+    let first_start = host.runtime.is_none();
+    let runtime = match &host.runtime {
+        Some(runtime) => runtime.clone(),
+        None => {
+            let runtime = open_app_runtime(defaults)
+                .inspect_err(|err| record_runtime_activity_error(&state, err.to_string()))?;
+            host.runtime = Some(runtime.clone());
+            runtime
+        }
+    };
+    if host
+        .bridge
+        .as_ref()
+        .is_none_or(|handle| handle.is_finished())
+    {
+        host.bridge = Some(spawn_app_runtime_bridge(state.clone(), runtime.subscribe()));
+    }
+    let result = if host.started {
+        runtime.reconcile_accounts().await
+    } else if first_start || runtime.reconcile_accounts().await.is_ok() {
         #[cfg(test)]
         if let Some(gate) = host.start_gate.clone() {
             gate.entered.add_permits(1);
@@ -822,29 +811,18 @@ pub(crate) async fn reconcile_app_runtime(
                 "start gate panics"
             );
         }
-        let started = runtime.start().await;
-        host.starting = None;
-        if let Err(err) = started {
-            record_runtime_activity_error(&state, err.to_string());
-            return;
-        }
-        host.bridge = Some(spawn_app_runtime_bridge(state.clone(), receiver));
-        host.runtime = Some(runtime);
-        return;
+        let result = runtime.start().await;
+        host.started = result.is_ok();
+        result
+    } else {
+        // An account still fails, as it failed the start. That error stays on record, and the
+        // start runs again once every account is up.
+        Ok(())
+    };
+    if let Err(err) = result {
+        record_runtime_activity_error(&state, err.to_string());
     }
-
-    if let Some(runtime) = &host.runtime {
-        if let Err(err) = runtime.reconcile_accounts().await {
-            record_runtime_activity_error(&state, err.to_string());
-        }
-        if host
-            .bridge
-            .as_ref()
-            .is_none_or(|handle| handle.is_finished())
-        {
-            host.bridge = Some(spawn_app_runtime_bridge(state, runtime.subscribe()));
-        }
-    }
+    Ok(runtime)
 }
 
 pub(crate) fn open_app_runtime(

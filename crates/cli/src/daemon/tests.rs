@@ -1687,7 +1687,6 @@ async fn daemon_stop_during_startup_shuts_down_the_runtime_it_was_starting() {
     assert!(!defaults.socket.exists(), "socket removed");
     assert!(!defaults.pid_path.exists(), "pid file removed");
     let workers = workers.lock().await;
-    assert!(workers.runtime.starting.is_none());
     assert!(workers.runtime.runtime.is_none());
 }
 
@@ -1708,7 +1707,7 @@ async fn daemon_exits_with_an_error_when_its_runtime_startup_panics() {
     assert_eq!(err.to_string(), "app runtime startup panicked");
     assert!(!defaults.socket.exists(), "socket removed");
     assert!(!defaults.pid_path.exists(), "pid file removed");
-    assert!(workers.lock().await.runtime.starting.is_none());
+    assert!(workers.lock().await.runtime.runtime.is_none());
 }
 
 #[tokio::test]
@@ -1734,16 +1733,62 @@ async fn abort_all_shuts_down_a_runtime_whose_start_was_cancelled() {
     let mut workers = workers.lock().await;
     let runtime = workers
         .runtime
-        .starting
+        .runtime
         .clone()
         .expect("a cancelled start leaves its runtime for abort_all");
     workers.abort_all().await;
     assert!(runtime.is_stopping());
-    assert!(workers.runtime.starting.is_none());
+    assert!(workers.runtime.runtime.is_none());
     assert!(
         state.lock().unwrap().starting,
         "a cancelled start never finished"
     );
+}
+
+#[tokio::test]
+async fn a_start_that_one_account_fails_serves_the_others_and_completes_without_it() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (defaults, _) = gated_daemon(home.path());
+    let accounts = defaults.account_home().expect("account home");
+    let healthy = accounts.create_nostr_account().expect("healthy account");
+    let damaged = accounts.create_nostr_account().expect("damaged account");
+    let folder = home.path().join("accounts").join(&damaged.account_id_hex);
+    std::fs::write(folder.join("session.sqlite"), [7; 8192]).expect("damage the database");
+    let state = test_state(0, 0, true);
+    let recorded_errors = || {
+        let state = state.lock().unwrap();
+        state.last_runtime_activity.clone().expect("failure").errors
+    };
+    let mut host = AppRuntimeHost::default();
+
+    let runtime = reconcile_app_runtime(&defaults, state.clone(), &mut host)
+        .await
+        .expect("the runtime stays");
+    assert_eq!(
+        recorded_errors(),
+        ["backend failure: file is not a database"]
+    );
+    let managed = runtime.accounts().managed_accounts().expect("accounts");
+    let running = managed.iter().filter(|account| account.running);
+    let running: Vec<_> = running.map(|account| &account.account_id_hex).collect();
+    assert_eq!(running, [&healthy.account_id_hex]);
+
+    // The runtime puts off the account's next try, which says nothing new.
+    reconcile_app_runtime(&defaults, state.clone(), &mut host)
+        .await
+        .expect("the runtime stays");
+    let errors = recorded_errors();
+    assert!(!errors.concat().contains("deferred"), "{errors:?}");
+    assert!(!host.started);
+
+    let accounts = runtime.accounts();
+    let removed = accounts.remove_account(&damaged.account_id_hex).await;
+    removed.expect("remove the damaged account");
+    reconcile_app_runtime(&defaults, state.clone(), &mut host)
+        .await
+        .expect("the runtime stays");
+    assert!(host.started);
+    host.abort_all().await;
 }
 
 struct AbortDaemonTaskOnDrop(tokio::task::AbortHandle);
