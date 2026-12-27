@@ -1653,7 +1653,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   and the relay plane, transport adapter, and SDK relay client under `test`/`test-support`), `worker_fences.rs` (named account-worker fences for tests, under
   `test-support`).
 - `src/runtime/`: `worker_startup.rs` (per-account startup admission and retry backoff),
-  `account_worker/command.rs` (`AccountWorkerCommand` boxed domain sub-enums and command classification, mdk#3811),
+  `account_worker/command.rs` (`AccountWorkerCommand` boxed domain sub-enums, mdk#3811, and `policy()`: what the worker
+  asks about each command, one exhaustive table per domain),
   `account_worker/dispatch.rs` (per-domain `#[inline(never)]` worker command dispatchers, mdk#3811),
   `account_worker/recovery_credits.rs` (process-wide recovery credit pool), `account_worker/read_queue.rs` (host-read
   and mutation queue-wait telemetry: `ReadReply`, the read classes, the worker-unit gauge with its unit durations and

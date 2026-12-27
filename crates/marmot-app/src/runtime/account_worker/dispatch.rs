@@ -53,7 +53,7 @@ pub(super) async fn handle_account_worker_command(
 ) {
     if (context.media_http.permits.is_closed()
         || context.media_http.permits.available_permits() == 0)
-        && queued.command().needs_media_slot()
+        && queued.command().policy().needs_media_slot
     {
         // Only newly received commands reach this gate; parked media keep their order.
         context.pending.push_back(queued);

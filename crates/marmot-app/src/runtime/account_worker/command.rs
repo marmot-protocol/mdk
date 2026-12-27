@@ -846,176 +846,346 @@ impl AccountWorkerCommand {
         }
     }
 
-    /// Whether serving this command can change what session maintenance
-    /// owes, so the worker re-reads its due time after it (mdk#3265). Reads
-    /// cannot, nor can the transport's subscription retry, which runs about
-    /// once a second while relays are out of reach; anything not listed here
-    /// counts as a change. A read that hydrates a group is not listed — the
-    /// group it makes live brings its own deadlines.
-    pub(super) fn may_change_maintenance(&self) -> bool {
+    pub(super) fn policy(&self) -> CommandPolicy {
         match self {
-            Self::Lifecycle(cmd) => !matches!(
-                cmd.as_ref(),
-                LifecycleCommand::RetryRuntimeGroupSubscriptions { .. }
-            ),
-            Self::Group(cmd) => !matches!(
-                cmd.as_ref(),
-                GroupCommand::QuarantinedGroups { .. }
-                    | GroupCommand::ExporterSecret { .. }
-                    | GroupCommand::AccountRecoveryStatus { .. }
-                    | GroupCommand::GroupCommitDelivery { .. }
-            ),
-            Self::Messaging(cmd) => !matches!(
-                cmd.as_ref(),
-                MessagingCommand::HistoryNotices { .. }
-                    | MessagingCommand::NextRetentionSweepDue { .. }
-            ),
-            Self::Media(cmd) => !matches!(
-                cmd.as_ref(),
-                MediaCommand::PreparedGroupImageStatus { .. }
-                    | MediaCommand::PreparedGroupImages { .. }
-            ),
-            Self::Backup(cmd) => !matches!(
-                cmd.as_ref(),
-                BackupCommand::BackupRestoreStatus { .. }
-                    | BackupCommand::WatchBackupRestore { .. }
-                    | BackupCommand::HistoryImportProvenance { .. }
-                    | BackupCommand::BackupHistoryAvailability { .. }
-                    | BackupCommand::BackupSettings { .. }
-            ),
-            Self::DeviceSync(cmd) => !matches!(
-                cmd.as_ref(),
-                DeviceSyncCommand::LinkedDevices { .. }
-                    | DeviceSyncCommand::ChatHistoryImports { .. }
-                    | DeviceSyncCommand::UnrecognizedSignIns { .. }
-                    | DeviceSyncCommand::CompromiseWarning { .. }
-                    | DeviceSyncCommand::PeerPqKeyAlerts { .. }
-                    | DeviceSyncCommand::RemovedDeviceLeftoverChats { .. }
-                    | DeviceSyncCommand::ChatsClosedToLinkedDevices { .. }
-                    | DeviceSyncCommand::DeviceSecurityStatus { .. }
-            ),
-            Self::Maintenance(cmd) => !matches!(
-                cmd.as_ref(),
-                MaintenanceCommand::KeyPackageRefreshOverdue { .. }
-                    | MaintenanceCommand::PendingWelcomeDeliveries { .. }
-                    | MaintenanceCommand::InviteDeliveries { .. }
-                    | MaintenanceCommand::InvitePlans { .. }
-                    | MaintenanceCommand::InvitePlan { .. }
-                    | MaintenanceCommand::ExpiredInvitations { .. }
-                    | MaintenanceCommand::KeyPackageMaintenanceStatus { .. }
-                    | MaintenanceCommand::DurablyOwnedKeyPackages { .. }
-                    | MaintenanceCommand::MaintenanceStatus { .. }
-                    | MaintenanceCommand::PeriodicMaintenancePolicy { .. }
-            ),
-            Self::Push(_) => true,
+            Self::Lifecycle(command) => command.policy(),
+            Self::Group(command) => command.policy(),
+            Self::Messaging(command) => command.policy(),
+            Self::Media(command) => command.policy(),
+            Self::Backup(command) => command.policy(),
+            Self::DeviceSync(command) => command.policy(),
+            Self::Maintenance(command) => command.policy(),
+            Self::Push(command) => command.policy(),
         }
     }
+}
 
-    /// Whether running this command via `handle_account_worker_command` after
-    /// a `CursorPersistence::Frozen` startup drain invalidates reusing that
-    /// startup drain for the first post-startup `CatchUp` (mdk#4669). Early
-    /// worker-dispatched commands (`CheckRelays`, `RefreshRelayHealth`,
-    /// `Drain`, `PendingWelcomeDeliveries`, `CheckSignIns`, and
-    /// `RecoveryRunnerPassForTest`) handle reuse directly in their own arms.
-    /// Pure reads, startup fences, and test read probes preserve reuse;
-    /// mutations, connectivity edges, and subscription refreshes fail closed
-    /// and invalidate it.
-    pub(super) fn invalidates_frozen_startup_drain(&self) -> bool {
-        if !self.may_change_maintenance() {
-            return matches!(
-                self,
-                Self::Lifecycle(cmd)
-                    if matches!(cmd.as_ref(), LifecycleCommand::RetryRuntimeGroupSubscriptions { .. })
-            );
-        }
+/// What the worker asks about a command before and after it runs it. Each
+/// domain answers for its commands in one `match` without a wildcard, so a
+/// new command does not compile before somebody has answered for it.
+#[derive(Clone, Copy)]
+pub(super) struct CommandPolicy {
+    /// Serving it can change what session maintenance owes, so the worker
+    /// reads its due time again after it (mdk#3265).
+    pub(super) may_change_maintenance: bool,
+    /// Once it ran after a `CursorPersistence::Frozen` startup drain, the
+    /// first `CatchUp` after startup cannot reuse that drain (mdk#4669). A
+    /// command that has an arm of its own in the worker's loop decides that
+    /// there.
+    pub(super) invalidates_frozen_startup_drain: bool,
+    /// It keeps its order behind a waiting host sign-in check: every host
+    /// command that names no existing group. One that names a group goes
+    /// ahead, and so do the worker's own sends.
+    pub(super) waits_behind_sign_in_check: bool,
+    /// It cannot run until the initial drain settles. That gives it no
+    /// precedence over foreground work during hydration or between slices.
+    pub(super) waits_for_startup_drain: bool,
+    /// It runs only while one of the worker's media HTTP permits is free.
+    pub(super) needs_media_slot: bool,
+    /// It can change the push registration work the worker retries.
+    pub(super) may_change_push_registration_work: bool,
+}
+
+const ACCOUNT_READ: CommandPolicy = CommandPolicy {
+    may_change_maintenance: false,
+    invalidates_frozen_startup_drain: false,
+    waits_behind_sign_in_check: true,
+    waits_for_startup_drain: false,
+    needs_media_slot: false,
+    may_change_push_registration_work: false,
+};
+const GROUP_READ: CommandPolicy = CommandPolicy {
+    waits_behind_sign_in_check: false,
+    ..ACCOUNT_READ
+};
+/// A read that hydrates its group first, which brings that group's own
+/// deadlines.
+const HYDRATING_READ: CommandPolicy = CommandPolicy {
+    may_change_maintenance: true,
+    ..GROUP_READ
+};
+const ACCOUNT_CHANGE: CommandPolicy = CommandPolicy {
+    may_change_maintenance: true,
+    invalidates_frozen_startup_drain: true,
+    ..ACCOUNT_READ
+};
+const GROUP_CHANGE: CommandPolicy = CommandPolicy {
+    waits_behind_sign_in_check: false,
+    ..ACCOUNT_CHANGE
+};
+/// The worker's own sends go ahead of a waiting sign-in check too.
+const WORKER_OWN: CommandPolicy = GROUP_CHANGE;
+
+impl LifecycleCommand {
+    fn policy(&self) -> CommandPolicy {
         match self {
-            Self::Lifecycle(cmd) => match cmd.as_ref() {
-                LifecycleCommand::StartupCatchUpResult { .. }
-                | LifecycleCommand::NetworkStartupSettled { .. } => false,
-                #[cfg(test)]
-                LifecycleCommand::UnhydratedGroupCount { .. }
-                | LifecycleCommand::SubscribeReadStateForTest { .. } => false,
-                _ => true,
+            Self::ConnectivityRestored { .. }
+            | Self::Drain { .. }
+            | Self::CheckRelays { .. }
+            | Self::RefreshRelayHealth { .. }
+            | Self::ReconnectRelay { .. }
+            | Self::DeleteAuditLog { .. }
+            | Self::ApplyAuditLogSetting { .. } => ACCOUNT_CHANGE,
+            Self::CatchUp { .. } | Self::RepairFullHistory { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..ACCOUNT_CHANGE
             },
-            Self::Group(cmd) => !matches!(
-                cmd.as_ref(),
-                GroupCommand::Members { .. }
-                    | GroupCommand::GroupCoMembers { .. }
-                    | GroupCommand::MemberIdsPage { .. }
-                    | GroupCommand::GroupMlsState { .. }
-                    | GroupCommand::GroupRoster { .. }
-                    | GroupCommand::HydrateGroups { .. }
-                    | GroupCommand::AccountDevicesActivation { .. }
-                    | GroupCommand::SafeExportSecret { .. }
-                    | GroupCommand::GroupRecoveryStatus { .. }
-                    | GroupCommand::GroupChangesNotDelivered { .. }
-                    | GroupCommand::GroupPendingCommit { .. }
-                    | GroupCommand::PendingExternalTreeInvites { .. }
-                    | GroupCommand::GroupAppComponent { .. }
-            ),
-            Self::Messaging(cmd) => {
-                !matches!(cmd.as_ref(), MessagingCommand::CaptureConversation { .. })
-            }
-            Self::Media(cmd) => !matches!(cmd.as_ref(), MediaCommand::BuildMediaImetaTag { .. }),
-            Self::DeviceSync(cmd) => {
-                !matches!(cmd.as_ref(), DeviceSyncCommand::StartedFresh { .. })
-            }
-            Self::Push(cmd) => !matches!(cmd.as_ref(), PushCommand::GroupPushDebugInfo { .. }),
-            Self::Backup(_) | Self::Maintenance(_) => true,
-        }
-    }
-
-    pub(super) fn needs_media_slot(&self) -> bool {
-        let Self::Media(cmd) = self else {
-            return false;
-        };
-        match cmd.as_ref() {
-            MediaCommand::UploadPreparedGroupImage { .. }
-            | MediaCommand::DownloadGroupImage { .. }
-            | MediaCommand::UploadMedia { .. }
-            | MediaCommand::DownloadMedia { .. } => true,
+            // It only tells that the initial drain is over.
+            Self::NetworkStartupSettled { .. } => CommandPolicy {
+                may_change_maintenance: true,
+                waits_for_startup_drain: true,
+                ..ACCOUNT_READ
+            },
+            // It runs about once a second while relays are out of reach.
+            Self::RetryRuntimeGroupSubscriptions { .. } => CommandPolicy {
+                may_change_maintenance: false,
+                ..WORKER_OWN
+            },
+            Self::StartupCatchUpResult { .. } => CommandPolicy {
+                invalidates_frozen_startup_drain: false,
+                ..WORKER_OWN
+            },
             #[cfg(test)]
-            MediaCommand::HoldMediaHttp { .. } => true,
-            _ => false,
-        }
-    }
-
-    pub(super) fn may_change_push_registration_work(&self) -> bool {
-        match self {
-            Self::Push(cmd) => matches!(
-                cmd.as_ref(),
-                PushCommand::SharePushRegistration { .. }
-                    | PushCommand::SetPushServerKemPublicKey { .. }
-                    | PushCommand::UpsertPushRegistrationV2 { .. }
-                    | PushCommand::ClearPushRegistration { .. }
-                    | PushCommand::SetNativePushEnabled { .. }
-                    | PushCommand::RemovePushRegistration { .. }
-            ),
-            Self::Group(cmd) => matches!(cmd.as_ref(), GroupCommand::ForgetGroupLocal { .. }),
-            _ => false,
-        }
-    }
-
-    /// These commands cannot run until the initial drain settles. They do not
-    /// take precedence over foreground work during hydration or between slices.
-    pub(super) fn waits_for_startup_drain(&self) -> bool {
-        match self {
-            Self::Lifecycle(cmd) => match cmd.as_ref() {
-                LifecycleCommand::CatchUp { .. }
-                | LifecycleCommand::NetworkStartupSettled { .. }
-                | LifecycleCommand::RepairFullHistory { .. } => true,
-                #[cfg(test)]
-                LifecycleCommand::RecoveryRunnerPassForTest { .. } => true,
-                _ => false,
+            Self::UnhydratedGroupCount { .. } | Self::SubscribeReadStateForTest { .. } => {
+                HYDRATING_READ
+            }
+            #[cfg(test)]
+            Self::UnlinkDeviceForTest { .. }
+            | Self::ReInitForTest { .. }
+            | Self::OverdueComponentRecheckForTest { .. } => GROUP_CHANGE,
+            #[cfg(test)]
+            Self::RecoveryRunnerPassForTest { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..GROUP_CHANGE
             },
-            Self::Maintenance(cmd) => matches!(
-                cmd.as_ref(),
-                MaintenanceCommand::PendingWelcomeDeliveries { .. }
-                    | MaintenanceCommand::RunDueMaintenance { .. }
-            ),
-            Self::Backup(cmd) => matches!(cmd.as_ref(), BackupCommand::RunDueBackupPass { .. }),
-            Self::Push(cmd) => matches!(cmd.as_ref(), PushCommand::RetryPushRegistration { .. }),
-            _ => false,
+        }
+    }
+}
+
+impl GroupCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::QuarantinedGroups { .. } | Self::AccountRecoveryStatus { .. } => ACCOUNT_READ,
+            // `GroupCoMembers` hydrates every group. After the other, reading
+            // the due time again is only an extra read.
+            Self::GroupCoMembers { .. } | Self::PendingExternalTreeInvites { .. } => {
+                CommandPolicy {
+                    may_change_maintenance: true,
+                    ..ACCOUNT_READ
+                }
+            }
+            Self::ExporterSecret { .. } | Self::GroupCommitDelivery { .. } => GROUP_READ,
+            Self::Members { .. }
+            | Self::MemberIdsPage { .. }
+            | Self::GroupMlsState { .. }
+            | Self::GroupRoster { .. }
+            | Self::HydrateGroups { .. }
+            | Self::AccountDevicesActivation { .. }
+            | Self::SafeExportSecret { .. }
+            | Self::GroupRecoveryStatus { .. }
+            | Self::GroupChangesNotDelivered { .. }
+            | Self::GroupPendingCommit { .. }
+            | Self::GroupAppComponent { .. } => HYDRATING_READ,
+            // A new group, and Welcomes and rejoins, name no existing group.
+            Self::CreateGroup { .. }
+            | Self::ConfirmGroupRejoin { .. }
+            | Self::DeclineGroupRejoin { .. }
+            | Self::AcceptExternalTreeInvite { .. }
+            | Self::DeclineExternalTreeInvite { .. } => ACCOUNT_CHANGE,
+            Self::EnableGroupDisbanding { .. }
+            | Self::EnableAccountDevices { .. }
+            | Self::DisbandGroup { .. }
+            | Self::AcknowledgeDisbandFailure { .. }
+            | Self::RetryHydrateQuarantinedGroup { .. }
+            | Self::InviteMembers { .. }
+            | Self::InviteMembersWithPlan { .. }
+            | Self::RemoveMembers { .. }
+            | Self::LeaveGroup { .. }
+            | Self::CancelLeave { .. }
+            | Self::DismissReInitSuccessorNotice { .. }
+            | Self::LeaveGroupForSignOut { .. }
+            | Self::SignOutAdminLeave { .. }
+            | Self::DeleteGroupLocal { .. }
+            | Self::AcknowledgeGroupCatchingUp { .. }
+            | Self::AcknowledgeGroupCommitUndelivered { .. }
+            | Self::AcknowledgeChangeNotDelivered { .. }
+            | Self::AcceptGroupInvite { .. }
+            | Self::DeclineGroupInvite { .. }
+            | Self::SetGroupArchived { .. }
+            | Self::PromoteAdmin { .. }
+            | Self::DemoteAdmin { .. }
+            | Self::SelfDemoteAdmin { .. }
+            | Self::UpdateGroupProfile { .. }
+            | Self::UpdateGroupImage { .. }
+            | Self::UpdateAppComponent { .. }
+            | Self::UpdateMessageRetention { .. }
+            | Self::UpdateGroupAvatarUrl { .. }
+            | Self::RetryGroupConvergence { .. } => GROUP_CHANGE,
+            Self::ForgetGroupLocal { .. } => CommandPolicy {
+                may_change_push_registration_work: true,
+                ..GROUP_CHANGE
+            },
+        }
+    }
+}
+
+impl MessagingCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::NextRetentionSweepDue { .. } | Self::HistoryNotices { .. } => ACCOUNT_READ,
+            Self::CaptureConversation { .. } => HYDRATING_READ,
+            Self::SweepExpiredRetention { .. } | Self::DismissHistoryNotice { .. } => {
+                ACCOUNT_CHANGE
+            }
+            Self::SendMessageDraft { .. }
+            | Self::SendMessage { .. }
+            | Self::SendAppEvent { .. }
+            | Self::SecureDeleteExpiredPlaintext { .. }
+            | Self::DiscardFailedSend { .. } => GROUP_CHANGE,
+        }
+    }
+}
+
+impl MediaCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::PreparedGroupImageStatus { .. } | Self::PreparedGroupImages { .. } => {
+                ACCOUNT_READ
+            }
+            Self::BuildMediaImetaTag { .. } => HYDRATING_READ,
+            Self::StagePreparedGroupImage { .. } => ACCOUNT_CHANGE,
+            Self::UploadPreparedGroupImage { .. } => CommandPolicy {
+                needs_media_slot: true,
+                ..ACCOUNT_CHANGE
+            },
+            Self::ReplaceEncryptedMediaBlobEndpoints { .. } => GROUP_CHANGE,
+            Self::DownloadGroupImage { .. }
+            | Self::UploadMedia { .. }
+            | Self::DownloadMedia { .. } => CommandPolicy {
+                needs_media_slot: true,
+                ..GROUP_CHANGE
+            },
+            #[cfg(test)]
+            Self::HoldMediaHttp { .. } => CommandPolicy {
+                needs_media_slot: true,
+                ..GROUP_CHANGE
+            },
+        }
+    }
+}
+
+impl BackupCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::BackupRestoreStatus { .. }
+            | Self::WatchBackupRestore { .. }
+            | Self::BackupSettings { .. } => ACCOUNT_READ,
+            Self::HistoryImportProvenance { .. } | Self::BackupHistoryAvailability { .. } => {
+                GROUP_READ
+            }
+            Self::BeginRecoveryWords { .. }
+            | Self::ConfirmRecoveryWords { .. }
+            | Self::CancelRecoveryWords { .. }
+            | Self::TurnOffBackups { .. }
+            | Self::BeginBackupRestore { .. }
+            | Self::CancelBackupRestore { .. } => ACCOUNT_CHANGE,
+            Self::RunDueBackupPass { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..ACCOUNT_CHANGE
+            },
+        }
+    }
+}
+
+impl DeviceSyncCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::LinkedDevices { .. }
+            | Self::ChatHistoryImports { .. }
+            | Self::UnrecognizedSignIns { .. }
+            | Self::CompromiseWarning { .. }
+            | Self::PeerPqKeyAlerts { .. }
+            | Self::RemovedDeviceLeftoverChats { .. }
+            | Self::ChatsClosedToLinkedDevices { .. }
+            | Self::DeviceSecurityStatus { .. } => ACCOUNT_READ,
+            // Reading the due time again after it is only an extra read.
+            Self::StartedFresh { .. } => CommandPolicy {
+                may_change_maintenance: true,
+                ..ACCOUNT_READ
+            },
+            Self::AnswerSignIn { .. }
+            | Self::CheckSignIns { .. }
+            | Self::StartFresh { .. }
+            | Self::DismissCompromiseWarning { .. }
+            | Self::ConfirmPeerPqKey { .. }
+            | Self::DismissPeerPqKeyAlert { .. }
+            | Self::RenameLinkedDevice { .. }
+            | Self::UpdateLinkedDeviceSettings { .. }
+            | Self::RemoveLinkedDevice { .. }
+            | Self::SignOutThroughSiblingsStep { .. }
+            | Self::DeviceLink { .. } => ACCOUNT_CHANGE,
+        }
+    }
+}
+
+impl MaintenanceCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::KeyPackageRefreshOverdue { .. }
+            | Self::KeyPackageMaintenanceStatus { .. }
+            | Self::DurablyOwnedKeyPackages { .. }
+            | Self::PeriodicMaintenancePolicy { .. } => ACCOUNT_READ,
+            // It answers once the Welcome waves started before it have settled.
+            Self::PendingWelcomeDeliveries { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..ACCOUNT_READ
+            },
+            Self::InvitePlan { .. } | Self::MaintenanceStatus { .. } => GROUP_READ,
+            // Of one group, or of the whole account.
+            Self::InviteDeliveries { group_id, .. }
+            | Self::InvitePlans { group_id, .. }
+            | Self::ExpiredInvitations { group_id, .. } => {
+                if group_id.is_some() {
+                    GROUP_READ
+                } else {
+                    ACCOUNT_READ
+                }
+            }
+            Self::DismissExpiredInvitation { .. }
+            | Self::RedeliverWelcome { .. }
+            | Self::PublishKeyPackage { .. }
+            | Self::PublishSetupKeyPackage { .. }
+            | Self::RotateKeyPackage { .. }
+            | Self::WithdrawKeyPackageSlot { .. }
+            | Self::SetPeriodicMaintenancePolicy { .. }
+            | Self::PauseMaintenance { .. }
+            | Self::ResumeMaintenance { .. } => ACCOUNT_CHANGE,
+            Self::RunDueMaintenance { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..ACCOUNT_CHANGE
+            },
+            Self::ScheduleManualSelfUpdate { .. } => GROUP_CHANGE,
+        }
+    }
+}
+
+impl PushCommand {
+    fn policy(&self) -> CommandPolicy {
+        match self {
+            Self::GroupPushDebugInfo { .. } => HYDRATING_READ,
+            Self::SharePushRegistration { .. }
+            | Self::SetPushServerKemPublicKey { .. }
+            | Self::UpsertPushRegistrationV2 { .. }
+            | Self::ClearPushRegistration { .. }
+            | Self::SetNativePushEnabled { .. }
+            | Self::RemovePushRegistration { .. } => CommandPolicy {
+                may_change_push_registration_work: true,
+                ..ACCOUNT_CHANGE
+            },
+            Self::RetryPushRegistration { .. } => CommandPolicy {
+                waits_for_startup_drain: true,
+                ..WORKER_OWN
+            },
         }
     }
 }

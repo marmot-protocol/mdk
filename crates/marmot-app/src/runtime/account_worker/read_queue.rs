@@ -891,7 +891,7 @@ impl WorkerInbox {
         };
         let remaining = match lane {
             InboxLane::Own => &mut prefix.own,
-            InboxLane::SplitHost if command.command().waits_behind_sign_in_check() => {
+            InboxLane::SplitHost if command.command().policy().waits_behind_sign_in_check => {
                 &mut prefix.account
             }
             InboxLane::SplitHost => &mut prefix.group,
@@ -1008,7 +1008,7 @@ impl WorkerCommands {
         let wait = self.mutation_wait(&command);
         match &self.inner {
             WorkerCommandsInner::Split(sender) => {
-                let is_account = command.waits_behind_sign_in_check();
+                let is_account = command.policy().waits_behind_sign_in_check;
                 let permits = if is_account {
                     &sender.0.account_permits
                 } else {
@@ -1040,7 +1040,7 @@ impl WorkerCommands {
     ) -> Result<(), mpsc::error::TrySendError<AccountWorkerCommand>> {
         match &self.inner {
             WorkerCommandsInner::Split(sender) => {
-                let is_account = command.waits_behind_sign_in_check();
+                let is_account = command.policy().waits_behind_sign_in_check;
                 let permits = if is_account {
                     &sender.0.account_permits
                 } else {

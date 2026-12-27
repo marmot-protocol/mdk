@@ -1626,7 +1626,7 @@ async fn run_app_runtime_account_worker(
         let admit_group_commands = !startup_draining
             || pending
                 .iter()
-                .filter(|queued| queued.command().waits_for_startup_drain())
+                .filter(|queued| queued.command().policy().waits_for_startup_drain)
                 .take(DEFERRED_COMMAND_LIMIT)
                 .count()
                 < DEFERRED_COMMAND_LIMIT;
@@ -2169,23 +2169,19 @@ async fn run_app_runtime_account_worker(
                 yield_to_convergence = true;
                 let command = command.map(QueuedCommand::into_parts);
                 client.open_read_state_unit();
-                // A command that can change state can change what session
-                // maintenance owes; a read cannot.
-                if command
-                    .as_ref()
-                    .is_none_or(|(command, _)| command.may_change_maintenance())
-                {
-                    maintenance_due_dirty = true;
-                }
                 match command {
                     Some((command, wait)) => {
                         #[cfg(test)]
                         tests::secondary_retry_scheduler_tests::record_command(&account_id_hex, &command);
+                        let policy = command.policy();
+                        // A command that can change state can change what session
+                        // maintenance owes; a read cannot.
+                        maintenance_due_dirty |= policy.may_change_maintenance;
                         // A host check waits: a command that names no group
                         // keeps its order behind it. Parked commands are not
                         // ready until the check is answered.
-                        if (sign_in_reads.holds_place() && command.waits_behind_sign_in_check())
-                            || (startup_draining && command.waits_for_startup_drain())
+                        if (sign_in_reads.holds_place() && policy.waits_behind_sign_in_check)
+                            || (startup_draining && policy.waits_for_startup_drain)
                         {
                             pending.push_back(QueuedCommand::from_parts(command, wait));
                             continue;
@@ -2293,8 +2289,6 @@ async fn run_app_runtime_account_worker(
                             }
                             command => command,
                         };
-                        let may_change_push_registration_work =
-                            command.may_change_push_registration_work();
                         match command.try_into_catch_up() {
                             Ok(respond) => {
                                 wait.take_up();
@@ -2413,7 +2407,7 @@ async fn run_app_runtime_account_worker(
                                 );
                             }
                             Err(command) => {
-                                if command.invalidates_frozen_startup_drain() {
+                                if policy.invalidates_frozen_startup_drain {
                                     frozen_startup_drain = None;
                                 }
                                 crate::client::boxed(|| {
@@ -2445,7 +2439,7 @@ async fn run_app_runtime_account_worker(
                             client.has_pending_runtime_group_subscription_refresh(),
                             &command_tx,
                         );
-                        if may_change_push_registration_work {
+                        if policy.may_change_push_registration_work {
                             scheduled_push_retry.observe_pending(
                                 client.has_pending_push_registration_work(),
                                 &command_tx,
@@ -4488,14 +4482,17 @@ mod maintenance_change_tests {
             .into(),
         ];
         for (index, command) in hydrating.iter().enumerate() {
-            assert!(command.may_change_maintenance(), "hydrating read {index}");
+            assert!(
+                command.policy().may_change_maintenance,
+                "hydrating read {index}"
+            );
         }
         // A read that hydrates nothing still changes nothing.
         let quarantined: AccountWorkerCommand = GroupCommand::QuarantinedGroups {
             respond: ReadReply::unobserved().0,
         }
         .into();
-        assert!(!quarantined.may_change_maintenance());
+        assert!(!quarantined.policy().may_change_maintenance);
         // Nor does the next-sweep read a host may make after every sync
         // (mdk#3986).
         let next_sweep_due: AccountWorkerCommand = MessagingCommand::NextRetentionSweepDue {
@@ -4503,7 +4500,7 @@ mod maintenance_change_tests {
             respond: ReadReply::unobserved().0,
         }
         .into();
-        assert!(!next_sweep_due.may_change_maintenance());
+        assert!(!next_sweep_due.policy().may_change_maintenance);
     }
 }
 
@@ -5331,7 +5328,7 @@ async fn run_account_worker_catch_up_slice(
                 continue;
             };
             let should_yield_for_command = !(active.startup
-                && command.command().waits_for_startup_drain())
+                && command.command().policy().waits_for_startup_drain)
                 && command_is_ready(command.command(), context.media_http, context.sign_in_held);
             deferred.push_back(command);
             if should_yield_for_command {
@@ -5776,7 +5773,7 @@ async fn run_startup_hydration_pipeline(
             .enumerate()
             .find_map(|(index, held)| match held {
                 DeferredStartupCommand::Command(queued)
-                    if !queued.command().waits_for_startup_drain() =>
+                    if !queued.command().policy().waits_for_startup_drain =>
                 {
                     Some((index, queued.command()))
                 }
@@ -7196,8 +7193,9 @@ fn command_is_ready(
 ) -> bool {
     let has_capacity =
         !media_http.permits.is_closed() && media_http.permits.available_permits() != 0;
-    (has_capacity || !command.needs_media_slot())
-        && !(sign_in_held && command.waits_behind_sign_in_check())
+    let policy = command.policy();
+    (has_capacity || !policy.needs_media_slot)
+        && !(sign_in_held && policy.waits_behind_sign_in_check)
 }
 
 fn ready_command_index(
@@ -7209,7 +7207,7 @@ fn ready_command_index(
 ) -> Option<usize> {
     pending.iter().position(|queued| {
         (!predecessors_only || queued.precedes_submission())
-            && !(startup_draining && queued.command().waits_for_startup_drain())
+            && !(startup_draining && queued.command().policy().waits_for_startup_drain)
             && command_is_ready(queued.command(), media_http, sign_in_held)
     })
 }
@@ -7676,7 +7674,7 @@ fn publish_before_unit(
 fn count_waiting_behind_sign_in(queue: &VecDeque<QueuedCommand>) -> usize {
     queue
         .iter()
-        .filter(|queued| queued.command().waits_behind_sign_in_check())
+        .filter(|queued| queued.command().policy().waits_behind_sign_in_check)
         .count()
 }
 
@@ -11104,7 +11102,7 @@ mod tests {
         );
         let parked_account = pending
             .iter()
-            .filter(|q| q.command().waits_behind_sign_in_check())
+            .filter(|q| q.command().policy().waits_behind_sign_in_check)
             .count();
         assert_eq!(
             parked_account,
@@ -12102,7 +12100,8 @@ mod tests {
                 server: None,
                 respond,
             })
-            .needs_media_slot()
+            .policy()
+            .needs_media_slot
         );
         drop(client);
 
@@ -13130,7 +13129,8 @@ mod tests {
             AccountWorkerCommand::from(PushCommand::SharePushRegistration {
                 respond: share_respond
             })
-            .may_change_push_registration_work()
+            .policy()
+            .may_change_push_registration_work
         );
 
         let (convergence_respond, _convergence_response) = oneshot::channel();
@@ -13139,7 +13139,8 @@ mod tests {
                 group_id: test_group_id(1),
                 respond: convergence_respond,
             })
-            .may_change_push_registration_work(),
+            .policy()
+            .may_change_push_registration_work,
             "unrelated convergence commands must not arm push maintenance"
         );
     }
