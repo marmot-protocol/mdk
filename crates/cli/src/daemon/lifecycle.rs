@@ -64,7 +64,7 @@ pub(crate) struct DaemonDefaults {
     pub(crate) socket: PathBuf,
     pub(crate) pid_path: PathBuf,
     pub(crate) log_path: PathBuf,
-    pub(crate) relay: Option<String>,
+    pub(crate) relay: String,
     pub(crate) discovery_relays: Vec<String>,
     pub(crate) default_account_relays: Vec<String>,
     pub(crate) secret_store: Option<SecretStoreKind>,
