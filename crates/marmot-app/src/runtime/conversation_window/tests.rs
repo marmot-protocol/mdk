@@ -2928,7 +2928,7 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await

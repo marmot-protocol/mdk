@@ -65,7 +65,7 @@ async fn drain_and_check_history(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn local_publish_keeps_history() {
     timeout(Duration::from_secs(120), async {
         assert_eq!(
@@ -171,7 +171,7 @@ async fn local_publish_keeps_history() {
     .expect("bounded real MLS local-fanout ordering proof");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn queued_live_rejoins() {
     timeout(Duration::from_secs(120), async {
         assert_eq!(

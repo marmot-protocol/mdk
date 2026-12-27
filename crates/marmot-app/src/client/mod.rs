@@ -19,8 +19,6 @@ use cgka_traits::{
     EngineError, GroupId, MessageId, SecretBytes, TransportAdapter, TransportEndpoint,
     TransportGroupSync,
 };
-#[cfg(test)]
-use futures::StreamExt;
 use marmot_forensics::{AuditEventContext, ForensicRecorder as _};
 use marmot_session::{
     AccountError, CompletedWelcomePublishTask, PreparedWelcomePublishTask, PublishWork,
@@ -149,8 +147,6 @@ pub(crate) use sync::{
     EpochBackfillRunOutcome, LiveDeliveryOutcome, RetainedSendWake,
 };
 
-#[cfg(test)]
-const CREATE_GROUP_LOOKUP_CONCURRENCY: usize = 8;
 /// How long a due self-update waits for unresolved epoch-gap recovery before
 /// it proceeds anyway (mdk#2258). Periodic rotation runs every 24 to 36 days,
 /// so a day's delay costs little, while the bound keeps forged gap evidence
@@ -260,9 +256,6 @@ mod epoch_gap_hold_tests {
         ));
     }
 }
-#[cfg(test)]
-const INVITE_LOOKUP_CONCURRENCY: usize = CREATE_GROUP_LOOKUP_CONCURRENCY;
-
 pub(crate) enum UnpublishedWelcomeKind {
     Founding {
         effects: SessionEffects,
@@ -1100,24 +1093,6 @@ impl GroupImageDownloadHttp {
         )
         .await
     }
-}
-
-/// Run independent async work with fixed fan-out while returning results in
-/// input order. All started work finishes before deterministic error selection,
-/// so completion timing cannot change which member error the caller observes.
-#[cfg(test)]
-async fn collect_bounded_ordered<I, F, T, E>(work: I, limit: usize) -> Result<Vec<T>, E>
-where
-    I: IntoIterator<Item = F>,
-    F: std::future::Future<Output = Result<T, E>>,
-{
-    let mut results = futures::stream::iter(work.into_iter().enumerate())
-        .map(|(index, future)| async move { (index, future.await) })
-        .buffer_unordered(limit.max(1))
-        .collect::<Vec<_>>()
-        .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn prepared_group_image_status(
@@ -10298,7 +10273,6 @@ fn validate_stamped_poll_response(
 #[cfg(test)]
 mod post_canonical_create_tests {
     use super::{
-        CREATE_GROUP_LOOKUP_CONCURRENCY, INVITE_LOOKUP_CONCURRENCY, collect_bounded_ordered,
         preferred_initial_group_image_component, recover_post_canonical_result,
         require_initial_group_component_support,
     };
@@ -10439,78 +10413,6 @@ mod post_canonical_create_tests {
 
         let successful: u8 = recover_post_canonical_result("test_post_canonical_success", Ok(7));
         assert_eq!(successful, 7);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bounded_create_group_lookups_scale_for_cached_and_delayed_sources() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Semaphore;
-        use tokio::time::{Duration, timeout};
-
-        for item_count in [1, 5, 20] {
-            let cached = collect_bounded_ordered(
-                (0..item_count).map(|index| std::future::ready(Ok::<_, &'static str>(index))),
-                INVITE_LOOKUP_CONCURRENCY,
-            )
-            .await
-            .unwrap();
-            assert_eq!(cached, (0..item_count).collect::<Vec<_>>());
-
-            let active = Arc::new(AtomicUsize::new(0));
-            let max_active = Arc::new(AtomicUsize::new(0));
-            let release = Arc::new(Semaphore::new(0));
-            let work_active = active.clone();
-            let work_max_active = max_active.clone();
-            let work_release = release.clone();
-            let work = (0..item_count).map(move |index| {
-                let active = work_active.clone();
-                let max_active = work_max_active.clone();
-                let release = work_release.clone();
-                async move {
-                    let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_active.fetch_max(now_active, Ordering::SeqCst);
-                    let permit = release.acquire().await.unwrap();
-                    permit.forget();
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    Ok::<_, &'static str>(index)
-                }
-            });
-
-            let expected_parallelism = item_count.min(CREATE_GROUP_LOOKUP_CONCURRENCY);
-            let task = tokio::spawn(collect_bounded_ordered(
-                work,
-                CREATE_GROUP_LOOKUP_CONCURRENCY,
-            ));
-            timeout(Duration::from_secs(1), async {
-                while max_active.load(Ordering::SeqCst) < expected_parallelism {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("bounded collector should start the available parallel work");
-            assert_eq!(max_active.load(Ordering::SeqCst), expected_parallelism);
-            release.add_permits(item_count);
-
-            assert_eq!(
-                task.await.unwrap().unwrap(),
-                (0..item_count).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bounded_create_group_work_reports_errors_in_input_order() {
-        use tokio::time::{Duration, sleep};
-
-        let work = (0..2).map(|index| async move {
-            if index == 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-            Err::<usize, _>(if index == 0 { "first" } else { "second" })
-        });
-
-        assert_eq!(collect_bounded_ordered(work, 2).await, Err("first"));
     }
 }
 

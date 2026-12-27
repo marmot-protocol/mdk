@@ -98,22 +98,11 @@
     "crates/marmot-app/src/client/history_recovery/recovery_runner/tests.rs": {
       "sleep": 5
     },
-    "crates/marmot-app/src/client/mod.rs": {
-      "sleep": 1,
-      "short_timeout": 1
-    },
     "crates/marmot-app/src/client/push/tests.rs": {
       "sleep": 1
     },
-    "crates/marmot-app/src/client/sync/native_comparison_tests/live_rejoin_tests.rs": {
-      "short_timeout": 2
-    },
     "crates/marmot-app/src/client/sync/native_comparison_tests/native_failure_tests.rs": {
       "sleep": 3
-    },
-    "crates/marmot-app/src/client/sync/projection_retry_tests.rs": {
-      "sleep": 3,
-      "short_timeout": 2
     },
     "crates/marmot-app/src/client/upload_cleanup_tests.rs": {
       "sleep": 6
@@ -172,9 +161,6 @@
     "crates/marmot-app/src/runtime/account_worker/tests/recovery_runner_host_tests.rs": {
       "sleep": 5
     },
-    "crates/marmot-app/src/runtime/account_worker/tests/refused_subscription_send_tests.rs": {
-      "sleep": 1
-    },
     "crates/marmot-app/src/runtime/account_worker/tests/secondary_retry_scheduler_tests.rs": {
       "sleep": 3
     },
@@ -189,11 +175,10 @@
       "sleep": 4
     },
     "crates/marmot-app/src/runtime/chat_list_window/tests.rs": {
-      "sleep": 1,
-      "short_timeout": 3
+      "short_timeout": 2
     },
     "crates/marmot-app/src/runtime/conversation_window/tests.rs": {
-      "sleep": 2,
+      "sleep": 1,
       "short_timeout": 2
     },
     "crates/marmot-app/src/runtime/presented_chat_list.rs": {

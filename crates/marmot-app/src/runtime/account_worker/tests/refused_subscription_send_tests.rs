@@ -5,7 +5,7 @@ use super::*;
 /// mdk#2562's sequence: a group created while its relays refuse REQs,
 /// then a token text send and a token draft send. Neither may ever read as
 /// `Rejected`, and the draft's timeline row must not turn into a failed send.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn token_sends_to_a_group_with_a_refused_subscription_are_never_rejected() {
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
