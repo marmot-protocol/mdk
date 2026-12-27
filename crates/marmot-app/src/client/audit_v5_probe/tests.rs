@@ -1,13 +1,21 @@
 use super::*;
+use crate::client::inbox_sealer::{AccountInboxSealer, PeelSlot};
 use crate::{AppClient, AuditLogSettings, MarmotApp, MarmotAppConfig};
 use cgka_traits::transport::EncryptedPayload;
 use cgka_traits::{GroupId, MessageId, SystemWallClock, WelcomeMetadata};
+use cgka_traits::{engine::OutboundWelcome, error::PeelerError, peeler::InboxSealer};
 use cgka_traits::{group::ProtocolProfile, storage::GroupStorage};
 use marmot_account::{AccountHome, AccountSummary};
 use nostr::prelude::{Keys, PublicKey};
 use nostr_sdk::local_relay::LocalRelay;
-use std::{path::Path, time::Duration};
-use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use transport_nostr_peeler::{
+    MarmotNostrSigner, MarmotSignerError, NostrInboxSealer, SignerFuture,
+};
 
 #[derive(Debug, Default)]
 struct DecryptGate {
@@ -108,7 +116,7 @@ async fn blocked_inbox_demux() {
     let clock = Arc::new(SystemWallClock);
     let from = NostrInboxSealer::new(Arc::new(sender.clone()), clock.clone());
     let target = MemberId::new(recipient.public_key().to_bytes().to_vec());
-    let sealer = ProbeSealer {
+    let sealer = AccountInboxSealer {
         inner: NostrInboxSealer::new(Arc::new(OnceSigner::new(recipient)), clock),
         slot: Arc::new(Mutex::new(PeelSlot::default())),
         storage: storage.clone(),
@@ -1235,11 +1243,7 @@ impl Scenario {
             .unwrap()
             .account_id_hex;
         let alice_app = app(alice_dir.path(), &url);
-        let mut bob_app = app(bob_dir.path(), &url);
-        bob_app.inner_mut().audit_v5_peel_slot = Some((
-            "bob".into(),
-            std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default())),
-        ));
+        let bob_app = app(bob_dir.path(), &url);
         let mut alice = alice_app.client("alice").await.unwrap();
         let mut bob = bob_app.client("bob").await.unwrap();
         bob.publish_key_package().await.unwrap();
@@ -1605,7 +1609,7 @@ async fn pairing_inbox_audit_metrics() {
             // survives that error before any app outcome is available, even
             // without an armed audit capture or an enabled pairing inbox.
             let slot = Arc::new(Mutex::new(PeelSlot::default()));
-            let sealer = ProbeSealer {
+            let sealer = AccountInboxSealer {
                 inner: NostrInboxSealer::new(signer.as_nostr_signer(), Arc::new(SystemWallClock)),
                 slot: slot.clone(),
                 storage: scenario
@@ -2241,7 +2245,7 @@ async fn sealed_fixture(
     metadata: WelcomeMetadata,
     receive: &str,
     wrong_key: bool,
-) -> (TransportMessage, ProbeSealer) {
+) -> (TransportMessage, AccountInboxSealer) {
     let sender = Keys::generate();
     let recipient = Keys::generate();
     let clock = Arc::new(SystemWallClock);
@@ -2264,7 +2268,7 @@ async fn sealed_fixture(
     } else {
         recipient
     };
-    let sealer = ProbeSealer {
+    let sealer = AccountInboxSealer {
         inner: NostrInboxSealer::new(Arc::new(keys), clock),
         slot,
         storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()

@@ -94,6 +94,7 @@ pub(crate) mod history_imports;
 pub(crate) use backup_writer::BackupPassOutcome;
 pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
+pub(crate) mod inbox_sealer;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
 pub(crate) mod account_pq_seed;
@@ -1178,8 +1179,7 @@ pub struct AppClient {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     pub(crate) audit_v5_probe: Option<audit_v5_probe::WelcomeProbe>,
-    pub(crate) audit_v5_peel_slot:
-        Option<std::sync::Arc<std::sync::Mutex<audit_v5_probe::PeelSlot>>>,
+    pub(crate) peel_slot: std::sync::Arc<std::sync::Mutex<inbox_sealer::PeelSlot>>,
     /// This client's own clone of the account-device's audit recorder. App
     /// rows, rotation and the log's end go through it, not the runtime.
     pub(crate) audit: marmot_forensics::SharedRecorder,

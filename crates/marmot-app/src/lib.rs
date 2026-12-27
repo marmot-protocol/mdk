@@ -928,8 +928,6 @@ pub(crate) struct MarmotAppInner {
     pub(crate) test_relay_client: Option<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
     pub(crate) test_blossom_transport: Option<crate::media::BlossomHttpTransport>,
-    #[cfg(test)]
-    pub(crate) audit_v5_peel_slot: Option<(String, Arc<Mutex<client::audit_v5_probe::PeelSlot>>)>,
     /// Fail every client's durable unlink mark, as a full or read-only disk
     /// would. The runtime's own mark as it deactivates still lands.
     #[cfg(test)]
@@ -1995,7 +1993,7 @@ pub(crate) struct OpenAppAccount {
     /// work it schedules: the draft-commit observer and legacy message
     /// promotion. Declared before the session guard, like the runtime.
     engine_storage: SqliteAccountStorage,
-    audit_v5_peel_slot: Arc<Mutex<client::audit_v5_probe::PeelSlot>>,
+    peel_slot: Arc<Mutex<client::inbox_sealer::PeelSlot>>,
     /// Where the Welcome peeler puts the pairing messages it opens; `None`
     /// unless device groups are on.
     pairing_inbox: Option<client::device_pairing::PairingInbox>,
@@ -2540,8 +2538,6 @@ impl MarmotApp {
                 #[cfg(test)]
                 test_blossom_transport: None,
                 #[cfg(test)]
-                audit_v5_peel_slot: None,
-                #[cfg(test)]
                 test_fail_unlink_mark: Arc::default(),
                 #[cfg(test)]
                 test_fail_runner_preparation: Arc::default(),
@@ -2941,7 +2937,7 @@ impl MarmotApp {
             #[cfg(test)]
             test_replay_sync_gate: None,
             audit_v5_probe: audit_v5_enabled.then(client::audit_v5_probe::WelcomeProbe::live),
-            audit_v5_peel_slot: Some(open.audit_v5_peel_slot.clone()),
+            peel_slot: open.peel_slot.clone(),
             audit,
             #[cfg(test)]
             test_fail_roster_read: false,
@@ -6930,16 +6926,7 @@ impl MarmotApp {
         let clock: Arc<dyn marmot_session::WallClock> = Arc::new(cgka_traits::SystemWallClock);
         let peeler: Box<dyn cgka_traits::peeler::TransportPeeler> =
             Box::new(NostrMlsPeeler::new(entropy.clone(), clock.clone()));
-        #[cfg(test)]
-        let audit_v5_peel_slot = self
-            .inner
-            .audit_v5_peel_slot
-            .as_ref()
-            .filter(|(selected, _)| selected == label)
-            .map(|(_, slot)| slot.clone())
-            .unwrap_or_else(|| Arc::new(Mutex::new(client::audit_v5_probe::PeelSlot::default())));
-        #[cfg(not(test))]
-        let audit_v5_peel_slot = Arc::new(Mutex::new(client::audit_v5_probe::PeelSlot::default()));
+        let peel_slot = Arc::new(Mutex::new(client::inbox_sealer::PeelSlot::default()));
         let pairing_inbox = if self.device_groups_enabled() {
             Some(client::device_pairing::PairingInbox::new(
                 PublicKey::from_hex(&account.account_id_hex)
@@ -6979,11 +6966,11 @@ impl MarmotApp {
             (storage, started.elapsed())
         };
         let sealer: Arc<dyn cgka_traits::peeler::InboxSealer> =
-            Arc::new(client::audit_v5_probe::ProbeSealer {
+            Arc::new(client::inbox_sealer::AccountInboxSealer {
                 inner: NostrInboxSealer::new(nostr_signer.clone(), clock.clone())
                     .with_welcome_wrap_key_source(Arc::new(engine_storage.clone()))
                     .with_welcome_receive_policy(self.inner.config.welcome_receive_policy),
-                slot: audit_v5_peel_slot.clone(),
+                slot: peel_slot.clone(),
                 storage: app_storage.clone(),
                 account_storage: Some(engine_storage.clone()),
                 pairing: pairing_inbox.clone(),
@@ -7208,7 +7195,7 @@ impl MarmotApp {
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,
-            audit_v5_peel_slot,
+            peel_slot,
             pairing_inbox,
             session_guard,
             adapter,
