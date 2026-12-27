@@ -207,9 +207,9 @@ impl AppClient {
     /// Unknown counts as configured, so a configured account's first pass
     /// is due at once.
     fn backups_may_be_configured(&self) -> bool {
-        match &self.backups_configured {
-            Some((eligibility, false)) => self.backup_eligibility().as_ref() != Some(eligibility),
-            _ => true,
+        match &self.backups.found_off {
+            Some(eligibility) => self.backup_eligibility().as_ref() != Some(eligibility),
+            None => true,
         }
     }
 
@@ -218,7 +218,7 @@ impl AppClient {
     /// trusted device group, whose roster carries the account's key. The
     /// worker then wakes history dispatch to read its deadline again.
     pub(crate) fn backup_eligibility_changed(&self) -> bool {
-        matches!(self.backups_configured, Some((_, false))) && self.backups_may_be_configured()
+        self.backups.found_off.is_some() && self.backups_may_be_configured()
     }
 
     /// A history delivery was owed, parked or backed off: the worker

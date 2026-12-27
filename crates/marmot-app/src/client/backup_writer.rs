@@ -832,7 +832,7 @@ impl AppClient {
         let eligibility = self.backup_eligibility();
         let role = self.read_backup_role()?;
         if let Some(eligibility) = eligibility {
-            self.backups_configured = Some((eligibility, role.is_some()));
+            self.backups.found_off = role.is_none().then_some(eligibility);
         }
         Ok(role)
     }

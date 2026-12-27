@@ -206,7 +206,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   never extend its expiry or recreate forgotten debt. Check inline send, Blossom preparation and completion, direct
   Adds and gap Adds; founding inclusion ignores the old-chat setting. Incoming history and already handed-off carrier
   outcomes settle independently. Legacy label-only rows, equal flags and applied retained edits do not hold work.
-- Recovery words for backups (`src/client/backups.rs`, mdk#2628 4.4a) live only in `AppClient::pending_recovery_words`
+- Recovery words for backups (`src/client/backups.rs`, mdk#2628 4.4a) live only in `Backups::words`
   as zeroized entropy, until confirmed or cancelled: never write or log the words, their entropy or the private half.
   A device that trusts no device group keeps only the key's public half (`backup_recovery_key`), and
   `create_device_group` founds the roster with it and this device writing; trusting any device group, founded or
