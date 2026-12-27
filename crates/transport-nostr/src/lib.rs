@@ -3107,6 +3107,46 @@ impl MarmotRelayPlane {
             .await
     }
 
+    /// Wake `Disconnected` READ relays on `account_id`'s receive pool and
+    /// discard idle (unleased) WRITE-only sockets on its anonymous and
+    /// signer-bound publish pools so a `ConnectivityRestored` transition dials
+    /// fresh instead of hitting silently blackholed publish sockets.
+    #[doc(hidden)]
+    pub async fn wake_account_disconnected_relays(&self, account_id: &MemberId) {
+        if let Some(sdk) = self.account_history_relay_client(account_id).await {
+            sdk.wake_disconnected_relays().await;
+        }
+        let anonymous_clients = {
+            let mut by_account = self
+                .inner
+                .anonymous_publish_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match by_account.get_mut(account_id) {
+                Some(entries) => {
+                    entries.retain(|existing| existing.strong_count() > 0);
+                    entries.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+                }
+                None => Vec::new(),
+            }
+        };
+        for client in anonymous_clients {
+            client.evict_idle_publish_relays().await;
+        }
+        let account_hex = hex::encode(account_id.as_slice());
+        let signer_client = {
+            let registry = self
+                .inner
+                .publish_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.account.get(&account_hex).cloned()
+        };
+        if let Some(client) = signer_client {
+            client.evict_idle_publish_relays().await;
+        }
+    }
+
     /// `account_id`'s deliveries for one fetched history event, as the
     /// account adapter's `recovered_deliveries` gives them. The caller admits
     /// them directly, never through the live queue.

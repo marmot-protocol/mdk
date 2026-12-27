@@ -6348,7 +6348,7 @@ impl MarmotAppRuntime {
     /// replaced by the next lookup. A step in flight runs to its end on the
     /// worker, ahead of stage 1's leaves, and stores nothing when it
     /// confirms; its only network wait is its `leaving` commit's publish,
-    /// which the Nostr relay plane gives up on after 20 seconds.
+    /// which the Nostr relay plane gives up on after 25 seconds.
     async fn sign_out_through_siblings(
         &self,
         account_ref: &str,

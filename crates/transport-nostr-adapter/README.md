@@ -97,7 +97,7 @@ is buffered, additional relay copies reuse its trusted routing and timestamp met
 source claims. Released live duplicates also skip conversion. A historical refetch whose body is no longer
 held is admitted again through the original REQ gates rather than suppressed by SDK seen-state.
 
-The SDK client retains idle WRITE-only publication connections for up to 60 seconds.
+The SDK client retains idle WRITE-only publication connections for up to 10 minutes.
 Finite read-back on the same client adds READ capability to a retained connection
 before issuing its request. The promoted connection keeps WRITE capability and is no
 longer eligible for idle publication eviction; finite request subscriptions still close when

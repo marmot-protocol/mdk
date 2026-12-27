@@ -38,7 +38,7 @@ pub const MODERATION_REPORT_RATE_LIMIT: u64 = 20;
 pub const MODERATION_REPORT_RATE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// An unpublished report older than this is abandoned rather than retried forever.
 const PENDING_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(20);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(26);
 const RETRY_BATCH_LIMIT: usize = 20;
 const MAX_RELAYS: usize = 16;
 const NIP56_REPORT_KIND: u16 = 1984;
