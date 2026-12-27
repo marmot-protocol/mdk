@@ -698,7 +698,7 @@ mod tests {
         deferred_bytes: usize,
     ) -> usize {
         // Ensure `mls_group_cache` is warm for the group.
-        let _ = engine.load_mls_group(group_id).unwrap();
+        engine.with_mls_group(group_id, |_| Ok(())).unwrap();
         engine.route_backfill_pending.insert(group_id.clone());
         engine.pending_convergence_groups.insert(group_id.clone());
         engine.pending_confirmation_replays.insert(group_id.clone());
@@ -961,7 +961,9 @@ mod tests {
 
         // 3. finish_local_group_termination clears valid_proposal_groups and queue/host-change maps
         //    while preserving transport routes and cached MLS group state for potential restoration.
-        let _ = engine.load_mls_group(&group_terminated).unwrap();
+        engine
+            .with_mls_group(&group_terminated, |_| Ok(()))
+            .unwrap();
         engine
             .valid_proposal_groups
             .insert(group_terminated.clone());

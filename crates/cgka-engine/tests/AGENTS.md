@@ -498,6 +498,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     its `ingest_outcome`, with the delivery's transport context, while a processed message keeps
     `transport_received` → `ingest_entry` → `ingest_outcome` (mdk#3300). The app path's single row per replay is
     marmot-app's `ignored_relay_replays_add_only_their_outcome_row`.
+    `an_audit_log_that_is_off_costs_no_storage_calls` owns that data only the log needs is not read while it is off.
     Default construction with successful wrong-recipient ingest belongs in `engine/ingest.rs`
 
 `record_write_atomicity/application_receive_retry.rs` also owns committed stored-message audit evidence: real

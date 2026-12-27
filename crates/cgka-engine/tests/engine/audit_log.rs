@@ -12,7 +12,7 @@
 
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::CgkaEngine;
-use cgka_traits::engine::{CreateGroupRequest, SendResult};
+use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
@@ -21,11 +21,13 @@ use marmot_forensics::{
     AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord, AuditTransportContext,
     AuditTransportWire, ForensicRecorder, JsonlRecorder, SharedRecorder,
 };
-use storage_sqlite::SqliteAccountStorage;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use storage_sqlite::{SqliteAccountStorage, SqliteTimingOperation};
 
 use crate::support;
 use support::raw_inbox::{join_raw, raw_unseal, seal_and_bind};
-use support::{StubPeeler, pad32, proof_signer};
+use support::{MockPeeler, StubPeeler, pad32, proof_signer, signed_builder};
 
 fn current_profile_engine(
     seed: &[u8],
@@ -1081,5 +1083,83 @@ fn group_context_names_the_groups_own_ciphersuite() {
             .then(|| row["event"]["record_context"]["group"]["ciphersuite"].clone())),
         expected,
         "a row's group record context names its group's suite"
+    );
+}
+
+/// Counts storage calls. As a recorder it also keeps the count at which a
+/// send's outcome row arrives; the recipient rows and their reads follow it.
+#[derive(Clone, Default)]
+struct StorageCalls {
+    made: Arc<AtomicUsize>,
+    before_recipient_rows: Arc<AtomicUsize>,
+}
+
+impl ForensicRecorder for StorageCalls {
+    fn record(&self, record: AuditRecord) {
+        if matches!(record.kind, AuditEventKind::SendOutcome { .. }) {
+            self.before_recipient_rows
+                .store(self.made.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+}
+
+/// An audit log that is off costs no storage calls: a join takes fewer than
+/// with the log on, and a send only those that a logged send makes before its
+/// recipient rows.
+#[test]
+fn an_audit_log_that_is_off_costs_no_storage_calls() {
+    let join_and_send = |logged: bool| {
+        let calls = StorageCalls::default();
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let made = calls.made.clone();
+        storage.set_timing_observer(Some(Arc::new(move |operation, _, _| {
+            if operation == SqliteTimingOperation::ConnectionWait {
+                made.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        let mut joiner =
+            signed_builder(storage, b"log-off-joiner").peeler(Box::new(MockPeeler::DEFAULT));
+        if logged {
+            joiner = joiner.recorder(Box::new(calls.clone()));
+        }
+        let mut joiner = joiner.build().unwrap();
+        let mut creator =
+            current_profile_engine(b"log-off-creator", Box::new(MockPeeler::DEFAULT), None);
+        let (_, SendResult::FoundingGroupCreated { welcomes }) = creator
+            .create_group(group_request(vec![joiner.fresh_key_package().unwrap()]))
+            .unwrap()
+        else {
+            panic!("expected a founding Welcome");
+        };
+        let welcome = seal_and_bind(&mut creator, &welcomes).remove(0);
+
+        calls.made.store(0, Ordering::SeqCst);
+        let group_id = join_raw(&mut joiner, welcome).unwrap();
+        let join = calls.made.load(Ordering::SeqCst);
+        // The first send may still have to load the group, so the second counts.
+        for text in ["first", "second"] {
+            calls.made.store(0, Ordering::SeqCst);
+            let payload = support::app_payload_for(&joiner, text);
+            joiner
+                .send(SendIntent::AppMessage {
+                    group_id: group_id.clone(),
+                    payload,
+                    expected_epoch: None,
+                    only_to_members: None,
+                })
+                .unwrap();
+        }
+        (join, calls)
+    };
+
+    let (join, off) = join_and_send(false);
+    let (logged_join, on) = join_and_send(true);
+    assert!(
+        join < logged_join,
+        "{join} calls, {logged_join} with the log"
+    );
+    assert_eq!(
+        off.made.load(Ordering::SeqCst),
+        on.before_recipient_rows.load(Ordering::SeqCst)
     );
 }
