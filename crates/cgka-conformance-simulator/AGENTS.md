@@ -135,7 +135,9 @@ command matrix beside durable evidence.
   Declared asserts (`PayloadCount`, `PublicPayloadMultiset`, `PublicGroupState`, `ClientsExactlyEquivalent`,
   `NoPendingWork`) are expected coverage; only passing assertion observations count as observed. Positive
   `PayloadCount` asserts cover `AppMessage` without inventing a cross-sender payload order. Post-fault recovery
-  stimuli and `AdvanceTime` require step-ordered post-stimulus checks.
+  stimuli and `AdvanceTime` require step-ordered post-stimulus checks (this proves check ordering after the last
+  fault rather than requiring the faulted client itself to remain in the group, e.g. when a client leaves during
+  partition).
 - **`src/vector.rs`** — `ScenarioTrace`, observations, and semantic `TraceExpectation` checks: epoch/member/payload
   facts, member additions/removals, client convergence, epoch changes, app invalidations, exact canonical state,
   input dispositions, pending-work blockers, decryptability matrices, settled `ConvergenceDecisionObservation`

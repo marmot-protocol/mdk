@@ -2678,7 +2678,10 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         job = doc["jobs"]["miri"]
         steps = job["steps"]
         checkout = steps[0]
-        self.assertTrue(str(checkout.get("uses", "")).startswith("actions/checkout@"))
+        self.assertRegex(
+            str(checkout.get("uses", "")),
+            r"^actions/checkout@[0-9a-f]{40}$",
+        )
         self.assertIs(checkout["with"]["persist-credentials"], False)
         script = "\n".join(str(step.get("run", "")) for step in steps)
         self.assertRegex(script, r"rustup toolchain install nightly .*--component miri,rust-src")
@@ -2689,7 +2692,14 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         for crate in ("marmot-markdown", "marmot-pairing", "cgka-traits", "cgka-engine"):
             self.assertIn(f"-p {crate}", script)
         for suite in suites:
-            self.assertIn("--locked", suite["run"])
+            miri_lines = [
+                line.strip()
+                for line in str(suite["run"]).splitlines()
+                if "cargo +nightly miri test" in line
+            ]
+            self.assertGreaterEqual(len(miri_lines), 1)
+            for line in miri_lines:
+                self.assertIn("--locked", line)
         engine_run = suites[1]["run"]
         tokens = [tok for tok in engine_run.split() if tok != "\\"]
         sep_idx = tokens.index("--")
