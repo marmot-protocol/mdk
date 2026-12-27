@@ -6952,4 +6952,121 @@ async fn account_runner_host_uses_injected_session_clock() {
     assert_eq!(debt_now.await.unwrap(), expected);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_runner_host_records_per_relay_recovery_failures_through_telemetry_export() {
+    use crate::{
+        RelayTelemetryExportConfig, RelayTelemetryExporter, RelayTelemetryResource,
+        RelayTelemetryRuntimeConfig,
+    };
+    use marmot_observability::{ExportMetricValue, metric_names};
+    use transport_nostr_adapter::{RelayRecoveryFailure, RelayRecoveryStats};
+
+    let now = unix_now_seconds();
+    let fixture = crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on(
+        vec!["wss://a.example".into(), "wss://b.example".into()],
+        Some(now - 30),
+        Some(Duration::from_secs(120)),
+    )
+    .await;
+    let AccountRunner { runner, .. } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    host.record_recovery_failure("wss://b.example", RelayRecoveryFailure::default())
+        .await;
+    host.record_recovery_failure(
+        "wss://b.example",
+        RelayRecoveryFailure {
+            cooldown_escalated: true,
+            unit_broken: false,
+        },
+    )
+    .await;
+    host.record_recovery_failure(
+        "wss://b.example",
+        RelayRecoveryFailure {
+            cooldown_escalated: false,
+            unit_broken: true,
+        },
+    )
+    .await;
+
+    let snapshot = fixture.client.relay_plane.relay_telemetry().await;
+    assert_eq!(snapshot.recovery.len(), 1);
+    let stats = snapshot.recovery[0];
+    assert_eq!(
+        stats,
+        RelayRecoveryStats {
+            relay_index: stats.relay_index,
+            failures: 3,
+            cooldown_escalations: 1,
+            unit_breaks: 1,
+        }
+    );
+    let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot serializes");
+    assert!(
+        !snapshot_json.contains("b.example") && !snapshot_json.contains("a.example"),
+        "local relay telemetry snapshot must never expose relay URLs: {snapshot_json}"
+    );
+
+    let rollup = fixture.client.relay_plane.telemetry_rollup().await;
+    let entry = rollup
+        .relays
+        .iter()
+        .find(|entry| entry.relay_index == stats.relay_index)
+        .expect("failed relay present in rollup");
+    assert_eq!(entry.recovery_failures, 3);
+    assert_eq!(entry.recovery_cooldown_escalations, 1);
+    assert_eq!(entry.recovery_unit_breaks, 1);
+
+    // Without opt-in consent, no exporter is constructed and labels cannot resolve.
+    let disabled = RelayTelemetryExportConfig::disabled();
+    assert!(
+        fixture
+            .client
+            .relay_plane
+            .resolve_relay_labels(&disabled)
+            .await
+            .is_none()
+    );
+
+    // With opt-in consent, per-relay recovery failure metrics export under the
+    // sole `relay` label.
+    let config = RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+        .with_runtime_config(RelayTelemetryRuntimeConfig {
+            otlp_endpoint: Some("https://otlp.example/v1/metrics".into()),
+            authorization_bearer_token: Some("token".into()),
+            resource: Some(RelayTelemetryResource {
+                service_version: "0.25.0".into(),
+                service_instance_id: "8e1ca50b-05a2-4c31-a31c-1e69c75a9366".into(),
+                deployment_environment: "staging".into(),
+                tenant: "mdk-test".into(),
+                os_type: "macos".into(),
+                os_version: "15.0".into(),
+                device_model_identifier: None,
+            }),
+        });
+    marmot_observability::grant(&fixture.client.app.inner.product_analytics);
+    let permit = fixture
+        .client
+        .app
+        .usage_diagnostics_permit()
+        .expect("granted permit");
+    let exporter = RelayTelemetryExporter::new(&fixture.client.relay_plane, config, permit)
+        .expect("opted-in exporter");
+    let batch = exporter.build_batch().await;
+    for (name, expected) in [
+        (metric_names::RECOVERY_FAILURES, 3),
+        (metric_names::RECOVERY_COOLDOWN_ESCALATIONS, 1),
+        (metric_names::RECOVERY_UNIT_BREAKS, 1),
+    ] {
+        let point = batch
+            .points
+            .iter()
+            .find(|p| p.name == name && p.relay.as_deref() == Some("wss://b.example/"))
+            .unwrap_or_else(|| panic!("missing exported point {name} for wss://b.example/"));
+        assert_eq!(point.value, ExportMetricValue::Counter(expected));
+        assert!(point.failure.is_none());
+    }
+}
+
 mod rejoin;

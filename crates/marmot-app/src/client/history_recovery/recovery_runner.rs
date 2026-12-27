@@ -400,6 +400,80 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     fn next_fence_expiration(&self) -> Option<u64> {
         None
     }
+
+    /// Record one relay-attributed history recovery failure in device-local
+    /// relay telemetry, keyed by opaque `RelayIndex`.
+    async fn record_recovery_failure(
+        &self,
+        _relay: &str,
+        _failure: transport_nostr_adapter::RelayRecoveryFailure,
+    ) {
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CooldownEscalation {
+    pub(super) cooldown_step: u32,
+    pub(super) unreachable_streak: u32,
+    pub(super) cooldown_seconds: u64,
+}
+
+/// Durable failure and escalation transitions observed inside a committed
+/// settlement transaction, used to emit transition-only privacy-safe warnings
+/// and per-relay recovery failure telemetry after the transaction commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SettlementEscalation {
+    pub(super) outcome: Option<RecoveryUnitOutcome>,
+    pub(super) relay_failure: bool,
+    pub(super) cooldown: Option<CooldownEscalation>,
+    pub(super) unit_broken: Option<storage_sqlite::RecoveryUnitBreak>,
+    pub(super) probes_exhausted: Option<(storage_sqlite::RecoveryUnitBreak, u32)>,
+}
+
+impl SettlementEscalation {
+    fn telemetry_event(&self) -> Option<transport_nostr_adapter::RelayRecoveryFailure> {
+        self.relay_failure
+            .then_some(transport_nostr_adapter::RelayRecoveryFailure {
+                cooldown_escalated: self.cooldown.is_some(),
+                unit_broken: self.unit_broken.is_some(),
+            })
+    }
+}
+
+fn cooldown_duration(policy: &storage_sqlite::RecoveryUnitPolicy, step: u32) -> u64 {
+    policy
+        .cooldown_base_seconds
+        .saturating_mul(1u64.checked_shl(step).unwrap_or(u64::MAX))
+        .min(policy.cooldown_cap_seconds)
+}
+
+pub(super) fn cooldown_escalation(
+    before: Option<&storage_sqlite::RecoveryRelayHealth>,
+    after: Option<&storage_sqlite::RecoveryRelayHealth>,
+    policy: &storage_sqlite::RecoveryUnitPolicy,
+    now: u64,
+) -> Option<CooldownEscalation> {
+    let after = after?;
+    let before_step = before.map_or(0, |health| health.cooldown_step);
+    if after.cooldown_step <= before_step {
+        return None;
+    }
+    // Emit on entry into cooldown (`before_step == 0`) or while the cooldown
+    // duration is still growing toward `cooldown_cap_seconds`. Once a relay is
+    // already at the cap, further failures keep incrementing
+    // `recovery_failures` without re-escalating or repeating warnings.
+    if before_step > 0 && cooldown_duration(policy, before_step - 1) >= policy.cooldown_cap_seconds
+    {
+        return None;
+    }
+    let cooldown_seconds = after
+        .cooldown
+        .map_or(0, |(_, until)| until.saturating_sub(now));
+    Some(CooldownEscalation {
+        cooldown_step: after.cooldown_step,
+        unreachable_streak: after.unreachable_streak,
+        cooldown_seconds,
+    })
 }
 
 /// A quantum the relay plane's shutdown cut is preempted, not refused: the
@@ -1415,7 +1489,11 @@ fn finish_settled_debt(
     plan: &select::SweepPlan,
     group: Option<&[u8]>,
     report: &quantum::QuantumReport,
-    settled: &StorageResult<(RecoveryUnitOutcome, Option<storage_sqlite::RecoveryUnit>)>,
+    settled: &StorageResult<(
+        RecoveryUnitOutcome,
+        Option<storage_sqlite::RecoveryUnit>,
+        SettlementEscalation,
+    )>,
     finish: FetchAuditFinish,
 ) {
     finish_settled_attempt(
@@ -1423,10 +1501,10 @@ fn finish_settled_debt(
         open,
         &plan.key,
         report,
-        settled.as_ref().ok().map(|(outcome, _)| *outcome),
+        settled.as_ref().ok().map(|(outcome, _, _)| *outcome),
         finish,
     );
-    if let Ok((_, Some(after))) = settled {
+    if let Ok((_, Some(after), _)) = settled {
         audit::unit_changed(turn.audit, group, plan.prior.as_ref(), after);
     }
 }
@@ -1571,12 +1649,20 @@ impl<H: RunnerHost> LaneContext<H> {
                         raced,
                     },
                 );
-                settled.map(|(outcome, _)| outcome)
+                settled.map(|(outcome, _, escalation)| (outcome, escalation))
             })
             .await
         {
             None => return LaneOutcome::stopped(meta),
-            Some(Ok(outcome)) => outcome,
+            Some(Ok((outcome, escalation))) => {
+                emit_settlement_escalation("settle", false, escalation);
+                if let Some(failure) = escalation.telemetry_event() {
+                    self.host
+                        .record_recovery_failure(&meta.relay, failure)
+                        .await;
+                }
+                outcome
+            }
             Some(Err(error)) => {
                 log_failure(failure_method, error);
                 RecoveryUnitOutcome::LocalFailure
@@ -1621,7 +1707,7 @@ impl<H: RunnerHost> LaneContext<H> {
             .iter()
             .map(|entry| entry.plan.key.route.clone())
             .collect();
-        let Some(settled_units) = self
+        let Some((settled_units, escalations)) = self
             .host
             .scoped_turn(settled_routes, move |turn| {
                 // Batch the single wire-byte charge and every route's
@@ -1685,6 +1771,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     })
                     .into_iter();
                 let mut results = Vec::with_capacity(entries.len());
+                let mut escalations = Vec::new();
                 for (index, (((entry, staged_input), fetch_audit), raced)) in entries
                     .into_iter()
                     .zip(staged_routes)
@@ -1700,16 +1787,19 @@ impl<H: RunnerHost> LaneContext<H> {
                         raced,
                     };
                     let (report, outcome) = match outcomes.next() {
-                        Some(Ok((report, outcome, after))) => {
+                        Some(Ok((report, outcome, after, escalation))) => {
                             finish_settled_debt(
                                 turn,
                                 &open,
                                 &entry.plan,
                                 entry.candidate.group_id.as_deref(),
                                 &report,
-                                &Ok((outcome, after)),
+                                &Ok((outcome, after, escalation)),
                                 finish(report.end),
                             );
+                            if escalation.relay_failure {
+                                escalations.push(escalation);
+                            }
                             (Some(report), outcome)
                         }
                         failed => {
@@ -1735,12 +1825,20 @@ impl<H: RunnerHost> LaneContext<H> {
                         mark_served: index > 0,
                     });
                 }
-                results
+                (results, escalations)
             })
             .await
         else {
             return LaneOutcome::stopped(meta);
         };
+        for escalation in escalations {
+            emit_settlement_escalation("batch_settle", false, escalation);
+            if let Some(failure) = escalation.telemetry_event() {
+                self.host
+                    .record_recovery_failure(&meta.relay, failure)
+                    .await;
+            }
+        }
         let outcome = LaneOutcome::ran_units(
             meta,
             settled_units,
@@ -2335,13 +2433,22 @@ impl<H: RunnerHost> LaneContext<H> {
             .await
         {
             None => return LaneOutcome::stopped(meta),
-            Some(Ok(settled)) => settled,
+            Some(Ok(settled)) => {
+                emit_settlement_escalation("recheck_settle", true, settled.escalation);
+                if let Some(failure) = settled.escalation.telemetry_event() {
+                    self.host
+                        .record_recovery_failure(&meta.relay, failure)
+                        .await;
+                }
+                settled
+            }
             Some(Err(error)) => {
                 log_failure("recheck_settle", error);
                 recheck::RecheckSettled {
                     outcome: RecoveryUnitOutcome::LocalFailure,
                     complete: false,
                     moved: false,
+                    escalation: SettlementEscalation::default(),
                 }
             }
         };
@@ -4102,6 +4209,54 @@ fn outcome_label(outcome: RecoveryUnitOutcome) -> &'static str {
         RecoveryUnitOutcome::Refused => "refused",
         RecoveryUnitOutcome::Unanswered => "unanswered",
         RecoveryUnitOutcome::LocalFailure => "local_failure",
+    }
+}
+
+fn break_reason_label(reason: storage_sqlite::RecoveryUnitBreak) -> &'static str {
+    match reason {
+        storage_sqlite::RecoveryUnitBreak::NoProgress => "no_progress",
+        storage_sqlite::RecoveryUnitBreak::Refused => "refused",
+    }
+}
+
+fn emit_settlement_escalation(
+    method: &'static str,
+    recheck: bool,
+    escalation: SettlementEscalation,
+) {
+    let Some(outcome) = escalation.outcome else {
+        return;
+    };
+    if let Some(cooldown) = escalation.cooldown {
+        tracing::warn!(
+            target: TARGET,
+            method = method,
+            recheck,
+            outcome = outcome_label(outcome),
+            cooldown_step = cooldown.cooldown_step,
+            unreachable_streak = cooldown.unreachable_streak,
+            cooldown_seconds = cooldown.cooldown_seconds,
+            "relay entered or escalated persistent recovery cooldown"
+        );
+    }
+    if let Some(reason) = escalation.unit_broken {
+        tracing::warn!(
+            target: TARGET,
+            method = method,
+            outcome = outcome_label(outcome),
+            break_reason = break_reason_label(reason),
+            "recovery unit broke after persistent relay failure"
+        );
+    }
+    if let Some((reason, failed_probes)) = escalation.probes_exhausted {
+        tracing::warn!(
+            target: TARGET,
+            method = method,
+            outcome = outcome_label(outcome),
+            break_reason = break_reason_label(reason),
+            failed_probes,
+            "broken recovery unit exhausted timed probes"
+        );
     }
 }
 

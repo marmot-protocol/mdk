@@ -126,6 +126,23 @@ Its snapshot is `RelaySyncSnapshot`, included as `RelayTelemetrySnapshot.sync`.
 `NostrTransportAdapter::subscription_synced(subscription_id)` can answer whether every relay in a tracked subscription
 has reached EOSE, but subscription ids are not included in telemetry snapshots.
 
+### History recovery failures
+
+`RelayRecoveryTelemetry` records required-relay history recovery failure and escalation counts per opaque relay index.
+Its snapshot is `RelayTelemetrySnapshot.recovery: Vec<RelayRecoveryStats>`.
+
+| Field | Meaning | Sensitivity |
+| --- | --- | --- |
+| `recovery[].relay_index` | Opaque device-local relay index. | Local-only index; not a URL. |
+| `recovery[].failures` | Required-relay recovery quanta that failed on this relay (`Unreachable`, `RateLimited`, `Refused`, debt `NoProgress`, or zero-progress re-check failure). | Count by opaque index. |
+| `recovery[].cooldown_escalations` | Transitions where this relay entered recovery cooldown or stepped up its cooldown duration toward the cap. | Count by opaque index. |
+| `recovery[].unit_breaks` | Transitions where a `(route, relay)` recovery unit broke (`NoProgress` or `Refused`). | Count by opaque index. |
+
+Best-effort relays, healthy advances, and normal completed NIP-77 re-check passes do not increment these counters.
+Separately from group stall notices, `marmot_app::recovery_runner` also emits transition-only, privacy-safe
+`tracing::warn!` events when a relay enters or steps up cooldown, when a unit transitions into `Broken`, or when a
+broken unit exhausts timed probes.
+
 ### Duration histogram shape
 
 Relay delivery-spread, first-event, and EOSE histograms use the same inclusive millisecond bucket bounds:
@@ -489,6 +506,9 @@ Unresolved relay indices are skipped rather than exported as opaque ids.
 | `relay_delivery_count` | `relay` | Counter | `delivered_first + delivered_later` |
 | `relay_redundant_count` | `relay` | Counter | `delivered_later` |
 | `relay_first_deliverer_rate` | `relay` | Gauge | `delivered_first / delivery_count`, omitted when delivery count is zero |
+| `relay_recovery_failures` | `relay` | Counter | `RelayRollupEntry.recovery_failures` |
+| `relay_recovery_cooldown_escalations` | `relay` | Counter | `RelayRollupEntry.recovery_cooldown_escalations` |
+| `relay_recovery_unit_breaks` | `relay` | Counter | `RelayRollupEntry.recovery_unit_breaks` |
 | `cross_relay_spread_ms` | none | Histogram | Population-level `RelayTelemetryRollup.cross_relay_spread` |
 | `relay_connection_attempts` | none | Counter | `RelayPlaneHealth.connection_attempts` |
 | `relay_connection_successes` | none | Counter | `RelayPlaneHealth.connection_successes` |
@@ -748,6 +768,7 @@ Notable tracing targets currently present:
 | `marmot_observability::app_telemetry` | `bounded_advisory_step` when an advisory account-setup step hits its time cap; fields are the step name and `cap_ms`. |
 | `marmot_app::audit_log` | Audit tracker scheduling and v5 delivery summaries; fields include `trigger`, `skipped_reason` and `accepted_batches`, and a failed v5 attempt logs `automatic`, `failure_kind` and `http_status`. Audit content is not logged. |
 | `marmot_app::runtime` | Startup/shutdown and worker lifecycle, and the warning when relay telemetry export is requested in a build without `otlp-export`; fields include elapsed times and active operation counts. |
+| `marmot_app::recovery_runner` | Recovery quantum debug telemetry plus transition-only warnings when a required relay enters or escalates persistent recovery cooldown, a `(route, relay)` unit breaks (`no_progress` or `refused`), or a broken unit exhausts timed probes; fields are closed outcome/break labels and counts only. |
 | `marmot_session::session` | Session lifecycle method markers such as open, send, ingest, publish confirmation, and catch-up. |
 | `marmot_session::runtime` | Account-device runtime markers and warnings: transport activation, publish-confirmation retries, KeyPackage publication and republication, and due maintenance; fields are counts, attempts, and safe error categories. |
 | `cgka_engine::engine_metrics` | Snapshotting engine metrics. |

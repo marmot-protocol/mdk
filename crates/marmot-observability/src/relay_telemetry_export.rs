@@ -62,6 +62,12 @@ pub mod metric_names {
     pub const REDUNDANT_COUNT: &str = "relay_redundant_count";
     /// Per-relay fraction of copies that arrived first (gauge).
     pub const FIRST_DELIVERER_RATE: &str = "relay_first_deliverer_rate";
+    /// Per-relay history recovery failures on required relays (monotonic).
+    pub const RECOVERY_FAILURES: &str = "relay_recovery_failures";
+    /// Per-relay persistent recovery cooldown entries and escalations (monotonic).
+    pub const RECOVERY_COOLDOWN_ESCALATIONS: &str = "relay_recovery_cooldown_escalations";
+    /// Per-relay recovery unit breaks (`NoProgress` or `Refused`) (monotonic).
+    pub const RECOVERY_UNIT_BREAKS: &str = "relay_recovery_unit_breaks";
     /// Population-level cross-relay arrival spread histogram (no relay label).
     pub const CROSS_RELAY_SPREAD: &str = "cross_relay_spread_ms";
     /// Device-wide relay connection attempts (monotonic).
@@ -855,6 +861,12 @@ pub fn build_export_batch(
         if let Some(rate) = entry.first_deliverer_rate() {
             push(FIRST_DELIVERER_RATE, Gauge(rate));
         }
+        push(RECOVERY_FAILURES, Counter(entry.recovery_failures));
+        push(
+            RECOVERY_COOLDOWN_ESCALATIONS,
+            Counter(entry.recovery_cooldown_escalations),
+        );
+        push(RECOVERY_UNIT_BREAKS, Counter(entry.recovery_unit_breaks));
     }
 
     // Population-level points carry no relay label.
@@ -1875,6 +1887,9 @@ mod otlp {
                     metric_names::EOSE_LATENCY,
                     metric_names::DELIVERY_COUNT,
                     metric_names::REDUNDANT_COUNT,
+                    metric_names::RECOVERY_FAILURES,
+                    metric_names::RECOVERY_COOLDOWN_ESCALATIONS,
+                    metric_names::RECOVERY_UNIT_BREAKS,
                 ];
                 for metric in metrics {
                     let attributes: Vec<_> = match metric.data.as_ref().unwrap() {

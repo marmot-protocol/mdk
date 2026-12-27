@@ -1365,6 +1365,8 @@ struct TestHost {
     heard: watch::Sender<BTreeMap<String, u64>>,
     /// Audit rows the runner's turns recorded, each with its group.
     audited: Mutex<Vec<(Option<Vec<u8>>, AuditEventKind)>>,
+    /// Per-relay recovery failures reported via [`RunnerHost::record_recovery_failure`].
+    recovery_failures: Mutex<Vec<(String, transport_nostr_adapter::RelayRecoveryFailure)>>,
     /// What the last survey found catching up.
     catching_up: Mutex<Option<BTreeSet<Route>>>,
     /// When enabled, `run_debt_turn` maintains a `LiveFenceSnapshot` (matching
@@ -1469,6 +1471,7 @@ impl TestHost {
             connections: watch::channel(BTreeMap::new()).0,
             heard: watch::channel(BTreeMap::new()).0,
             audited: Mutex::default(),
+            recovery_failures: Mutex::default(),
             catching_up: Mutex::default(),
             track_live_fences: AtomicBool::new(false),
             live_fence_snapshot: Mutex::default(),
@@ -1884,6 +1887,17 @@ impl RunnerHost for TestHost {
                     .map(|(_, expires_at)| *expires_at)
                     .min()
             })
+    }
+
+    async fn record_recovery_failure(
+        &self,
+        relay: &str,
+        failure: transport_nostr_adapter::RelayRecoveryFailure,
+    ) {
+        self.recovery_failures
+            .lock()
+            .unwrap()
+            .push((relay.to_owned(), failure));
     }
 }
 
@@ -12108,6 +12122,435 @@ async fn paused_runner_wakes_for_clock_sensitive_fence_expiration_without_extern
 
     handle.shutdown();
     task.await.unwrap();
+}
+
+/// Persistent per-relay recovery failures escalate through privacy-safe
+/// transition-only `tracing::warn!` logs and per-relay telemetry counts,
+/// separately from group stall notices:
+/// - `Unreachable` and `RateLimited` record failures and emit warnings on
+///   cooldown entry/escalation without spamming steady-state idle passes.
+/// - `NoProgress` and `Refused` record failures and emit warnings when a unit
+///   breaks (`Broken(NoProgress | Refused)`) or exhausts timed broken probes.
+/// - Healthy debt advances, normal NIP-77 rechecks, and best-effort relays
+///   record zero failures and emit zero warnings.
+// Paused time uses the current-thread runtime, which also keeps the thread-local
+// `tracing::subscriber::with_default` collector scoped strictly to this test.
+#[tokio::test(start_paused = true)]
+async fn persistent_relay_recovery_failures_escalate_via_privacy_safe_warnings_and_telemetry() {
+    use std::fmt::Write as _;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event as TracingEvent, Level, Metadata, Subscriber};
+    use transport_nostr_adapter::RelayRecoveryFailure;
+
+    #[derive(Default)]
+    struct FieldCollector(String);
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnCapture(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for WarnCapture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == TARGET && *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &TracingEvent<'_>) {
+            if event.metadata().target() == TARGET && *event.metadata().level() == Level::WARN {
+                let mut collector = FieldCollector::default();
+                event.record(&mut collector);
+                self.0.lock().unwrap().push(collector.0);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let captured = WarnCapture::default();
+    let warnings = Arc::clone(&captured.0);
+    let _guard = tracing::subscriber::set_default(captured);
+
+    let (account, clock, t0, route) = group_account();
+    let inbox = Route::Inbox;
+    let floor = t0 - HOUR;
+    account.goal(&route, floor);
+    account.goal(&inbox, floor);
+
+    let mut policy = test_policy();
+    policy.unit.cooldown_after_unreachable = 3;
+    policy.unit.cooldown_base_seconds = 60;
+    policy.unit.cooldown_cap_seconds = 120;
+    policy.unit.break_after_no_progress = 2;
+    policy.unit.max_broken_probes = 1;
+    policy.unit.backoff_base_seconds = 10;
+    policy.unit.backoff_cap_seconds = 100;
+    policy.unit.probe_base_seconds = 10;
+    policy.unit.probe_cap_seconds = 100;
+
+    // 1. Repeated `Unreachable` escalates into cooldown on the 3rd attempt
+    //    (step 1) and again after cooldown expires (step 2, reaching the cap);
+    //    steady-state idle steps and further failures once already at the cap
+    //    emit zero extra cooldown warnings.
+    let unreachable_relay = ModelRelay::new(RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let best_effort_relay = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = required(&route, &[RELAY]);
+    owned.best_effort = vec![OTHER_RELAY.to_owned()];
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![owned],
+        &[&unreachable_relay, &best_effort_relay],
+    );
+    host.tails.stand(&route, RELAY, t0);
+    host.tails.stand(&route, OTHER_RELAY, t0);
+    let (mut owner, _) = runner(&host, policy);
+
+    for attempt in 1..=3 {
+        assert_eq!(ran(owner.step().await).outcome, Outcome::Unreachable);
+        if attempt < 3 {
+            assert!(
+                warnings.lock().unwrap().is_empty(),
+                "no cooldown warning before cooldown_after_unreachable (attempt {attempt})"
+            );
+            clock.advance(policy.unit.unreachable_retry_seconds);
+        }
+    }
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+    assert!(warnings.lock().unwrap()[0].contains("cooldown_step=1"));
+
+    // Best-effort relay runs once while required relay cools down: its failure
+    // must record zero telemetry and emit zero warnings.
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Unreachable);
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+
+    // Steady-state idle while in cooldown emits zero warnings.
+    let cooldown_until = idle(owner.step().await).expect("relay cooling down");
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+
+    // After cooldown expires, another failure steps cooldown to step 2 (120s cap).
+    clock.advance_to(cooldown_until);
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Unreachable);
+    assert_eq!(warnings.lock().unwrap().len(), 2);
+    assert!(warnings.lock().unwrap()[1].contains("cooldown_step=2"));
+
+    // Once already at the cooldown cap, a further failure still records a
+    // recovery failure without repeating cooldown-escalation warnings.
+    let capped_until = idle(owner.step().await).expect("relay at cooldown cap");
+    clock.advance_to(capped_until);
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Unreachable);
+    assert_eq!(
+        warnings.lock().unwrap().len(),
+        2,
+        "failures at the cooldown cap must not repeat cooldown escalation warnings"
+    );
+
+    let recorded = host.recovery_failures.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (RELAY.to_owned(), RelayRecoveryFailure::default()),
+            (RELAY.to_owned(), RelayRecoveryFailure::default()),
+            (
+                RELAY.to_owned(),
+                RelayRecoveryFailure {
+                    cooldown_escalated: true,
+                    unit_broken: false,
+                },
+            ),
+            (
+                RELAY.to_owned(),
+                RelayRecoveryFailure {
+                    cooldown_escalated: true,
+                    unit_broken: false,
+                },
+            ),
+            (
+                RELAY.to_owned(),
+                RelayRecoveryFailure {
+                    cooldown_escalated: false,
+                    unit_broken: false,
+                },
+            ),
+        ],
+        "required relay records every failure and only entry/step-up cooldown escalations; best-effort records none"
+    );
+
+    let mut all_warnings: Vec<String> = Vec::new();
+    let mut drain_warnings = || {
+        let mut guard = warnings.lock().unwrap();
+        all_warnings.extend(guard.iter().cloned());
+        std::mem::take(&mut *guard)
+    };
+
+    // 2. `RateLimited` immediately escalates cooldown on `RELAY`, while
+    //    `NoProgress` on `OTHER_RELAY` breaks the unit after
+    //    `break_after_no_progress`, an interrupted probe (`Unanswered`) on the
+    //    already-broken unit emits NO false break warning, and exhausting
+    //    `max_broken_probes` emits one exhaustion warning with the exact
+    //    `failed_probes=1` count without double-counting `unit_broken`.
+    let _ = drain_warnings();
+    let (account2, clock2, t2, route2) = group_account();
+    account2.goal(&route2, t2 - 100);
+    let rate_limited = ModelRelay::new(RELAY, caps(500, false))
+        .rate_limiting()
+        .build();
+    let stalling = ModelRelay::new(OTHER_RELAY, caps(2, true))
+        .with_events((0..3).map(|_| event([1; 32], t2 - 100)).collect())
+        .withholding_ids(usize::MAX)
+        .build();
+    let host2 = TestHost::new(
+        &account2,
+        &clock2,
+        vec![required(&route2, &[RELAY, OTHER_RELAY])],
+        &[&rate_limited, &stalling],
+    );
+    host2.tails.stand(&route2, RELAY, t2);
+    host2.tails.stand(&route2, OTHER_RELAY, t2);
+    let (mut owner2, _) = runner(&host2, policy);
+
+    let mut interrupted_broken_probe = false;
+    for _ in 0..32 {
+        let broken_now = account2
+            .app
+            .recovery_unit(&route2, OTHER_RELAY)
+            .unwrap()
+            .is_some_and(|u| matches!(u.state, RecoveryUnitState::Broken(_)));
+        if broken_now && !interrupted_broken_probe {
+            // Advance until the timed probe is due, hold the request until the
+            // quantum deadline so it settles `Unanswered`, and verify NO false
+            // break warning or telemetry failure is emitted.
+            let probe_due = account2
+                .app
+                .recovery_unit(&route2, OTHER_RELAY)
+                .unwrap()
+                .unwrap()
+                .next_attempt_at_seconds;
+            clock2.advance_to(probe_due);
+            stalling.gate.hold_from(0);
+            let warns_before = warnings.lock().unwrap().len();
+            let failures_before = host2.recovery_failures.lock().unwrap().len();
+            let mut saw_unanswered = false;
+            for _ in 0..4 {
+                let summary = ran(owner2.step().await);
+                if summary.key.relay == OTHER_RELAY {
+                    assert_eq!(summary.outcome, Outcome::Unanswered);
+                    saw_unanswered = true;
+                    break;
+                }
+            }
+            assert!(saw_unanswered, "expected interrupted probe on OTHER_RELAY");
+            stalling.gate.open();
+            let new_warns = &warnings.lock().unwrap()[warns_before..];
+            assert!(
+                !new_warns
+                    .iter()
+                    .any(|entry| entry
+                        .contains("recovery unit broke after persistent relay failure")),
+                "interrupted broken probe must not emit a false unit_broken warning: {new_warns:?}"
+            );
+            let other_failures_delta = host2.recovery_failures.lock().unwrap()[failures_before..]
+                .iter()
+                .filter(|(relay, _)| relay == OTHER_RELAY)
+                .count();
+            assert_eq!(
+                other_failures_delta, 0,
+                "Unanswered probe must not record a relay recovery failure"
+            );
+            interrupted_broken_probe = true;
+            continue;
+        }
+        match owner2.step().await {
+            Step::Ran(_) => {
+                if warnings
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.contains("broken recovery unit exhausted timed probes"))
+                {
+                    break;
+                }
+            }
+            Step::Idle { next_due: Some(at) } => clock2.advance_to(at),
+            Step::Idle { next_due: None } => break,
+            Step::Raced => {}
+            Step::Stopped => panic!("unexpected stop"),
+        }
+    }
+    assert!(
+        interrupted_broken_probe,
+        "test must exercise an interrupted probe on a broken unit"
+    );
+    let part2_warnings = drain_warnings();
+    assert!(
+        part2_warnings
+            .iter()
+            .any(|entry| entry.contains("outcome=\"rate_limited\"")),
+        "RateLimited must emit cooldown warn"
+    );
+    assert_eq!(
+        part2_warnings
+            .iter()
+            .filter(|entry| {
+                entry.contains("break_reason=\"no_progress\"")
+                    && entry.contains("recovery unit broke after persistent relay failure")
+            })
+            .count(),
+        1,
+        "breaking after NoProgress must emit its break warning exactly once: {part2_warnings:?}"
+    );
+    assert_eq!(
+        part2_warnings
+            .iter()
+            .filter(|entry| {
+                entry.contains("break_reason=\"no_progress\"")
+                    && entry.contains("failed_probes=1")
+                    && entry.contains("broken recovery unit exhausted timed probes")
+            })
+            .count(),
+        1,
+        "exhausting max_broken_probes=1 must emit one exhaustion warning with failed_probes=1: {part2_warnings:?}"
+    );
+    let failures2 = host2.recovery_failures.lock().unwrap().clone();
+    assert!(
+        failures2
+            .iter()
+            .any(|(relay, f)| relay == RELAY && f.cooldown_escalated),
+        "rate-limited relay must record cooldown escalation"
+    );
+    assert_eq!(
+        failures2
+            .iter()
+            .filter(|(relay, f)| relay == OTHER_RELAY && f.unit_broken)
+            .count(),
+        1,
+        "unit_broken must count only the transition into Broken, not failed probes"
+    );
+
+    // 3. `Refused` breaks immediately (`Broken(Refused)`), while a healthy
+    //    `Advanced` debt quantum and normal NIP-77 recheck pass record zero
+    //    failures and emit zero warnings; a failing recheck (`recheck_settle`)
+    //    emits `recheck=true` on cooldown escalation and records the failure.
+    let (account3, clock3, t3, route3) = group_account();
+    account3.goal(&route3, t3 - 100);
+    account3.goal(&inbox, t3 - 100);
+    let healthy_relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![event([1; 32], t3 - 50)])
+        .refusing_inbox()
+        .build();
+    let host3 = TestHost::new(
+        &account3,
+        &clock3,
+        vec![required(&route3, &[RELAY]), required(&inbox, &[RELAY])],
+        &[&healthy_relay],
+    );
+    host3.tails.stand(&route3, RELAY, t3);
+    host3.tails.stand(&inbox, RELAY, t3);
+    record_caps(&account3.app, RELAY, caps(500, true), t3);
+    let (mut owner3, _) = runner(&host3, policy);
+
+    let first = ran(owner3.step().await);
+    let second = ran(owner3.step().await);
+    let outcomes = [first.outcome, second.outcome];
+    assert!(outcomes.contains(&Outcome::Refused));
+    assert!(outcomes.contains(&Outcome::Advanced));
+    let refused_warnings = drain_warnings();
+    assert_eq!(refused_warnings.len(), 1);
+    assert!(refused_warnings[0].contains("break_reason=\"refused\""));
+    assert_eq!(
+        host3.recovery_failures.lock().unwrap().clone(),
+        vec![(
+            RELAY.to_owned(),
+            RelayRecoveryFailure {
+                cooldown_escalated: false,
+                unit_broken: true,
+            },
+        )]
+    );
+
+    // Normal periodic NIP-77 recheck on `route3` finishes cleanly (`NoProgress`,
+    // `complete == true`): must emit ZERO warnings and record ZERO failures.
+    host3.recovery_failures.lock().unwrap().clear();
+    account3.recheck_due(&route3);
+    let recheck = ran(owner3.step().await);
+    assert!(recheck.recheck);
+    assert_eq!(recheck.outcome, Outcome::NoProgress);
+    assert!(
+        drain_warnings().is_empty(),
+        "normal finished recheck must emit zero warnings"
+    );
+    assert!(
+        host3.recovery_failures.lock().unwrap().is_empty(),
+        "normal finished recheck must record zero recovery failures"
+    );
+
+    // Failing NIP-77 recheck (`recheck_settle`) against an unreachable relay
+    // escalates cooldown with `recheck=true` and records per-relay failures.
+    healthy_relay.set_reachable(false);
+    let recheck_host = TestHost::new(
+        &account3,
+        &clock3,
+        vec![required(&route3, &[RELAY])],
+        &[&healthy_relay],
+    );
+    recheck_host.tails.stand(&route3, RELAY, t3);
+    let (mut recheck_owner, _) = runner(&recheck_host, policy);
+    for attempt in 1..=3 {
+        account3.recheck_due(&route3);
+        let failed_recheck = ran(recheck_owner.step().await);
+        assert!(failed_recheck.recheck);
+        assert_eq!(failed_recheck.outcome, Outcome::Unreachable);
+        if attempt < 3 {
+            clock3.advance(policy.unit.unreachable_retry_seconds);
+        }
+    }
+    let recheck_warnings = drain_warnings();
+    assert_eq!(recheck_warnings.len(), 1);
+    assert!(
+        recheck_warnings[0].contains("method=\"recheck_settle\"")
+            && recheck_warnings[0].contains("recheck=true")
+            && recheck_warnings[0].contains("cooldown_step=1"),
+        "failing recheck cooldown escalation must log method=recheck_settle and recheck=true: {recheck_warnings:?}"
+    );
+    assert_eq!(
+        recheck_host.recovery_failures.lock().unwrap().clone(),
+        vec![
+            (RELAY.to_owned(), RelayRecoveryFailure::default()),
+            (RELAY.to_owned(), RelayRecoveryFailure::default()),
+            (
+                RELAY.to_owned(),
+                RelayRecoveryFailure {
+                    cooldown_escalated: true,
+                    unit_broken: false,
+                },
+            ),
+        ],
+        "failing recheck quanta must record per-relay recovery failures and cooldown escalation"
+    );
+
+    // Privacy check: no warning ever leaked a relay URL or route/group hex.
+    assert!(!all_warnings.is_empty());
+    for entry in &all_warnings {
+        assert!(
+            !entry.contains("wss://")
+                && !entry.contains("a.example")
+                && !entry.contains("b.example")
+                && !entry.contains("01010101"),
+            "tracing::warn leaked sensitive identity: {entry}"
+        );
+    }
 }
 
 mod tx_batching;

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use transport_nostr_adapter::{
-    DurationHistogramSnapshot, NostrAdapterMetrics, RelayDeliverySpread, RelaySyncSnapshot,
+    DurationHistogramSnapshot, NostrAdapterMetrics, RelayDeliverySpread, RelayRecoveryStats,
+    RelaySyncSnapshot,
 };
 
 use super::RelayPlaneHealth;
@@ -22,6 +23,10 @@ pub struct RelayTelemetrySnapshot {
     pub delivery_spread: RelayDeliverySpread,
     /// First-event / EOSE subscription sync timing, aggregate and per relay.
     pub sync: RelaySyncSnapshot,
+    /// Per-relay history recovery failures, cooldown escalations, and unit
+    /// breaks, ascending by opaque relay index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery: Vec<RelayRecoveryStats>,
     /// Redacted relay-pool and directory health.
     pub health: RelayPlaneHealth,
 }
@@ -118,6 +123,16 @@ pub struct RelayRollupEntry {
     pub delivered_first: u64,
     /// Copies this relay corroborated after another relay surfaced first.
     pub delivered_later: u64,
+    /// Required-relay history recovery quanta that failed on this relay.
+    #[serde(default)]
+    pub recovery_failures: u64,
+    /// Persistent recovery cooldown entries and escalations on this relay.
+    #[serde(default)]
+    pub recovery_cooldown_escalations: u64,
+    /// `(route, relay)` recovery unit breaks (`NoProgress` or `Refused`) on
+    /// this relay.
+    #[serde(default)]
+    pub recovery_unit_breaks: u64,
 }
 
 impl RelayRollupEntry {
@@ -145,6 +160,7 @@ impl RelayRollupEntry {
 pub fn rollup_from_snapshots(
     spread: RelayDeliverySpread,
     sync: RelaySyncSnapshot,
+    recovery: Vec<RelayRecoveryStats>,
     metrics: NostrAdapterMetrics,
     health: RelayPlaneHealth,
 ) -> RelayTelemetryRollup {
@@ -153,6 +169,7 @@ pub fn rollup_from_snapshots(
         .iter()
         .map(|stats| stats.relay_index)
         .chain(sync.per_relay.iter().map(|stats| stats.relay_index))
+        .chain(recovery.iter().map(|stats| stats.relay_index))
         .collect();
     indices.sort_unstable();
     indices.dedup();
@@ -168,6 +185,9 @@ pub fn rollup_from_snapshots(
                 .per_relay
                 .iter()
                 .find(|stats| stats.relay_index == relay_index);
+            let recovery = recovery
+                .iter()
+                .find(|stats| stats.relay_index == relay_index);
             RelayRollupEntry {
                 relay_index,
                 first_event_latency: latency
@@ -180,6 +200,11 @@ pub fn rollup_from_snapshots(
                 delivered_later: delivery
                     .map(|stats| stats.delivered_later)
                     .unwrap_or_default(),
+                recovery_failures: recovery.map(|stats| stats.failures).unwrap_or_default(),
+                recovery_cooldown_escalations: recovery
+                    .map(|stats| stats.cooldown_escalations)
+                    .unwrap_or_default(),
+                recovery_unit_breaks: recovery.map(|stats| stats.unit_breaks).unwrap_or_default(),
             }
         })
         .collect();

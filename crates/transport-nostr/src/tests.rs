@@ -2348,6 +2348,20 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
         ],
         refusals: Vec::new(),
     };
+    let recovery = vec![
+        RelayRecoveryStats {
+            relay_index: 0,
+            failures: 4,
+            cooldown_escalations: 1,
+            unit_breaks: 0,
+        },
+        RelayRecoveryStats {
+            relay_index: 3,
+            failures: 6,
+            cooldown_escalations: 2,
+            unit_breaks: 1,
+        },
+    ];
     let metrics = NostrAdapterMetrics {
         publish_attempts: 4,
         publish_successes: 3,
@@ -2370,39 +2384,54 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
         ..RelayPlaneHealth::default()
     };
 
-    let rollup = rollup_from_snapshots(spread, sync, metrics, health);
+    let rollup = rollup_from_snapshots(spread, sync, recovery, metrics, health);
 
-    // Union of per-relay indices {0,1,2}, ascending.
+    // Union of per-relay indices {0,1,2,3}, ascending.
     assert_eq!(
         rollup
             .relays
             .iter()
             .map(|entry| entry.relay_index)
             .collect::<Vec<_>>(),
-        vec![0, 1, 2]
+        vec![0, 1, 2, 3]
     );
 
-    // Index 0: both delivery and latency rows present.
+    // Index 0: delivery, latency, and recovery rows present.
     let relay0 = &rollup.relays[0];
     assert_eq!(relay0.delivery_count(), 4);
     assert_eq!(relay0.redundant_count(), 1);
     assert_eq!(relay0.first_deliverer_rate(), Some(0.75));
     assert_eq!(relay0.first_event_latency, hist(1));
     assert_eq!(relay0.eose_latency, hist(2));
+    assert_eq!(relay0.recovery_failures, 4);
+    assert_eq!(relay0.recovery_cooldown_escalations, 1);
+    assert_eq!(relay0.recovery_unit_breaks, 0);
 
-    // Index 1: delivery only -> empty latency histograms.
+    // Index 1: delivery only -> empty latency histograms and zero recovery failures.
     let relay1 = &rollup.relays[1];
     assert_eq!(relay1.delivery_count(), 2);
     assert_eq!(relay1.first_deliverer_rate(), Some(0.0));
     assert_eq!(relay1.first_event_latency.sample_count(), 0);
     assert_eq!(relay1.eose_latency.sample_count(), 0);
+    assert_eq!(relay1.recovery_failures, 0);
 
-    // Index 2: latency only -> zero delivery counts.
+    // Index 2: latency only -> zero delivery and recovery counts.
     let relay2 = &rollup.relays[2];
     assert_eq!(relay2.delivery_count(), 0);
     assert_eq!(relay2.first_deliverer_rate(), None);
     assert_eq!(relay2.first_event_latency, hist(3));
     assert_eq!(relay2.eose_latency, hist(4));
+    assert_eq!(relay2.recovery_failures, 0);
+
+    // Index 3: recovery only -> zero delivery/latency, recovery counts preserved.
+    let relay3 = &rollup.relays[3];
+    assert_eq!(relay3.delivery_count(), 0);
+    assert_eq!(relay3.first_deliverer_rate(), None);
+    assert_eq!(relay3.first_event_latency.sample_count(), 0);
+    assert_eq!(relay3.eose_latency.sample_count(), 0);
+    assert_eq!(relay3.recovery_failures, 6);
+    assert_eq!(relay3.recovery_cooldown_escalations, 2);
+    assert_eq!(relay3.recovery_unit_breaks, 1);
 
     // Population-level and device-wide fields carry through.
     assert_eq!(rollup.cross_relay_spread.sample_count(), 3);
@@ -2431,6 +2460,75 @@ async fn telemetry_rollup_is_empty_without_observed_relay_traffic() {
     let rollup = relay_plane.telemetry_rollup().await;
     assert!(rollup.relays.is_empty());
     assert_eq!(rollup.cross_relay_spread.sample_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_recovery_failures_aggregate_under_opaque_index_and_resolve_only_behind_consent() {
+    let (relay_plane, _) = recording_plane();
+    let endpoint = TransportEndpoint("wss://broken.example".into());
+    let endpoint_slash = TransportEndpoint("wss://broken.example/".into());
+
+    relay_plane
+        .record_relay_recovery_failure(&endpoint, RelayRecoveryFailure::default())
+        .await;
+    relay_plane
+        .record_relay_recovery_failure(
+            &endpoint_slash,
+            RelayRecoveryFailure {
+                cooldown_escalated: true,
+                unit_broken: false,
+            },
+        )
+        .await;
+    relay_plane
+        .record_relay_recovery_failure(
+            &endpoint,
+            RelayRecoveryFailure {
+                cooldown_escalated: false,
+                unit_broken: true,
+            },
+        )
+        .await;
+
+    let snapshot = relay_plane.relay_telemetry().await;
+    assert_eq!(
+        snapshot.recovery,
+        vec![RelayRecoveryStats {
+            relay_index: 0,
+            failures: 3,
+            cooldown_escalations: 1,
+            unit_breaks: 1,
+        }]
+    );
+    let serialized = serde_json::to_string(&snapshot).expect("snapshot serializes");
+    assert!(
+        !serialized.contains("broken.example"),
+        "device-local relay telemetry snapshot must never expose relay URLs: {serialized}"
+    );
+
+    let rollup = relay_plane.telemetry_rollup().await;
+    assert_eq!(rollup.relays.len(), 1);
+    assert_eq!(rollup.relays[0].relay_index, 0);
+    assert_eq!(rollup.relays[0].recovery_failures, 3);
+    assert_eq!(rollup.relays[0].recovery_cooldown_escalations, 1);
+    assert_eq!(rollup.relays[0].recovery_unit_breaks, 1);
+
+    assert!(
+        relay_plane
+            .resolve_relay_labels(&TestExportGate(false))
+            .await
+            .is_none()
+    );
+    let resolved = relay_plane
+        .resolve_relay_labels(&TestExportGate(true))
+        .await
+        .expect("opted-in resolution");
+    assert_eq!(
+        resolved
+            .label_for(transport_nostr_adapter::RelayIndex(0))
+            .map(TransportEndpoint::as_str),
+        Some("wss://broken.example/")
+    );
 }
 
 /// Stands in for the app's export configuration, which is either opted in
