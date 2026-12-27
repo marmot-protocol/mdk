@@ -81,6 +81,7 @@ pub(crate) mod message_disposition;
 pub mod message_processor;
 pub(crate) mod mls_group_cache;
 pub mod openmls_projection;
+mod outbound_welcomes;
 pub(crate) mod overlay_storage;
 mod own_account_devices;
 pub mod own_commit_intent;
