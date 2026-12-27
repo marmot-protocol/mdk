@@ -678,17 +678,7 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(prepared) = membership_effects {
             self.finish_canonical_membership_effects(&replay_group_id, prepared);
         }
-        if let Err(error) = self.replay_buffered_messages(&replay_group_id) {
-            // The pending slot is consumed and confirmation is durable. A
-            // failed replay remains retained work, not a failed publication.
-            tracing::warn!(
-                target: "cgka_engine::publish",
-                method = "do_confirm_published_with_fanout",
-                error_code = "buffered_replay_failed",
-                transient = error.is_transient(),
-                "buffered inbound replay deferred after successful confirmation"
-            );
-        }
+        self.replay_buffered_messages(&replay_group_id);
         Ok(event)
     }
 
@@ -771,6 +761,10 @@ impl<S: StorageProvider> Engine<S> {
                 matches!(queued.proposal(), openmls::prelude::Proposal::SelfRemove)
             }) && count > 0
         });
+        // Read before the durable step: after it the slot is gone, and an
+        // error would send the caller back to repeat a finished rollback.
+        let waiting_leaves = self
+            .self_remove_auto_commits_to_restore(&group_id, EpochId(mls_group.epoch().as_u64()))?;
         self.storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 // No endpoint accepted the commit, so nothing can supersede it
@@ -934,7 +928,7 @@ impl<S: StorageProvider> Engine<S> {
                 guards.remove(&group_id);
             }
             if !self.deferred_reinit_welcome_ids.is_empty() {
-                self.reevaluate_deferred_reinit_welcomes(&group_id)?;
+                self.reevaluate_deferred_reinit_welcomes(&group_id);
             }
         }
         if let Some((queued_group_id, _)) = self.queued_intent_by_pending.remove(&pending) {
@@ -943,12 +937,8 @@ impl<S: StorageProvider> Engine<S> {
         self.host_change_by_pending.remove(&pending);
         self.schedule_drain_for_retained_outbound_intents(&group_id);
         self.take_pending_origin_commit(pending);
-        self.restore_self_remove_auto_commit_schedules_for_group(
-            &group_id,
-            prior_epoch,
-            self.convergence_now_ms(),
-        )?;
-        self.replay_buffered_messages(&group_id)?;
+        self.insert_self_remove_auto_commit_schedules(&group_id, &waiting_leaves, prior_epoch);
+        self.replay_buffered_messages(&group_id);
         Ok(())
     }
 

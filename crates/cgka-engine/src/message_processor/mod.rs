@@ -2154,28 +2154,44 @@ impl<S: StorageProvider> Engine<S> {
             .retain(|_, scheduled| &scheduled.group_id != group_id);
     }
 
-    /// Rebuild the in-memory jitter edges for durable current-epoch proposal
-    /// rows. Replay performs the authenticated SelfRemove/type/authorization
-    /// checks before staging; this scan only restores wakeups lost at restart
-    /// or after publish rollback.
-    pub(crate) fn restore_self_remove_auto_commit_schedules_for_group(
+    /// [`Self::insert_self_remove_auto_commit_schedule`] for all of `proposals`.
+    pub(crate) fn insert_self_remove_auto_commit_schedules(
+        &mut self,
+        group_id: &GroupId,
+        proposals: &[MessageId],
+        source_epoch: EpochId,
+    ) {
+        let now_ms = self.convergence_now_ms();
+        for proposal_id in proposals {
+            self.insert_self_remove_auto_commit_schedule(
+                group_id,
+                proposal_id,
+                source_epoch,
+                now_ms,
+            );
+        }
+    }
+
+    /// The proposals whose SelfRemove auto-commit a publish rollback to
+    /// `source_epoch` has to schedule again. None while this account is
+    /// itself leaving.
+    pub(crate) fn self_remove_auto_commits_to_restore(
         &mut self,
         group_id: &GroupId,
         source_epoch: EpochId,
-        now_ms: u64,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Vec<MessageId>, EngineError> {
+        if self.load_leave_request_state(group_id)?.is_some() {
+            return Ok(Vec::new());
+        }
         let records = self.storage.list_messages(group_id, source_epoch)?;
-        self.restore_self_remove_auto_commit_schedules_in_records(
-            group_id,
-            source_epoch,
-            now_ms,
-            &records,
-        )
+        Ok(self_remove_auto_commit_candidates(&records, source_epoch))
     }
 
-    /// [`Self::restore_self_remove_auto_commit_schedules_for_group`] over an
-    /// already-fetched horizon-scoped record list, so session-open hydration
-    /// can share one
+    /// Rebuild the in-memory jitter edges for durable current-epoch proposal
+    /// rows. Replay performs the authenticated SelfRemove/type/authorization
+    /// checks before staging; this scan only restores wakeups lost at restart.
+    /// It takes an already-fetched horizon-scoped record list, so session-open
+    /// hydration can share one
     /// [`cgka_traits::storage::MessageStorage::load_group_hydration_messages`]
     /// read across every work-detection pass (mdk#1161, mdk#4517).
     pub(crate) fn restore_self_remove_auto_commit_schedules_in_records(
@@ -2741,16 +2757,8 @@ impl<S: StorageProvider> Engine<S> {
         // that left meanwhile is not left waiting on this account.
         let records = self.storage.list_messages(group_id, group.epoch)?;
         let proposals = self_remove_auto_commit_candidates(&records, group.epoch);
-        let now_ms = self.convergence_now_ms();
         self.clear_leave_request_state(group_id)?;
-        for proposal_id in &proposals {
-            self.insert_self_remove_auto_commit_schedule(
-                group_id,
-                proposal_id,
-                group.epoch,
-                now_ms,
-            );
-        }
+        self.insert_self_remove_auto_commit_schedules(group_id, &proposals, group.epoch);
         tracing::info!(
             target: "cgka_engine::leave_request",
             method = "cancel_leave",
@@ -4574,26 +4582,31 @@ impl<S: StorageProvider> Engine<S> {
         });
     }
 
-    pub(crate) fn replay_buffered_messages(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<(), EngineError> {
+    /// Replay the input that a publication or a removal held back. The change
+    /// that lets it in is already durable, so a replay that fails is retained
+    /// work with a wake of its own, never a failure of that change.
+    pub(crate) fn replay_buffered_messages(&mut self, group_id: &GroupId) {
         self.deferred_peel
             .entry(group_id.clone())
             .or_default()
             .confirmation_replay_visited
             .clear();
-        let result = self
-            .replay_buffered_messages_with_execution(group_id, None)
-            .map(|_| ());
-        if result.is_err() {
-            // The lifecycle change has committed; retained input still needs a wake.
-            self.pending_confirmation_replays.insert(group_id.clone());
-            self.schedule_pending_convergence_group(group_id);
-        } else {
-            self.pending_confirmation_replays.remove(group_id);
+        match self.replay_buffered_messages_with_execution(group_id, None) {
+            Ok(_) => {
+                self.pending_confirmation_replays.remove(group_id);
+            }
+            Err(error) => {
+                self.pending_confirmation_replays.insert(group_id.clone());
+                self.schedule_pending_convergence_group(group_id);
+                tracing::warn!(
+                    target: "cgka_engine::message_processor",
+                    method = "replay_buffered_messages",
+                    error_code = "buffered_replay_failed",
+                    transient = error.is_transient(),
+                    "buffered inbound replay deferred"
+                );
+            }
         }
-        result
     }
 
     /// Replay complete input operations within the caller's shared background allowance.

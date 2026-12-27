@@ -1393,7 +1393,8 @@ pub trait CgkaEngine: Send + Sync {
     /// The group is immediately usable for a fresh `send`.
     ///
     /// **Errors.** `UnknownPending` if the ref has already been confirmed,
-    /// rolled back, or was never issued.
+    /// rolled back, or was never issued. After any other error the commit is
+    /// still pending, and the call can be repeated.
     fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError>;
 
     // ── Lifecycle ───────────────────────────────────────────────────────────

@@ -5587,14 +5587,8 @@ impl<S: StorageProvider> Engine<S> {
         if !self.unhydrated_groups.contains(group_id) {
             if !self.deferred_reinit_welcome_ids.is_empty()
                 && self.has_reinit_tombstone(group_id).unwrap_or(false)
-                && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
             {
-                tracing::debug!(
-                    target: "cgka_engine::hydrate",
-                    method = "ensure_hydrated",
-                    error_kind = "reevaluate_deferred_reinit_welcomes_failed",
-                    "reinitialized predecessor deferred ReInit Welcome retry failed cleanly; retained for retry"
-                );
+                self.reevaluate_deferred_reinit_welcomes(group_id);
             }
             return Ok(());
         }
@@ -5608,15 +5602,8 @@ impl<S: StorageProvider> Engine<S> {
         match self.hydrate_one_stored_group(group_id) {
             Ok(_epoch) => {
                 self.route_backfill_pending.remove(group_id);
-                if !self.deferred_reinit_welcome_ids.is_empty()
-                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
-                {
-                    tracing::debug!(
-                        target: "cgka_engine::hydrate",
-                        method = "ensure_hydrated",
-                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
-                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
-                    );
+                if !self.deferred_reinit_welcome_ids.is_empty() {
+                    self.reevaluate_deferred_reinit_welcomes(group_id);
                 }
                 Ok(())
             }
@@ -5727,15 +5714,8 @@ impl<S: StorageProvider> Engine<S> {
                 // group so the application's convergence drain replays them
                 // now that the group is live again.
                 self.schedule_pending_convergence_group(group_id);
-                if !self.deferred_reinit_welcome_ids.is_empty()
-                    && self.reevaluate_deferred_reinit_welcomes(group_id).is_err()
-                {
-                    tracing::debug!(
-                        target: "cgka_engine::hydrate",
-                        method = "retry_hydrate_quarantined_group",
-                        error_kind = "reevaluate_deferred_reinit_welcomes_failed",
-                        "per-group deferred ReInit Welcome retry failed cleanly; retained for retry"
-                    );
+                if !self.deferred_reinit_welcome_ids.is_empty() {
+                    self.reevaluate_deferred_reinit_welcomes(group_id);
                 }
                 Ok(true)
             }

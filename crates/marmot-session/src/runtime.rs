@@ -6399,13 +6399,11 @@ where
 
         let rollback = self.session.publish_failed(pending).await;
         self.finish_unstaged_rollback(pending, &rollback);
-        // A rollback can commit, retiring Welcomes, and fail after: record
-        // what it retired either way.
+        let rollback_effects = rollback?;
         if let (Some(refusal), Some(unretired)) = (refusal, unretired) {
             let retired = self.retired_welcomes(unretired);
             self.record_v5_welcomes_refused(&retired, &refusal);
         }
-        let rollback_effects = rollback?;
         output
             .pending
             .push(PendingResolution::RolledBack { pending });
@@ -10480,13 +10478,11 @@ where
                     pass,
                     limits.as_ref(),
                 )
-                .await;
-                // Recorded even when the rollback fails after it committed.
+                .await?;
                 if let (Some(oversized), Some(unretired)) = (oversized, unretired) {
                     let retired = self.retired_welcomes(unretired);
                     self.record_v5_welcomes_refused(&retired, &InviteRefusal::from(oversized));
                 }
-                let effects = effects?;
                 output
                     .pending
                     .push(PendingResolution::RolledBack { pending });

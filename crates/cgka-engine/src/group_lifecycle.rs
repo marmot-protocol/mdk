@@ -4480,16 +4480,7 @@ impl<S: StorageProvider> Engine<S> {
                 ),
             }
         }
-        if let Err(error) = self.replay_buffered_messages(&group_id) {
-            // The join is durable; replay owns its background retry.
-            tracing::warn!(
-                target: "cgka_engine::group_lifecycle",
-                method = "do_join_welcome",
-                error_code = "buffered_replay_failed",
-                transient = error.is_transient(),
-                "buffered inbound replay deferred after successful join"
-            );
-        }
+        self.replay_buffered_messages(&group_id);
         Ok(group_id)
     }
 
