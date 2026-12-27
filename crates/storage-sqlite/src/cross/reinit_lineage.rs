@@ -852,7 +852,7 @@ fn stitch_single_edge_tx(
     // Retire the predecessor's push state with its flag: a crash before the
     // app layer's post-stitch pass must not leave a share owed to it, such as
     // the one an earlier edge of the same pass queued while it was the head.
-    crate::app::account_projection::retire_group_push_state_tx(conn, &pred_hex)?;
+    crate::app::push::retire_group_push_state_tx(conn, &pred_hex)?;
 
     let inserted = insert_app_continuity_edge_tx(
         conn,
@@ -914,7 +914,7 @@ fn stitch_single_edge_tx(
     )?;
     // Queue the head's push share with the edge, so a crash before the app
     // layer's post-stitch pass cannot lose it.
-    crate::app::account_projection::queue_push_registration_share_for_group_tx(
+    crate::app::push::registration::queue_push_registration_share_for_group_tx(
         conn,
         None,
         &head_hex,

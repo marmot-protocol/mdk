@@ -1,7 +1,7 @@
 ---
 title: "Chat and conversation projection inventory"
 created: 2026-09-07
-updated: 2026-12-25
+updated: 2026-12-27
 tags: [marmot, architecture, projections, chat]
 ---
 
@@ -48,6 +48,7 @@ Sources: [account projection](../../../crates/storage-sqlite/src/app/account_pro
 [app group types](../../../crates/marmot-app/src/groups.rs),
 [timeline storage](../../../crates/storage-sqlite/src/app/timeline.rs),
 [chat-list storage](../../../crates/storage-sqlite/src/app/chat_list.rs),
+[notification settings](../../../crates/storage-sqlite/src/app/notification_settings.rs),
 [unread migration and triggers](../../../crates/storage-sqlite/src/base/migrations/0059_chat_list_unread_membership.rs),
 [directory methods](../../../crates/nostr-directory/src/methods.rs),
 [draft storage](../../../crates/storage-sqlite/src/app/message_drafts.rs),
