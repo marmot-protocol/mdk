@@ -306,10 +306,7 @@ async fn start_app_runtime(
     state: Arc<Mutex<DaemonState>>,
     workers: SharedDaemonWorkers,
 ) {
-    {
-        let mut workers_guard = workers.lock().await;
-        reconcile_app_runtime(&defaults, state.clone(), &mut workers_guard.runtime).await;
-    }
+    let _ = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
     if let Ok(mut state) = state.lock() {
         state.starting = false;
     }
@@ -394,22 +391,30 @@ async fn handle_daemon_connection(
         }
         DaemonRequest::MessagesSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
+                .await
+                .ok();
             let _ = handle_messages_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::ChatsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
+                .await
+                .ok();
             let _ = handle_chats_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::GroupStateSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
+                .await
+                .ok();
             let _ = handle_group_state_subscription(&mut stream, &defaults, runtime, *cli).await;
         }
         DaemonRequest::NotificationsSubscribe { mut cli } => {
             apply_defaults(&mut cli, &defaults);
-            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers).await;
+            let runtime = reconcile_and_clone_runtime(&defaults, state.clone(), &workers)
+                .await
+                .ok();
             let _ = handle_notifications_subscription(&mut stream, runtime, *cli).await;
         }
         DaemonRequest::Nip46Pair { mut cli } => {
