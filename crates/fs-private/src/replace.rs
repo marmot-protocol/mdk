@@ -43,7 +43,20 @@
 //! }
 //! ```
 //!
-//! Neither [`SyncedFile`] nor [`Renamed`] can be forged outside this module:
+//! Neither [`SyncedFile`] nor [`Renamed`] can be forged outside this module,
+//! and [`StagedFile`] does not expose a mutable file handle that could swap
+//! its descriptor before syncing:
+//!
+//! ```compile_fail
+//! use std::path::Path;
+//! use fs_private::replace::StagedFile;
+//!
+//! fn swap_descriptor(tmp: &Path, other: std::fs::File) -> std::io::Result<()> {
+//!     let mut staged = StagedFile::create_new(tmp)?;
+//!     let _ = std::mem::replace(staged.file_mut(), other);
+//!     Ok(())
+//! }
+//! ```
 //!
 //! ```compile_fail
 //! use std::path::PathBuf;
@@ -75,13 +88,25 @@
 //!   deliberately skip a sync step; they make the choice visible at the call
 //!   site rather than forbidding it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static UNIQUE_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Filename prefix used by [`StagedFile::create_unique`] for a given target
+/// filename and process id.
+///
+/// Parent supervisors that reap a killed worker can match leftover staging
+/// files against this prefix instead of duplicating the naming convention.
+pub fn unique_staging_prefix(target_name: &OsStr, pid: u32) -> OsString {
+    let mut prefix = OsString::from(".");
+    prefix.push(target_name);
+    prefix.push(format!(".tmp.{pid}."));
+    prefix
+}
 
 /// An owner-only staging file whose bytes have not been synced yet.
 #[derive(Debug)]
@@ -118,11 +143,11 @@ impl StagedFile {
             )
         })?;
         let parent = parent_dir_or_dot(target);
+        let prefix = unique_staging_prefix(file_name, std::process::id());
         for _ in 0..32 {
             let attempt = UNIQUE_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let mut temp_name = OsString::from(".");
-            temp_name.push(file_name);
-            temp_name.push(format!(".tmp.{}.{attempt}", std::process::id()));
+            let mut temp_name = prefix.clone();
+            temp_name.push(attempt.to_string());
             let path = parent.join(temp_name);
             match crate::create_new_private(&path) {
                 Ok(file) => return Ok(Self { file, path }),
@@ -141,9 +166,18 @@ impl StagedFile {
         &self.path
     }
 
-    /// Mutable access to the underlying file before syncing.
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.file
+    /// Belt-and-braces tightening of the staging file's permissions to 0600 on
+    /// Unix. No-op on non-Unix platforms.
+    pub fn ensure_private_mode(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = self.file.metadata()?.permissions();
+            permissions.set_mode(crate::PRIVATE_FILE_MODE);
+            self.file.set_permissions(permissions)?;
+        }
+        Ok(())
     }
 
     /// Sync the staging file's contents to disk and close its descriptor.

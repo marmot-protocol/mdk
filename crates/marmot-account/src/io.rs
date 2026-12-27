@@ -340,16 +340,7 @@ fn write_file_atomically(
     let temp_path = staged.path().to_path_buf();
     let result = (|| -> AccountHomeResult<()> {
         staged.write_all(bytes)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let file = staged.file_mut();
-            let mut permissions = file.metadata()?.permissions();
-            permissions.set_mode(0o600);
-            file.set_permissions(permissions)?;
-        }
+        staged.ensure_private_mode()?;
 
         let synced = staged.sync()?;
         after_temp_write(synced.path());
@@ -1010,7 +1001,12 @@ mod windows_tests {
         fs_private::write_private(&path, b"old-key").unwrap();
         let reader = File::open(&path).unwrap();
 
-        let error = replace_file(&root.path().join("missing.tmp"), &path).unwrap_err();
+        let synced = fs_private::replace::StagedFile::create_new(root.path().join("missing.tmp"))
+            .unwrap()
+            .sync()
+            .unwrap();
+        fs::remove_file(synced.path()).unwrap();
+        let error = replace_file(synced, &path).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(fs::read(&path).unwrap(), b"old-key");
@@ -1036,7 +1032,9 @@ mod windows_tests {
                 // Move the old file aside without deleting its moved name,
                 // install a fresh secret at the live path, and scrub the aside
                 // copy: still_linked must reject the moved-aside handle.
-                fs::rename(&secret_path, &aside_path).unwrap();
+                fs_private::replace::rename_existing(&secret_path, &aside_path)
+                    .unwrap()
+                    .dir_unsynced();
                 write_secret_json(&secret_path, &serde_json::json!({ "secret": "new-key" }))
                     .unwrap();
                 overwrite_file_with_zeros(&aside_path).unwrap();

@@ -175,7 +175,8 @@ no merge queue. The shipping flow is:
 - Create local files, sockets, and databases restrictive-by-construction via `crates/fs-private` (or equivalent
   posture with an on-disk mode test), and release their file locks explicitly before a host suspends
   (`MarmotAppRuntime::shutdown_and_close`); see `docs/marmot-architecture/overview/local-artifact-safety.md`. The
-  root `clippy.toml` bans the std/tokio creation calls outside `fs-private`; a crate's own `clippy.toml` repeats them.
+  root `clippy.toml` bans the std/tokio creation and rename calls outside `fs-private` (route renames through
+  `fs_private::replace`); a crate's own `clippy.toml` repeats them.
 - Route every outbound connection through the host-safety dial discipline: validate each resolved address with
   `cgka_traits::app_components::reject_non_public_ip`, pin the validated address, choose TLS trust from config (never a
   resolved IP), apply a connect timeout, and gate loopback behind an explicit dev flag. See
