@@ -884,24 +884,15 @@ where
             .iter()
             .map(|welcome| welcome.recipient.clone())
             .collect::<Vec<_>>();
-        self.warm_size_check_limits(None, &recipients).await;
-        let welcome_pow =
-            super::welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
-        let sealer = std::sync::Arc::clone(&self.session.sealer);
-        let limits = self.adapter.event_size_limits();
-        let welcome_sizes = super::WelcomeSizes {
-            limits: limits.as_ref(),
-            routing: &self.routing,
-            sealer: sealer.as_ref(),
-            pow_targets: &welcome_pow,
-        };
+        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
+        let welcome_sizes = welcome_check.sizes(&self.routing);
         let effects = self
             .session
             .commit_prepared_reinit_phase2(
                 prepared,
                 crate::session::FoundingWelcomeOptions {
                     size_check: Some(&welcome_sizes),
-                    pow_targets: &welcome_pow,
+                    pow_targets: &welcome_check.pow_targets,
                 },
             )
             .await?;
