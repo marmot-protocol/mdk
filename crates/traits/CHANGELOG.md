@@ -2,6 +2,17 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.25.0 - 2026-12-27
+
+### Breaking changes
+
+- `cgka_traits::storage::StoredKeyPackageBundle<B>` is now generic over the decoded OpenMLS KeyPackage entity (`bundle: Option<B>` + `lookup_key_package_ref: Option<Vec<u8>>`) instead of exposing raw serialized JSON bytes (`value: Zeroizing<Vec<u8>>`), and `KeyPackageBundleStorage` now takes a generic `stored_key_package_bundles<B>` plus `has_stored_key_package_bundles`.
+- Removed the deprecated `StaleReason` variants (`AlreadySeen`, `NotForThisClient`, `UnknownGroup`, `OwnEcho`, `SelfEvicted`, `Quarantined`) and deprecated `GROUP_ENCRYPTED_MEDIA_COMPONENT_ID` / `GROUP_ENCRYPTED_MEDIA_COMPONENT` aliases.
+
+### Added
+
+- Added `HydrationMessages` and `MessageStorage::load_group_hydration_messages` (with a single-scan `list_messages` trait default) so indexed storage backends can hydrate a group with one bounded snapshot read instead of an unfiltered `EpochId(0)` scan (`#4517`).
+
 ## 0.24.0 - 2026-12-17
 
 ### Breaking changes

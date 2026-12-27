@@ -7,6 +7,47 @@ Versions track the workspace version; releases are tagged `marmotc-v<version>`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.25.0] - 2026-12-27
+
+### Breaking changes
+
+- `marmot_send_message_draft` and `marmot_send_message_draft_with_client_token` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes, failing with `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.
+- Added `MarmotGroupEncryptionStatus` (`Unavailable`, `Classical`, `PostQuantum`) and appended `encryption_status` to `MarmotAppGroupMlsState`, changing its C struct layout and that of the types that embed it (`#4504`). Regenerate `marmot.h` and use the matching library.
+- Appended inline `capabilities` (`MarmotRelayCapabilitiesSummary`, with `MarmotRelayNip11Status`) to `MarmotRelayHealthRow` (freed deeply by `marmot_account_relay_health_free`) and appended `MARMOT_RELAY_WARNING_KIND_RELAY_EVENT_LIMIT_TOO_SMALL`, `MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_RESTRICTS_SENDERS`, and `MARMOT_RELAY_WARNING_KIND_RELAY_REQUIRES_HIGH_POW` to `MarmotRelayWarningKind`; regenerate `marmot.h` and pair matching headers and libraries (`#4637`).
+- Appended persisted reachability fields to `MarmotRelayHealthRow`, warning metrics, `dismissed`, `affected_relays_fingerprint`, and `dismissed_until_unix` to `MarmotAccountRelayWarning`, inline `has_active_highest_severity` / `active_highest_severity` to `MarmotAccountRelayHealth`, `MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE` (141) to `MarmotStatus`, three variants to `MarmotRelayRepairAction`, and six variants to `MarmotRelayWarningKind`, changing those C struct layouts (`#4637`). Regenerate `marmot.h` and use the matching library.
+- `marmot_create_identity`, `marmot_create_identity_with_profile`, `marmot_create_identity_with_initial_profile`, `marmot_login`, `marmot_login_recovering_incomplete_setup` and `marmot_nip46_login` take a new `uint8_t selected_relays_only` before `out` (#4671). Pass `0` to keep the previous behavior, or `1` to keep the account off public indexers. Regenerate `marmot.h` and pair matching headers and libraries.
+- A refused device-group call, such as renaming or linking a device, now returns the new `MARMOT_STATUS_REFUSED` (145) instead of `MARMOT_STATUS_RUNTIME` (31), and `marmot_last_error_message()` is then exactly the reason, for example `device_group_busy` (#4936). Before, it read `marmot runtime error: device group refused: device_group_busy`. The reasons themselves have not changed. **Code that checks for `MARMOT_STATUS_RUNTIME` or cuts off that prefix still compiles but no longer finds them**, so check the new status and compare the whole message in the same release that takes this library.
+- The C ABI adds `MarmotNetworkMode`, `MarmotNetworkPolicySave`, `MarmotNetworkCheckOutcome`, `MarmotNetworkPolicy`, `MarmotNetworkStatus`, `MARMOT_STATUS_NETWORK_POLICY_UNAVAILABLE` (146), and `MARMOT_STATUS_INVALID_NETWORK_POLICY` (147). Regenerate `marmot.h` and use the matching library.
+
+### Added
+
+- `marmot_catch_up_accounts_with_id` runs catch-up and writes the ID used by drain markers (`#3863`).
+- `marmot_subscribe_notification_events` opts in to catch-up drain markers alongside notification candidates. Read with `marmot_notifications_subscription_next_event` and free the result with `marmot_notification_subscription_event_free`. `marmot_subscribe_notifications` keeps delivering notification candidates alone (`#3863`).
+- Exported `marmot_dismiss_relay_warning` (taking `kind` and `affected_relays_fingerprint`, returning `MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE` for `Critical` warnings) and `marmot_clear_dismissed_relay_warnings` returning owned `MarmotAccountRelayHealth` results freed with `marmot_account_relay_health_free` (`#4637`).
+- Added `marmot_propose_relay_repair`, `marmot_apply_relay_repair`, `marmot_relay_repair_proposal_free`,
+  `marmot_relay_repair_apply_outcome_free`, `MarmotRelayRepairScope`, `MarmotRelayRepairMode`,
+  `MarmotRelayRepairTagDisposition`, `MarmotRelayRepairReason`, `MarmotRelayRepairTagChange`,
+  `MarmotRelayRepairEntry`, `MarmotRelayRepairProposal`, `MarmotRelayRepairApplyOutcome`, and
+  `MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL` (`142`) (`#4637`).
+- Added `MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY` (`4`), `marmot_account_selected_relays_only`, `marmot_set_account_selected_relays_only`, `marmot_account_setup_destinations` with `MarmotAccountSetupDestination` and `MarmotAccountSetupDestinationList`, and `marmot_account_setup_destination_list_free` (#4671).
+- `marmot_submit_tagged_poll` durably admits a poll with a client token and returns `MarmotLocalSendAcceptance` before relay publication (`#4831`).
+- `marmot_report_device_link_mismatch` on the new device and `marmot_report_device_link_prompt_mismatch` on the one already signed in, for a user who says that the emoji differ while linking. Both devices then show `CodesDiffer`; after `marmot_cancel_device_link` or `marmot_decline_device_link` the other device shows only `CancelledElsewhere`.
+- Installation-wide network policy controls: `marmot_set_network_policy`, `marmot_client_set_network_policy`, `marmot_load_network_policy`, `marmot_client_load_network_policy`, `marmot_network_status`, and `marmot_check_network_policy`, with owned status records and deep frees. Saved credentials are never returned. `marmot_load_network_policy(root_path, out_policy)` reports the saved policy, including whether it has credentials, reading them from the keychain service that saved them; `marmot_network_status` reports only a policy already installed in this process, and NULL when none is, and never installs one. `marmot_set_network_policy` writes a `MarmotNetworkPolicySave`: `INSTALLED`, or `SAVED_FOR_RESTART` when this process already has a different policy installed, or no usable one because an invalid `WN_SOCKS5_*` environment was latched. `marmot_check_network_policy` reports an invalid candidate as the `INVALID_CANDIDATE` outcome, as UniFFI does. An invalid policy passed to `marmot_set_network_policy` returns `MARMOT_STATUS_INVALID_NETWORK_POLICY`; a storage or keyring failure while reading or saving returns `MARMOT_STATUS_NETWORK_POLICY_UNAVAILABLE`. `marmot_client_new` returns the same two statuses for a saved policy it cannot read or install (except after an invalid `WN_SOCKS5_*` environment was already latched in the process, which keeps failing as an invalid configuration, as on master), and still fails on invalid `WN_SOCKS5_*` values when no policy is saved.
+- Added `marmot_nip46_replace`, `MARMOT_STATUS_NIP46_ACCOUNT_BOUND` (143), `MARMOT_STATUS_NIP46_CLIENT_KEY_IN_USE` (144), and corresponding `MarmotNip46Error` values. Use matching headers and libraries.
+
+### Changed
+
+- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows now project as `MARMOT_ATTACHMENT_TRANSFER_STATE_FAILED` with `has_policy_block_reason = false` instead of `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT`), and exhausted automatic-history size-capped or untrusted-host rows now project as `MARMOT_ATTACHMENT_TRANSFER_STATE_RETRY_EXHAUSTED` (`has_policy_block_reason = false`) instead of `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT` or `MARMOT_POLICY_BLOCK_REASON_UNTRUSTED_HOST`) (`#4661`).
+
+### Fixed
+
+- Distinguish automatic size-cap refusals (`MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` with `MARMOT_POLICY_BLOCK_REASON_SIZE_LIMIT`, promotable via `marmot_request_explicit_attachment`) from explicit or 900 MiB hard-ceiling size failures (`MARMOT_ATTACHMENT_TRANSFER_STATE_FAILED` with `has_policy_block_reason = false`, preserved across reopen and not restarted by `marmot_request_explicit_attachment`) (`#4661`).
+- `marmot_conversation_window_subscription_return_to_latest` returns to the newest messages with as many rows as the window opened with, instead of keeping the size it reached while paging (`#4678`).
+- Prevent an attempt in flight when the account switches to `MARMOT_AUTO_FETCH_HOST_POLICY_ALLOW_SENDER_LOCATORS` from stranding in `MARMOT_ATTACHMENT_TRANSFER_STATE_POLICY_BLOCKED` (`MARMOT_POLICY_BLOCK_REASON_UNTRUSTED_HOST`) or losing its fourth automatic-history claim refund into `MARMOT_ATTACHMENT_TRANSFER_STATE_RETRY_EXHAUSTED`, skip exhausted automatic-history rows when resuming untrusted-host blocks, and heal pre-upgrade stranded rows at each worker start for accounts already allowing sender locators (`#4714`).
+- `marmot_peer_pq_key_alerts` no longer waits for the account's running work, such as a long catch-up, or fails after 10 seconds behind it. It answers from the account's last published state (#4819).
+- Typing in an open conversation no longer re-reads its messages for each saved draft. The conversation window still sends a
+  complete snapshot with the new draft and its revision (#4829).
+
 ## [0.24.0] - 2026-12-17
 
 ### Breaking changes
@@ -1500,7 +1541,8 @@ downgrade is unsupported. See the [cohort upgrade notes](../cli/CHANGELOG.md#092
   just a local account's. Both return `MarmotAccountRelayLists`.
   ([#1605](https://github.com/marmot-protocol/mdk/pull/1605))
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.24.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.25.0...HEAD
+[0.25.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.24.0...marmotc-v0.25.0
 [0.24.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.23.0...marmotc-v0.24.0
 [0.23.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...marmotc-v0.23.0
 [0.22.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...marmotc-v0.22.0
