@@ -137,6 +137,15 @@ impl Device {
         self.client.share_push_registration().await.unwrap()
     }
 
+    /// A push pass while a durable send waits for the worker.
+    pub(super) async fn push_pass_beside_a_waiting_send(&mut self) {
+        self.client.waiting_send = Some(Arc::new(|| Box::pin(std::future::ready(()))));
+        self.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await;
+        self.client.waiting_send = None;
+    }
+
     /// Groups queued for the current registration revision.
     fn pending_shares(&self) -> Vec<String> {
         let registration = self.registration();

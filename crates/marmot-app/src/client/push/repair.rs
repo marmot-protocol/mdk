@@ -907,7 +907,7 @@ impl AppClient {
 
     /// Decide every ask received since this device last could, then send
     /// every reply whose slots have passed once its group's catch-up settled.
-    /// Returns whether a reply that could be sent failed and remains owed.
+    /// Returns whether a reply that could be sent remains owed.
     ///
     /// Asks wait until this client has watched the group able to fetch for
     /// the settle time, so a device catching up decides (and after a restart,
@@ -936,6 +936,9 @@ impl AppClient {
             .collect::<Vec<_>>();
         let mut pending = false;
         for peer in due {
+            if self.runtime.relay_wait_yield_requested() {
+                return true;
+            }
             pending |= self.send_push_repair(&peer).await;
         }
         pending
