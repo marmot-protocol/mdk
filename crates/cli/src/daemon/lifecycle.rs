@@ -994,6 +994,24 @@ pub(crate) async fn claim_daemon_socket(
     })?
 }
 
+/// Keep every other daemon off `home` until the lease drops, whatever socket
+/// it was given: two daemons would both run the home's accounts.
+///
+/// Like a socket's lock file, this file is never unlinked. Its name has no
+/// `.lock` ending, because the socket lease of a socket named `x` is `x.lock`.
+pub(crate) fn claim_daemon_home(
+    home: &Path,
+) -> std::io::Result<fs_private::PrivateExclusiveFileLease> {
+    let path = home.join("dev").join("wnd.home-lease");
+    fs_private::try_acquire_private_exclusive_file_lease(&path).map_err(|err| match err.kind() {
+        ErrorKind::WouldBlock => std::io::Error::new(
+            err.kind(),
+            format!("another daemon already serves {}", home.display()),
+        ),
+        _ => err,
+    })
+}
+
 /// `Ok(true)` means a socket exists but has no listening peer to preserve.
 async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
     match socket.symlink_metadata() {
