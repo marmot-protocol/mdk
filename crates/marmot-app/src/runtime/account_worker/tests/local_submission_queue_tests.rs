@@ -2,16 +2,134 @@
 //! boundaries, and durable sends admitted before transport activation.
 
 use super::*;
-use cgka_traits::storage::StorageProvider;
+use cgka_traits::storage::{GroupStorage, StorageProvider};
 use marmot_account::AccountHomeError;
 
-fn queue_snapshot(runtime: &crate::MarmotAppRuntime) -> crate::RuntimePerformanceSnapshot {
+fn runtime_op_snapshot(
+    runtime: &crate::MarmotAppRuntime,
+    operation: RuntimeOp,
+) -> crate::RuntimePerformanceSnapshot {
     runtime
         .app_performance_snapshot()
         .runtime_operations
         .into_iter()
-        .find(|snapshot| snapshot.operation == RuntimeOp::SendQueue)
+        .find(|snapshot| snapshot.operation == operation)
         .unwrap()
+}
+
+fn queue_snapshot(runtime: &crate::MarmotAppRuntime) -> crate::RuntimePerformanceSnapshot {
+    runtime_op_snapshot(runtime, RuntimeOp::SendQueue)
+}
+
+async fn wait_for_local_send_published_event(
+    app: &MarmotApp,
+    events: &mut crate::RuntimeEventsSubscription,
+    account: &str,
+    group: &GroupId,
+    message_id_hex: &str,
+) -> String {
+    let group_hex = hex::encode(group.as_slice());
+    loop {
+        if let Some(source) = app
+            .timeline_message(account, &group_hex, message_id_hex)
+            .unwrap()
+            .and_then(|row| row.source_message_id_hex)
+        {
+            return source;
+        }
+        events
+            .recv()
+            .await
+            .expect("runtime event stream closed before local send published");
+    }
+}
+
+async fn wait_for_local_send_completed(
+    app: &MarmotApp,
+    runtime: &crate::MarmotAppRuntime,
+    events: &mut crate::RuntimeEventsSubscription,
+    account: &str,
+    group: &GroupId,
+    token: &str,
+    message_id_hex: &str,
+) -> crate::SendSummary {
+    let _source =
+        wait_for_local_send_published_event(app, events, account, group, message_id_hex).await;
+    crate::worker_fences::worker_round_trip(runtime, account)
+        .await
+        .unwrap();
+    match runtime.local_send_status(account, group, token).unwrap() {
+        Some(crate::LocalSendStatus::Completed(summary)) => summary,
+        other => panic!("expected completed local send after publication fence, got {other:?}"),
+    }
+}
+
+async fn solo_group_on_relays(
+    app: &MarmotApp,
+    label: &str,
+    name: &str,
+    relays: Option<Vec<String>>,
+) -> GroupId {
+    app.client(label)
+        .await
+        .unwrap()
+        .create_group_with_options(
+            name,
+            &[],
+            crate::AppCreateGroupOptions {
+                relays,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
+fn arm_pending_push_share_for_single_group(
+    app: &MarmotApp,
+    account: &str,
+    already_shared_group: &GroupId,
+) {
+    use hpke_rs::Hpke;
+    use hpke_rs::Mode;
+    use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+    use hpke_rs_rust_crypto::HpkeRustCrypto;
+
+    let hpke = Hpke::<HpkeRustCrypto>::try_new(
+        Mode::Base,
+        KemAlgorithm::XWingDraft06,
+        KdfAlgorithm::HkdfSha384,
+        AeadAlgorithm::ChaCha20Poly1305,
+    )
+    .unwrap();
+    let (_sk, server_kem_pk) = hpke.derive_key_pair(&[0x11; 32]).unwrap().into_keys();
+    let server_pubkey = "11".repeat(32);
+    let raw_token = "ab".repeat(32);
+    app.set_native_push_enabled(account, true).unwrap();
+    let registration = app
+        .upsert_push_registration_v2(
+            account,
+            crate::PushPlatform::Apns,
+            &raw_token,
+            &server_pubkey,
+            Some(server_kem_pk.as_slice()),
+            None,
+        )
+        .unwrap();
+    let already_shared_hex = hex::encode(already_shared_group.as_slice());
+    app.complete_push_registration_share(
+        account,
+        &already_shared_hex,
+        &registration.token_fingerprint,
+        registration.updated_at_ms,
+    )
+    .unwrap();
+    assert!(
+        app.has_pending_push_registration_work(account).unwrap(),
+        "fixture must keep pending push-registration gossip for the push group"
+    );
 }
 
 async fn solo_group(app: &MarmotApp, label: &str, name: &str) -> GroupId {
@@ -315,23 +433,25 @@ async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
     drop(app);
     let restored = MarmotApp::with_relay_and_config(dir.path(), url, normal);
     let restarted = crate::MarmotAppRuntime::new(restored.clone());
+    let mut events = restarted.subscribe_events();
     restarted.reconcile_accounts().await.unwrap();
     let repeated = restarted
         .submit_text(&account.label, &group, content.into(), token.into())
         .await
         .unwrap();
     assert_eq!(repeated.message_id_hex, accepted.message_id_hex);
-    let published = timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(crate::LocalSendStatus::Completed(summary)) = restarted
-                .local_send_status(&account.label, &group, token)
-                .unwrap()
-            {
-                break summary;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let published = timeout(
+        Duration::from_secs(15),
+        wait_for_local_send_completed(
+            &restored,
+            &restarted,
+            &mut events,
+            &account.label,
+            &group,
+            token,
+            &accepted.message_id_hex,
+        ),
+    )
     .await
     .expect("one restored send publishes after real group hydration");
     assert_eq!(
@@ -374,4 +494,535 @@ async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
     );
     restarted.shutdown_and_close().await.unwrap();
     relay.shutdown();
+}
+
+/// Best-effort push-registration gossip must wait behind startup drain so a
+/// stalled push publish cannot preempt or block eligible durable local sends
+/// during startup, then complete once startup settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_durable_send_does_not_wait_for_pending_push_registration_gossip() {
+    use secondary_retry_scheduler_tests::{
+        PacedNovelDeliveryConfig, PacedNovelDeliveryStream, active_group_subscription,
+        hold_startup, setup_continuous_delivery_catch_up_fixture,
+    };
+    let (_dir, _, relay, app, chat_group, events, texts) =
+        setup_continuous_delivery_catch_up_fixture(128).await;
+    let _push_group = solo_group_on_relays(
+        &app,
+        "alice",
+        "push gossip group",
+        Some(vec!["wss://index.example".into()]),
+    )
+    .await;
+    arm_pending_push_share_for_single_group(&app, "alice", &chat_group);
+    relay
+        .block_indexer_publish
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Keep startup drain active on the inbox subscription while answering group
+    // EOSE so paced group deliveries run bounded startup slices.
+    relay.hold_replies(Some(|subscription, _| {
+        matches!(
+            subscription,
+            transport_nostr_adapter::NostrSubscription::AccountInbox { .. }
+        )
+    }));
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    let barrier = hold_startup(&runtime).await;
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let (respond, mut network_settled) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::NetworkStartupSettled { respond })
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
+        .await
+        .unwrap();
+    barrier.wait().await;
+    timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while !relay
+            .accepted_subscriptions()
+            .iter()
+            .any(|subscription| subscription.carries_group(&chat_group))
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+    relay.replies_handled().await;
+    let (endpoint, subscription_id) = active_group_subscription(&relay, &chat_group);
+    let chat_group_hex = hex::encode(chat_group.as_slice());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
+        app: app.clone(),
+        relay: relay.clone(),
+        endpoint,
+        subscription_id,
+        group_id_hex: chat_group_hex.clone(),
+        events,
+        batch_texts: texts.into_iter().collect(),
+        initial_sent: 0,
+        first_sent: Some(started.clone()),
+    });
+
+    // Wait past RetryWork::PushRegistration's 25ms test base delay (two 35ms
+    // delivery ticks) so a push retry timer fires while startup drain is active.
+    let published_during_startup = timeout(Duration::from_secs(5), async {
+        started.notified().await;
+        let accepted = runtime
+            .submit_text(
+                "alice",
+                &chat_group,
+                "durable during push gossip".into(),
+                "startup-push-gossip-token".into(),
+            )
+            .await
+            .unwrap();
+        let source = wait_for_local_send_published_event(
+            &app,
+            &mut updates,
+            "alice",
+            &chat_group,
+            &accepted.message_id_hex,
+        )
+        .await;
+        (
+            accepted,
+            source,
+            matches!(
+                network_settled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            app.has_pending_push_registration_work("alice").unwrap(),
+        )
+    })
+    .await;
+
+    producer.stop().await;
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+
+    if published_during_startup.is_err() {
+        relay
+            .block_indexer_publish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        relay.indexer_publish_release.notify_waiters();
+        runtime.shutdown_and_close().await.unwrap();
+    }
+    let (accepted, source, still_starting, push_still_pending) = published_during_startup
+        .expect("durable send must not stall behind pending startup push-registration gossip");
+    assert!(
+        still_starting,
+        "durable send must publish before startup drain settles"
+    );
+    assert!(
+        push_still_pending,
+        "push-registration gossip must stay deferred until startup drain settles"
+    );
+    assert!(relay.published_event_ids().contains(&source));
+
+    timeout(Duration::from_secs(5), network_settled)
+        .await
+        .expect("startup settles once the relay goes quiet")
+        .unwrap();
+    timeout(Duration::from_secs(5), relay.wait_for_indexer_publish())
+        .await
+        .expect("parked push-registration retry runs after startup settles");
+    relay
+        .block_indexer_publish
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    relay.indexer_publish_release.notify_waiters();
+    timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while app.has_pending_push_registration_work("alice").unwrap() {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("pending push-registration gossip completes after release");
+
+    let completed = runtime
+        .local_send_status("alice", &chat_group, "startup-push-gossip-token")
+        .unwrap();
+    let Some(crate::LocalSendStatus::Completed(summary)) = completed else {
+        panic!("expected completed durable send, got {completed:?}");
+    };
+    assert_eq!(summary.published, 1);
+    assert_eq!(summary.message_ids, vec![accepted.message_id_hex]);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Worker reconnect must arm pending push-registration gossip asynchronously
+/// instead of awaiting it inline ahead of durable local sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_durable_send_does_not_wait_for_pending_push_registration_gossip() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    relay.connect_relays(&["wss://relay.example"]).await;
+    let chat_group = solo_group(&app, &alice.label, "chat group").await;
+    let _push_group = solo_group_on_relays(
+        &app,
+        &alice.label,
+        "push gossip group",
+        Some(vec!["wss://index.example".into()]),
+    )
+    .await;
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut updates = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+    runtime
+        .accounts()
+        .wait_for_account_network_startup_to_settle(&alice.label)
+        .await
+        .unwrap();
+
+    arm_pending_push_share_for_single_group(&app, &alice.label, &chat_group);
+    relay
+        .block_indexer_publish
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let commands = runtime
+        .accounts()
+        .worker_commands(&alice.label)
+        .await
+        .unwrap();
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await {
+                Some(MarmotAppEvent::AccountError(error))
+                    if error.account_id_hex == alice.account_id_hex
+                        && error.message.starts_with("runtime receive failed") =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    panic!("runtime events closed before receive failure");
+                }
+            }
+        }
+    })
+    .await
+    .expect("consumer exit enters worker reconnect loop");
+
+    let accepted = runtime
+        .submit_text(
+            &alice.label,
+            &chat_group,
+            "durable across reconnect".into(),
+            "reconnect-push-gossip-token".into(),
+        )
+        .await
+        .unwrap();
+    let (respond, _rx) = oneshot::channel();
+    let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+
+    let published = timeout(
+        Duration::from_secs(5),
+        wait_for_local_send_published_event(
+            &app,
+            &mut updates,
+            &alice.label,
+            &chat_group,
+            &accepted.message_id_hex,
+        ),
+    )
+    .await;
+    if published.is_err() {
+        relay
+            .block_indexer_publish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        relay.indexer_publish_release.notify_waiters();
+        runtime.shutdown_and_close().await.unwrap();
+    }
+    let source = published
+        .expect("durable send must not wait for inline push-registration retry on reconnect");
+    assert!(relay.published_event_ids().contains(&source));
+    timeout(Duration::from_secs(5), relay.wait_for_indexer_publish())
+        .await
+        .expect("deferred push-registration retry runs after reconnect");
+    relay
+        .block_indexer_publish
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    relay.indexer_publish_release.notify_waiters();
+    timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while app
+            .has_pending_push_registration_work(&alice.label)
+            .unwrap()
+        {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("pending push-registration gossip completes after release");
+
+    crate::worker_fences::worker_round_trip(&runtime, &alice.label)
+        .await
+        .unwrap();
+    let completed = runtime
+        .local_send_status(&alice.label, &chat_group, "reconnect-push-gossip-token")
+        .unwrap();
+    let Some(crate::LocalSendStatus::Completed(summary)) = completed else {
+        panic!("expected completed durable send after reconnect, got {completed:?}");
+    };
+    assert_eq!(summary.published, 1);
+    assert_eq!(summary.message_ids, vec![accepted.message_id_hex]);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Durable admission-to-execution wait is recorded separately from execution
+/// time, includes an intentionally required FIFO/safety wait, and keeps all
+/// private identifiers out of telemetry snapshots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_send_records_queue_wait_separately_from_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("queue-wait-owner")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app =
+        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+    let group = solo_group(&app, &account.label, "queue wait group").await;
+    let group_hex = hex::encode(group.as_slice());
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    let hold = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(hold.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), hold.wait())
+        .await
+        .expect("startup sync reaches required safety barrier");
+
+    let token = "measured-queue-wait-token";
+    let body = "measured queue wait body";
+    let accepted = runtime
+        .submit_text(&account.label, &group, body.into(), token.into())
+        .await
+        .unwrap();
+
+    let during_wait = runtime.app_performance_snapshot();
+    assert_eq!(queue_snapshot(&runtime).in_flight, 1);
+    assert_eq!(queue_snapshot(&runtime).successes, 0);
+    assert_eq!(during_wait.outbound_message_queue_wait.attempts, 0);
+    assert_eq!(
+        runtime_op_snapshot(&runtime, RuntimeOp::SendExecution).started,
+        0
+    );
+    assert_eq!(during_wait.outbound_message_send.attempts, 0);
+
+    // Hold the required startup safety barrier for a measurable monotonic
+    // interval so the queue-wait histogram captures it separately from send.
+    sleep(Duration::from_millis(80)).await;
+    hold.wait().await;
+
+    let summary = timeout(
+        Duration::from_secs(5),
+        wait_for_local_send_completed(
+            &app,
+            &runtime,
+            &mut events,
+            &account.label,
+            &group,
+            token,
+            &accepted.message_id_hex,
+        ),
+    )
+    .await
+    .expect("durable send completes once required barrier releases");
+    assert_eq!(summary.published, 1);
+    assert_eq!(summary.message_ids, vec![accepted.message_id_hex.clone()]);
+
+    let snapshot = runtime.app_performance_snapshot();
+    let send_queue = runtime_op_snapshot(&runtime, RuntimeOp::SendQueue);
+    let send_exec = runtime_op_snapshot(&runtime, RuntimeOp::SendExecution);
+    assert_eq!(send_queue.started, 1);
+    assert_eq!(send_queue.successes, 1);
+    assert_eq!(send_queue.in_flight, 0);
+    assert_eq!(send_queue.cancelled, 0);
+    assert_eq!(send_exec.started, 1);
+    assert_eq!(send_exec.successes, 1);
+    assert_eq!(send_exec.in_flight, 0);
+    assert_eq!(snapshot.outbound_message_queue_wait.attempts, 1);
+    assert_eq!(snapshot.outbound_message_queue_wait.successes, 1);
+    assert!(
+        snapshot.outbound_message_queue_wait.duration_ms.sum_ms >= 60,
+        "queue wait must include the held required barrier: {:?}",
+        snapshot.outbound_message_queue_wait.duration_ms
+    );
+    assert_eq!(snapshot.outbound_message_send.attempts, 1);
+    assert_eq!(snapshot.outbound_message_send.successes, 1);
+    assert!(
+        snapshot.outbound_message_send.duration_ms.sum_ms
+            < snapshot.outbound_message_queue_wait.duration_ms.sum_ms,
+        "execution time ({:?}) must remain separate from queue wait ({:?})",
+        snapshot.outbound_message_send.duration_ms,
+        snapshot.outbound_message_queue_wait.duration_ms
+    );
+
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    for secret in [
+        account.label.as_str(),
+        account.account_id_hex.as_str(),
+        group_hex.as_str(),
+        accepted.message_id_hex.as_str(),
+        token,
+        body,
+    ] {
+        assert!(
+            !encoded.contains(secret),
+            "telemetry snapshot must remain privacy-safe"
+        );
+    }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// A durable send targeting a group that fails hydration and enters quarantine
+/// during startup must never publish unsafely and must not stall a subsequent
+/// durable send targeting a healthy group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quarantined_group_durable_send_does_not_publish_or_stall_healthy_group_during_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (damaged, healthy, _unrelated) = {
+        let setup = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        let damaged = solo_group(&setup, &alice.label, "damaged").await;
+        let healthy = solo_group(&setup, &alice.label, "healthy").await;
+        let unrelated = solo_group(&setup, &alice.label, "unrelated").await;
+        // Corrupt the stored protocol profile so on-demand hydration fails and
+        // quarantines this group during startup.
+        let storage = setup.account_storage(&alice.label).unwrap();
+        let mut record = storage.get_group(&damaged).unwrap();
+        assert_ne!(
+            record.protocol_profile,
+            cgka_traits::group::ProtocolProfile::Legacy
+        );
+        record.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
+        storage.put_group(&record).unwrap();
+        (damaged, healthy, unrelated)
+    };
+
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_dev_startup_hydration_batch_delay_ms(30_000),
+    )
+    .with_test_relay_client(relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
+
+    let published_before = relay.published_event_ids();
+    let damaged_accepted = runtime
+        .submit_text(
+            &alice.label,
+            &damaged,
+            "unsafe group send".into(),
+            "damaged-startup-token".into(),
+        )
+        .await
+        .unwrap();
+    let healthy_accepted = runtime
+        .submit_text(
+            &alice.label,
+            &healthy,
+            "healthy group send".into(),
+            "healthy-startup-token".into(),
+        )
+        .await
+        .unwrap();
+
+    let healthy_source = timeout(
+        Duration::from_secs(5),
+        wait_for_local_send_published_event(
+            &app,
+            &mut events,
+            &alice.label,
+            &healthy,
+            &healthy_accepted.message_id_hex,
+        ),
+    )
+    .await
+    .expect("healthy group's durable send must publish without waiting for held hydration or being stalled by a quarantined predecessor");
+
+    // Fence through the worker during held hydration (unhydrated_group_count
+    // runs inline in the hydration loop behind the finished send turn).
+    let still_unhydrated = timeout(
+        Duration::from_secs(5),
+        runtime.unhydrated_group_count_for_test(&alice.label),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        still_unhydrated, 1,
+        "only the two targeted groups should have been attempted during held startup hydration"
+    );
+
+    let new_publishes: Vec<String> = relay
+        .published_event_ids()
+        .into_iter()
+        .skip(published_before.len())
+        .collect();
+    assert_eq!(
+        new_publishes,
+        vec![healthy_source],
+        "only the healthy group's durable send may reach the relay"
+    );
+    assert!(matches!(
+        runtime
+            .local_send_status(&alice.label, &damaged, "damaged-startup-token")
+            .unwrap(),
+        Some(crate::LocalSendStatus::Rejected)
+    ));
+    let damaged_row = app
+        .timeline_message(
+            &alice.label,
+            &hex::encode(damaged.as_slice()),
+            &damaged_accepted.message_id_hex,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        damaged_row.invalidation_status.as_deref(),
+        Some(crate::LOCAL_PUBLISH_FAILED_REASON)
+    );
+    assert!(damaged_row.source_message_id_hex.is_none());
+    assert_eq!(
+        runtime
+            .quarantined_groups(&alice.label)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|group| group.group_id_hex)
+            .collect::<Vec<_>>(),
+        vec![hex::encode(damaged.as_slice())]
+    );
+    let healthy_status = runtime
+        .local_send_status(&alice.label, &healthy, "healthy-startup-token")
+        .unwrap();
+    let Some(crate::LocalSendStatus::Completed(summary)) = healthy_status else {
+        panic!("expected healthy durable send to complete, got {healthy_status:?}");
+    };
+    assert_eq!(summary.published, 1);
+    assert_eq!(summary.message_ids, vec![healthy_accepted.message_id_hex]);
+    runtime.shutdown_and_close().await.unwrap();
 }

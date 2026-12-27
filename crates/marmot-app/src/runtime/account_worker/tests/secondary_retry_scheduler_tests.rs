@@ -189,7 +189,7 @@ fn register_probe(
     probe
 }
 
-async fn hold_startup(runtime: &crate::MarmotAppRuntime) -> Arc<tokio::sync::Barrier> {
+pub(super) async fn hold_startup(runtime: &crate::MarmotAppRuntime) -> Arc<tokio::sync::Barrier> {
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -473,7 +473,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
     );
 }
 
-async fn setup_continuous_delivery_catch_up_fixture(
+pub(super) async fn setup_continuous_delivery_catch_up_fixture(
     message_count: usize,
 ) -> (
     tempfile::TempDir,
@@ -551,7 +551,7 @@ async fn setup_continuous_delivery_catch_up_fixture(
     )
 }
 
-fn active_group_subscription(
+pub(super) fn active_group_subscription(
     relay: &ScriptedPushRelayClient,
     group: &GroupId,
 ) -> (cgka_traits::TransportEndpoint, String) {
@@ -572,19 +572,19 @@ fn active_group_subscription(
 const CONTINUOUS_DELIVERY_TICK: Duration = Duration::from_millis(35);
 const CONTINUOUS_DELIVERY_MAX_IN_FLIGHT: usize = 6;
 
-struct PacedNovelDeliveryConfig {
-    app: MarmotApp,
-    relay: Arc<ScriptedPushRelayClient>,
-    endpoint: cgka_traits::TransportEndpoint,
-    subscription_id: String,
-    group_id_hex: String,
-    events: Vec<transport_nostr_peeler::NostrTransportEvent>,
-    batch_texts: std::collections::HashSet<String>,
-    initial_sent: usize,
-    first_sent: Option<Arc<tokio::sync::Notify>>,
+pub(super) struct PacedNovelDeliveryConfig {
+    pub(super) app: MarmotApp,
+    pub(super) relay: Arc<ScriptedPushRelayClient>,
+    pub(super) endpoint: cgka_traits::TransportEndpoint,
+    pub(super) subscription_id: String,
+    pub(super) group_id_hex: String,
+    pub(super) events: Vec<transport_nostr_peeler::NostrTransportEvent>,
+    pub(super) batch_texts: std::collections::HashSet<String>,
+    pub(super) initial_sent: usize,
+    pub(super) first_sent: Option<Arc<tokio::sync::Notify>>,
 }
 
-struct PacedNovelDeliveryStream {
+pub(super) struct PacedNovelDeliveryStream {
     stop: Arc<std::sync::atomic::AtomicBool>,
     sent: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
@@ -600,7 +600,7 @@ impl PacedNovelDeliveryStream {
     /// preempted under heavy CPU load (#4083). If catch-up fails to yield between
     /// slices, it keeps ingesting and the stream drains the full budget before the
     /// blocked command can run.
-    fn spawn(config: PacedNovelDeliveryConfig) -> Self {
+    pub(super) fn spawn(config: PacedNovelDeliveryConfig) -> Self {
         let PacedNovelDeliveryConfig {
             app,
             relay,
@@ -667,11 +667,11 @@ impl PacedNovelDeliveryStream {
         Self { stop, sent, task }
     }
 
-    fn sent_count(&self) -> usize {
+    pub(super) fn sent_count(&self) -> usize {
         self.sent.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    async fn stop(self) -> usize {
+    pub(super) async fn stop(self) -> usize {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.task.await.unwrap();
         self.sent.load(std::sync::atomic::Ordering::Acquire)
