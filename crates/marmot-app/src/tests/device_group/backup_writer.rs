@@ -1898,9 +1898,34 @@ async fn the_runtime_writes_a_due_backup() {
             .any(|run| run.backup_id == old_run),
         "eligible facts reported before workers must reach preparation"
     );
+    let history_dispatch_count = |rt: &MarmotAppRuntime| {
+        rt.app_performance_snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|s| {
+                s.operation == crate::RuntimePerformanceOperation::WorkerMaintenanceHistoryDispatch
+            })
+            .expect("WorkerMaintenanceHistoryDispatch is exported")
+            .completed
+    };
+    let wait_for_history_dispatch_after = |rt: &MarmotAppRuntime, before: u64| {
+        let rt = rt.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while history_dispatch_count(&rt) <= before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker ran scheduled history dispatch");
+        }
+    };
     tokio::time::timeout(Duration::from_secs(10), upload.entered())
         .await
         .unwrap();
+    // Drain the worker's startup HistoryDispatch while the upload is held so
+    // each later condition-update or media-completion wake is accounted for.
+    wait_for_history_dispatch_after(&runtime, 0).await;
     // The pass is already admitted and held at real I/O. Both callers join
     // it; the following command is a FIFO barrier proving their admission.
     let mut completion = Box::pin(runtime.run_due_backup_pass("alice"));
@@ -1914,6 +1939,7 @@ async fn the_runtime_writes_a_due_backup() {
         "held pass completed before serialized settlement: {pending:?}"
     );
     drop(cancelled_waiter);
+    let before_close = history_dispatch_count(&runtime);
     runtime
         .set_runtime_backup_background_conditions(false, false)
         .unwrap();
@@ -1922,6 +1948,8 @@ async fn the_runtime_writes_a_due_backup() {
     assert!(futures::poll!(&mut after_false).is_pending());
     runtime.backup_settings("alice").await.unwrap();
     assert!(futures::poll!(&mut after_false).is_pending());
+    wait_for_history_dispatch_after(&runtime, before_close).await;
+    let before_release = history_dispatch_count(&runtime);
     relay.fail_publishes_of_kind(KIND_BACKUP_POINTER);
     upload.release();
     assert_eq!(
@@ -1938,10 +1966,13 @@ async fn the_runtime_writes_a_due_backup() {
             .unwrap(),
         FinishedAttempt
     );
+    wait_for_history_dispatch_after(&runtime, before_release).await;
     assert_eq!(ledger.backup_schedule().unwrap().failed_passes, 1);
     assert!(pointer_event(&relay, &words.public).is_none());
-    // Retry the retained backup through ordinary due admission. Consume the
-    // eligible report while not due, so the explicit call owns admission.
+    // Retry the retained backup through ordinary due admission. Drain the
+    // scheduled HistoryDispatch wake from the eligible report while not due
+    // (re-arming it to ANY_TIME), so the explicit call owns admission instead
+    // of racing the background dispatch (mdk#5024).
     relay.allow_all_publish_kinds();
     ledger
         .schedule_backup_pass(BackupSchedule {
@@ -1949,9 +1980,11 @@ async fn the_runtime_writes_a_due_backup() {
             failed_passes: 0,
         })
         .unwrap();
+    let before_reopen = history_dispatch_count(&runtime);
     runtime
         .set_runtime_backup_background_conditions(true, true)
         .unwrap();
+    wait_for_history_dispatch_after(&runtime, before_reopen).await;
     assert_eq!(
         runtime.run_due_backup_pass("alice").await.unwrap(),
         NotStarted
@@ -1959,13 +1992,17 @@ async fn the_runtime_writes_a_due_backup() {
     ledger
         .schedule_backup_pass(BackupSchedule::default())
         .unwrap();
+    let before_retry = history_dispatch_count(&runtime);
     assert_eq!(
         runtime.run_due_backup_pass("alice").await.unwrap(),
         FinishedAttempt
     );
+    wait_for_history_dispatch_after(&runtime, before_retry).await;
+    let before_reclose = history_dispatch_count(&runtime);
     runtime
         .set_runtime_backup_background_conditions(false, false)
         .unwrap();
+    wait_for_history_dispatch_after(&runtime, before_reclose).await;
     let listed = pointer(&relay, &words.public);
     assert_eq!(listed.len(), 1);
     assert_eq!(
@@ -1995,14 +2032,20 @@ async fn the_runtime_writes_a_due_backup() {
             failed_passes: 0,
         })
         .unwrap();
+    let before_replace_open = history_dispatch_count(&runtime);
     runtime
         .set_runtime_backup_background_conditions(true, true)
         .unwrap();
+    wait_for_history_dispatch_after(&runtime, before_replace_open).await;
     assert_eq!(
         runtime.run_due_backup_pass("alice").await.unwrap(),
         NotStarted
     );
+    let before_restart = history_dispatch_count(&runtime);
     runtime.restart_account(&account_id).await.unwrap();
+    // Drain the replacement worker's startup HistoryDispatch while not due so
+    // the explicit call below owns the cleanup pass.
+    wait_for_history_dispatch_after(&runtime, before_restart).await;
     ledger
         .schedule_backup_pass(BackupSchedule::default())
         .unwrap();
