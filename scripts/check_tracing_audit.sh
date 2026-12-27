@@ -19,7 +19,28 @@ fi
 out="${CARGO_TARGET_DIR:-target}/tracing-audit"
 mkdir -p "$out"
 # The audit finds the workspace root from env!("CARGO_MANIFEST_DIR"), which
-# cargo would set for the simulator crate.
-CARGO_MANIFEST_DIR="$PWD/$crate" rustc --edition "$edition" --test \
-    -o "$out/tracing_audit" "$crate/tests/tracing_audit.rs"
-"$out/tracing_audit" "$@"
+# cargo would set for the simulator crate. Derive the binary filename directly
+# from rustc version, edition, manifest path, and source contents so concurrent
+# checkouts sharing CARGO_TARGET_DIR never race on a shared filename or stamp.
+rustc_version="$(rustc -V)"
+hash_cmd() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    else
+        shasum -a 256 | awk '{print $1}'
+    fi
+}
+cache_key="$(
+    {
+        printf '%s\0%s\0%s\0' "$rustc_version" "$edition" "$PWD/$crate"
+        cat "$crate/tests/tracing_audit.rs"
+    } | hash_cmd
+)"
+bin="$out/tracing_audit-${cache_key:0:16}"
+if [[ ! -x "$bin" ]]; then
+    tmp_bin="$bin.$$.tmp"
+    CARGO_MANIFEST_DIR="$PWD/$crate" rustc --edition "$edition" --test \
+        -o "$tmp_bin" "$crate/tests/tracing_audit.rs"
+    mv -f "$tmp_bin" "$bin"
+fi
+"$bin" "$@"
