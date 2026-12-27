@@ -1412,6 +1412,29 @@ fn stop_recovery_runner<'a>(
     })
 }
 
+/// Stop what runs beside the worker's writer, on a stop sent to this worker
+/// alone. An `Err` means its manager is gone, so nothing is settled. Push
+/// triggers are cancelled first, so none fires while the rest is waited for.
+async fn stop_worker_runs(
+    stop: Result<(), oneshot::error::RecvError>,
+    client: &mut AppClient,
+    publish: WorkerEvents<'_>,
+    push_trigger_runs: &mut push_triggers::PushTriggerRuns,
+    welcome_runs: &mut welcome_runs::WelcomeRuns,
+    fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
+    recovery_runner: &mut Option<SpawnedRunner>,
+) {
+    push_trigger_runs.cancel();
+    if stop.is_ok() {
+        welcome_runs.stop(client).await;
+        fanout_tail_runs.cancel_and_join(Some(client)).await;
+        // Leaving the loop, announce what the stop settled.
+        publish.welcome_deliveries(client);
+        client.finish_audit_recording();
+    }
+    stop_recovery_runner(recovery_runner, client).await;
+}
+
 async fn run_app_runtime_account_worker(
     runtime: AccountWorkerRuntime,
     host_commands: HostCommandReceivers,
@@ -2038,7 +2061,25 @@ async fn run_app_runtime_account_worker(
     } else {
         None
     };
+    // The stop sent to this worker alone, once a wait below took it up.
+    let mut stopped = None;
     'worker: loop {
+        if let Some(stop) = stopped {
+            client.open_read_state_unit();
+            crate::client::boxed(|| {
+                stop_worker_runs(
+                    stop,
+                    &mut client,
+                    publish,
+                    &mut push_trigger_runs,
+                    &mut welcome_runs,
+                    &mut fanout_tail_runs,
+                    &mut recovery_runner,
+                )
+            })
+            .await;
+            break 'worker;
+        }
         let startup_draining = active_catch_up
             .as_ref()
             .is_some_and(|active| active.startup);
@@ -2529,17 +2570,8 @@ async fn run_app_runtime_account_worker(
                 break 'worker;
             }
             stop = &mut shutdown => {
-                client.open_read_state_unit();
-                push_trigger_runs.cancel();
-                if stop.is_ok() {
-                    welcome_runs.stop(&mut client).await;
-                    fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                    // Leaving the loop, announce what the stop settled.
-                    publish.welcome_deliveries(&mut client);
-                    client.finish_audit_recording();
-                }
-                stop_recovery_runner(&mut recovery_runner, &mut client).await;
-                break 'worker;
+                stopped = Some(stop);
+                continue 'worker;
             }
             // Give due scheduled jobs a fair turn after a bounded burst of
             // higher-priority wakes, commands or deliveries so the biased
@@ -3075,6 +3107,7 @@ async fn run_app_runtime_account_worker(
                                                 active,
                                                 &mut commands,
                                                 &mut pending,
+                                                &mut push_trigger_runs,
                                                 Some(&mut shutdown),
                                                 AccountWorkerCatchUpContext {
                                                     app: &app,
@@ -3100,15 +3133,9 @@ async fn run_app_runtime_account_worker(
                                                 &mut local_submission_retry_at,
                                             );
                                         }
-                                        if let Some(stop) = outcome.worker_stopped {
-                                            if stop.is_ok() {
-                                                welcome_runs.stop(&mut client).await;
-                                                fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                                                publish.welcome_deliveries(&mut client);
-                                                client.finish_audit_recording();
-                                            }
-                                            stop_recovery_runner(&mut recovery_runner, &mut client).await;
-                                            break 'worker;
+                                        if outcome.worker_stopped.is_some() {
+                                            stopped = outcome.worker_stopped;
+                                            continue 'worker;
                                         }
                                     }
                                 }
@@ -3394,6 +3421,7 @@ async fn run_app_runtime_account_worker(
                         active,
                         &mut commands,
                         &mut pending,
+                        &mut push_trigger_runs,
                         Some(&mut shutdown),
                         AccountWorkerCatchUpContext {
                             app: &app,
@@ -3434,15 +3462,9 @@ async fn run_app_runtime_account_worker(
                     client.has_pending_runtime_group_subscription_refresh(),
                     &command_tx,
                 );
-                if let Some(stop) = outcome.worker_stopped {
-                    if stop.is_ok() {
-                        welcome_runs.stop(&mut client).await;
-                        fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                        publish.welcome_deliveries(&mut client);
-                        client.finish_audit_recording();
-                    }
-                    stop_recovery_runner(&mut recovery_runner, &mut client).await;
-                    break 'worker;
+                if outcome.worker_stopped.is_some() {
+                    stopped = outcome.worker_stopped;
+                    continue 'worker;
                 }
             }
             received = client.receive_next_delivery(), if !client.has_pending_effect_projections() && active_catch_up.is_none() => {
@@ -5832,6 +5854,7 @@ async fn run_account_worker_catch_up_slice(
     mut active: ActiveCatchUp,
     commands: &mut WorkerInbox,
     pending: &mut VecDeque<QueuedCommand>,
+    push_trigger_runs: &mut push_triggers::PushTriggerRuns,
     mut shutdown: Option<&mut oneshot::Receiver<()>>,
     context: AccountWorkerCatchUpContext<'_>,
 ) -> CatchUpSliceOutcome {
@@ -5854,7 +5877,10 @@ async fn run_account_worker_catch_up_slice(
     let yield_signal = Arc::new(crate::client::DrainYieldSignal::default());
     let mut lifecycle_shutdown = context.lifecycle.subscribe_shutdown();
     let mut shutdown_triggered = *lifecycle_shutdown.borrow();
+    // After a stop the sync can still wait for relays. The push triggers are
+    // cancelled wherever the stop is found, so none fires until it ends.
     if shutdown_triggered {
+        push_trigger_runs.cancel();
         yield_signal.trigger_immediate();
     }
     let mut worker_stopped = None;
@@ -5927,6 +5953,7 @@ async fn run_account_worker_catch_up_slice(
                     result = &mut sync => break result,
                     _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown), if !shutdown_triggered => {
                         shutdown_triggered = true;
+                        push_trigger_runs.cancel();
                         yield_signal.trigger_immediate();
                         None
                     }
@@ -5937,6 +5964,7 @@ async fn run_account_worker_catch_up_slice(
                         }
                     }, if shutdown.is_some() && worker_stopped.is_none() => {
                         worker_stopped = Some(stop);
+                        push_trigger_runs.cancel();
                         yield_signal.trigger_immediate();
                         None
                     }
@@ -14349,7 +14377,7 @@ mod tests {
         GroupId::new(vec![byte])
     }
 
-    fn media_http_context(
+    pub(super) fn media_http_context(
         limit: usize,
     ) -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
         let (tx, rx) = mpsc::unbounded_channel();

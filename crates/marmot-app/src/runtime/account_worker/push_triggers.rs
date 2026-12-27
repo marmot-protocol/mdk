@@ -172,9 +172,18 @@ impl Drop for PushTriggerRuns {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::media_http_context;
+    use super::super::{
+        AccountWorkerCatchUpContext, ActiveCatchUp, RuntimeEventSender, RuntimeSharedServices,
+        WorkerEvents, WorkerInbox, WorkerUnitGauge, run_account_worker_catch_up_slice,
+        stop_worker_runs,
+    };
     use super::*;
     use crate::client::push::triggers::{
-        TRIGGER_RETRY_FRESHNESS_TTL, TriggerFollowUp, TriggerRetryMode,
+        TRIGGER_RETRY_BACKOFFS, TRIGGER_RETRY_FRESHNESS_TTL, TriggerFollowUp, TriggerRetryMode,
+    };
+    use crate::client::welcome_waves::{
+        StartedWelcomeWave, WelcomeWaveResults, WelcomeWaveRun, WelcomeWaveTail,
     };
     use async_trait::async_trait;
     use cgka_traits::{
@@ -186,6 +195,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
     use transport_nostr_adapter::{
         NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
     };
@@ -365,6 +375,168 @@ mod tests {
             1,
             "retired task must be aborted and joined by end()"
         );
+    }
+
+    /// Alice's client, a trigger whose retry waits for its first delay, and the
+    /// relay it would go to.
+    struct WaitingRetry {
+        account_id_hex: String,
+        relay: Arc<crate::tests::ScriptedPushRelayClient>,
+        client: AppClient,
+        runs: PushTriggerRuns,
+        trigger: NostrTransportEvent,
+        _dir: tempfile::TempDir,
+    }
+
+    impl WaitingRetry {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let account_id_hex = crate::AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap()
+                .account_id_hex;
+            let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+            let app = crate::MarmotApp::with_relay(dir.path(), "wss://push.example")
+                .with_test_relay_client(relay.clone());
+            let mut client = app.client("alice").await.unwrap();
+            let trigger = dummy_gift_wrap(0);
+            let retry = client.prepare_trigger_retry(
+                &account_id_hex,
+                &"cc".repeat(32),
+                vec!["wss://push.example".to_owned()].into(),
+                trigger.clone(),
+                TriggerRetryMode::AfterTransientFailure {
+                    permanently_failed_endpoints: Vec::new(),
+                },
+                TokioInstant::now(),
+            );
+            client.push_triggers.queue_retry(retry);
+            let mut runs = PushTriggerRuns::default();
+            runs.adopt(&mut client);
+            Self {
+                account_id_hex,
+                relay,
+                client,
+                runs,
+                trigger,
+                _dir: dir,
+            }
+        }
+
+        fn was_sent(&self) -> bool {
+            self.relay.attempted_events().contains(&self.trigger)
+        }
+    }
+
+    async fn pass_all_retry_times() {
+        for delay in TRIGGER_RETRY_BACKOFFS {
+            tokio::time::advance(delay).await;
+        }
+    }
+
+    /// L2: a stop sent to the worker alone cancels the retries before it waits
+    /// for anything. One that falls due while a Welcome wave still ends sends
+    /// nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_cancels_retries_before_it_waits_for_a_welcome_wave() {
+        let mut waiting = WaitingRetry::new().await;
+        // Its task runs on a thread of its own, where an abort does not end it.
+        let (started, wave_started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        waiting
+            .client
+            .started_welcome_waves
+            .push(StartedWelcomeWave {
+                run: WelcomeWaveRun(tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = held.recv();
+                    WelcomeWaveResults {
+                        completed: Vec::new(),
+                        remaining: None,
+                    }
+                })),
+                message_ids: Vec::new(),
+                tail: WelcomeWaveTail::Released,
+            });
+        wave_started.recv().unwrap();
+
+        let (events, _) = RuntimeEventSender::channel(1);
+        let mut welcome_runs = Default::default();
+        let mut fanout_tail_runs = Default::default();
+        let mut recovery_runner = None;
+        {
+            let mut stop = std::pin::pin!(stop_worker_runs(
+                Ok(()),
+                &mut waiting.client,
+                WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
+                &mut waiting.runs,
+                &mut welcome_runs,
+                &mut fanout_tail_runs,
+                &mut recovery_runner,
+            ));
+            assert!(futures::poll!(stop.as_mut()).is_pending());
+            pass_all_retry_times().await;
+            release.send(()).unwrap();
+            stop.await;
+        }
+
+        assert!(!waiting.was_sent());
+    }
+
+    /// L2: a stop can find the worker in a catch-up whose sync still waits for
+    /// relays. A retry that falls due before that sync ends sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_cancels_retries_before_a_catch_up_ends() {
+        for whole_runtime in [false, true] {
+            let mut waiting = WaitingRetry::new().await;
+            let app = waiting.client.app.clone();
+            let shared = RuntimeSharedServices::default();
+            let sync = Arc::new(tokio::sync::Barrier::new(2));
+            shared.set_next_catch_up_barrier(&waiting.account_id_hex, sync.clone());
+            let (events, _) = RuntimeEventSender::channel(1);
+            let (_host, receiver) = mpsc::channel(1);
+            let (mut commands, _own) = WorkerInbox::new(receiver);
+            let mut pending = VecDeque::new();
+            let (stop, mut shutdown) = oneshot::channel();
+            let lifecycle = shared.lifecycle();
+            let unit = WorkerUnitGauge::default();
+            let (media_http, _done) = media_http_context(1);
+            {
+                let mut catch_up = std::pin::pin!(run_account_worker_catch_up_slice(
+                    &mut waiting.client,
+                    ActiveCatchUp::start(oneshot::channel().0, shared.observer.performance(), 0),
+                    &mut commands,
+                    &mut pending,
+                    &mut waiting.runs,
+                    Some(&mut shutdown),
+                    AccountWorkerCatchUpContext {
+                        app: &app,
+                        lifecycle: &lifecycle,
+                        publish: WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
+                        shared: &shared,
+                        unit: &unit,
+                        media_http: &media_http,
+                        sign_in_held: false,
+                        local_submission_due: false,
+                        local_submission_service_owed: false,
+                        local_submission_retry_at: TokioInstant::now(),
+                    },
+                ));
+                assert!(futures::poll!(catch_up.as_mut()).is_pending());
+                sync.wait().await;
+                if whole_runtime {
+                    lifecycle.begin_shutdown();
+                } else {
+                    stop.send(()).unwrap();
+                }
+                assert!(futures::poll!(catch_up.as_mut()).is_pending());
+                pass_all_retry_times().await;
+                sync.wait().await;
+                catch_up.await;
+            }
+
+            assert!(!waiting.was_sent(), "whole runtime: {whole_runtime}");
+        }
     }
 
     /// Regression for #4668: when push-server `kind 10050` discovery is queued
