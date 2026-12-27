@@ -3377,6 +3377,9 @@ impl<S: StorageProvider> Engine<S> {
     )> {
         use marmot_forensics::{MessageArtifactKind, RecipientExpectation, RecipientScope};
 
+        if !self.recorder.is_enabled() {
+            return Vec::new();
+        }
         let membership_epoch = self
             .audit_group_context_snapshot(group_id)
             .and_then(|ctx| ctx.epoch);
@@ -5894,6 +5897,9 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
     ) -> Option<AuditGroupContext> {
+        if !self.recorder.is_enabled() {
+            return None;
+        }
         let group = self.live_group_record(group_id).ok()?;
         Some(AuditGroupContext {
             epoch: Some(group.epoch.0),
