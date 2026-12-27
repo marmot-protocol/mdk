@@ -2673,6 +2673,24 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                 self.assertEqual(suites[0]["id"], "core")
                 self.assertIn("steps.core.outcome == 'failure'", suites[1]["if"])
 
+    def test_miri_job_runs_nightly_miri_over_pure_rust_suites(self) -> None:
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        job = doc["jobs"]["miri"]
+        steps = job["steps"]
+        checkout = steps[0]
+        self.assertTrue(str(checkout.get("uses", "")).startswith("actions/checkout@"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        script = "\n".join(str(step.get("run", "")) for step in steps)
+        self.assertRegex(script, r"rustup toolchain install nightly .*--component miri,rust-src")
+        suites = [step for step in steps if "cargo +nightly miri test" in str(step.get("run"))]
+        self.assertEqual(len(suites), 2)
+        self.assertEqual(suites[0]["id"], "leaf")
+        self.assertIn("steps.leaf.outcome == 'failure'", suites[1]["if"])
+        for crate in ("marmot-markdown", "marmot-pairing", "cgka-traits", "cgka-engine"):
+            self.assertIn(f"-p {crate}", script)
+        for suite in suites:
+            self.assertIn("--locked", suite["run"])
+
 
 def _load_workflow_yaml(rel_path: str) -> dict:
     path = ROOT / rel_path

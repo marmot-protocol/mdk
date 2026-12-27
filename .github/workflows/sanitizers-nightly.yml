@@ -157,6 +157,66 @@ jobs:
             --lib \
             -E 'test(/teardown|shutdown|terminal_close|storage_close/)'
 
+  miri:
+    name: Miri (pure-Rust crates and cgka-engine decision modules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      # The `miri` component is only distributed on the Rust nightly channel.
+      - name: Install Rust nightly toolchain with miri and rust-src
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri --version
+
+      # Pure-Rust crates without C FFI (secp256k1/SQLCipher/OpenSSL) or host
+      # syscalls. Skip quadratic-input `*_linear` stress tests in marmot-markdown
+      # and the 32 KiB JSON stress test in cgka-traits that dominate interpreter time.
+      - name: Run Miri on pure-Rust leaf crates
+        id: leaf
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          status=0
+          cargo +nightly miri test --locked --lib -p marmot-markdown -- --skip _linear || status=1
+          cargo +nightly miri test --locked --lib -p marmot-pairing || status=1
+          cargo +nightly miri test --locked --lib -p cgka-traits -- --skip recovery_codec_strict_package || status=1
+          exit "$status"
+
+      # Pure-Rust in-memory cgka-engine unit modules (no SQLite, tempfile,
+      # SystemTime/clock_gettime, scrypt, or slow ML-DSA keygen/combinatorial tests).
+      - name: Run Miri on pure-Rust cgka-engine unit modules
+        if: ${{ success() || steps.leaf.outcome == 'failure' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test --locked --lib -p cgka-engine -- \
+            auto_committer:: \
+            bounded_id_set:: \
+            change_generation:: \
+            commit_class:: \
+            conformance_snapshot:: \
+            convergence:: \
+            convergence_input:: \
+            device_tag:: \
+            engine_metrics:: \
+            epoch_manager:: \
+            group_context_view:: \
+            group_state_changes:: \
+            invitation_admission:: \
+            own_commit_intent:: \
+            roster_key_binding:: \
+            wire_format::tests::application_data_wire:: \
+            --skip distributed_convergence:: \
+            --skip scoring_once_selects_and_traces_like_rescoring_every_comparison \
+            --skip pq_device_group_signs_and_finds_own_mldsa44_tag
+
   cargo-mutants:
     name: Targeted cargo-mutants (${{ matrix.target.label }})
     runs-on: ubuntu-latest
