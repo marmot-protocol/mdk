@@ -3133,6 +3133,15 @@ async fn run_app_runtime_account_worker(
                                                 &mut local_submission_retry_at,
                                             );
                                         }
+                                        if active_catch_up.is_none()
+                                            && outcome.worker_stopped.is_none()
+                                            && !lifecycle.is_stopping()
+                                        {
+                                            scheduled_push_retry.observe_pending(
+                                                client.has_pending_push_registration_work(),
+                                                &command_tx,
+                                            );
+                                        }
                                         if outcome.worker_stopped.is_some() {
                                             stopped = outcome.worker_stopped;
                                             continue 'worker;
@@ -3462,6 +3471,15 @@ async fn run_app_runtime_account_worker(
                     client.has_pending_runtime_group_subscription_refresh(),
                     &command_tx,
                 );
+                if active_catch_up.is_none()
+                    && outcome.worker_stopped.is_none()
+                    && !lifecycle.is_stopping()
+                {
+                    scheduled_push_retry.observe_pending(
+                        client.has_pending_push_registration_work(),
+                        &command_tx,
+                    );
+                }
                 if outcome.worker_stopped.is_some() {
                     stopped = outcome.worker_stopped;
                     continue 'worker;
@@ -6115,11 +6133,6 @@ async fn run_account_worker_catch_up_slice(
         }));
     } else {
         pending.append(&mut deferred);
-    }
-    if !active.startup && retry_after_response && !stopped {
-        client
-            .retry_pending_push_registration_shares_best_effort()
-            .await;
     }
     CatchUpSliceOutcome {
         active: None,

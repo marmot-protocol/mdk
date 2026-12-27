@@ -56,8 +56,9 @@ point, show network progress separately, and let later relay events refresh or r
 received during initial catch-up are deferred and replayed in order once the live client is ready. While an owned
 comparison's network request runs outside the worker, an empty deferred queue permits both direct sends and durable
 local submissions to use the live client. Durable submissions retain the same completion, retry and projection path
-as steady-state sends; they do not bypass an earlier deferred command. Automatic push-registration gossip after startup
-or a receive/recovery pass arms the durable retry timer rather than awaiting the gossip batch before servicing sends.
+as steady-state sends; they do not bypass an earlier deferred command. Automatic push-registration gossip after startup, worker reconnect, catch-up, or a receive/recovery pass arms the
+durable retry timer (and retries firing during startup drain wait until the drain settles) rather than awaiting the
+gossip batch before servicing sends.
 Inline activation, KeyPackage maintenance, explicit push commands and a running scheduled push retry can still delay
 sends.
 
