@@ -24,14 +24,19 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use nostr_sdk::prelude::Url;
 use serde_json::Value;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
+use tokio_tungstenite::{accept_async, client_async, tungstenite::Message};
 
 /// Kinds a production relay accepts in an explicit `kinds` list.
 pub const PRODUCTION_ALLOWED_KINDS: [u64; 11] =
@@ -422,9 +427,110 @@ impl Shared {
     }
 }
 
+/// Loopback TCP wrapper that disables Nagle and rearms Linux `TCP_QUICKACK`
+/// after every read, preventing 40 ms delayed-ACK stalls against peers whose
+/// own sockets leave Nagle enabled (such as `LocalRelay` or default SDK tests).
+struct QuickAckTcp(TcpStream);
+
+impl QuickAckTcp {
+    fn new(tcp: TcpStream) -> Self {
+        let _ = tcp.set_nodelay(true);
+        Self(tcp)
+    }
+}
+
+impl AsyncRead for QuickAckTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        #[cfg(target_os = "linux")]
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.0).poll_read(cx, buf);
+        #[cfg(target_os = "linux")]
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            let _ = socket2::SockRef::from(&self.0).set_tcp_quickack(true);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for QuickAckTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+async fn connect_upstream_tcp(upstream: &str) -> io::Result<QuickAckTcp> {
+    let parsed = Url::parse(upstream).map_err(io::Error::other)?;
+    if parsed.scheme() != "ws" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "LimitRelay only proxies plain ws:// upstreams",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "upstream missing host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "upstream missing port"))?;
+    Ok(QuickAckTcp::new(TcpStream::connect((host, port)).await?))
+}
+
+#[derive(Default)]
+struct SharedState {
+    inner: Mutex<Shared>,
+    stats_notify: Notify,
+}
+
+impl SharedState {
+    fn read<R>(&self, f: impl FnOnce(&Shared) -> R) -> R {
+        f(&self.inner.lock().unwrap())
+    }
+
+    fn mutate<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
+        let result = {
+            let mut guard = self.inner.lock().unwrap();
+            f(&mut guard)
+        };
+        self.stats_notify.notify_waiters();
+        result
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.stats_notify.notified()
+    }
+}
+
 pub struct LimitRelay {
     url: String,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<SharedState>,
     drop_tx: watch::Sender<u64>,
 }
 
@@ -448,7 +554,7 @@ impl LimitRelay {
     pub async fn start(upstream: String, config: LimitConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(SharedState::default());
         let (drop_tx, _) = watch::channel(0_u64);
         let accept_shared = shared.clone();
         let accept_drop = drop_tx.clone();
@@ -461,21 +567,23 @@ impl LimitRelay {
                 let mut drop_rx = accept_drop.subscribe();
                 drop_rx.mark_unchanged();
                 tokio::spawn(async move {
-                    let Ok(client) = accept_async(stream).await else {
+                    let Ok(client) = accept_async(QuickAckTcp::new(stream)).await else {
                         return;
                     };
-                    let Ok((relay, _)) = connect_async(&upstream).await else {
+                    let Ok(upstream_tcp) = connect_upstream_tcp(&upstream).await else {
                         return;
                     };
-                    let connection = {
-                        let mut shared = shared.lock().unwrap();
+                    let Ok((relay, _)) = client_async(&upstream, upstream_tcp).await else {
+                        return;
+                    };
+                    let connection = shared.mutate(|shared| {
                         shared.states.push(ConnectionState::default());
                         shared.stats.connections.push(ConnectionStats {
                             open: true,
                             ..ConnectionStats::default()
                         });
                         shared.states.len() - 1
-                    };
+                    });
                     let (mut client_write, mut client_read) = client.split();
                     let (mut relay_write, mut relay_read) = relay.split();
                     loop {
@@ -483,7 +591,7 @@ impl LimitRelay {
                             _ = drop_rx.changed() => break,
                             frame = client_read.next() => {
                                 let Some(Ok(message)) = frame else { break };
-                                let delay = shared.lock().unwrap().client_delay;
+                                let delay = shared.read(|shared| shared.client_delay);
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
                                 }
@@ -578,12 +686,13 @@ impl LimitRelay {
                             }
                         }
                     }
-                    let mut shared = shared.lock().unwrap();
-                    shared.states[connection] = ConnectionState::default();
-                    let conn = &mut shared.stats.connections[connection];
-                    conn.open = false;
-                    conn.active = 0;
-                    conn.neg_active = 0;
+                    shared.mutate(|shared| {
+                        shared.states[connection] = ConnectionState::default();
+                        let conn = &mut shared.stats.connections[connection];
+                        conn.open = false;
+                        conn.active = 0;
+                        conn.neg_active = 0;
+                    });
                     // Dropping both halves here abruptly ends the client and
                     // upstream sockets, as a relay restart or network drop would.
                 });
@@ -601,17 +710,18 @@ impl LimitRelay {
     }
 
     pub fn stats(&self) -> LimitStats {
-        self.shared.lock().unwrap().stats.clone()
+        self.shared.read(|shared| shared.stats.clone())
     }
 
     /// Simulate a round trip of about `delay` on every connection.
     pub fn set_client_delay(&self, delay: Duration) {
-        self.shared.lock().unwrap().client_delay = delay;
+        self.shared.mutate(|shared| shared.client_delay = delay);
     }
 
     /// Refuse the next `count` otherwise-valid REQs with `reason::RATE_LIMITED`.
     pub fn rate_limit_next_reqs(&self, count: usize) {
-        self.shared.lock().unwrap().rate_limit_next_reqs = count;
+        self.shared
+            .mutate(|shared| shared.rate_limit_next_reqs = count);
     }
 
     /// Forward the next `events` upstream EVENT frames, across connections,
@@ -619,89 +729,123 @@ impl LimitRelay {
     /// closes an `ids` REQ it served): replies cut off mid-stream, left
     /// waiting for an end that never comes.
     pub fn stall_after_events(&self, events: usize) {
-        let mut shared = self.shared.lock().unwrap();
-        shared.stall_after_events = Some(events);
-        shared.stats.events_before_stall = 0;
-        shared.stats.stalled_frames = 0;
+        self.shared.mutate(|shared| {
+            shared.stall_after_events = Some(events);
+            shared.stats.events_before_stall = 0;
+            shared.stats.stalled_frames = 0;
+        });
     }
 
     /// Drop the next `events` upstream EVENT frames that answer a REQ naming
     /// exact ids, across connections, and still forward its EOSE: a relay
     /// that listed an id over NIP-77 and then withheld it.
     pub fn withhold_id_fetch_events(&self, events: usize) {
-        let mut shared = self.shared.lock().unwrap();
-        shared.withhold_id_events = events;
-        shared.stats.withheld_id_events = 0;
+        self.shared.mutate(|shared| {
+            shared.withhold_id_events = events;
+            shared.stats.withheld_id_events = 0;
+        });
     }
 
     /// End the next `count` upstream EOSE frames, across connections, with a
     /// NIP-67 `auth` hint, events forwarded unchanged: a relay that may hold
     /// events back until the client authenticates.
     pub fn auth_hint_next_eoses(&self, count: usize) {
-        let mut shared = self.shared.lock().unwrap();
-        shared.auth_hint_eoses = count;
-        shared.stats.auth_hints = 0;
+        self.shared.mutate(|shared| {
+            shared.auth_hint_eoses = count;
+            shared.stats.auth_hints = 0;
+        });
     }
 
     /// Send each EVENT frame of an exact-id REQ `copies` times (1 restores
     /// single frames), as a relay that repeats itself would.
     pub fn repeat_id_fetch_events(&self, copies: usize) {
-        let mut shared = self.shared.lock().unwrap();
-        shared.id_event_copies = copies;
-        shared.stats.repeated_id_events = 0;
+        self.shared.mutate(|shared| {
+            shared.id_event_copies = copies;
+            shared.stats.repeated_id_events = 0;
+        });
     }
 
     /// Switch the injected NEG behaviour for every connection.
     pub fn set_neg_fault(&self, fault: NegFault) {
-        self.shared.lock().unwrap().neg_fault = Some(fault);
+        self.shared.mutate(|shared| shared.neg_fault = Some(fault));
     }
 
     /// Abruptly end every open client connection (and its upstream socket).
     pub fn drop_all_connections(&self) {
-        self.shared.lock().unwrap().stats.forced_drops += 1;
+        self.shared.mutate(|shared| shared.stats.forced_drops += 1);
         self.drop_tx.send_modify(|generation| *generation += 1);
     }
 
-    /// Poll the stats until `condition` holds or `timeout` passes. Returns
+    /// Wait until `condition` holds on the stats or `timeout` passes. Returns
     /// whether it held.
     pub async fn wait_for(
         &self,
         timeout: Duration,
         mut condition: impl FnMut(&LimitStats) -> bool,
     ) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.shared.notified();
+            tokio::pin!(notified);
+            // Register before reading stats so a concurrent mutation between
+            // the read and the await still wakes this waiter.
+            notified.as_mut().enable();
             if condition(&self.stats()) {
                 return true;
             }
-            if Instant::now() >= deadline {
-                return false;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return condition(&self.stats());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// Wait until the REQ count has not changed for `quiet`, or `timeout`.
+    /// Wait until connection and subscription activity has not changed for
+    /// `quiet`, or `timeout` passes.
     pub async fn wait_quiet(&self, quiet: Duration, timeout: Duration) -> LimitStats {
-        let deadline = Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
         let mut last = self.stats();
-        let mut last_change = Instant::now();
+        let mut quiet_until = (started + quiet).min(deadline);
         loop {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let notified = self.shared.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let now = self.stats();
-            if now.total_reqs != last.total_reqs
-                || now.closes != last.closes
-                || now.active_now() != last.active_now()
-                || now.open_connections() != last.open_connections()
-            {
-                last_change = Instant::now();
+            if activity_changed(&last, &now) {
+                last = now;
+                let now_instant = tokio::time::Instant::now();
+                if now_instant >= deadline {
+                    return last;
+                }
+                quiet_until = (now_instant + quiet).min(deadline);
+                continue;
             }
             last = now;
-            if last_change.elapsed() >= quiet || Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= quiet_until {
                 return last;
+            }
+            if tokio::time::timeout_at(quiet_until, notified)
+                .await
+                .is_err()
+            {
+                let now = self.stats();
+                let now_instant = tokio::time::Instant::now();
+                if now_instant < deadline && activity_changed(&last, &now) {
+                    last = now;
+                    quiet_until = (now_instant + quiet).min(deadline);
+                    continue;
+                }
+                return now;
             }
         }
     }
+}
+
+fn activity_changed(previous: &LimitStats, current: &LimitStats) -> bool {
+    current.total_reqs != previous.total_reqs
+        || current.closes != previous.closes
+        || current.active_now() != previous.active_now()
+        || current.open_connections() != previous.open_connections()
 }
 
 fn filter_kinds(filter: &Value) -> Vec<u64> {
@@ -769,7 +913,7 @@ fn filter_violation(
 }
 
 fn inspect_client_frame(
-    shared: &Mutex<Shared>,
+    shared: &SharedState,
     config: &LimitConfig,
     connection: usize,
     text: &str,
@@ -777,266 +921,267 @@ fn inspect_client_frame(
     let Ok(Value::Array(frame)) = serde_json::from_str::<Value>(text) else {
         return Verdict::Forward;
     };
-    let Some(verb) = frame.first().and_then(Value::as_str) else {
+    if frame.first().and_then(Value::as_str).is_none() {
         return Verdict::Forward;
-    };
+    }
     let id = frame
         .get(1)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let mut shared = shared.lock().unwrap();
-    let shared = &mut *shared;
-    match verb {
-        "REQ" => {
-            let filters = frame.get(2..).unwrap_or_default();
-            shared.stats.total_reqs += 1;
-            shared.stats.connections[connection].reqs += 1;
-            shared.stats.max_filters_seen = shared.stats.max_filters_seen.max(filters.len());
-            let already_active = shared.states[connection].active.contains(&id);
-            if already_active {
-                shared.stats.reqs_with_active_id += 1;
-            }
-            let mut violation = filter_violation(
-                filters,
-                config,
-                &mut shared.stats.max_kinds_seen,
-                &mut shared.stats.max_tag_keys_seen,
-                &mut shared.stats.disallowed_kinds_seen,
-            );
-            shared.stats.max_tag_values_seen = shared
-                .stats
-                .max_tag_values_seen
-                .max(max_tag_values(filters));
-            if violation.is_none()
-                && !already_active
-                && shared.counted(connection, config) >= config.max_subscriptions
-            {
-                violation = Some(reason::TOO_MANY_SUBSCRIPTIONS);
-            }
-            if violation.is_none() && shared.rate_limit_next_reqs > 0 {
-                shared.rate_limit_next_reqs -= 1;
-                violation = Some(reason::RATE_LIMITED);
-            }
-            let outcome = match violation {
-                None if already_active => ReqOutcome::Replaced,
-                None => ReqOutcome::Accepted,
-                Some(reason) => ReqOutcome::Rejected(reason),
-            };
-            shared.stats.req_log.push(ReqRecord {
-                at: Instant::now(),
-                connection,
-                subscription_id: id.clone(),
-                filters: filters.len(),
-                outcome: outcome.clone(),
-            });
-            match violation {
-                None => {
-                    shared.stats.accepted_reqs += 1;
-                    shared.states[connection].active.insert(id.clone());
-                    shared.refresh(connection);
-                    let mut frame = frame;
-                    let mut clamped = false;
-                    let hinted = config.eose_hints && frame.len() == 3;
-                    shared.states[connection].hinted.remove(&id);
-                    if frame
-                        .iter()
-                        .skip(2)
-                        .any(|filter| filter.get("ids").is_some())
-                    {
-                        shared.states[connection].id_fetches.insert(id.clone());
-                    } else {
-                        shared.states[connection].id_fetches.remove(&id);
-                    }
-                    for filter in frame.iter_mut().skip(2) {
-                        if let Some(default) = config.req_default_limit
-                            && filter.get("limit").is_none()
+    shared.mutate(|shared| {
+        match frame.first().and_then(Value::as_str).unwrap_or_default() {
+            "REQ" => {
+                let filters = frame.get(2..).unwrap_or_default();
+                shared.stats.total_reqs += 1;
+                shared.stats.connections[connection].reqs += 1;
+                shared.stats.max_filters_seen = shared.stats.max_filters_seen.max(filters.len());
+                let already_active = shared.states[connection].active.contains(&id);
+                if already_active {
+                    shared.stats.reqs_with_active_id += 1;
+                }
+                let mut violation = filter_violation(
+                    filters,
+                    config,
+                    &mut shared.stats.max_kinds_seen,
+                    &mut shared.stats.max_tag_keys_seen,
+                    &mut shared.stats.disallowed_kinds_seen,
+                );
+                shared.stats.max_tag_values_seen = shared
+                    .stats
+                    .max_tag_values_seen
+                    .max(max_tag_values(filters));
+                if violation.is_none()
+                    && !already_active
+                    && shared.counted(connection, config) >= config.max_subscriptions
+                {
+                    violation = Some(reason::TOO_MANY_SUBSCRIPTIONS);
+                }
+                if violation.is_none() && shared.rate_limit_next_reqs > 0 {
+                    shared.rate_limit_next_reqs -= 1;
+                    violation = Some(reason::RATE_LIMITED);
+                }
+                let outcome = match violation {
+                    None if already_active => ReqOutcome::Replaced,
+                    None => ReqOutcome::Accepted,
+                    Some(reason) => ReqOutcome::Rejected(reason),
+                };
+                shared.stats.req_log.push(ReqRecord {
+                    at: Instant::now(),
+                    connection,
+                    subscription_id: id.clone(),
+                    filters: filters.len(),
+                    outcome: outcome.clone(),
+                });
+                match violation {
+                    None => {
+                        shared.stats.accepted_reqs += 1;
+                        shared.states[connection].active.insert(id.clone());
+                        shared.refresh(connection);
+                        let mut frame = frame;
+                        let mut clamped = false;
+                        let hinted = config.eose_hints && frame.len() == 3;
+                        shared.states[connection].hinted.remove(&id);
+                        if frame
+                            .iter()
+                            .skip(2)
+                            .any(|filter| filter.get("ids").is_some())
                         {
-                            filter["limit"] = Value::from(default);
-                            clamped = true;
+                            shared.states[connection].id_fetches.insert(id.clone());
+                        } else {
+                            shared.states[connection].id_fetches.remove(&id);
                         }
-                        let limit = filter.get("limit").and_then(Value::as_u64);
-                        shared.stats.max_req_limit_seen =
-                            shared.stats.max_req_limit_seen.max(limit.unwrap_or(0));
-                        if let Some(clamp) = config.req_limit_clamp
-                            && limit.is_none_or(|limit| limit > clamp)
-                        {
-                            filter["limit"] = Value::from(clamp);
-                            shared.stats.clamped_filters += 1;
-                            clamped = true;
-                        }
-                        if hinted {
-                            let limit = filter.get("limit").and_then(Value::as_u64);
-                            if let Some(limit) = limit {
-                                filter["limit"] = Value::from(limit + 1);
+                        for filter in frame.iter_mut().skip(2) {
+                            if let Some(default) = config.req_default_limit
+                                && filter.get("limit").is_none()
+                            {
+                                filter["limit"] = Value::from(default);
                                 clamped = true;
                             }
-                            shared.states[connection]
-                                .hinted
-                                .insert(id.clone(), HintedReq { limit, sent: 0 });
+                            let limit = filter.get("limit").and_then(Value::as_u64);
+                            shared.stats.max_req_limit_seen =
+                                shared.stats.max_req_limit_seen.max(limit.unwrap_or(0));
+                            if let Some(clamp) = config.req_limit_clamp
+                                && limit.is_none_or(|limit| limit > clamp)
+                            {
+                                filter["limit"] = Value::from(clamp);
+                                shared.stats.clamped_filters += 1;
+                                clamped = true;
+                            }
+                            if hinted {
+                                let limit = filter.get("limit").and_then(Value::as_u64);
+                                if let Some(limit) = limit {
+                                    filter["limit"] = Value::from(limit + 1);
+                                    clamped = true;
+                                }
+                                shared.states[connection]
+                                    .hinted
+                                    .insert(id.clone(), HintedReq { limit, sent: 0 });
+                            }
+                        }
+                        if clamped {
+                            Verdict::ForwardRewritten(Value::Array(frame).to_string())
+                        } else {
+                            Verdict::Forward
                         }
                     }
-                    if clamped {
-                        Verdict::ForwardRewritten(Value::Array(frame).to_string())
-                    } else {
-                        Verdict::Forward
-                    }
-                }
-                Some(reason) => {
-                    *shared.stats.rejections.entry(reason).or_default() += 1;
-                    shared.stats.connections[connection].rejected += 1;
-                    // A refused replacement ends the subscription it replaced.
-                    let upstream = shared.states[connection]
-                        .active
-                        .remove(&id)
-                        .then(|| serde_json::json!(["CLOSE", id]).to_string());
-                    shared.refresh(connection);
-                    let reply = match config.reject_style {
-                        RejectStyle::Closed => serde_json::json!(["CLOSED", id, reason]),
-                        RejectStyle::Notice => serde_json::json!(["NOTICE", reason]),
-                    };
-                    Verdict::Refuse {
-                        reply: reply.to_string(),
-                        upstream,
+                    Some(reason) => {
+                        *shared.stats.rejections.entry(reason).or_default() += 1;
+                        shared.stats.connections[connection].rejected += 1;
+                        // A refused replacement ends the subscription it replaced.
+                        let upstream = shared.states[connection]
+                            .active
+                            .remove(&id)
+                            .then(|| serde_json::json!(["CLOSE", id]).to_string());
+                        shared.refresh(connection);
+                        let reply = match config.reject_style {
+                            RejectStyle::Closed => serde_json::json!(["CLOSED", id, reason]),
+                            RejectStyle::Notice => serde_json::json!(["NOTICE", reason]),
+                        };
+                        Verdict::Refuse {
+                            reply: reply.to_string(),
+                            upstream,
+                        }
                     }
                 }
             }
-        }
-        "CLOSE" if id.starts_with(FLUSH_PREFIX) => {
-            shared.stats.flushes.insert(id);
-            Verdict::Swallow
-        }
-        "CLOSE" => {
-            shared.stats.closes += 1;
-            shared.stats.connections[connection].closes += 1;
-            shared.states[connection].hinted.remove(&id);
-            if !shared.states[connection].active.remove(&id) {
-                shared.stats.closes_unknown += 1;
+            "CLOSE" if id.starts_with(FLUSH_PREFIX) => {
+                shared.stats.flushes.insert(id);
+                Verdict::Swallow
             }
-            shared.refresh(connection);
-            Verdict::Forward
-        }
-        "NEG-OPEN" => {
-            shared.stats.neg_opens += 1;
-            shared.stats.connections[connection].neg_opens += 1;
-            let filters = frame.get(2..3).unwrap_or_default();
-            let neg_limit = filters
-                .first()
-                .and_then(|f| f.get("limit"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            shared.stats.neg_max_limit_seen = shared.stats.neg_max_limit_seen.max(neg_limit);
-            // A same-id NEG-OPEN replaces (frees) the earlier session.
-            let replaced = shared.states[connection].neg.remove(&id);
-            let mut violation = filter_violation(
-                filters,
-                config,
-                &mut shared.stats.neg_max_kinds_seen,
-                &mut shared.stats.max_tag_keys_seen,
-                &mut shared.stats.neg_disallowed_kinds_seen,
-            );
-            if violation.is_none() && neg_limit > NEG_MAX_LIMIT {
-                violation = Some(reason::MALFORMED);
+            "CLOSE" => {
+                shared.stats.closes += 1;
+                shared.stats.connections[connection].closes += 1;
+                shared.states[connection].hinted.remove(&id);
+                if !shared.states[connection].active.remove(&id) {
+                    shared.stats.closes_unknown += 1;
+                }
+                shared.refresh(connection);
+                Verdict::Forward
             }
-            let over_cap = shared.neg_counted(connection, config) >= config.max_neg_sessions
-                || (config.neg_counts_toward_limit
-                    && shared.counted(connection, config) >= config.max_subscriptions);
-            if violation.is_none() && over_cap {
-                violation = Some(reason::TOO_MANY_NEG);
-            }
-            let fault = shared.neg_fault.unwrap_or(NegFault::None);
-            let refusal = match violation {
-                // Parse errors and the cap answer with a NOTICE, no session id.
-                Some(reason) => {
-                    *shared.stats.neg_rejections.entry(reason).or_default() += 1;
-                    if reason == reason::TOO_MANY_NEG {
-                        shared.stats.neg_cap_notices += 1;
+            "NEG-OPEN" => {
+                shared.stats.neg_opens += 1;
+                shared.stats.connections[connection].neg_opens += 1;
+                let filters = frame.get(2..3).unwrap_or_default();
+                let neg_limit = filters
+                    .first()
+                    .and_then(|f| f.get("limit"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                shared.stats.neg_max_limit_seen = shared.stats.neg_max_limit_seen.max(neg_limit);
+                // A same-id NEG-OPEN replaces (frees) the earlier session.
+                let replaced = shared.states[connection].neg.remove(&id);
+                let mut violation = filter_violation(
+                    filters,
+                    config,
+                    &mut shared.stats.neg_max_kinds_seen,
+                    &mut shared.stats.max_tag_keys_seen,
+                    &mut shared.stats.neg_disallowed_kinds_seen,
+                );
+                if violation.is_none() && neg_limit > NEG_MAX_LIMIT {
+                    violation = Some(reason::MALFORMED);
+                }
+                let over_cap = shared.neg_counted(connection, config) >= config.max_neg_sessions
+                    || (config.neg_counts_toward_limit
+                        && shared.counted(connection, config) >= config.max_subscriptions);
+                if violation.is_none() && over_cap {
+                    violation = Some(reason::TOO_MANY_NEG);
+                }
+                let fault = shared.neg_fault.unwrap_or(NegFault::None);
+                let refusal = match violation {
+                    // Parse errors and the cap answer with a NOTICE, no session id.
+                    Some(reason) => {
+                        *shared.stats.neg_rejections.entry(reason).or_default() += 1;
+                        if reason == reason::TOO_MANY_NEG {
+                            shared.stats.neg_cap_notices += 1;
+                        }
+                        let notice = if reason == reason::TOO_MANY_NEG {
+                            reason.to_owned()
+                        } else {
+                            format!("ERROR: bad msg: {reason}")
+                        };
+                        serde_json::json!(["NOTICE", notice])
                     }
-                    let notice = if reason == reason::TOO_MANY_NEG {
-                        reason.to_owned()
-                    } else {
-                        format!("ERROR: bad msg: {reason}")
-                    };
-                    serde_json::json!(["NOTICE", notice])
+                    // No session opens on the relay, so none is counted.
+                    None if fault == NegFault::MalformedReply => {
+                        shared.stats.malformed_neg_replies += 1;
+                        serde_json::json!(["NEG-MSG", id, "zz"])
+                    }
+                    None if fault == NegFault::UnknownCmdOnOpen => {
+                        serde_json::json!(["NOTICE", "ERROR: bad msg: unknown cmd"])
+                    }
+                    None if matches!(fault, NegFault::ErrOnOpen | NegFault::ErrOnOpenWith(_)) => {
+                        let reason = match fault {
+                            NegFault::ErrOnOpenWith(reason) => reason,
+                            _ => "blocked: injected refusal",
+                        };
+                        *shared
+                            .stats
+                            .neg_rejections
+                            .entry("injected NEG-ERR")
+                            .or_default() += 1;
+                        serde_json::json!(["NEG-ERR", id, reason])
+                    }
+                    None => {
+                        shared.states[connection].neg.insert(id.clone());
+                        shared.refresh(connection);
+                        return match fault {
+                            NegFault::SilentOpen => Verdict::Swallow,
+                            NegFault::StallAfterReply
+                            | NegFault::FingerprintLoop
+                            | NegFault::ErrAfterReply => Verdict::Fingerprint(id),
+                            _ => Verdict::Forward,
+                        };
+                    }
+                };
+                shared.refresh(connection);
+                Verdict::Refuse {
+                    reply: refusal.to_string(),
+                    upstream: replaced.then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
                 }
-                // No session opens on the relay, so none is counted.
-                None if fault == NegFault::MalformedReply => {
-                    shared.stats.malformed_neg_replies += 1;
-                    serde_json::json!(["NEG-MSG", id, "zz"])
-                }
-                None if fault == NegFault::UnknownCmdOnOpen => {
-                    serde_json::json!(["NOTICE", "ERROR: bad msg: unknown cmd"])
-                }
-                None if matches!(fault, NegFault::ErrOnOpen | NegFault::ErrOnOpenWith(_)) => {
-                    let reason = match fault {
-                        NegFault::ErrOnOpenWith(reason) => reason,
-                        _ => "blocked: injected refusal",
-                    };
-                    *shared
-                        .stats
-                        .neg_rejections
-                        .entry("injected NEG-ERR")
-                        .or_default() += 1;
-                    serde_json::json!(["NEG-ERR", id, reason])
-                }
-                None => {
-                    shared.states[connection].neg.insert(id.clone());
-                    shared.refresh(connection);
-                    return match fault {
-                        NegFault::SilentOpen => Verdict::Swallow,
-                        NegFault::StallAfterReply
-                        | NegFault::FingerprintLoop
-                        | NegFault::ErrAfterReply => Verdict::Fingerprint(id),
-                        _ => Verdict::Forward,
-                    };
-                }
-            };
-            shared.refresh(connection);
-            Verdict::Refuse {
-                reply: refusal.to_string(),
-                upstream: replaced.then(|| serde_json::json!(["NEG-CLOSE", id]).to_string()),
             }
-        }
-        "NEG-MSG"
-            if shared.neg_fault == Some(NegFault::StallAfterReply)
-                && shared.states[connection].neg.contains(&id) =>
-        {
-            shared.stats.neg_fingerprint_rounds += 1;
-            Verdict::Swallow
-        }
-        "NEG-MSG"
-            if shared.neg_fault == Some(NegFault::ErrAfterReply)
-                && shared.states[connection].neg.remove(&id) =>
-        {
-            shared.stats.neg_fingerprint_rounds += 1;
-            shared.refresh(connection);
-            Verdict::Refuse {
-                reply: serde_json::json!(["NEG-ERR", id, "blocked: injected refusal"]).to_string(),
-                // The fingerprint never reached the upstream relay.
-                upstream: None,
+            "NEG-MSG"
+                if shared.neg_fault == Some(NegFault::StallAfterReply)
+                    && shared.states[connection].neg.contains(&id) =>
+            {
+                shared.stats.neg_fingerprint_rounds += 1;
+                Verdict::Swallow
             }
-        }
-        "NEG-MSG"
-            if shared.neg_fault == Some(NegFault::FingerprintLoop)
-                && shared.states[connection].neg.contains(&id) =>
-        {
-            shared.stats.neg_fingerprint_rounds += 1;
-            Verdict::Fingerprint(id)
-        }
-        "NEG-CLOSE" => {
-            shared.stats.neg_closes += 1;
-            if !shared.states[connection].neg.remove(&id) {
-                shared.stats.neg_closes_unknown += 1;
+            "NEG-MSG"
+                if shared.neg_fault == Some(NegFault::ErrAfterReply)
+                    && shared.states[connection].neg.remove(&id) =>
+            {
+                shared.stats.neg_fingerprint_rounds += 1;
+                shared.refresh(connection);
+                Verdict::Refuse {
+                    reply: serde_json::json!(["NEG-ERR", id, "blocked: injected refusal"])
+                        .to_string(),
+                    // The fingerprint never reached the upstream relay.
+                    upstream: None,
+                }
             }
-            shared.refresh(connection);
-            Verdict::Forward
+            "NEG-MSG"
+                if shared.neg_fault == Some(NegFault::FingerprintLoop)
+                    && shared.states[connection].neg.contains(&id) =>
+            {
+                shared.stats.neg_fingerprint_rounds += 1;
+                Verdict::Fingerprint(id)
+            }
+            "NEG-CLOSE" => {
+                shared.stats.neg_closes += 1;
+                if !shared.states[connection].neg.remove(&id) {
+                    shared.stats.neg_closes_unknown += 1;
+                }
+                shared.refresh(connection);
+                Verdict::Forward
+            }
+            _ => Verdict::Forward,
         }
-        _ => Verdict::Forward,
-    }
+    })
 }
 
 /// Account for one upstream frame.
-fn inspect_relay_frame(shared: &Mutex<Shared>, connection: usize, text: &str) -> RelayVerdict {
+fn inspect_relay_frame(shared: &SharedState, connection: usize, text: &str) -> RelayVerdict {
     let Ok(Value::Array(frame)) = serde_json::from_str::<Value>(text) else {
         return RelayVerdict::Forward;
     };
@@ -1044,72 +1189,77 @@ fn inspect_relay_frame(shared: &Mutex<Shared>, connection: usize, text: &str) ->
     let Some(id) = frame.get(1).and_then(Value::as_str) else {
         return RelayVerdict::Forward;
     };
-    let mut shared = shared.lock().unwrap();
-    if let Some(budget) = shared.stall_after_events
-        && matches!(verb, "EVENT" | "EOSE" | "CLOSED")
-    {
-        if shared.stats.events_before_stall >= budget {
-            shared.stats.stalled_frames += 1;
-            return RelayVerdict::Drop;
-        }
-        if verb == "EVENT" {
-            shared.stats.events_before_stall += 1;
-        }
-    }
-    match verb {
-        "EVENT" => {
-            if shared.withhold_id_events > 0 && shared.states[connection].id_fetches.contains(id) {
-                shared.withhold_id_events -= 1;
-                shared.stats.withheld_id_events += 1;
+    shared.mutate(|shared| {
+        if let Some(budget) = shared.stall_after_events
+            && matches!(verb, "EVENT" | "EOSE" | "CLOSED")
+        {
+            if shared.stats.events_before_stall >= budget {
+                shared.stats.stalled_frames += 1;
                 return RelayVerdict::Drop;
             }
-            if shared.id_event_copies > 1 && shared.states[connection].id_fetches.contains(id) {
-                shared.stats.repeated_id_events += 1;
-                return RelayVerdict::Repeat(shared.id_event_copies);
+            if verb == "EVENT" {
+                shared.stats.events_before_stall += 1;
             }
-            if let Some(req) = shared.states[connection].hinted.get_mut(id) {
-                req.sent += 1;
-                if req.limit.is_some_and(|limit| req.sent > limit) {
+        }
+        match verb {
+            "EVENT" => {
+                if shared.withhold_id_events > 0
+                    && shared.states[connection].id_fetches.contains(id)
+                {
+                    shared.withhold_id_events -= 1;
+                    shared.stats.withheld_id_events += 1;
                     return RelayVerdict::Drop;
                 }
+                if shared.id_event_copies > 1 && shared.states[connection].id_fetches.contains(id) {
+                    shared.stats.repeated_id_events += 1;
+                    return RelayVerdict::Repeat(shared.id_event_copies);
+                }
+                if let Some(req) = shared.states[connection].hinted.get_mut(id) {
+                    req.sent += 1;
+                    if req.limit.is_some_and(|limit| req.sent > limit) {
+                        return RelayVerdict::Drop;
+                    }
+                }
             }
-        }
-        // EOSE does not end a live subscription; only CLOSED does.
-        "EOSE" => {
-            if shared.auth_hint_eoses > 0 {
-                shared.auth_hint_eoses -= 1;
-                shared.stats.auth_hints += 1;
+            // EOSE does not end a live subscription; only CLOSED does.
+            "EOSE" => {
+                if shared.auth_hint_eoses > 0 {
+                    shared.auth_hint_eoses -= 1;
+                    shared.stats.auth_hints += 1;
+                    shared.states[connection].hinted.remove(id);
+                    return RelayVerdict::Rewrite(
+                        serde_json::json!(["EOSE", id, ["auth"]]).to_string(),
+                    );
+                }
+                if let Some(req) = shared.states[connection].hinted.remove(id) {
+                    let hint = if req.limit.is_some_and(|limit| req.sent > limit) {
+                        shared.stats.more_hints += 1;
+                        "more"
+                    } else {
+                        shared.stats.finish_hints += 1;
+                        "finish"
+                    };
+                    return RelayVerdict::Rewrite(
+                        serde_json::json!(["EOSE", id, [hint]]).to_string(),
+                    );
+                }
+            }
+            "CLOSED" => {
                 shared.states[connection].hinted.remove(id);
-                return RelayVerdict::Rewrite(
-                    serde_json::json!(["EOSE", id, ["auth"]]).to_string(),
-                );
+                shared.states[connection].id_fetches.remove(id);
+                if shared.states[connection].active.remove(id) {
+                    shared.stats.upstream_closed += 1;
+                }
+                shared.refresh(connection);
             }
-            if let Some(req) = shared.states[connection].hinted.remove(id) {
-                let hint = if req.limit.is_some_and(|limit| req.sent > limit) {
-                    shared.stats.more_hints += 1;
-                    "more"
-                } else {
-                    shared.stats.finish_hints += 1;
-                    "finish"
-                };
-                return RelayVerdict::Rewrite(serde_json::json!(["EOSE", id, [hint]]).to_string());
+            // Assumption: a relay-sent NEG-ERR ends that session on the relay.
+            "NEG-ERR" => {
+                shared.stats.upstream_neg_errs += 1;
+                shared.states[connection].neg.remove(id);
+                shared.refresh(connection);
             }
+            _ => {}
         }
-        "CLOSED" => {
-            shared.states[connection].hinted.remove(id);
-            shared.states[connection].id_fetches.remove(id);
-            if shared.states[connection].active.remove(id) {
-                shared.stats.upstream_closed += 1;
-            }
-            shared.refresh(connection);
-        }
-        // Assumption: a relay-sent NEG-ERR ends that session on the relay.
-        "NEG-ERR" => {
-            shared.stats.upstream_neg_errs += 1;
-            shared.states[connection].neg.remove(id);
-            shared.refresh(connection);
-        }
-        _ => {}
-    }
-    RelayVerdict::Forward
+        RelayVerdict::Forward
+    })
 }

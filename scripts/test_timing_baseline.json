@@ -333,7 +333,7 @@
       "sleep": 1
     },
     "crates/transport-nostr-adapter/tests/support/limit_relay.rs": {
-      "sleep": 4
+      "sleep": 2
     },
     "crates/transport-nostr/src/directory.rs": {
       "sleep": 3
