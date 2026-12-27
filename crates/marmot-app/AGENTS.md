@@ -1631,7 +1631,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `history_bundle.rs` (the history bundle's encoding, filling in chat order and sealing; tests in
   `history_bundle/tests.rs`), `history_delivery.rs` (the sealed history delivery's encoding, sealing context,
   inline limits and Blossom server rules), `backup_archive.rs` (the backup archive's blobs, head and index, the backup pointer's
-  encoding and address, and retention; tests in `backup_archive/tests.rs`), `notifications.rs` (push platform, triggers, settings), `external_signer.rs` (`ExternalAccountSigner` and the
+  encoding and address, and retention; tests in `backup_archive/tests.rs`), `notifications.rs` (push platform, triggers, settings),
+  `notification_settings.rs` (the account's notification switches, each chat's mute and mode), `push_registry.rs` (what
+  the account's database keeps about push: this device's registration, the members' tokens, its part in the gossip),
+  `external_signer.rs` (`ExternalAccountSigner` and the
   internal `AccountSigner`), `nostr_secret.rs` (secret-key shape classification shared with CLI/UniFFI),
   `nostr_verification.rs` (stateless public-event verification), `relay_caps.rs` (each relay's NIP-11
   `max_limit` and NIP-77 support for the history sweep, cached per relay; unknown caps on any failure), `relay_health.rs`
