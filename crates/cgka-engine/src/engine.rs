@@ -2841,11 +2841,6 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
-    /// Current Blossom custody policy for outbound external ratchet-tree blobs.
-    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
-        self.ratchet_tree_custody_policy
-    }
-
     /// Override the Blossom custody policy (used deterministically in tests for
     /// short deadlines and repair check cadences).
     pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {

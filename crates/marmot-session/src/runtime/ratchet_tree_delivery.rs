@@ -387,10 +387,9 @@ where
                     .map(|loc| (server, loc))
             })
         {
-            self.session.record_staged_ratchet_tree_attempted_locators(
-                &blob.blob_sha256,
-                std::slice::from_ref(&canonical),
-            )?;
+            self.session
+                .ratchet_tree_custody()
+                .record_attempted_locators(&blob.blob_sha256, std::slice::from_ref(&canonical))?;
             match uploader
                 .upload_blob(
                     server,
@@ -438,7 +437,7 @@ where
         let probe_until = self
             .wall_clock_now()
             .0
-            .saturating_add(self.ratchet_tree_custody_policy().retention_secs);
+            .saturating_add(self.ratchet_tree_custody().policy().retention_secs);
         let probe_ref = RatchetTreeReference {
             version: RATCHET_TREE_REFERENCE_VERSION,
             blob_sha256: blob.blob_sha256,
@@ -487,7 +486,7 @@ where
             siblings,
         )?;
         let blob_sha256 = *prepared.blob_sha256();
-        let Some(blob) = self.outbound_ratchet_tree_blob(&blob_sha256)? else {
+        let Some(blob) = self.ratchet_tree_custody().outbound_blob(&blob_sha256)? else {
             let _ = self.abort_prepared_founding_create(prepared, "missing_blob");
             self.note_ratchet_tree_custody_changed();
             return Err(EngineError::Backend(
@@ -518,10 +517,13 @@ where
                 return Err(error);
             }
         };
-        if let Err(error) = self.attach_staged_ratchet_tree_locators(&blob_sha256, &locators) {
+        if let Err(error) = self
+            .ratchet_tree_custody()
+            .attach_locators(&blob_sha256, &locators)
+        {
             let _ = self.abort_prepared_founding_create(prepared, "locator_attach_failed");
             self.note_ratchet_tree_custody_changed();
-            return Err(error);
+            return Err(error.into());
         }
         Ok(prepared)
     }
@@ -540,7 +542,8 @@ where
         // dropping this future recovers cleanly on the next maintenance pass.
         self.note_sealing_commit(prepared.pending);
         let blob = self
-            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?
+            .ratchet_tree_custody()
+            .outbound_blob_for_commit(group_id, commit_id)?
             .ok_or_else(|| {
                 EngineError::Backend(
                     "staged external invite missing outbound ratchet_tree blob".into(),
@@ -549,7 +552,8 @@ where
         let locators = self
             .upload_ratchet_tree_blob_to_endpoints(endpoints, &blob)
             .await?;
-        self.attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)?;
+        self.ratchet_tree_custody()
+            .attach_locators(&blob.blob_sha256, &locators)?;
         self.validate_prepared_reference_invite_before_publish(prepared, &blob.blob_sha256)
             .await
     }
@@ -810,7 +814,8 @@ where
 
         let Some(blob) = self
             .session
-            .outbound_ratchet_tree_blob_for_commit(group_id, &ext_commit.id)?
+            .ratchet_tree_custody()
+            .outbound_blob_for_commit(group_id, &ext_commit.id)?
         else {
             self.rollback_unstaged_pending(Some(ext_pending), output, queue)
                 .await?;
@@ -849,7 +854,8 @@ where
             Ok(locators) => {
                 if let Err(error) = self
                     .session
-                    .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                    .ratchet_tree_custody()
+                    .attach_locators(&blob.blob_sha256, &locators)
                 {
                     self.rollback_unstaged_pending(Some(ext_pending), output, queue)
                         .await?;
@@ -1084,7 +1090,7 @@ where
 
         let prepared = self.prepare_reinit_phase2_reference(old_group_id)?;
         let blob_sha256 = *prepared.blob_sha256();
-        let uploaded = match self.outbound_ratchet_tree_blob(&blob_sha256)? {
+        let uploaded = match self.ratchet_tree_custody().outbound_blob(&blob_sha256)? {
             Some(blob) => {
                 let uploaded_locators = match self
                     .upload_ratchet_tree_blob_to_endpoints(&primary_endpoints, &blob)
@@ -1100,7 +1106,9 @@ where
                     Err(err) => Err(err),
                 };
                 uploaded_locators.and_then(|locators| {
-                    self.attach_staged_ratchet_tree_locators(&blob_sha256, &locators)
+                    Ok(self
+                        .ratchet_tree_custody()
+                        .attach_locators(&blob_sha256, &locators)?)
                 })
             }
             None => Err(AccountError::RatchetTreeBlobUploadFailed),
@@ -1196,7 +1204,8 @@ where
                         )
                     })?;
                 let blob = self
-                    .outbound_ratchet_tree_blob_for_commit(&group_id, &commit_id)?
+                    .ratchet_tree_custody()
+                    .outbound_blob_for_commit(&group_id, &commit_id)?
                     .ok_or_else(|| {
                         EngineError::Backend(
                             "staged external sibling Add missing outbound ratchet_tree blob".into(),
@@ -1207,12 +1216,13 @@ where
                     .await
                 {
                     Ok(locators) => {
-                        if let Err(error) =
-                            self.attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                        if let Err(error) = self
+                            .ratchet_tree_custody()
+                            .attach_locators(&blob.blob_sha256, &locators)
                         {
                             let _ = self.rollback_prepared_session_commit(prepared).await;
                             self.note_ratchet_tree_custody_changed();
-                            return Err(error);
+                            return Err(error.into());
                         }
                         let (session_effects, _) = prepared.into_effects_and_welcomes();
                         self.publish_prepared_session_effects_with_audit_context(

@@ -864,7 +864,7 @@ where
 
     /// Stage `old_group_id`'s Phase 2 with the ratchet tree by reference, for
     /// the host to upload its blob, attach the locators
-    /// ([`Self::attach_staged_ratchet_tree_locators`]) and commit.
+    /// ([`Self::ratchet_tree_custody`]) and commit.
     pub fn prepare_reinit_phase2_reference(
         &mut self,
         old_group_id: &GroupId,

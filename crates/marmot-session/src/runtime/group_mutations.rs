@@ -745,7 +745,8 @@ where
         };
         let Ok(Some(blob)) = self
             .session
-            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)
+            .ratchet_tree_custody()
+            .outbound_blob_for_commit(group_id, commit_id)
         else {
             return Vec::new();
         };
@@ -760,7 +761,7 @@ where
             .wall_clock
             .now()
             .0
-            .saturating_add(self.ratchet_tree_custody_policy().retention_secs);
+            .saturating_add(self.ratchet_tree_custody().policy().retention_secs);
         let probe_ref = RatchetTreeReference {
             version: RATCHET_TREE_REFERENCE_VERSION,
             blob_sha256: blob.blob_sha256,
@@ -783,7 +784,7 @@ where
         prepared: &PreparedSessionCommit,
         blob_sha256: &[u8; 32],
     ) -> AccountResult<Option<OversizedEvent>> {
-        let Some(blob) = self.outbound_ratchet_tree_blob(blob_sha256)? else {
+        let Some(blob) = self.ratchet_tree_custody().outbound_blob(blob_sha256)? else {
             return Err(cgka_traits::EngineError::Other(
                 "attached external ratchet_tree blob missing before publish".into(),
             )
@@ -793,7 +794,7 @@ where
             .wall_clock
             .now()
             .0
-            .saturating_add(self.ratchet_tree_custody_policy().retention_secs);
+            .saturating_add(self.ratchet_tree_custody().policy().retention_secs);
         let actual_ref = blob
             .to_reference(available_until)
             .map_err(|err| cgka_traits::EngineError::Backend(err.to_owned()))?;

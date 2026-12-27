@@ -2612,11 +2612,13 @@ fn commit_external_phase2(
 ) -> (ReInitPhase2Output, RatchetTreeReference) {
     let sha256 = *prepared.blob_sha256();
     alice
-        .attach_staged_ratchet_tree_locators(&sha256, locators)
+        .ratchet_tree_custody()
+        .attach_locators(&sha256, locators)
         .unwrap();
     let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
     let reference = alice
-        .outbound_ratchet_tree_blob(&sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&sha256)
         .unwrap()
         .unwrap()
         .to_reference(unix_now_seconds() + 86_400)
@@ -2914,7 +2916,11 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             // Alice's engine stages the encrypted tree; Blossom serves it.
             let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
             let sha256 = *prepared.blob_sha256();
-            let staged = alice.outbound_ratchet_tree_blob(&sha256).unwrap().unwrap();
+            let staged = alice
+                .ratchet_tree_custody()
+                .outbound_blob(&sha256)
+                .unwrap()
+                .unwrap();
             blossom.set_bytes(&sha256, staged.ciphertext.clone());
             let (phase2, _) =
                 commit_external_phase2(&mut alice, prepared, &[blossom.locator(&sha256)]);
@@ -3565,7 +3571,11 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
 
         let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
         let sha256 = *prepared.blob_sha256();
-        let staged = alice.outbound_ratchet_tree_blob(&sha256).unwrap().unwrap();
+        let staged = alice
+            .ratchet_tree_custody()
+            .outbound_blob(&sha256)
+            .unwrap()
+            .unwrap();
         for server in [&deploy_blossom, &group_blossom, &untrusted_blossom] {
             server.set_bytes(&sha256, staged.ciphertext.clone());
         }

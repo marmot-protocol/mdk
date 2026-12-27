@@ -2251,7 +2251,8 @@ where
             }
         } else if fanout.group_id().is_some_and(|gid| {
             self.session
-                .outbound_ratchet_tree_blob_for_commit(gid, fanout.message_id())
+                .ratchet_tree_custody()
+                .outbound_blob_for_commit(gid, fanout.message_id())
                 .ok()
                 .flatten()
                 .is_some()

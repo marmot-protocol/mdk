@@ -938,7 +938,8 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
 
     let stored_blobs = alice
         .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&large_group), None)
+        .ratchet_tree_custody()
+        .list_outbound_blobs(Some(&large_group), None)
         .unwrap();
     assert!(!stored_blobs.is_empty());
     for blob in &stored_blobs {
@@ -1392,7 +1393,8 @@ fn founding_blob(
 ) -> cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob {
     alice
         .runtime
-        .list_outbound_ratchet_tree_blobs(Some(group), None)
+        .ratchet_tree_custody()
+        .list_outbound_blobs(Some(group), None)
         .unwrap()
         .into_iter()
         .next()
@@ -1444,7 +1446,8 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
 
     let add_blob = alice
         .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
+        .ratchet_tree_custody()
+        .list_outbound_blobs(Some(&group_id), None)
         .unwrap()
         .into_iter()
         .max_by_key(|b| b.target_epoch.0)
@@ -1546,7 +1549,8 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
         .unwrap();
     alice2
         .runtime
-        .condemn_ratchet_tree_blob_by_sha256(&fake_sha, "abandoned_test", true)
+        .ratchet_tree_custody()
+        .condemn_blob(&fake_sha, "abandoned_test", true)
         .unwrap();
     assert!(alice2.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
     assert!(!blossom.has_blob(&fake_sha_hex));
@@ -1562,7 +1566,8 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     let until = add_blob.available_until.unwrap();
     alice2
         .runtime
-        .reconcile_ratchet_tree_custody(until + 1)
+        .ratchet_tree_custody()
+        .reconcile(until + 1)
         .unwrap();
     assert!(alice2.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
     assert!(
@@ -1778,7 +1783,8 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
 
     let released = alice
         .runtime
-        .list_outbound_ratchet_tree_blobs(
+        .ratchet_tree_custody()
+        .list_outbound_blobs(
             Some(&gid),
             Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Released),
         )
@@ -1795,7 +1801,8 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
     let released_blob = |alice: &AppClient| {
         alice
             .runtime
-            .outbound_ratchet_tree_blob(&target_sha)
+            .ratchet_tree_custody()
+            .outbound_blob(&target_sha)
             .unwrap()
             .unwrap()
     };
@@ -1880,7 +1887,8 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
     let orphan_sha: [u8; 32] = hex::decode(&orphan_hex).unwrap().try_into().unwrap();
     let condemned = alice1
         .runtime
-        .outbound_ratchet_tree_blob(&orphan_sha)
+        .ratchet_tree_custody()
+        .outbound_blob(&orphan_sha)
         .unwrap()
         .expect("condemned blob persisted locally");
     assert_eq!(
@@ -1910,7 +1918,8 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
     assert!(
         alice1
             .runtime
-            .outbound_ratchet_tree_blob(&orphan_sha)
+            .ratchet_tree_custody()
+            .outbound_blob(&orphan_sha)
             .unwrap()
             .is_none()
     );
@@ -1985,7 +1994,8 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
     let mut alice2_reopened = app2_reopened.client("alice").await.unwrap();
     let recovered = alice2_reopened
         .runtime
-        .outbound_ratchet_tree_blob(&crash_sha)
+        .ratchet_tree_custody()
+        .outbound_blob(&crash_sha)
         .unwrap()
         .expect("startup recovery condemns PendingUpload orphan preserving attempted locators");
     assert_eq!(
@@ -2011,7 +2021,8 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
     assert!(
         alice2_reopened
             .runtime
-            .outbound_ratchet_tree_blob(&crash_sha)
+            .ratchet_tree_custody()
+            .outbound_blob(&crash_sha)
             .unwrap()
             .is_none()
     );
@@ -2172,7 +2183,8 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .expect("prepared GroupEvolution commit");
     let staged_blob = alice_a
         .runtime
-        .outbound_ratchet_tree_blob_for_commit(&case_a.group_id, &staged_commit_id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&case_a.group_id, &staged_commit_id)
         .unwrap()
         .expect("staged external blob exists");
     let long_attached_locator =
@@ -2183,7 +2195,8 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .unwrap();
     alice_a
         .runtime
-        .attach_staged_ratchet_tree_locators(&staged_blob.blob_sha256, &[long_attached_locator])
+        .ratchet_tree_custody()
+        .attach_locators(&staged_blob.blob_sha256, &[long_attached_locator])
         .unwrap();
     let post_attach_check = alice_a
         .runtime
@@ -2247,7 +2260,8 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
 
     let custody_rows = alice
         .runtime
-        .list_ratchet_tree_invite_custody(Some(&gid), None)
+        .ratchet_tree_custody()
+        .list_invite_custody(Some(&gid), None)
         .unwrap();
     let dave_row = custody_rows
         .iter()
@@ -2277,7 +2291,8 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
     assert_eq!(
         alice
             .runtime
-            .ratchet_tree_invite_custody(&dave_row.custody_id)
+            .ratchet_tree_custody()
+            .invite_custody(&dave_row.custody_id)
             .unwrap()
             .unwrap()
             .state,
@@ -2293,7 +2308,8 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
     // Advance past available_until -> becomes Expired -> dismissible.
     alice
         .runtime
-        .reconcile_ratchet_tree_custody(dave_row.available_until + 1)
+        .ratchet_tree_custody()
+        .reconcile(dave_row.available_until + 1)
         .unwrap();
     let expired = alice.expired_invitations(Some(&gid)).unwrap();
     assert!(
@@ -2322,7 +2338,8 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
     assert_eq!(
         alice
             .runtime
-            .ratchet_tree_invite_custody(&dave_row.custody_id)
+            .ratchet_tree_custody()
+            .invite_custody(&dave_row.custody_id)
             .unwrap()
             .unwrap()
             .state,
@@ -2907,7 +2924,8 @@ mod sibling_v4_send {
             assert!(
                 laptop
                     .runtime
-                    .list_outbound_ratchet_tree_blobs(Some(group), None)
+                    .ratchet_tree_custody()
+                    .list_outbound_blobs(Some(group), None)
                     .unwrap()
                     .iter()
                     .any(|blob| blob.blob_sha256 == tree.blob_sha256)
@@ -3642,7 +3660,8 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
 
     let active_left = alice
         .runtime
-        .list_ratchet_tree_invite_custody(
+        .ratchet_tree_custody()
+        .list_invite_custody(
             Some(&group_id),
             Some(cgka_traits::RatchetTreeInviteCustodyState::Active),
         )
@@ -3669,7 +3688,8 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     // Expiry at `available_until` still condemns and deletes the blob.
     alice
         .runtime
-        .reconcile_ratchet_tree_custody(available_until + 1)
+        .ratchet_tree_custody()
+        .reconcile(available_until + 1)
         .unwrap();
     assert_eq!(alice.run_ratchet_tree_custody_pass_now().await.unwrap(), 1);
     assert!(!blossom.has_blob(&hex::encode(blob.blob_sha256)));
@@ -3749,7 +3769,8 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
         );
         let updated = alice
             .runtime
-            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .ratchet_tree_custody()
+            .outbound_blob(&blob.blob_sha256)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3842,7 +3863,8 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
     assert_eq!(failing_blossom.head_count() - failing_before, 1);
     let after_fail = alice
         .runtime
-        .outbound_ratchet_tree_blob(&blob2.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob2.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(after_fail.repair_attempts, 1);
@@ -3866,7 +3888,8 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
     assert_eq!(failing_blossom.head_count() - failing_before, 2);
     let recovered = alice
         .runtime
-        .outbound_ratchet_tree_blob(&blob2.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob2.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(recovered.repair_attempts, 0);
@@ -3978,7 +4001,8 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     assert!(
         alice
             .runtime
-            .list_ratchet_tree_invite_custody(
+            .ratchet_tree_custody()
+            .list_invite_custody(
                 Some(&g1),
                 Some(cgka_traits::RatchetTreeInviteCustodyState::Active),
             )
@@ -4154,7 +4178,8 @@ async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
     assert_eq!(failing_blossom.head_count(), 3);
     let verified = alice
         .runtime
-        .outbound_ratchet_tree_blob(&blob.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(verified.last_verified_at, Some(t2));

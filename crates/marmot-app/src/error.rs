@@ -674,6 +674,14 @@ impl From<AccountError> for AppError {
     }
 }
 
+/// An engine failure met through a view the runtime lends, such as its
+/// ratchet-tree custody, is the runtime's failure of the same kind.
+impl From<cgka_traits::EngineError> for AppError {
+    fn from(error: cgka_traits::EngineError) -> Self {
+        Self::from(AccountError::Engine(error))
+    }
+}
+
 impl From<marmot_session::SessionError> for AppError {
     fn from(error: marmot_session::SessionError) -> Self {
         if is_external_signer_rejection(&error) {

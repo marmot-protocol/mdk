@@ -3414,7 +3414,8 @@ impl HarnessClient {
             )
             .map_err(|error| EngineError::Other(error.into()))?;
         self.engine()
-            .attach_staged_ratchet_tree_locators(&blob_sha256, &[locator])?;
+            .ratchet_tree_custody()
+            .attach_locators(&blob_sha256, &[locator])?;
         self.engine_mut()
             .commit_prepared_reinit_phase2(prepared, None)
     }
