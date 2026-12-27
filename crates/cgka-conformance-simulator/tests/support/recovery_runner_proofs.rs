@@ -318,12 +318,16 @@ async fn group_messages(subject: &AppRuntimeHarness) -> TestResult<usize> {
     Ok(ids.into_iter().filter(|(_, kind)| *kind == 445).count())
 }
 
-/// Wait until no group message has reached the relay for [`GROUP_QUIET`],
-/// returning how many it holds.
-async fn wait_group_quiet(subject: &AppRuntimeHarness, limit: Duration) -> TestResult<usize> {
+/// Wait until no group message has reached the relay for `quiet`, returning
+/// how many it holds.
+async fn wait_group_quiet(
+    subject: &AppRuntimeHarness,
+    quiet: Duration,
+    limit: Duration,
+) -> TestResult<usize> {
     let deadline = Instant::now() + limit;
     let (mut held, mut since) = (group_messages(subject).await?, Instant::now());
-    while since.elapsed() < GROUP_QUIET {
+    while since.elapsed() < quiet {
         if Instant::now() >= deadline {
             return Err("timed out waiting for group traffic to go quiet".into());
         }
@@ -2542,12 +2546,15 @@ pub(super) async fn fence_control() {
         for nonempty in [true, false] {
             settle_maintenance(subject, &pair, &groups).await?;
             if !nonempty {
-                // Join a third group, age the two measured groups past the
-                // rebuild lookback, then leave Bob's newest group event in
-                // that third group as Alice removes him from it.
+                // Join a third group, age every group past the rebuild
+                // lookback, then leave Bob's newest group event in that
+                // third group as Alice removes him from it. Members repeat
+                // their push announce two minutes after the first, so count
+                // the age from the last group message: an advance within the
+                // lookback of a newer one leaves no audit row.
                 let exit = create(subject, "exit", &pair).await?;
                 settle_maintenance(subject, &pair, std::slice::from_ref(&exit)).await?;
-                tokio::time::sleep(QUIET_AGE).await;
+                wait_group_quiet(subject, QUIET_AGE, Duration::from_secs(600)).await?;
                 advance_fence_fixture_cursor(subject, out, "exit").await?;
                 subject.select_scenario_group("counted", false)?;
             }
@@ -2640,12 +2647,12 @@ pub(super) async fn stranded_history() {
         let created = Instant::now();
         settle_maintenance(subject, &clients, std::slice::from_ref(&busy)).await?;
         tokio::time::sleep(JOIN_ANNOUNCES.saturating_sub(created.elapsed())).await;
-        wait_group_quiet(subject, SETTLEMENT).await?;
+        wait_group_quiet(subject, GROUP_QUIET, SETTLEMENT).await?;
         note(started, "every member announced");
         subject.set_online("bob", false).await?;
         let mut expected = payloads(&publish(subject, &busy, "owed-", OWED).await?);
         wait_lanes_published(subject, &busy, "owed-", OWED, SETTLEMENT).await?;
-        wait_group_quiet(subject, SETTLEMENT).await?;
+        wait_group_quiet(subject, GROUP_QUIET, SETTLEMENT).await?;
         for endpoint in 0..2 {
             subject.stall_relay_history(endpoint, true).await?;
         }
