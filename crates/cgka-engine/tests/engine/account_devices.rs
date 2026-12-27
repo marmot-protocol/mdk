@@ -1353,8 +1353,7 @@ fn group_context_data_is_rejected_once_required() {
 
     // The committer's state is unchanged, so its next valid commit is the
     // child of the same parent the rejected commits named.
-    let ids = required(&alice.engine, &gid);
-    let commit = send_commit(&mut alice, update_required(&gid, &ids), &gid);
+    let commit = send_commit(&mut alice, self_update(&gid), &gid);
     assert_accepted(&mut bob, &commit, &gid);
 }
 

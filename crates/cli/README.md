@@ -378,6 +378,7 @@ and legacy `group update` keep working. `groups add-members ... --admin <member>
 grants admin to an invitee inside the same invite commit. An `--admin` that is not one of the invitees fails with
 `initial_admin_not_invited` before anything is published. Invite results carry selected `initial_admins` and the
 original `requested_initial_admins`. An unavailable invitee receives no admin rights.
+Setting something the group already has, such as promoting an admin again, publishes nothing (`published=0`).
 `groups management` mirrors the MarmotKit management state (`is_self_admin`, `can_invite`, `can_leave`,
 `requires_self_demote_before_leave`, `leave_blocked`, `can_enable_disbanding`, `can_disband`,
 `has_disbanding_blockers`, `own_account_blocks_disbanding`, `disbanding_blockers` (filled only for an active admin),

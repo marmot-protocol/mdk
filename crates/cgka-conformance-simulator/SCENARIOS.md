@@ -854,7 +854,8 @@ See also the separate public companions below; they do not replace this engine o
 
 ### `admin-churn/v1`
 
-- Generator: `generate_admin_churn_family` (generator version `1`).
+- Generator: `generate_admin_churn_family` (generator version `2`). In version 2 alice starts as the only admin, so
+  every promotion is a change: setting what the group holds sends no commit.
 - Provenance: ported from the external multi-VM harness scenario catalog (`cheeky.rb`, `committy.rb`, `crashy.rb`
   essences, without their wall-clock scheduling).
 - Setup: the family rotates through four arms.
@@ -956,7 +957,9 @@ same loss/duplication/state oracle mutations as the original public families.
 
 ### `large-group-pressure/v1`
 
-- Generator: `generate_large_group_pressure_family` (generator version `1`, workload-profile version `1`).
+- Generator: `generate_large_group_pressure_family` (generator version `2`, workload-profile version `1`). Version 2
+  leaves out Incremental Growth's final admin assignment when the founders already are those admins: setting what the
+  group holds sends no commit.
 - Size curve: six consecutive cases share one size, ordered by execution cost at 10, 16, 20, 32, 50, 64, 100, 128,
   and 200 members. Metadata distinguishes the 16/32/64/128 anchors from the 10/20/50/100/200 boundaries. A complete
   size/arm catalog is therefore 54 cases; larger case counts repeat the stable catalog under new seeded choices.
@@ -1013,7 +1016,8 @@ Do not commit generated replay artifacts or checkpoints.
 
 ### `pq-large-group-pressure/v1`
 
-- Generator: `generate_pq_large_group_pressure_family` (generator version `1`, workload-profile version `1`).
+- Generator: `generate_pq_large_group_pressure_family` (generator version `2`, workload-profile version `1`; version 2
+  as above).
 - Setup: mirrors the six-arm cost-ordered size/admin/traffic catalog of `large-group-pressure/v1` under
   `ProtocolProfile::Current` with every member configured for native `0x0020`
   (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`), `0x8010`, `0x8011`, and `0x8014` before founding.

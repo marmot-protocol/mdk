@@ -19,10 +19,10 @@ use rand::{Rng, SeedableRng};
 use std::collections::BTreeSet;
 
 pub const LARGE_GROUP_PRESSURE_FAMILY: &str = "large-group-pressure/v1";
-pub const LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "1";
+pub const LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "2";
 pub const LARGE_GROUP_PRESSURE_PROFILE_VERSION: &str = "1";
 pub const PQ_LARGE_GROUP_PRESSURE_FAMILY: &str = "pq-large-group-pressure/v1";
-pub const PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "1";
+pub const PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "2";
 
 const ARM_COUNT: u64 = 6;
 const MAX_PROBE_CLIENTS: usize = 6;
@@ -623,6 +623,12 @@ fn grow_group(
         joined += batch.len();
         deliver_and_tick(steps, &clients[..joined]);
         retained_joiners.extend(batch.iter().cloned());
+    }
+    let founders = &clients[..founding_count];
+    if final_admins.iter().all(|admin| founders.contains(admin)) {
+        // The group was created with these admins. Setting them again is no change.
+        settle(steps, clients);
+        return;
     }
     admin_policy_commit(
         steps,

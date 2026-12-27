@@ -739,10 +739,10 @@ fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
         let error = roster_error(phone.engine.send(roster_update(&gid, operations)));
         assert!(error.contains(rule), "{rule}: {error}");
     }
-    // A whole roster is not an update.
+    // A whole roster is not an update, not even the one the group holds.
     let whole = AppComponentData {
         component_id: DEVICE_ROSTER_COMPONENT_ID,
-        data: encode_device_roster_v1(&roster(&[(1, "Phone")])).unwrap(),
+        data: roster_bytes_of(&phone, &gid).unwrap(),
     };
     let error = roster_error(phone.engine.send(SendIntent::UpdateAppComponents {
         group_id: gid.clone(),

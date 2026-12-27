@@ -346,7 +346,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fanout_write_alone_rebuilds_the_group_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let (_app, client, group, state) = owed_fanout(&dir, "owed").await;
+    let (_app, client, group, state) = owed_fanout(&dir, "retired").await;
     let (_, owed) = entry(&state, &group);
     assert_owed(&state, &group);
 

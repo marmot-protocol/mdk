@@ -927,7 +927,7 @@ mod tests {
             ("public-app-membership-reentry/v1", "4"),
             ("public-app-offline-recovery/v1", "4"),
             ("public-app-recovery-schedules/v1", "2"),
-            ("pq-large-group-pressure/v1", "1"),
+            ("pq-large-group-pressure/v1", "2"),
             ("pq-offline-catchup-pressure/v1", "1"),
         ] {
             let case = generate_family_case(family, 42, 3).expect("family case generates");
@@ -1219,7 +1219,7 @@ mod tests {
     fn large_group_pressure_8001_30_identity_is_the_reported_bulk_fanout() {
         let case = cgka_conformance_simulator::generate_large_group_pressure_case(8001, 30);
         assert_eq!(case.family_name, "large-group-pressure/v1");
-        assert_eq!(case.generator_version, "1");
+        assert_eq!(case.generator_version, "2");
         let profile = case
             .workload_profile
             .as_ref()

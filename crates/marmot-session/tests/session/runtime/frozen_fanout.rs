@@ -3809,7 +3809,7 @@ async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
     let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
 
     runtime
-        .send(rename_group(group.clone(), "subsecond"))
+        .send(rename_group(group.clone(), "subsecond renamed"))
         .await
         .unwrap();
     let stored = runtime.outbound_fanouts_for_group(&group).unwrap();

@@ -574,6 +574,43 @@ fn admin_policy_update_promotes_member_who_can_update_group_data() {
     );
 }
 
+/// An update that sets what the group already holds is no change: promoting an
+/// admin again must not cost every member a Commit.
+#[test]
+fn an_update_the_group_already_holds_publishes_nothing() {
+    let (mut alice, mut bob, gid) = create_pair();
+    let same_admins = AppComponentData {
+        component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+        data: encode_admin_policy_for_test([&pad32(b"alice")]),
+    };
+    let retention = AppComponentData {
+        component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+        data: 60u64.to_be_bytes().to_vec(),
+    };
+    let update = |updates| SendIntent::UpdateAppComponents {
+        group_id: gid.clone(),
+        updates,
+    };
+
+    let refused = bob.send(update(vec![same_admins.clone()]));
+    assert!(
+        matches!(refused, Err(EngineError::NotGroupAdmin { .. })),
+        "{refused:?}"
+    );
+    let repeated = alice.send(update(vec![same_admins.clone()])).unwrap();
+    assert!(
+        matches!(repeated, SendResult::NoChange { .. }),
+        "{repeated:?}"
+    );
+
+    // One component that does change still needs the Commit.
+    let changed = alice.send(update(vec![same_admins, retention])).unwrap();
+    assert!(
+        matches!(changed, SendResult::GroupEvolution { .. }),
+        "{changed:?}"
+    );
+}
+
 #[test]
 fn promoted_member_group_data_update_converges_for_original_admin() {
     let (mut alice, alice_storage) = legacy_with_storage(b"alice");
@@ -794,8 +831,9 @@ fn app_state_budget() {
     let mut alice = current(b"alice-app-budget");
     let (gid, _) = alice.create_group(group_request("budget", vec![])).unwrap();
     // The two entries encode to exactly 8192 bytes, including ids and lengths.
-    for (id, len) in [(0xf000, 4096), (0xf001, 4088), (0xf001, 4088)] {
-        publish(&mut alice, component_update(&gid, id, vec![1; len]));
+    // The second write to 0xf001 replaces the first, which counts once.
+    for (id, len, byte) in [(0xf000, 4096, 1), (0xf001, 4088, 2), (0xf001, 4088, 1)] {
+        publish(&mut alice, component_update(&gid, id, vec![byte; len]));
     }
     let epoch = alice.epoch(&gid).unwrap();
     for (id, len) in [(0xf001, 4089), (0xf002, 0)] {

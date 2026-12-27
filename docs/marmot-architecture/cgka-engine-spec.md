@@ -284,9 +284,9 @@ Group changes can still go ahead of retained application messages in three ways 
 convergence pass the drain gives its first attempt to one queued admin or same-account change. A requested disband is
 prepared before the queue, and its terminal Commit discards the queue. The engine's own maintenance commits (a replay
 rotation, a due SelfRemove auto-commit) are not sends, and go first. None of them reorders application messages among
-themselves, which is what the ratchet needs. A queued change the settled state already holds (enabling disbanding that
-is already on) is retired when the drain reaches it, with nothing to publish and no event; the drain returns
-`NoChange`.
+themselves, which is what the ratchet needs. A queued change the settled state already holds (such as enabling
+disbanding that is already on, or promoting an admin again) is retired when the drain reaches it, with nothing to
+publish and no event; the drain returns `NoChange`.
 
 Display order does not need this, because the application timeline stamps a message when it is accepted. The ratchet
 does (mdk#2842). Each encryption takes the sender's next generation in the epoch, and once a receiver has decrypted a

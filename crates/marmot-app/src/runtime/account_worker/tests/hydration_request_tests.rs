@@ -1117,7 +1117,7 @@ async fn held_groups(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
     let halted = empty_group(&mut client, "halted").await;
     relay.make_endpoints_unavailable(&[RELAY_B]);
     client
-        .update_group_profile(&owed, Some("owed"), None)
+        .update_group_profile(&owed, Some("owed commit"), None)
         .await
         .unwrap();
     assert!(
