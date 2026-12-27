@@ -1738,6 +1738,11 @@ pub(super) struct SweepPlan {
     /// settlement's audit row compares against. `None` for a unit storage has
     /// no row for yet.
     pub(super) prior: Option<RecoveryUnit>,
+    /// True for foreground single-group catch-up (`catch_up_group`, mdk#2283):
+    /// exempts fetched bytes from the shared `account_recovery_budget` hourly
+    /// breaker and preserves active relay cooldowns on failure while keeping
+    /// audit byte measurements intact.
+    pub(super) foreground: bool,
 }
 
 /// One route begun inside a quiet-sweep batch.
@@ -1860,6 +1865,7 @@ fn plan_unit(
         local,
         mark,
         recheck: false,
+        foreground: bypass_backoffs,
     });
     let read = caps;
     let caps = match read {
@@ -1890,6 +1896,7 @@ fn plan_unit(
         mark,
         compare,
         prior: unit,
+        foreground: bypass_backoffs,
     }))
 }
 

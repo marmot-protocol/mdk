@@ -313,15 +313,14 @@ impl AccountRunnerHost {
         ))
     }
 
-    /// Execute either a full survey/housekeeping debt turn (`housekeeping = true`:
-    /// runs the 6 account-level preparation mutations before reading live state)
-    /// or a per-lane begin turn (`housekeeping = false`: skips redundant
-    /// account-level housekeeping while still reading live state and pushing
-    /// updated live fences after a successful turn so caps-change rearming and
-    /// saturation clears never leave an unfenced window).
+    /// Execute a survey/housekeeping debt turn (`Full`: account-wide
+    /// preparation mutations; `ScopedGroup(group_id)`: target-group epoch-gap
+    /// handoffs only, sparing unrelated groups' recovery obligations; `None`:
+    /// per-lane begin turn skipping housekeeping while still reading live state
+    /// and pushing updated live fences).
     async fn run_debt_turn<T, F>(
         &self,
-        housekeeping: bool,
+        housekeeping: DebtHousekeeping,
         paused: Option<watch::Receiver<bool>>,
         turn: F,
     ) -> Option<StorageResult<T>>
@@ -334,10 +333,11 @@ impl AccountRunnerHost {
         self.find_relay_client().await;
         let inbox = self.inbox;
         let last_fenced = Arc::clone(&self.last_fenced);
-        let kind = if housekeeping {
-            RunnerTurnKind::Debt
-        } else {
+        let full_housekeeping = matches!(housekeeping, DebtHousekeeping::Full);
+        let kind = if matches!(housekeeping, DebtHousekeeping::None) {
             RunnerTurnKind::Begin
+        } else {
+            RunnerTurnKind::Debt
         };
         self.on_client(kind, move |client| {
             Box::pin(async move {
@@ -345,11 +345,18 @@ impl AccountRunnerHost {
                 let now = client.wall_now_seconds();
                 let block_in_place = client.runtime.block_in_place_on_multi_thread();
                 let maintenance_paused = paused.as_ref().is_some_and(|p| *p.borrow());
-                if housekeeping
-                    && let Err(error) = maybe_block_in_place(block_in_place, || {
+                let housekeeping_res = match housekeeping {
+                    DebtHousekeeping::Full => maybe_block_in_place(block_in_place, || {
                         prepare_debt_housekeeping(client, &app, now, !maintenance_paused)
-                    })
-                {
+                    }),
+                    DebtHousekeeping::ScopedGroup(ref group_id) => {
+                        maybe_block_in_place(block_in_place, || {
+                            prepare_scoped_group_housekeeping(client, group_id)
+                        })
+                    }
+                    DebtHousekeeping::None => Ok(()),
+                };
+                if let Err(error) = housekeeping_res {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
@@ -381,16 +388,18 @@ impl AccountRunnerHost {
                     let result = turn(&debt, &mut admission);
                     let paused_scope = admission.take_paused_refresh_scope();
                     let mut lazy_route_fingerprints = admission.take_route_fingerprints();
-                    let inputs_hash = if housekeeping && result.is_ok() && paused_scope.is_none() {
-                        let fps = lazy_route_fingerprints
-                            .get_or_insert_with(|| Arc::new(route_fingerprints(&routes, &*tails)));
-                        routes_and_tails_hash_from_fingerprints(&routes, fps)
-                    } else {
-                        match lazy_route_fingerprints.as_ref() {
-                            Some(fps) => routes_and_tails_hash_from_fingerprints(&routes, fps),
-                            None => routes_and_tails_hash(&routes, &*tails),
-                        }
-                    };
+                    let inputs_hash =
+                        if full_housekeeping && result.is_ok() && paused_scope.is_none() {
+                            let fps = lazy_route_fingerprints.get_or_insert_with(|| {
+                                Arc::new(route_fingerprints(&routes, &*tails))
+                            });
+                            routes_and_tails_hash_from_fingerprints(&routes, fps)
+                        } else {
+                            match lazy_route_fingerprints.as_ref() {
+                                Some(fps) => routes_and_tails_hash_from_fingerprints(&routes, fps),
+                                None => routes_and_tails_hash(&routes, &*tails),
+                            }
+                        };
                     let current = LastFencedState {
                         ticket: live.ticket,
                         routing_version,
@@ -502,7 +511,7 @@ impl AccountRunnerHost {
                                 Some((refreshed, prev.full_state, current, fps))
                             }
                         } else {
-                            let needs_fences = housekeeping
+                            let needs_fences = full_housekeeping
                                 || admission.fences_or_staged_invalidated()
                                 || prev_fenced.map(|prev| prev.full_state) != Some(current);
                             if needs_fences {
@@ -553,6 +562,26 @@ impl AccountRunnerHost {
 }
 
 use crate::runtime::maybe_block_in_place;
+
+enum DebtHousekeeping {
+    Full,
+    ScopedGroup(Vec<u8>),
+    None,
+}
+
+/// Target-group-only preparation for `catch_up_group` debt turns (mdk#2283):
+/// checks epoch-gap handoffs strictly for `group_id` without scanning or
+/// retiring unrelated groups' recovery rows or running account-wide pruning.
+fn prepare_scoped_group_housekeeping(client: &mut AppClient, group_id: &[u8]) -> StorageResult<()> {
+    let group_id = cgka_traits::GroupId::new(group_id.to_vec());
+    client.queue_epoch_gap_handoff_for_group(&group_id);
+    client
+        .check_direct_epoch_handoff_for_group(&group_id)
+        .map_err(|error| match error {
+            crate::AppError::Storage(error) => error,
+            error => cgka_traits::StorageError::Backend(error.privacy_safe_kind().into()),
+        })
+}
 
 /// Account-level preparation run before survey/admission/repair debt turns (not
 /// per-lane begin turns).
@@ -678,7 +707,17 @@ impl RunnerHost for AccountRunnerHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(true, paused, turn).await
+        self.run_debt_turn(DebtHousekeeping::Full, paused, turn)
+            .await
+    }
+
+    async fn scoped_debt_turn<T, F>(&self, group_id: Vec<u8>, turn: F) -> Option<StorageResult<T>>
+    where
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_debt_turn(DebtHousekeeping::ScopedGroup(group_id), None, turn)
+            .await
     }
 
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -686,7 +725,7 @@ impl RunnerHost for AccountRunnerHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(false, None, turn).await
+        self.run_debt_turn(DebtHousekeeping::None, None, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {

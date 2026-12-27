@@ -2227,11 +2227,86 @@ impl SqliteAppStorage {
         policy: &RecoveryUnitPolicy,
         now_seconds: u64,
     ) -> StorageResult<RecoveryUnit> {
+        self.settle_recovery_unit_inner(
+            route,
+            relay,
+            outcome,
+            saturated_second,
+            route_pacing,
+            policy,
+            now_seconds,
+            false,
+        )
+    }
+
+    /// Foreground single-group catch-up settlement (mdk#2283): behaves like
+    /// [`Self::settle_recovery_unit_with_pacing`], except that when `relay` is
+    /// already in an active cooldown (`cooldown_until_seconds > now_seconds`),
+    /// an `Unreachable` or `RateLimited` result preserves the existing
+    /// `cooldown_step` and `cooldown_until_seconds` so repeated foreground
+    /// catch-ups during an outage do not double shared relay cooldowns for
+    /// unrelated groups.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the unit outcome and its route pacing settle in one transaction"
+    )]
+    pub fn settle_recovery_unit_foreground(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        outcome: RecoveryUnitOutcome,
+        saturated_second: Option<u64>,
+        route_pacing: RecoveryRoutePacingUpdate,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<RecoveryUnit> {
+        self.settle_recovery_unit_inner(
+            route,
+            relay,
+            outcome,
+            saturated_second,
+            route_pacing,
+            policy,
+            now_seconds,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal settlement helper keeps unit, pacing, policy, and foreground mode explicit"
+    )]
+    fn settle_recovery_unit_inner(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        outcome: RecoveryUnitOutcome,
+        saturated_second: Option<u64>,
+        route_pacing: RecoveryRoutePacingUpdate,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+        preserve_active_cooldown: bool,
+    ) -> StorageResult<RecoveryUnit> {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
             settle_attempt_tx(&conn, route, relay, outcome)?;
+            let already_cooling = if preserve_active_cooldown
+                && matches!(outcome, Outcome::Unreachable | Outcome::RateLimited)
+            {
+                conn.query_row_cached(
+                    "SELECT COALESCE(cooldown_until_seconds, 0) > ?2
+                     FROM account_recovery_relays WHERE relay = ?1",
+                    params![relay, integer(now_seconds)?],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .storage()?
+                .unwrap_or(false)
+            } else {
+                false
+            };
             let (kind, id) = route.storage_key();
             apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             let unit = unit_tx(&conn, route, relay)?.ok_or_else(invalid)?;
@@ -2315,7 +2390,9 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::Unreachable => {
-                    relay_unreachable_tx(&conn, relay, policy, now_seconds)?;
+                    if !already_cooling {
+                        relay_unreachable_tx(&conn, relay, policy, now_seconds)?;
+                    }
                     match unit.state {
                         RecoveryUnitState::Broken(reason) if unit.probe => {
                             park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
@@ -2332,7 +2409,9 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::RateLimited => {
-                    relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
+                    if !already_cooling {
+                        relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
+                    }
                     if let RecoveryUnitState::Broken(reason) = unit.state
                         && unit.probe
                     {

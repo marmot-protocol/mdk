@@ -311,6 +311,18 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static;
 
+    /// Like [`Self::debt_turn`], scoped strictly to `group_id` for single-group
+    /// catch-up (`catch_up_group`, mdk#2283): runs only target-group epoch-gap
+    /// handoffs and skips account-wide housekeeping that could scan or retire
+    /// unrelated groups' recovery obligations.
+    async fn scoped_debt_turn<T, F>(&self, _group_id: Vec<u8>, turn: F) -> Option<StorageResult<T>>
+    where
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.debt_turn(None, turn).await
+    }
+
     /// Run a per-lane begin `turn` (`begin_batch` / `recheck::begin`) on the
     /// worker without repeating account-level housekeeping mutations, while
     /// still refreshing live-frame fences after a successful turn so caps
@@ -796,8 +808,12 @@ pub(crate) enum CatchUpEnd {
     CaughtUp,
     /// Staged events for `group_id` were admitted and may have entered a
     /// collecting/ready convergence pass; settle them before fetching another
-    /// relay (preserving `exhausted_units` across continuation passes).
-    NeedsSettle(BTreeSet<UnitKey>),
+    /// relay (preserving `exhausted_units` and `cut_units` across continuation
+    /// passes).
+    NeedsSettle {
+        exhausted_units: BTreeSet<UnitKey>,
+        cut_units: BTreeSet<UnitKey>,
+    },
     /// Actionable work on the group's routes ran out without clearing the gap.
     StillBehind,
     /// The caller's time budget expired before the group caught up.
@@ -816,6 +832,7 @@ pub(crate) struct CatchUpRequest {
     pub(crate) start_epoch: u64,
     pub(crate) reopen_gap: bool,
     pub(crate) exhausted_units: BTreeSet<UnitKey>,
+    pub(crate) cut_units: BTreeSet<UnitKey>,
 }
 
 /// One explicit request a spawned runner owes a caller, served between its
@@ -988,6 +1005,7 @@ impl RecoveryRunnerHandle {
                 start_epoch,
                 reopen_gap: true,
                 exhausted_units: BTreeSet::new(),
+                cut_units: BTreeSet::new(),
             },
             bound,
         )
@@ -3712,6 +3730,21 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let paused = pass.is_none().then(|| self.paused.clone());
         self.host
             .debt_turn(paused, with_repair_bound(pass, run))
+            .await
+    }
+
+    async fn scoped_debt_turn<T, F>(
+        &self,
+        group_id: &[u8],
+        pass: Option<&PassBound>,
+        run: F,
+    ) -> Option<StorageResult<T>>
+    where
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.host
+            .scoped_debt_turn(group_id.to_vec(), with_repair_bound(pass, run))
             .await
     }
 

@@ -93,6 +93,7 @@ impl AppClient {
         self.refresh_sync_routes_recording_pending_refresh()?;
         let mut reopen_gap = true;
         let mut exhausted_units = BTreeSet::new();
+        let mut cut_units = BTreeSet::new();
         loop {
             match self
                 .catch_up_group_through_recovery_runner(
@@ -102,13 +103,17 @@ impl AppClient {
                         start_epoch: start_epoch.0,
                         reopen_gap,
                         exhausted_units,
+                        cut_units,
                     },
                     bound.clone(),
                     cancelled,
                 )
                 .await
             {
-                CatchUpEnd::NeedsSettle(next_exhausted) => {
+                CatchUpEnd::NeedsSettle {
+                    exhausted_units: next_exhausted,
+                    cut_units: next_cut,
+                } => {
                     // Settle already-admitted target work before opening
                     // another potentially slow relay fetch.
                     let outcome = self
@@ -127,6 +132,7 @@ impl AppClient {
                         {
                             reopen_gap = false;
                             exhausted_units = next_exhausted;
+                            cut_units = next_cut;
                         }
                         other => return Ok(other),
                     }
@@ -255,12 +261,11 @@ impl AppClient {
                     }
                 }
                 ConvergenceScheduleState::Collecting { .. } => {
+                    if caught_up {
+                        return Ok(GroupCatchUpOutcome::CaughtUp);
+                    }
                     let Some(remaining_ms) = pass_delay else {
-                        return Ok(if caught_up {
-                            GroupCatchUpOutcome::CaughtUp
-                        } else {
-                            GroupCatchUpOutcome::StillBehind
-                        });
+                        return Ok(GroupCatchUpOutcome::StillBehind);
                     };
                     let wake_at =
                         (now + Duration::from_millis(remaining_ms.max(1))).min(bound.deadline);
@@ -331,28 +336,23 @@ fn convergence_pass_progressed(
         || !outcome.summary.epoch_stall_escalations.is_empty()
 }
 
-/// Cap a single relay fetch's sub-bound when either multiple unexhausted
-/// candidates remain (so one hung relay cannot starve healthy siblings) or
-/// earlier relays already staged events waiting behind this candidate's
-/// frontier (so enough budget remains to admit and converge them before
-/// `parent.deadline` expires).
-fn fetch_sub_bound_with_settle_reserve(
+/// Cap a single untried relay fetch's sub-bound when multiple untried
+/// candidates remain, so one slow or hung relay cannot starve healthy siblings.
+/// Relays cut by this sub-bound are retried with the remaining budget once all
+/// untried siblings have answered, without ever dropping a slow relay from the
+/// admission frontier.
+fn fetch_sub_bound_for_sibling_fairness(
     parent: &PassBound,
-    remaining_candidates: usize,
-    staged_any: bool,
+    remaining_untried: usize,
 ) -> Option<PassBound> {
-    if remaining_candidates <= 1 && !staged_any {
+    if remaining_untried <= 1 {
         return None;
     }
     let now = Instant::now();
     let remaining = parent.deadline.checked_duration_since(now)?;
-    let reserve = if staged_any {
-        CATCH_UP_SETTLE_RESERVE.min(remaining / 2)
-    } else {
-        CATCH_UP_SETTLE_RESERVE.min(remaining / 3)
-    };
+    let reserve = CATCH_UP_SETTLE_RESERVE.min(remaining / 3);
     let usable = remaining.saturating_sub(reserve);
-    let divisor = u32::try_from(remaining_candidates.max(1)).unwrap_or(u32::MAX);
+    let divisor = u32::try_from(remaining_untried).unwrap_or(u32::MAX);
     let fetch_budget = usable / divisor;
     if fetch_budget.is_zero() {
         return None;
@@ -378,7 +378,8 @@ enum CatchUpStep {
     Admit,
     Fetch {
         candidate: Box<Candidate>,
-        remaining_candidates: usize,
+        remaining_untried: usize,
+        retry_cut: bool,
     },
     NoWork,
 }
@@ -400,6 +401,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 start_epoch,
                 reopen_gap: true,
                 exhausted_units: BTreeSet::new(),
+                cut_units: BTreeSet::new(),
             },
             bound,
         )
@@ -416,6 +418,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             start_epoch,
             reopen_gap,
             mut exhausted_units,
+            mut cut_units,
         } = request;
         let group_id = group_id.as_slice();
         if self.cancel.is_cancelled() {
@@ -433,12 +436,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         // visit or issuing network I/O.
         let mut admission_stalled = false;
         let mut admitted_any = false;
-        let mut staged_any = false;
         loop {
-            match self
-                .admit_group_batch(group_id, bound, &exhausted_units)
-                .await
-            {
+            match self.admit_group_batch(group_id, bound).await {
                 Ok(AdmitGroupBatch::Admitted) => {
                     admitted_any = true;
                     continue;
@@ -462,7 +461,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
         let target = group_id.to_vec();
         let prepared = match self
-            .debt_turn(Some(bound), move |turn, admission| {
+            .scoped_debt_turn(group_id, Some(bound), move |turn, admission| {
                 prepare_group_catch_up(turn, admission, &target, start_epoch, reopen_gap)
             })
             .await
@@ -496,9 +495,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let target = group_id.to_vec();
             let policy = self.policy;
             let exhausted = exhausted_units.clone();
+            let cut = cut_units.clone();
             let check_admit = !admission_stalled;
             let step = match self
-                .debt_turn(Some(&catch_up_bound), move |turn, admission| {
+                .scoped_debt_turn(group_id, Some(&catch_up_bound), move |turn, admission| {
                     survey_group_catch_up(
                         turn,
                         admission,
@@ -506,6 +506,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         &target,
                         start_epoch,
                         &exhausted,
+                        &cut,
                         check_admit,
                     )
                 })
@@ -519,9 +520,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             match step {
                 CatchUpStep::CaughtUp => break CatchUpEnd::CaughtUp,
                 CatchUpStep::NoWork => break CatchUpEnd::StillBehind,
-                CatchUpStep::Admit => match self
-                    .admit_group_batch(group_id, &catch_up_bound, &exhausted_units)
-                    .await
+                CatchUpStep::Admit => match self.admit_group_batch(group_id, &catch_up_bound).await
                 {
                     Ok(AdmitGroupBatch::Admitted) => admitted_any = true,
                     Ok(AdmitGroupBatch::Empty) => {}
@@ -538,28 +537,37 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 },
                 CatchUpStep::Fetch {
                     candidate,
-                    remaining_candidates,
+                    remaining_untried,
+                    retry_cut,
                 } => {
                     // If we already admitted staged events for `group_id` in
                     // this pass, yield back to settle any newly opened
                     // convergence pass before opening another slow relay wait.
                     if admitted_any {
-                        break CatchUpEnd::NeedsSettle(exhausted_units);
+                        break CatchUpEnd::NeedsSettle {
+                            exhausted_units,
+                            cut_units,
+                        };
                     }
                     let key = candidate.key.clone();
+                    if retry_cut {
+                        cut_units.remove(&key);
+                    }
                     let compares = self.memory.compares(&key.relay);
                     let ctx = self.lane_context();
-                    let (fetch_bound, used_sub_bound) = match fetch_sub_bound_with_settle_reserve(
-                        &catch_up_bound,
-                        remaining_candidates,
-                        staged_any,
-                    ) {
-                        Some(sub) => (sub, true),
-                        None if remaining_candidates > 1 || staged_any => {
-                            exhausted_units.insert(key);
-                            continue;
+                    let (fetch_bound, used_sub_bound) = if retry_cut {
+                        // All untried siblings already answered; give this cut
+                        // relay the full remaining budget so healthy slow
+                        // relays finish cleanly without leaving the frontier.
+                        (catch_up_bound.clone(), false)
+                    } else {
+                        match fetch_sub_bound_for_sibling_fairness(
+                            &catch_up_bound,
+                            remaining_untried,
+                        ) {
+                            Some(sub) => (sub, true),
+                            None => (catch_up_bound.clone(), false),
                         }
-                        None => (catch_up_bound.clone(), false),
                     };
                     let outcome = ctx
                         .execute_catch_up(
@@ -583,20 +591,34 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                 break CatchUpEnd::Cancelled;
                             }
                             if used_sub_bound && Instant::now() < catch_up_bound.deadline {
-                                // This relay stalled past the reserved tail;
-                                // exclude it from the frontier so already-
-                                // staged events from earlier relays admit and
-                                // converge within the remaining budget.
-                                exhausted_units.insert(key);
+                                // Cut by our sibling-fairness sub-deadline:
+                                // keep it on the frontier and retry with the
+                                // remaining budget after untried siblings run.
+                                cut_units.insert(key);
                                 admission_stalled = false;
                                 continue;
                             }
                             break CatchUpEnd::TimedOut;
                         }
                         Step::Ran(summary) => {
-                            if summary.outcome == RecoveryUnitOutcome::Advanced {
+                            if used_sub_bound
+                                && matches!(
+                                    summary.outcome,
+                                    RecoveryUnitOutcome::Unanswered | RecoveryUnitOutcome::Advanced
+                                )
+                                && Instant::now() >= fetch_bound.deadline
+                                && Instant::now() < catch_up_bound.deadline
+                            {
+                                // Cut by our sibling-fairness sub-deadline
+                                // (`SweepEnd::Cancelled` settles as
+                                // `Unanswered`, or `Advanced` if partial
+                                // slices landed first): keep it on the
+                                // frontier and retry with the remaining budget
+                                // after untried siblings run.
+                                cut_units.insert(key);
+                                admission_stalled = false;
+                            } else if summary.outcome == RecoveryUnitOutcome::Advanced {
                                 // Newly staged events may unblock admission.
-                                staged_any = true;
                                 admission_stalled = false;
                             } else {
                                 // Try each non-advancing unit at most once per
@@ -821,6 +843,10 @@ fn prepare_group_catch_up(
 /// pick the next eligible `(route, relay)` candidate for `group_id` while
 /// bypassing unit backoff, route pacing, relay cooldown, local holds, and the
 /// account breaker.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catch-up survey passes target group, epoch, exhausted/cut sets, and admission flag explicitly"
+)]
 fn survey_group_catch_up<'t>(
     turn: &DebtTurn<'t>,
     admission: &mut Admission<'t>,
@@ -828,20 +854,22 @@ fn survey_group_catch_up<'t>(
     group_id: &[u8],
     start_epoch: u64,
     exhausted_units: &BTreeSet<UnitKey>,
+    cut_units: &BTreeSet<UnitKey>,
     check_admit: bool,
 ) -> StorageResult<CatchUpStep> {
     if !group_still_catching_up(turn, group_id, start_epoch)? {
         return Ok(CatchUpStep::CaughtUp);
     }
-    if check_admit && admission.has_releasable_for_group(group_id, exhausted_units)? {
+    if check_admit && admission.has_releasable_for_group(group_id)? {
         return Ok(CatchUpStep::Admit);
     }
 
     let app = turn.app;
     let now = turn.now;
     let mut relay_healths = BTreeMap::new();
-    let mut best: Option<Candidate> = None;
-    let mut remaining_candidates = 0usize;
+    let mut best_untried: Option<Candidate> = None;
+    let mut remaining_untried = 0usize;
+    let mut best_cut: Option<Candidate> = None;
 
     for route in turn
         .routes
@@ -883,6 +911,7 @@ fn survey_group_catch_up<'t>(
                 .map(|range| range.until_seconds - range.since_seconds + 1)
                 .fold(0u64, u64::saturating_add);
             let health = relay_health(app, &mut relay_healths, relay, &policy.unit, now)?;
+            let is_cut = cut_units.contains(&key);
             let candidate = Candidate {
                 key,
                 group_id: route.group_id.clone(),
@@ -900,23 +929,39 @@ fn survey_group_catch_up<'t>(
                 blocked: false,
                 recheck: false,
             };
-            remaining_candidates += 1;
-            let replace = match &best {
-                None => true,
-                Some(current) => catch_up_order(&candidate) < catch_up_order(current),
-            };
-            if replace {
-                best = Some(candidate);
+            if is_cut {
+                let replace = match &best_cut {
+                    None => true,
+                    Some(current) => catch_up_order(&candidate) < catch_up_order(current),
+                };
+                if replace {
+                    best_cut = Some(candidate);
+                }
+            } else {
+                remaining_untried += 1;
+                let replace = match &best_untried {
+                    None => true,
+                    Some(current) => catch_up_order(&candidate) < catch_up_order(current),
+                };
+                if replace {
+                    best_untried = Some(candidate);
+                }
             }
         }
     }
 
-    Ok(match best {
-        Some(candidate) => CatchUpStep::Fetch {
+    Ok(match (best_untried, best_cut) {
+        (Some(candidate), _) => CatchUpStep::Fetch {
             candidate: Box::new(candidate),
-            remaining_candidates,
+            remaining_untried,
+            retry_cut: false,
         },
-        None => CatchUpStep::NoWork,
+        (None, Some(candidate)) => CatchUpStep::Fetch {
+            candidate: Box::new(candidate),
+            remaining_untried: 1,
+            retry_cut: true,
+        },
+        (None, None) => CatchUpStep::NoWork,
     })
 }
 

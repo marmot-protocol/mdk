@@ -661,6 +661,27 @@ async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_re
             .unwrap();
     }
 
+    // Put Relay B into active durable cooldown (genuinely off the admission
+    // frontier) while hanging on historical sweeps, so Relay A's real Commit
+    // admits under the ordinary frontier and settles via `NeedsSettle` BEFORE
+    // catch-up ever waits on hung Relay B.
+    let unit_policy = super::super::RecoveryRunnerPolicy::default().unit;
+    for step in 0..unit_policy.cooldown_after_unreachable {
+        let at = now.saturating_sub(20) + u64::from(step);
+        bob_storage
+            .begin_recovery_unit_attempt(&bob_route, &relay_b_url, None, at)
+            .unwrap();
+        bob_storage
+            .settle_recovery_unit(
+                &bob_route,
+                &relay_b_url,
+                storage_sqlite::RecoveryUnitOutcome::Unreachable,
+                &unit_policy,
+                at,
+            )
+            .unwrap();
+    }
+
     hide_live_a.hide_live.store(true, Ordering::SeqCst);
     sweeps_b.hide_live.store(true, Ordering::SeqCst);
     sweeps_b.hold.store(true, Ordering::SeqCst);
@@ -700,4 +721,118 @@ async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_re
     bob_runtime.shutdown().await;
     relay_a.shutdown();
     relay_b.shutdown();
+}
+
+/// Regression for #2283 review: running `MarmotAppRuntime::catch_up_group` on
+/// `target_group` through the production `AccountRunnerHost` must run only
+/// target-group housekeeping (`scoped_debt_turn`), leaving an unrelated group's
+/// pending recovery obligation untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untouched() {
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_unvouched_relay_replies_for_test();
+
+    let runtime = app.runtime();
+    runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &acc.label)
+        .await
+        .unwrap();
+
+    let target_group = runtime
+        .create_group(&acc.label, "target", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("target group");
+    let unrelated_group = runtime
+        .create_group(&acc.label, "unrelated", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("unrelated group");
+
+    // Make `unrelated_group` terminal (disbanded) and arm an epoch-gap intent
+    // on it: global `prepare_debt_housekeeping` (`queue_epoch_gap_handoffs`)
+    // would retire `unrelated_group`'s recovery row if `catch_up_group` ran
+    // account-wide housekeeping.
+    runtime
+        .disband_group(&acc.label, &unrelated_group)
+        .await
+        .unwrap();
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[
+            StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(target_group.as_slice()),
+                stalled_epoch: 10,
+            },
+            StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(unrelated_group.as_slice()),
+                stalled_epoch: 0,
+            },
+        ])
+        .unwrap();
+    let target_gap = storage
+        .recovery_epoch_gap(target_group.as_slice())
+        .unwrap()
+        .unwrap();
+    let target_route_bytes: [u8; 32] = hex::decode(
+        app.group(&acc.label, &hex::encode(target_group.as_slice()))
+            .unwrap()
+            .expect("target group record")
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let target_route = storage_sqlite::TransportReconciliationRoute::Group(target_route_bytes);
+    storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            target_gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &target_route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    storage
+        .finish_recovery_epoch_gap_retry(target_gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+
+    // Pause background maintenance so only `catch_up_group`'s own debt turns
+    // execute on `AccountRunnerHost`.
+    runtime.pause_maintenance(&acc.label).await.unwrap();
+
+    let outcome = runtime
+        .catch_up_group(&acc.label, &target_group, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, GroupCatchUpOutcome::StillBehind);
+
+    assert!(
+        storage
+            .recovery_epoch_gap(unrelated_group.as_slice())
+            .unwrap()
+            .is_some(),
+        "scoped catch_up_group debt turns must NOT run global housekeeping to retire unrelated group recovery rows"
+    );
+
+    runtime.shutdown().await;
+    relay.shutdown();
 }

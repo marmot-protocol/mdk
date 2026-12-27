@@ -485,6 +485,7 @@ async fn catch_up_group_preserves_unrelated_background_windows_and_skips_broken_
                     start_epoch: 1,
                     reopen_gap: true,
                     exhausted_units: BTreeSet::new(),
+                    cut_units: BTreeSet::new(),
                 },
                 bound: PassBound::within(Duration::from_secs(5)),
                 reply: reply_tx,
@@ -691,12 +692,11 @@ async fn catch_up_group_returns_still_behind_timed_out_and_cancelled_determinist
                 .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, at)
                 .unwrap();
         }
-        let spell_since = account
+        let (spell_since, spell_until) = account
             .app
             .recovery_relay_health(RELAY)
             .unwrap()
             .and_then(|h| h.cooldown)
-            .map(|(since, _)| since)
             .expect("cooldown spell active");
         let relay = ModelRelay::new(RELAY, caps(500, false))
             .unreachable()
@@ -730,7 +730,7 @@ async fn catch_up_group_returns_still_behind_timed_out_and_cancelled_determinist
             route_demoted: false,
             route_due_at: 0,
             relay_unreachable_streak: policy.unit.cooldown_after_unreachable,
-            relay_cooldown: Some((spell_since, now + 60)),
+            relay_cooldown: Some((spell_since, spell_until)),
             blocked: false,
             recheck: false,
         };
@@ -745,9 +745,9 @@ async fn catch_up_group_returns_still_behind_timed_out_and_cancelled_determinist
             .unwrap()
             .expect("relay health");
         assert_eq!(
-            health.cooldown.map(|(since, _)| since),
-            Some(spell_since),
-            "cooldown spell must stay intact when cooling relay answers Unreachable"
+            health.cooldown,
+            Some((spell_since, spell_until)),
+            "active cooldown spell (since and until) must not be doubled by foreground catch-up"
         );
     }
 }
@@ -1040,15 +1040,16 @@ async fn catch_up_group_refreshes_in_progress_visit_covered_through_original_vis
     assert_eq!(gap_after.visit_until_seconds, visit_until);
 }
 
-/// Regression for #2283: foreground `catch_up_group` attempts must NOT charge
-/// `account_recovery_budget` and trip the shared account hourly breaker to
-/// pause unrelated groups.
+/// Regression for #2283: foreground `catch_up_group` attempts and fetched
+/// event bytes must NOT charge `account_recovery_budget` and trip the shared
+/// account hourly attempt OR byte breaker to pause unrelated groups.
 #[tokio::test(start_paused = true)]
 async fn catch_up_group_does_not_trip_shared_account_hourly_breaker() {
     let (account, clock, now, route) = epoch_group();
     let target_group = vec![0x0au8];
     let mut policy = test_policy();
     policy.unit.max_attempts_per_hour = 1;
+    policy.unit.max_event_bytes_per_hour = 1;
     account.goal(&route, now - 300);
     account
         .app
@@ -1065,7 +1066,12 @@ async fn catch_up_group_does_not_trip_shared_account_hourly_breaker() {
             .is_none()
     );
 
-    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    // Deliver a real event (> 1 byte) so both attempt and byte budgets would
+    // trip if foreground catch-up charged `account_recovery_budget`.
+    let event = every([1u8; 32], now - 20, now - 19, 1).pop().unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![event])
+        .build();
     let mut owned = epoch_route(&route, &[RELAY], 0x0a);
     owned.local_epoch = Some(1);
     let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
@@ -1082,7 +1088,7 @@ async fn catch_up_group_does_not_trip_shared_account_hourly_breaker() {
             .recovery_account_paused_until(&policy.unit, now)
             .unwrap()
             .is_none(),
-        "foreground catch_up_group must not trip the shared account hourly breaker"
+        "foreground catch_up_group attempts and fetched bytes must not trip the shared account hourly breaker"
     );
 }
 
@@ -1301,5 +1307,156 @@ async fn catch_up_group_admission_ingest_failure_holds_only_target_group_without
     assert!(
         !drained.stalled.holds(&owned_other),
         "unrelated group must not be paused by target-only catch-up admission failure"
+    );
+}
+
+/// Regression for #2283 review (stranded-group frontier protection): when BOTH
+/// required relays are unreachable and a newer event is already staged,
+/// `catch_up_group` must preserve the ordinary admission frontier so newer
+/// messages are NEVER admitted ahead of missing older history.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_stranded_unreachable_relays_keep_newer_staged_messages_behind_frontier() {
+    const RELAY_B: &str = "wss://b.example";
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    // Stage a newer event (timestamp `now - 10`) while both relays owe older
+    // history starting at `now - 300`.
+    let newer_event = every([1u8; 32], now - 10, now - 9, 1).pop().unwrap();
+    let newer_id = newer_event.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    let deliveries = inner.deliveries(RELAY, newer_event).await.unwrap();
+    let mark = account.app.recovery_coverage_mark().unwrap();
+    account
+        .app
+        .stage_recovery_slice(
+            &storage_sqlite::RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &deliveries,
+                fetched_bytes: 0,
+                covered: &[storage_sqlite::RecoveryCoverageRange {
+                    since_seconds: now - 10,
+                    until_seconds: now - 10,
+                }],
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            now,
+        )
+        .unwrap();
+
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: newer_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+    assert!(
+        admitted_order.lock().unwrap().is_empty(),
+        "stranded group with two unreachable relays must NOT admit newer staged input ahead of older owed history"
+    );
+    let still_staged = account
+        .app
+        .staged_recovery_events(std::slice::from_ref(&route), now, 10)
+        .unwrap();
+    assert_eq!(
+        still_staged.events.len(),
+        1,
+        "newer staged event must remain safely in staging"
+    );
+}
+
+/// Regression for #2283 review (slow-but-healthy relay frontier ordering):
+/// when Relay A is slow (`2 s` latency on a `5 s` budget) and holds an OLDER
+/// unique event while fast Relay B holds a NEWER commit, cutting Relay A at the
+/// sibling-fairness sub-deadline (`1.75 s`) must NOT drop Relay A from the
+/// frontier; after fast Relay B answers, Relay A gets the remaining budget,
+/// finishes cleanly, and both events admit strictly oldest-first (`CaughtUp`).
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_retries_slow_cut_relay_with_remaining_budget_and_admits_oldest_first() {
+    const RELAY_B: &str = "wss://b.example";
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    // Relay A (sorted first, slow 2s > 1.75s sub-deadline) holds older unique
+    // message at `now - 40`; Relay B (fast) holds newer commit at `now - 20`.
+    let older_unique = every([1u8; 32], now - 40, now - 39, 1).pop().unwrap();
+    let newer_commit = every([1u8; 32], now - 20, now - 19, 1).pop().unwrap();
+    let older_id = older_unique.id.as_bytes().to_vec();
+    let newer_id = newer_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![older_unique])
+        .with_latency(Duration::from_secs(2))
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .with_events(vec![newer_commit])
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: newer_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "slow-but-healthy Relay A must receive remaining budget after Relay B answers"
+    );
+    assert_eq!(
+        admitted_order.lock().unwrap().as_slice(),
+        &[(now - 40, older_id), (now - 20, newer_id)],
+        "older unique event from slow Relay A must admit BEFORE newer commit from fast Relay B"
     );
 }
