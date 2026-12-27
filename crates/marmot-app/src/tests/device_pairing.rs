@@ -29,6 +29,7 @@ mod account_pq_seed;
 mod device_group_moves;
 mod linked_device_chats;
 mod sibling_pq_keys;
+mod sigkill_recovery;
 mod three_device_journeys;
 
 const PQ_SUITE: u16 = 0x0020;
