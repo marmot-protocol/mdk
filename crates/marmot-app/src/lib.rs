@@ -72,6 +72,7 @@ use transport_nostr_adapter::{
 };
 use transport_nostr_peeler::{EventVersion, NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent};
 
+mod account_context;
 mod close_registry;
 mod unlinked_publish_gate;
 mod user_blocks;
@@ -836,7 +837,8 @@ struct OpenSharedStorage {
 
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
-    pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// By account label; see [`MarmotApp::account_context`].
+    account_contexts: Arc<Mutex<HashMap<String, Arc<account_context::AccountContext>>>>,
     /// Per-account serialization lane shared by native relay-list setters,
     /// bootstrap relay-list publication, and consent-gated relay repairs from
     /// validation through relay acknowledgement and local directory cache
@@ -847,7 +849,6 @@ pub(crate) struct MarmotAppInner {
     /// stale repair never overwrites an acknowledged manual list edit even if
     /// `remember_directory_relay_lists` fails.
     pub(crate) acknowledged_relay_list_heads: AcknowledgedRelayListHeads,
-    timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
@@ -903,9 +904,6 @@ pub(crate) struct MarmotAppInner {
     pub(crate) test_session_clock: Option<crate::test_support::ManualSessionClock>,
     pub(crate) config: MarmotAppConfig,
     pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
-    /// Per account, when an open of its database last applied a migration;
-    /// see [`MarmotApp::account_open_progress`].
-    pub(crate) account_open_progress: Arc<Mutex<HashMap<String, Arc<AccountOpenProgress>>>>,
     /// One encrypted media store per account (mdk#2314), over that account's
     /// cached storage handle. Its in-flight set and sweep cursor are per
     /// instance, so every caller shares this one.
@@ -1010,11 +1008,6 @@ pub(crate) struct MarmotAppInner {
     /// back once. Its lock serializes every change to the replication record.
     pub(crate) relay_list_replication:
         Arc<Mutex<relay_list_replication::RelayListReplicationState>>,
-    /// Per-account serialization for public sticker-pack/install mutations.
-    /// The mutex values are lifecycle-only; protocol truth and pending intent
-    /// remain in the account SQLCipher database.
-    pub(crate) sticker_mutation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    pub(crate) emoji_set_mutation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Process-wide cooldown and in-flight dedup state for opportunistic
     /// push-server `kind 10050` inbox relay lookups (#4668).
     pub(crate) push_server_relay_lookups: Arc<Mutex<client::push::PushServerRelayLookupRegistry>>,
@@ -2531,15 +2524,13 @@ impl MarmotApp {
                 #[cfg(any(test, feature = "test-support"))]
                 test_session_clock: None,
                 config,
-                block_list_locks: Arc::default(),
+                account_contexts: Arc::default(),
                 relay_list_edit_locks: Arc::default(),
                 acknowledged_relay_list_heads: Arc::default(),
-                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
-                account_open_progress: Arc::default(),
                 account_media_stores: Arc::new(Mutex::new(HashMap::new())),
                 legacy_media_migrations: Arc::default(),
                 close_registry: Default::default(),
@@ -2598,8 +2589,6 @@ impl MarmotApp {
                 public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
                 relay_list_replication: Arc::default(),
-                sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 push_server_relay_lookups: Arc::default(),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
             }),
@@ -9262,13 +9251,7 @@ impl MarmotApp {
     /// opens it, so a starting worker sees migrations it waits behind
     /// (mdk#3145).
     pub(crate) fn account_open_progress(&self, label: &str) -> Arc<AccountOpenProgress> {
-        self.inner
-            .account_open_progress
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(label.to_owned())
-            .or_default()
-            .clone()
+        self.account_context(label).open_progress.clone()
     }
 
     /// Reuse the caller's scope across analytics admission and native open work; the caller owns retirement.
@@ -9872,17 +9855,7 @@ impl MarmotApp {
     }
 
     fn timeline_read_policy(&self, label: &str) -> Arc<TimelineReadPolicy> {
-        let mut policies = self
-            .inner
-            .timeline_read_policies
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(policy) = policies.get(label) {
-            return policy.clone();
-        }
-        let policy = Arc::new(TimelineReadPolicy::default());
-        policies.insert(label.to_owned(), policy.clone());
-        policy
+        self.account_context(label).timeline_read_policy.clone()
     }
 
     pub(crate) fn secure_prune_expired_account_app_events(

@@ -20,7 +20,6 @@ use cgka_traits::{TransportEndpoint, TransportEndpointFailure, TransportEndpoint
 use marmot_account::AccountHomeError;
 use nostr::prelude::{EventBuilder, FinalizeUnsignedEvent, Kind, PublicKey, Tag, UnsignedEvent};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage_sqlite::{ModerationReportOutboxEntry, ModerationReportOutboxOutcome};
@@ -168,14 +167,16 @@ pub(crate) struct ValidatedModerationReportConfig {
 pub(crate) struct ModerationReportState {
     /// `None` until first read, then the installed configuration (if valid).
     config: RwLock<Option<Option<ValidatedModerationReportConfig>>>,
-    accounts: Mutex<HashMap<String, Arc<AccountSlot>>>,
     /// Anonymous publisher: never shares a socket with an account's authenticated pool.
     publisher: OnceLock<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
     fail_next_purge: std::sync::atomic::AtomicBool,
 }
 
-struct AccountSlot {
+/// One account's report work, kept in its
+/// [`AccountContext`](crate::account_context::AccountContext).
+#[derive(Default)]
+pub(crate) struct AccountSlot {
     /// Serializes one account's admission (dedupe, rate limit, signing, staging),
     /// retry selection and purge. Never held across a relay publish.
     work: tokio::sync::Mutex<()>,
@@ -241,25 +242,6 @@ impl Drop for ModerationReportFence {
         self.0
             .fences
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-impl ModerationReportState {
-    fn slot(&self, label: &str) -> Arc<AccountSlot> {
-        self.accounts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(label.to_owned())
-            .or_insert_with(|| {
-                Arc::new(AccountSlot {
-                    work: tokio::sync::Mutex::new(()),
-                    generation: watch::channel(0).0,
-                    retrying: std::sync::atomic::AtomicBool::new(false),
-                    fences: std::sync::atomic::AtomicUsize::new(0),
-                    publishing: Mutex::default(),
-                })
-            })
-            .clone()
     }
 }
 
@@ -507,7 +489,7 @@ impl MarmotApp {
         let explanation = normalize_explanation(explanation);
         let dedupe_key = dedupe_key(&config.recipient, &reported, reason);
 
-        let slot = self.inner.moderation_reports.slot(label);
+        let slot = self.account_context(label).moderation_reports.clone();
         let mut generation = slot.generation.subscribe();
         let work = slot.work.lock().await;
         // Re-read the account under the lock: a sign-out may have closed
@@ -648,7 +630,7 @@ impl MarmotApp {
         if account.signed_out {
             return Ok(ModerationReportRetrySummary::default());
         }
-        let slot = self.inner.moderation_reports.slot(label);
+        let slot = self.account_context(label).moderation_reports.clone();
         let Some(_pass) = RetryPass::begin(&slot) else {
             return Ok(ModerationReportRetrySummary::default());
         };
@@ -748,7 +730,7 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> ModerationReportFence {
-        let slot = self.inner.moderation_reports.slot(label);
+        let slot = self.account_context(label).moderation_reports.clone();
         // Raise the fence before bumping: work that subscribes after the bump
         // sees the fence under the lock instead.
         slot.fences

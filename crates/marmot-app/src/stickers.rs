@@ -711,13 +711,7 @@ impl MarmotApp {
     }
 
     fn sticker_mutation_lock(&self, account_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .sticker_mutation_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(account_label.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.account_context(account_label).sticker_edit.clone()
     }
 
     fn sticker_context(&self, account_ref: &str) -> Result<StickerAccountContext, AppError> {
