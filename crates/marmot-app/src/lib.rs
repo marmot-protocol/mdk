@@ -9174,8 +9174,8 @@ impl MarmotApp {
         probe: &startup_diagnostics::NativeStartupProbe,
     ) -> Result<SqliteAccountStorage, AppError> {
         self.ensure_storage_open("account storage")?;
-        let context = self.account_context(label);
-        let cached = || lock(&context.open.storage).clone();
+        // Looked up each time: a removal this open waits for gives the label a new context.
+        let cached = || lock(&self.account_context(label).open.storage).clone();
         if let Some(storage) = cached() {
             return Ok(storage);
         }
@@ -9288,6 +9288,7 @@ impl MarmotApp {
         self.inner
             .root_closers
             .register(&lifecycle, storage.closer());
+        let context = self.account_context(label);
         Ok(lock(&context.open.storage).get_or_insert(storage).clone())
     }
 
@@ -9966,10 +9967,15 @@ impl MarmotApp {
         let label = &account.label;
         let preparation = self.lock_account_preparation_for_eviction();
         self.with_account_opens_blocked(label, || {
-            self.account_home().rollback_account_setup(account, || {
+            // A rollback also succeeds for an account that it keeps.
+            let mut deleting = false;
+            let result = self.account_home().rollback_account_setup(account, || {
+                deleting = true;
                 self.drop_account_caches_under(&preparation, label);
                 self.remove_account_key_package_artifacts(label)
-            })
+            });
+            self.drop_deleted_account_context(label, deleting && result.is_ok());
+            result
         })
     }
 
@@ -9991,7 +9997,9 @@ impl MarmotApp {
             // Every account shares this lock, and deleting files takes time.
             drop(preparation);
             self.remove_account_key_package_artifacts(label)?;
-            Ok(remove(&self.account_home())?)
+            let removed = remove(&self.account_home());
+            self.drop_deleted_account_context(label, removed.is_ok());
+            Ok(removed?)
         })
     }
 

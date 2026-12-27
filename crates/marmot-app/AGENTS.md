@@ -1611,8 +1611,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   of setup's destinations; `spawn_public_indexer_copy` checks the choice for every copy, `apply_selected_relays_only`
   for one-shot setup, and `onboarding_indexers` for onboarding: new indexer use for an account's own records goes through them),
   `account_context.rs` (`AccountContext`: one account's in-memory state, with its open handles in `OpenAccount`; new
-  state of one account is a field there, not another map on `MarmotAppInner`. Only state about what an identity
-  publishes stays keyed by account id: one identity can be stored under two labels),
+  state of one account is a field there, not another map on `MarmotAppInner`. Removing the account drops it. Only state
+  about what an identity publishes stays keyed by account id: one identity can be stored under two labels),
   `close_registry.rs` (terminal-close closures for runtime-owned handles outside the storage caches),
   `ids.rs` (group-id and admin-key helpers; it wraps the npub/nprofile/account-ref helpers in `nostr-directory`'s `ids.rs`), `drafts.rs` (encrypted per-account composer drafts),
   `chat_presentation.rs` + `chat_presentation/` (shared selected-chat presentation policy and maintenance),

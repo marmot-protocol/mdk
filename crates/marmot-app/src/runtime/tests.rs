@@ -3097,7 +3097,6 @@ fn timeline_window_handle(
         source: Arc::new(super::subscriptions::TimelineWindowSource {
             context,
             storage,
-            policy: Arc::default(),
             hydrate_preview: Arc::new(|_| {}),
             turn: tokio::sync::RwLock::new(()),
         }),
@@ -3124,7 +3123,7 @@ fn timeline_subscription_with(
         .chat_presentation_version()
         .unwrap()
         .store_epoch;
-    let revision_changes = window.source.policy.subscribe();
+    let revision_changes = window.source.policy().subscribe();
     let subscription = RuntimeTimelineMessagesSubscription {
         policy_window_size,
         window,
@@ -3354,7 +3353,7 @@ fn timeline_subscription_receive_timeout() {
                         let commit = subscription
                             .window
                             .source
-                            .policy
+                            .policy()
                             .block_commit
                             .clone()
                             .lock_owned()
@@ -3627,7 +3626,7 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     let commit = subscription
         .window
         .source
-        .policy
+        .policy()
         .block_commit
         .clone()
         .lock_owned()
@@ -3869,7 +3868,7 @@ async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap
     let commit = subscription
         .window
         .source
-        .policy
+        .policy()
         .block_commit
         .clone()
         .lock_owned()
@@ -3877,7 +3876,7 @@ async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap
     let mut receive = Box::pin(subscription.recv());
     assert!(futures::poll!(&mut receive).is_pending());
     drop(receive);
-    let policy = &subscription.window.source.policy;
+    let policy = subscription.window.source.policy();
     policy.commit_timeline_change(|| {
         policy
             .revision
