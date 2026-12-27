@@ -878,6 +878,8 @@ wn daemon stop
   peer does not complete its reply, the command fails with `daemon_unavailable`, preserves that socket, and starts no
   competing daemon. Direct `wnd` startup uses the same 60-second budget to check an existing socket and also preserves
   it on timeout; only a refused connection or a missing socket is treated as stale.
+- A home has one daemon. A `wnd` that is started for it on another socket exits with
+  `another daemon already serves <home>`, and `wn daemon start` with that socket fails with `daemon_start_failed`.
 - `wn daemon stop` prints `daemon stopped` only once the daemon process has exited. The daemon answers the request
   before it shuts down its runtime, which can wait on relays; if it is still running 30 seconds later, the command
   fails with `daemon_stop_timeout` and names its pid, and leaves it to finish shutting down.

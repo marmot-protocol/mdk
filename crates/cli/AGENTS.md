@@ -86,6 +86,8 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - Every command finds the daemon of its home with `find_daemon`: by `--socket`/`WN_SOCKET`, by the socket that the
   daemon recorded in the home, or at the default path. A killed daemon leaves its record behind, and that socket can be
   another home's by now. So a recorded daemon first has to name this home, and then only that process gets a request.
+- `wnd` claims its socket and then its home (`claim_daemon_socket`, `claim_daemon_home`), and keeps both claims until it
+  exits. The home's claim keeps out a second daemon on another socket. Never unlink either lock file.
 - A command runs without the daemon, and `daemon start` starts one, only when `DaemonClientError::daemon_is_gone`. One
   that is busy, silent, out of reach or just replaced by another process can still be using the home's files.
 - Normal commands may forward to `wnd` when a daemon serves the selected home. Daemon control commands handle daemon

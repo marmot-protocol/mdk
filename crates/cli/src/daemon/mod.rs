@@ -164,6 +164,9 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
     if let Some(parent) = pid_path.parent() {
         create_private_dir_all(parent)?;
     }
+    // After the socket, so that a start that replaces a stopping daemon on its
+    // socket has waited for that daemon.
+    let _home_lease = claim_daemon_home(root.as_path())?;
     remove_stale_pid(&pid_path).await?;
 
     // Bind via a 0700 staging dir so the socket is never reachable at

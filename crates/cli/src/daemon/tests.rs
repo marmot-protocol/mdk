@@ -702,21 +702,23 @@ async fn daemon_request_reader_times_out_on_stalled_client() {
 
 type ServerTask = JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
-async fn start_test_server(home: &Path) -> (PathBuf, ServerTask) {
-    let socket = home.join("dev").join("wnd.sock");
-    let relay_url = "wss://relay.example".to_owned();
-    let args = DaemonArgs {
+fn test_server_args(home: &Path, socket: &Path) -> DaemonArgs {
+    DaemonArgs {
         home: Some(home.to_path_buf()),
         data_dir: None,
         logs_dir: None,
-        socket: Some(socket.clone()),
-        relay: Some(relay_url),
+        socket: Some(socket.to_path_buf()),
+        relay: Some("wss://relay.example".to_owned()),
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
         secret_store: Some(crate::SecretStoreKind::File),
         keychain_service: Some("wn-test-keychain".to_owned()),
-    };
-    let server = tokio::spawn(run_server(args));
+    }
+}
+
+async fn start_test_server(home: &Path) -> (PathBuf, ServerTask) {
+    let socket = home.join("dev").join("wnd.sock");
+    let server = tokio::spawn(run_server(test_server_args(home, &socket)));
     for _ in 0..50 {
         if socket.try_exists().expect("socket existence check") {
             break;
@@ -740,6 +742,41 @@ async fn stop_test_server(socket: &Path, server: ServerTask) {
         .expect("server task should not time out")
         .expect("server task should not panic")
         .expect("server should shut down cleanly");
+}
+
+/// Two daemons would both run the home's accounts. The second one is refused
+/// on any socket, and leaves the first one's record and pid file alone.
+#[tokio::test]
+async fn a_second_daemon_for_a_home_is_refused_on_any_socket() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (socket, server) = start_test_server(home.path()).await;
+    let first = DaemonClient::new(&socket)
+        .status()
+        .await
+        .expect("the first daemon answers");
+    let other_socket = home.path().join("dev").join("other.sock");
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_server(test_server_args(home.path(), &other_socket)),
+    )
+    .await
+    .expect("a second daemon is refused at once")
+    .expect_err("a second daemon must not serve the home");
+    let message = error.to_string();
+    assert!(
+        message.starts_with("another daemon already serves"),
+        "{message}"
+    );
+    assert!(!other_socket.exists());
+    assert_eq!(recorded_socket(home.path()).unwrap(), Some(socket.clone()));
+    assert_eq!(
+        read_pid_file(&default_pid_path(home.path())).unwrap(),
+        first.pid
+    );
+
+    stop_test_server(&socket, server).await;
+    drop(claim_daemon_home(home.path()).expect("a stopped daemon frees its home"));
 }
 
 #[tokio::test]
@@ -2408,7 +2445,7 @@ async fn spawned_daemon_reports_another_daemon_that_holds_the_socket() {
     );
 }
 
-/// Two daemons can serve one home on different sockets. The record names the later one.
+/// An older daemon, which does not claim the home, can start beside this one. The record then names that one.
 #[tokio::test]
 async fn a_daemon_that_stops_leaves_the_record_of_a_later_one() {
     for later in [false, true] {
