@@ -42,11 +42,13 @@ struct BlossomHttpGate {
     hash: String,
     started: tokio::sync::oneshot::Sender<()>,
     released: std::sync::mpsc::Receiver<()>,
+    finished: tokio::sync::oneshot::Sender<()>,
 }
 
 pub(super) struct BlossomHttpHold {
     started: tokio::sync::oneshot::Receiver<()>,
     release: Option<std::sync::mpsc::Sender<()>>,
+    finished: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl BlossomHttpHold {
@@ -58,6 +60,15 @@ impl BlossomHttpHold {
 
     pub(super) fn release(self) {
         drop(self);
+    }
+
+    /// Release a held upload and wait until the server finishes storing the
+    /// uploaded blob.
+    pub(super) async fn release_and_wait_stored(mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        let _ = (&mut self.finished).await;
     }
 }
 
@@ -84,14 +95,17 @@ impl LocalBlossom {
     fn hold_request(&self, hash: &str) -> BlossomHttpHold {
         let (started, wait) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
         self.get_gate.lock().unwrap().push(BlossomHttpGate {
             hash: hash.into(),
             started,
             released,
+            finished,
         });
         BlossomHttpHold {
             started: wait,
             release: Some(release),
+            finished: done,
         }
     }
 }
@@ -224,15 +238,19 @@ fn serve_blossom(
                     .position(|held| held.hash.is_empty())
                     .map(|position| gates.remove(position))
             };
-            if let Some(held) = held {
+            let finished = held.map(|held| {
                 let _ = held.started.send(());
                 let _ = held.released.recv();
-            }
+                held.finished
+            });
             let hash = hex::encode(Sha256::digest(&body));
             if let Some(signer) = blossom_authorizer(&authorization, "upload", &hash) {
                 uploaders.lock().unwrap().push(signer);
             }
             blobs.lock().unwrap().insert(hash.clone(), body);
+            if let Some(finished) = finished {
+                let _ = finished.send(());
+            }
             respond("200 OK", format!(r#"{{"sha256":"{hash}"}}"#).as_bytes())
         }
         (Some("GET"), Some(path)) => {

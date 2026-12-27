@@ -701,3 +701,517 @@ fn catalog_operations_retry_on_busy_and_preserve_busy_classification() {
     );
     assert!(roundtripped.is_transient());
 }
+
+/// Real OS subprocess `SIGKILL` crash-recovery tests for `MediaStore` +
+/// file-backed SQLCipher `SqliteMediaCatalog` (mdk#3809).
+mod sigkill_crash_recovery {
+    use std::io::{BufRead as _, BufReader, Cursor, Read as _, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use media_store::{Category, FileId, FileState, MEDIA_DIRECTORY, MediaCatalog, MediaStore};
+
+    use super::*;
+
+    const CHILD_CASE_ENV: &str = "MDK_MEDIA_SIGKILL_CASE";
+    const CHILD_DIR_ENV: &str = "MDK_MEDIA_SIGKILL_DIR";
+    const READY_PREFIX: &str = "MDK_MEDIA_SIGKILL_READY:";
+    const SIGKILL_DB_KEY: [u8; 32] = [0x5c; 32];
+    const READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn deterministic_body(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(seed))
+            .collect()
+    }
+
+    fn digest(body: &[u8]) -> [u8; 32] {
+        Sha256::digest(body).into()
+    }
+
+    fn open_storage(dir: &Path) -> SqliteAccountStorage {
+        let key = SqlCipherKey::raw(SIGKILL_DB_KEY);
+        let storage = SqliteAccountStorage::open_encrypted(dir.join("session.sqlite"), &key)
+            .expect("open encrypted session sqlite");
+        storage
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
+                [GROUP],
+            )
+            .unwrap();
+        storage
+    }
+
+    fn open_store(dir: &Path) -> (SqliteAccountStorage, MediaStore<SqliteMediaCatalog>) {
+        let storage = open_storage(dir);
+        let store = MediaStore::new(
+            dir.join(MEDIA_DIRECTORY),
+            SqliteMediaCatalog::new(storage.app_storage()),
+        );
+        (storage, store)
+    }
+
+    fn register_slot(storage: &SqliteAccountStorage, slot: u32) -> (Vec<u8>, AttachmentAssetRef) {
+        let message = format!("{:064x}", slot + 100);
+        let tag = vec![
+            "imeta".to_owned(),
+            "m image/png".to_owned(),
+            format!("x {}", hex::encode([slot as u8; 32])),
+        ];
+        storage
+            .app_storage()
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: GROUP.into(),
+                message_id_hex: message.clone(),
+                source_message_id_hex: Some(message.clone()),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: "author".into(),
+                plaintext: String::new(),
+                kind: 9,
+                tags: vec![tag.clone()],
+                recorded_at: NOW,
+                received_at: NOW,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        let entry = AttachmentHistoryEntry {
+            reaction_artwork: false,
+            emoji_tags: Vec::new(),
+            message_id_hex: message.clone(),
+            attachment_index: 0,
+            source_message_id_hex: message.clone(),
+            source_epoch: Some(1),
+            sender: "author".into(),
+            timeline_at: NOW,
+            received_at: NOW,
+            slot: serde_json::to_value(&tag).unwrap(),
+        };
+        let AttachmentDemand::Requested(asset) = storage
+            .app_storage()
+            .request_attachment_acquisition(GROUP, &entry, [slot as u8; 32], NOW)
+            .unwrap()
+        else {
+            panic!("expected requested attachment acquisition");
+        };
+        let token = slot_token(storage, slot);
+        (token, asset)
+    }
+
+    fn slot_token(storage: &SqliteAccountStorage, slot: u32) -> Vec<u8> {
+        let message = format!("{:064x}", slot + 100);
+        storage
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT token FROM attachment_acquisition WHERE message_id_hex=?1",
+                [&message],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn files_on_disk(root: &Path) -> usize {
+        let Ok(shards) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        shards
+            .filter_map(|shard| std::fs::read_dir(shard.ok()?.path()).ok())
+            .map(|files| files.count())
+            .sum()
+    }
+
+    fn sweep_all(store: &MediaStore<SqliteMediaCatalog>) -> (u64, u64, u64) {
+        let (mut pending, mut orphans, mut lost) = (0, 0, 0);
+        for _ in 0..10_000 {
+            let batch = store.sweep(4).unwrap();
+            pending += batch.pending_removed;
+            orphans += batch.orphans_unlinked;
+            lost += batch.lost_marked;
+            if batch.complete {
+                return (pending, orphans, lost);
+            }
+        }
+        panic!("sweep did not complete");
+    }
+
+    fn read_all(store: &MediaStore<SqliteMediaCatalog>, id: &FileId) -> Option<Vec<u8>> {
+        let mut reader = store.open_reader(id).unwrap()?;
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        Some(out)
+    }
+
+    fn parse_file_id(hex_str: &str) -> FileId {
+        let bytes: [u8; 16] = hex::decode(hex_str)
+            .expect("valid file id hex")
+            .try_into()
+            .expect("16-byte file id");
+        FileId(bytes)
+    }
+
+    fn signal_ready_and_block(payload: &str) -> ! {
+        let mut stdout = std::io::stdout().lock();
+        // Leading newline ensures the marker starts on its own line even when
+        // libtest runs single-threaded (`test <name> ... ` has no newline).
+        writeln!(stdout, "\n{READY_PREFIX}{payload}").expect("write ready marker");
+        stdout.flush().expect("flush ready marker");
+        drop(stdout);
+        // Block on piped stdin kept open by parent until OS SIGKILL arrives.
+        // If stdin hits EOF (parent died), exit immediately so no orphan lingers.
+        let mut buf = [0_u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+        std::process::exit(99);
+    }
+
+    fn spawn_and_kill_when_ready(case: &str, dir: &Path) -> String {
+        let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                "app::media_catalog::tests::sigkill_crash_recovery::media_store_sigkill_child",
+                "--nocapture",
+            ])
+            .env(CHILD_CASE_ENV, case)
+            .env(CHILD_DIR_ENV, dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn media-store sigkill child");
+        // Keep stdin open until after `child.kill()` so the child stays blocked.
+        let _stdin = child.stdin.take().expect("child stdin");
+        let stdout = child.stdout.take().expect("child stdout");
+        let (line_tx, lines) = mpsc::channel();
+        let stdout_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if line_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut stderr = child.stderr.take().expect("child stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let mut seen_stdout = Vec::new();
+        let ready_payload = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match lines.recv_timeout(remaining) {
+                Ok(Ok(line)) => {
+                    if let Some(payload) = line.strip_prefix(READY_PREFIX) {
+                        break Ok(payload.to_owned());
+                    }
+                    seen_stdout.push(line);
+                }
+                Ok(Err(error)) => break Err(format!("reading child stdout failed: {error}")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("child closed stdout before signalling ready".to_owned());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    break Err(format!(
+                        "timed out after {READY_TIMEOUT:?} waiting for ready"
+                    ));
+                }
+            }
+        };
+
+        match ready_payload {
+            Ok(payload) => {
+                child.kill().expect("SIGKILL child process");
+                let status = child.wait().expect("reap killed child");
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                assert!(
+                    !status.success(),
+                    "{case}: killed child must not exit cleanly: {status:?}"
+                );
+                #[cfg(unix)]
+                assert!(
+                    status.code().is_none(),
+                    "{case}: expected signal termination (SIGKILL), got {status:?}"
+                );
+                payload
+            }
+            Err(reason) => {
+                let _ = child.kill();
+                let status = child.wait();
+                let _ = stdout_reader.join();
+                let stderr = stderr_reader.join().unwrap_or_default();
+                panic!(
+                    "media-store sigkill child ({case}) failed: {reason}\nstatus: {status:?}\nstdout:\n{}\nstderr:\n{stderr}",
+                    seen_stdout.join("\n")
+                );
+            }
+        }
+    }
+
+    /// Streams `content`, pausing after at least one full 64 KiB encrypted
+    /// segment has been written to the OS file (before `finish()`, `sync_file`,
+    /// or `commit_ready`).
+    struct MidWriteSigkillReader {
+        content: Cursor<Vec<u8>>,
+        pause_after: usize,
+        delivered: usize,
+    }
+
+    impl std::io::Read for MidWriteSigkillReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.delivered >= self.pause_after {
+                signal_ready_and_block("mid_write");
+            }
+            let max = out.len().min(32 * 1024);
+            let n = self.content.read(&mut out[..max])?;
+            self.delivered += n;
+            Ok(n)
+        }
+    }
+
+    struct Unread;
+
+    impl std::io::Read for Unread {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("reused ready file must not read body")
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned by media_catalog sigkill crash tests"]
+    fn media_store_sigkill_child() {
+        let Ok(case) = std::env::var(CHILD_CASE_ENV) else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os(CHILD_DIR_ENV).expect("child dir env"));
+        let (storage, store) = open_store(&dir);
+        match case.as_str() {
+            "mid_write" => {
+                let body = deterministic_body(200_000, 11);
+                let (token, _) = register_slot(&storage, 0);
+                let target = SlotPublication::new(storage.app_storage(), token);
+                // 96 KiB exceeds the 64 KiB segment buffer so header + segment 0
+                // are flushed to the on-disk file before the child pauses.
+                let mut reader = MidWriteSigkillReader {
+                    content: Cursor::new(body.clone()),
+                    pause_after: 96 * 1024,
+                    delivered: 0,
+                };
+                let _ = store.publish(
+                    &target,
+                    Category::Retained,
+                    &mut reader,
+                    body.len() as u64,
+                    digest(&body),
+                    NOW,
+                    &|| false,
+                );
+                panic!("mid_write child was not killed");
+            }
+            "after_commit_ready" => {
+                let body = deterministic_body(150_000, 22);
+                let (token, _) = register_slot(&storage, 0);
+                let target = SlotPublication::new(storage.app_storage(), token);
+                let PublishOutcome::Published(id) = store
+                    .publish(
+                        &target,
+                        Category::Retained,
+                        &mut Cursor::new(&body),
+                        body.len() as u64,
+                        digest(&body),
+                        NOW,
+                        &|| false,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected new published file");
+                };
+                // Keep both a live reader and unclosed SQLCipher WAL handle open.
+                let _live_reader = store.open_reader(&id).unwrap().unwrap();
+                signal_ready_and_block(&hex::encode(id.as_bytes()));
+            }
+            "between_row_removal_and_unlink" => {
+                let kept_body = deterministic_body(80_000, 33);
+                let victim_body = deterministic_body(90_000, 44);
+                let (kept_token, _) = register_slot(&storage, 0);
+                let (victim_token, victim_asset) = register_slot(&storage, 1);
+                let kept_target = SlotPublication::new(storage.app_storage(), kept_token);
+                let victim_target = SlotPublication::new(storage.app_storage(), victim_token);
+                let PublishOutcome::Published(kept_id) = store
+                    .publish(
+                        &kept_target,
+                        Category::Retained,
+                        &mut Cursor::new(&kept_body),
+                        kept_body.len() as u64,
+                        digest(&kept_body),
+                        NOW,
+                        &|| false,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected published kept file");
+                };
+                let PublishOutcome::Published(victim_id) = store
+                    .publish(
+                        &victim_target,
+                        Category::Retained,
+                        &mut Cursor::new(&victim_body),
+                        victim_body.len() as u64,
+                        digest(&victim_body),
+                        NOW,
+                        &|| false,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected published victim file");
+                };
+                let released = storage
+                    .app_storage()
+                    .remove_attachment_reference_releasing(&victim_asset)
+                    .unwrap()
+                    .expect("victim slot removed");
+                assert_eq!(released, vec![victim_id]);
+                // Crash right before `store.unlink_released(&released)`.
+                signal_ready_and_block(&format!(
+                    "{}:{}",
+                    hex::encode(kept_id.as_bytes()),
+                    hex::encode(victim_id.as_bytes())
+                ));
+            }
+            other => panic!("unknown media-store sigkill case: {other}"),
+        }
+    }
+
+    #[test]
+    fn sigkill_mid_write_before_commit_ready_reopens_and_sweeps_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = spawn_and_kill_when_ready("mid_write", dir.path());
+        assert_eq!(payload, "mid_write");
+
+        let (storage, store) = open_store(dir.path());
+        let rows = store.catalog().page(None, 10).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "pending row must survive SIGKILL into reopen"
+        );
+        let (pending_id, state) = rows[0];
+        assert_eq!(state, FileState::Pending);
+        let partial_len = std::fs::metadata(store.path(&pending_id))
+            .expect("partial encrypted file must exist on disk after mid-write SIGKILL")
+            .len();
+        assert!(
+            partial_len > 0,
+            "partial encrypted file must contain flushed ciphertext bytes"
+        );
+        assert!(
+            store.open_reader(&pending_id).unwrap().is_none(),
+            "pending file must never be adopted after SIGKILL"
+        );
+
+        assert_eq!(sweep_all(&store), (1, 0, 0));
+        assert!(store.catalog().page(None, 10).unwrap().is_empty());
+        assert_eq!(files_on_disk(&dir.path().join(MEDIA_DIRECTORY)), 0);
+        assert_eq!(sweep_all(&store), (0, 0, 0));
+
+        // Re-publishing the same slot completes cleanly after crash recovery.
+        let body = deterministic_body(200_000, 11);
+        let target = SlotPublication::new(storage.app_storage(), slot_token(&storage, 0));
+        let PublishOutcome::Published(fresh_id) = store
+            .publish(
+                &target,
+                Category::Retained,
+                &mut Cursor::new(&body),
+                body.len() as u64,
+                digest(&body),
+                NOW,
+                &|| false,
+            )
+            .unwrap()
+        else {
+            panic!("expected fresh publish after mid-write sweep");
+        };
+        assert!(store.verify(&fresh_id, &digest(&body)).unwrap());
+        assert_eq!(
+            read_all(&store, &fresh_id).as_deref(),
+            Some(body.as_slice())
+        );
+    }
+
+    #[test]
+    fn sigkill_after_commit_ready_survives_reopen_and_decrypts_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = parse_file_id(&spawn_and_kill_when_ready("after_commit_ready", dir.path()));
+        let body = deterministic_body(150_000, 22);
+
+        let (storage, store) = open_store(dir.path());
+        assert_eq!(store.file_state(&id).unwrap(), Some(FileState::Ready));
+        assert_eq!(sweep_all(&store), (0, 0, 0));
+        assert!(store.verify(&id, &digest(&body)).unwrap());
+        assert_eq!(read_all(&store, &id).as_deref(), Some(body.as_slice()));
+
+        // A second slot with identical content reuses the surviving ready file.
+        let (slot1_token, _) = register_slot(&storage, 1);
+        let target = SlotPublication::new(storage.app_storage(), slot1_token);
+        let reused = store
+            .publish(
+                &target,
+                Category::Retained,
+                &mut Unread,
+                body.len() as u64,
+                digest(&body),
+                NOW,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(reused, PublishOutcome::Existing(id));
+        assert_eq!(files_on_disk(&dir.path().join(MEDIA_DIRECTORY)), 1);
+    }
+
+    #[test]
+    fn sigkill_between_row_removal_and_file_unlink_sweeps_orphan_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = spawn_and_kill_when_ready("between_row_removal_and_unlink", dir.path());
+        let (kept_hex, victim_hex) = payload
+            .split_once(':')
+            .expect("payload must contain kept:victim ids");
+        let kept_id = parse_file_id(kept_hex);
+        let victim_id = parse_file_id(victim_hex);
+        let kept_body = deterministic_body(80_000, 33);
+
+        let (_storage, store) = open_store(dir.path());
+        assert_eq!(
+            store.file_state(&victim_id).unwrap(),
+            None,
+            "victim row/key must already be deleted before SIGKILL"
+        );
+        assert!(
+            store.path(&victim_id).exists(),
+            "orphan victim file must remain on disk until post-crash sweep"
+        );
+        assert_eq!(store.file_state(&kept_id).unwrap(), Some(FileState::Ready));
+
+        assert_eq!(sweep_all(&store), (0, 1, 0));
+        assert!(
+            !store.path(&victim_id).exists(),
+            "post-crash sweep must unlink the orphan victim file"
+        );
+        assert_eq!(files_on_disk(&dir.path().join(MEDIA_DIRECTORY)), 1);
+        assert_eq!(
+            store.catalog().page(None, 10).unwrap(),
+            vec![(kept_id, FileState::Ready)]
+        );
+        assert!(store.verify(&kept_id, &digest(&kept_body)).unwrap());
+        assert_eq!(
+            read_all(&store, &kept_id).as_deref(),
+            Some(kept_body.as_slice())
+        );
+    }
+}

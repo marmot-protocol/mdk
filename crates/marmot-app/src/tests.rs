@@ -66,6 +66,8 @@ mod relay_plane_runtime;
 mod replaceable_delivery;
 mod report_backfill;
 #[cfg(feature = "test-policy-overrides")]
+mod sigkill_child;
+#[cfg(feature = "test-policy-overrides")]
 mod sign_ins;
 #[cfg(feature = "test-policy-overrides")]
 mod small_state;

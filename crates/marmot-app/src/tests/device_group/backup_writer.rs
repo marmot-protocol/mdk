@@ -2209,3 +2209,6 @@ async fn an_unreplaced_v1_roster_key_keeps_writing_v1_until_replaced_with_v2_wor
 
 #[path = "backup_restore.rs"]
 mod restore;
+
+#[path = "backup_sigkill_recovery.rs"]
+mod sigkill_recovery;
