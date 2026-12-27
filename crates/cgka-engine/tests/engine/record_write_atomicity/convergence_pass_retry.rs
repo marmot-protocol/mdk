@@ -464,34 +464,25 @@ fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
     assert_eq!(stored.phase, ConvergencePassPhase::Resolving);
 
     drop(case.carol);
-    let outcomes: Vec<(ConvergencePhase, Option<String>)> =
-        crate::support::read_operational_audit_rows(&case.audit_path)
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                AuditEventKind::ConvergenceRunState {
-                    phase: phase @ (ConvergencePhase::Failed | ConvergencePhase::Blocked),
-                    reason: Some(_),
-                    error_kind,
-                    ..
-                } => Some((phase, error_kind)),
-                _ => None,
-            })
-            .collect();
-    let mut expected: Vec<_> = std::iter::repeat_n(
-        ConvergencePhase::Failed,
-        CONVERGENCE_PASS_PARK_AFTER_FAILURES as usize - 1,
-    )
-    .collect();
-    expected.push(ConvergencePhase::Blocked);
-    assert_eq!(
-        outcomes.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
-        expected
-    );
-    assert!(
-        outcomes
-            .iter()
-            .all(|(_, error_kind)| error_kind.as_deref() == Some("storage"))
-    );
+    let outcomes: Vec<_> = crate::support::read_operational_audit_rows(&case.audit_path)
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            AuditEventKind::ConvergenceRunState {
+                phase: phase @ (ConvergencePhase::Failed | ConvergencePhase::Blocked),
+                reason: Some(reason),
+                error_kind: Some(error_kind),
+                ..
+            } => Some((phase, reason, error_kind)),
+            _ => None,
+        })
+        .collect();
+    let failed_as = |phase| (phase, "pass_failed_apply".to_owned(), "storage".to_owned());
+    let mut expected = vec![
+        failed_as(ConvergencePhase::Failed);
+        CONVERGENCE_PASS_PARK_AFTER_FAILURES as usize - 1
+    ];
+    expected.push(failed_as(ConvergencePhase::Blocked));
+    assert_eq!(outcomes, expected);
 }
 
 #[test]

@@ -139,6 +139,10 @@ fn safe_category(input: &str) -> String {
 /// Error/reason fields may originate in generic adapters or `Display` text.
 /// Only the established semantic vocabulary can cross the v5 boundary; a
 /// short alphanumeric string alone is not evidence that it is a category.
+///
+/// The repository rule `audit-failure-names` fails when a function that names
+/// failures for these fields returns a name that is missing here. It does not
+/// see a reason written out where the event is recorded: add that one by hand.
 fn safe_failure_category(input: &str) -> String {
     match input {
         "open"
@@ -418,17 +422,89 @@ fn safe_failure_category(input: &str) -> String {
         | "app_payload_retention_expired"
         | "peel_failed_no_snapshot"
         | "quarantined_group_input_deferred"
-        // `EngineError` kinds of ReInit and post-quantum Welcome failures
-        // (mdk#4239). The engine test
-        // `reinit_and_pq_welcome_error_kinds_survive_v5_recording` pins them.
-        | "reinit_predecessor_mismatch"
-        | "reinit_leaf_mismatch"
+        // `EngineError` and `PeelerError` kinds not listed above.
+        | "account_devices_activation_refused"
+        | "account_entry_changed"
+        | "account_entry_unsettled"
+        | "app_message_new_members"
+        | "device_entry_changed"
+        | "event_too_large"
+        | "group_recovery_source_mismatch"
+        | "group_recovery_unsettled"
+        | "legacy_welcome_rejected"
+        | "link_device_unsettled"
+        | "no_data_app_component"
+        | "reinit_authorization_failed"
         | "reinit_deferred"
         | "reinit_deferred_capacity"
+        | "reinit_leaf_mismatch"
         | "reinit_offer_lapsed"
-        | "reinit_authorization_failed"
+        | "reinit_predecessor_mismatch"
+        | "sibling_add_unsettled"
+        | "sibling_welcome_held"
+        | "sibling_welcome_predates_forget"
         | "welcome_author_blocked"
         | "welcome_ratchet_tree_unavailable"
+        // Why a convergence pass waits, reopened or failed, and the error kinds
+        // of its replay and its verdict.
+        | "beyond_rewind_horizon"
+        | "candidate_path_did_not_commit"
+        | "candidate_state_unavailable"
+        | "checkpoint_state_mismatch"
+        | "decode"
+        | "empty_candidate_path"
+        | "invalid_commit"
+        | "invalid_policy"
+        | "missing_group"
+        | "missing_own_commit_checkpoint"
+        | "mls_validation_failed"
+        | "outbound_intent_stale"
+        | "pass_failed_apply"
+        | "pass_failed_complete_blocked"
+        | "pass_failed_halt"
+        | "pass_failed_prepare_apply"
+        | "pass_failed_select"
+        | "pass_reopened_new_input"
+        | "pass_retry_requested"
+        | "rejected_proposal"
+        | "replay"
+        | "replay_budget_exceeded"
+        | "resolving"
+        | "snapshot"
+        | "storage_unavailable"
+        | "syncing"
+        | "unauthorized_commit"
+        | "unsupported_message_kind"
+        | "unsupported_policy"
+        // What a convergence pass decided about a stored message.
+        | "canonicalization_accepted"
+        | "canonicalization_deferred"
+        | "canonicalization_dropped_beyond_anchor"
+        | "canonicalization_dropped_beyond_app_retention"
+        | "canonicalization_dropped_beyond_rollback_horizon"
+        | "canonicalization_dropped_invalid_candidate_state"
+        | "canonicalization_dropped_malformed"
+        | "canonicalization_dropped_unsupported_policy"
+        | "canonicalization_invalidated_beyond_anchor"
+        | "canonicalization_invalidated_beyond_app_retention"
+        | "canonicalization_invalidated_losing_branch"
+        | "canonicalization_invalidated_undecryptable"
+        // Why ingest retired a transport message, and why a queued intent was
+        // not sent.
+        | "app_evidence_for_contested_pass"
+        | "content_record_already_durable"
+        | "invalid_app_payload"
+        | "malformed_mls_message"
+        | "malformed_payload"
+        | "malformed_payload_snapshot_fallback"
+        | "non_mls_message_body"
+        | "parent_dependent_proposal_converged"
+        | "peeled_welcome_in_group_message"
+        | "queued_outbound_intent_not_delivered"
+        | "queued_outbound_intent_ratchet_tree_blob_upload_failed"
+        | "queued_outbound_intent_refused_on_settled_state"
+        | "recovered_under_candidate_branch"
+        | "wrong_recipient_snapshot_fallback"
         | "unclassified" => input.to_owned(),
         "fanout adapter error" => "fanout_adapter_error".to_owned(),
         "fanout endpoint did not acknowledge" => "fanout_endpoint_did_not_acknowledge".to_owned(),
