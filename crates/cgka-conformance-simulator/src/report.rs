@@ -1,7 +1,6 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::scenario_input::generated_scenario_input_provenance;
@@ -531,38 +530,11 @@ fn replace_private_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(
 /// A process killed during the write leaves either the original file or the
 /// complete replacement.
 fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "private replacement path must name a file",
-        )
-    })?;
-    let (mut file, temporary) = loop {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let mut temporary_name = file_name.to_os_string();
-        temporary_name.push(format!(".tmp-{}-{id}", std::process::id()));
-        let temporary = parent.join(temporary_name);
-        match fs_private::create_new_private(&temporary) {
-            Ok(file) => break (file, temporary),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-
+    let mut staged = fs_private::replace::StagedFile::create_unique(path)?;
+    let temporary = staged.path().to_path_buf();
     let result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        staged.write_all(bytes)?;
+        staged.sync()?.rename(path)?.sync_dir()
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

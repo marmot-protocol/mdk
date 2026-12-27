@@ -7,6 +7,7 @@ list: [`README.md`](README.md). Workspace policy: `docs/marmot-architecture/over
 
 - `src/lib.rs` — file/dir/lease/socket helpers and `parse_octal_mode`.
 - `src/disk.rs` — `disk_space` reports available bytes and capacity. Callers set reserves.
+- `src/replace.rs` — typestate file replacement (`StagedFile` → `SyncedFile` → `Renamed`) and explicit-durability renames (`rename_existing`, `rename_unsynced`, `sync_parent_dir`).
 - `src/publication.rs` (Unix) — `rename_noreplace_with_lock`.
 - `tests/publication.rs` — process-spawning publication tests, kept in their own binary so a child cannot inherit
   another unit test's advisory lock before exec.

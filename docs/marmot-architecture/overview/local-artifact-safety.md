@@ -206,10 +206,12 @@ rules live in [`observability.md`](./observability.md).
 
 ## Current enforcement
 
-The root `clippy.toml` bans the std and tokio calls that create files, directories and Unix sockets (`File::create`,
-`OpenOptions::create`/`create_new`, `fs::write`, `fs::copy`, `create_dir`/`create_dir_all`, `DirBuilder::create`,
-`UnixListener::bind`) in every crate except `fs-private`. A crate with its own `clippy.toml` repeats those entries,
-which `just lint-escape-gate` checks. A call that must stay, such as an async open with `OpenOptionsExt::mode`, carries
+The root `clippy.toml` bans the std and tokio calls that create or rename files, directories and Unix sockets
+(`File::create`, `OpenOptions::create`/`create_new`, `fs::write`, `fs::copy`, `fs::rename`, `create_dir`/`create_dir_all`,
+`DirBuilder::create`, `UnixListener::bind`) in every crate except `fs-private`. Atomic replacements go through
+`fs_private::replace::StagedFile::sync` → `SyncedFile::rename` → `Renamed::sync_dir`, while non-staged renames use
+`rename_existing` or `rename_unsynced` and explicitly choose `sync_dir` or `dir_unsynced`. A crate with its own
+`clippy.toml` repeats those entries, which `just lint-escape-gate` checks. A call that must stay, such as an async open with `OpenOptionsExt::mode`, carries
 `#[expect(clippy::disallowed_methods, reason = "...")]` naming its mode at creation, and the gate keeps the number of
 such escapes in production code from growing. Test modules escape the ban as a whole for their fixtures.
 

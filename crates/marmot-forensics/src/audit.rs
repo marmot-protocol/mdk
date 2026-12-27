@@ -2254,7 +2254,7 @@ impl JsonlRecorder {
     fn seal_uncertain_writer(&self, inner: &mut JsonlInner) -> std::io::Result<()> {
         let renamed = if inner.writer_path == self.path {
             let (segment, index) = self.next_segment_path(inner)?;
-            std::fs::rename(&self.path, &segment)?;
+            fs_private::replace::rename_existing(&self.path, &segment)?.dir_unsynced();
             Some((segment, index))
         } else {
             None
@@ -2551,7 +2551,9 @@ impl JsonlRecorder {
         // model), so the Windows "rename fails if the destination exists"
         // behavior does not apply — and a delete-then-rename fallback would
         // reintroduce exactly the non-atomic window this swap removes.
-        if let Err(err) = std::fs::rename(&staged, &self.path) {
+        if let Err(err) = fs_private::replace::rename_unsynced(&staged, &self.path)
+            .map(fs_private::replace::Renamed::dir_unsynced)
+        {
             let _ = std::fs::remove_file(&staged);
             return Err(err);
         }
@@ -2627,7 +2629,7 @@ impl JsonlRecorder {
         }
         let (segment, index) = self.next_segment_path(inner)?;
         let previous_path = inner.writer_path.clone();
-        std::fs::rename(&previous_path, &segment)?;
+        fs_private::replace::rename_existing(&previous_path, &segment)?.dir_unsynced();
         match self.reopen_active() {
             Ok(file) => {
                 inner.writer = Some(BufWriter::new(file));
@@ -2661,7 +2663,8 @@ impl JsonlRecorder {
         if self.fail_segment_restore.swap(false, Ordering::Relaxed) {
             return Err(std::io::Error::other("forced segment restore failure"));
         }
-        std::fs::rename(segment, previous)
+        fs_private::replace::rename_existing(segment, previous)
+            .map(fs_private::replace::Renamed::dir_unsynced)
     }
 
     /// Reopen the active path after a seal.

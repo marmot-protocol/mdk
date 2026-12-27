@@ -1,9 +1,11 @@
 //! Filesystem JSON read/write helpers and account-label validation.
 
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{AccountHomeError, AccountHomeResult};
 
+#[cfg(windows)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Bound on re-reads of a secret file that keeps being replaced mid-read.
@@ -332,24 +335,24 @@ fn write_file_atomically(
     if let Some(parent) = parent {
         fs_private::create_dir_all_private(parent)?;
     }
-    let parent = parent.unwrap_or_else(|| Path::new("."));
 
-    let (mut file, temp_path) = create_temp_file(parent, path)?;
+    let mut staged = fs_private::replace::StagedFile::create_unique(path)?;
+    let temp_path = staged.path().to_path_buf();
     let result = (|| -> AccountHomeResult<()> {
-        file.write_all(bytes)?;
+        staged.write_all(bytes)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
 
+            let file = staged.file_mut();
             let mut permissions = file.metadata()?.permissions();
             permissions.set_mode(0o600);
             file.set_permissions(permissions)?;
         }
 
-        file.sync_all()?;
-        drop(file);
-        after_temp_write(&temp_path);
+        let synced = staged.sync()?;
+        after_temp_write(synced.path());
 
         let mut replaced_secret_file = if mode == FileMode::Secret {
             match open_file_for_zero_overwrite(path) {
@@ -360,7 +363,7 @@ fn write_file_atomically(
         } else {
             None
         };
-        replace_file(&temp_path, path)?;
+        let renamed = replace_file(synced, path)?;
         *published = true;
         // The handle still refers to the replaced inode after the atomic rename,
         // so scrub it without creating a window where the live secret path is
@@ -368,7 +371,7 @@ fn write_file_atomically(
         if let Some(file) = &mut replaced_secret_file {
             let _ = overwrite_open_file_with_zeros(file);
         }
-        sync_directory(parent)?;
+        renamed.sync_dir()?;
         Ok(())
     })();
 
@@ -446,35 +449,6 @@ fn overwrite_open_file_with_zeros(file: &mut File) -> io::Result<()> {
     Ok(())
 }
 
-fn create_temp_file(parent: &Path, path: &Path) -> AccountHomeResult<(File, PathBuf)> {
-    let file_name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic write target must name a file",
-        )
-    })?;
-
-    for _ in 0..32 {
-        let attempt = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp.{}.{}", std::process::id(), attempt));
-        let temp_path = parent.join(temp_name);
-
-        match fs_private::create_new_private(&temp_path) {
-            Ok(file) => return Ok((file, temp_path)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique atomic write temp file",
-    )
-    .into())
-}
-
 /// Windows: the caller may still hold the old file open (the secret scrub
 /// handle). Deleting it and renaming onto its name then only works with
 /// POSIX delete semantics (NTFS on Windows 10 1903 and later); elsewhere the
@@ -483,7 +457,10 @@ fn create_temp_file(parent: &Path, path: &Path) -> AccountHomeResult<(File, Path
 /// to restore the old name. Unlike Unix replacement, readers can observe a
 /// missing live path between the two renames.
 #[cfg(windows)]
-fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
+fn replace_file(
+    synced: fs_private::replace::SyncedFile,
+    path: &Path,
+) -> io::Result<fs_private::replace::Renamed> {
     let mut aside = OsString::from(".");
     aside.push(path.file_name().unwrap_or_default());
     aside.push(format!(
@@ -492,25 +469,32 @@ fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
         TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let aside = path.with_file_name(aside);
-    match fs::rename(path, &aside) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return fs::rename(temp_path, path),
+    match fs_private::replace::rename_existing(path, &aside) {
+        Ok(renamed) => renamed.dir_unsynced(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return synced.rename(path),
         Err(err) => return Err(err),
     }
-    if let Err(err) = fs::rename(temp_path, path) {
-        let _ = fs::rename(&aside, path);
-        return Err(err);
-    }
+    let renamed = match synced.rename(path) {
+        Ok(renamed) => renamed,
+        Err(err) => {
+            let _ = fs_private::replace::rename_existing(&aside, path)
+                .map(fs_private::replace::Renamed::dir_unsynced);
+            return Err(err);
+        }
+    };
     // The new file is live; the caller scrubs the old bytes through its open
     // handle, and the name goes once that handle closes. Best-effort, like
     // the rest of secret deletion: failing here must not fail the write.
     let _ = fs::remove_file(&aside);
-    Ok(())
+    Ok(renamed)
 }
 
 #[cfg(not(windows))]
-fn replace_file(temp_path: &Path, path: &Path) -> io::Result<()> {
-    fs::rename(temp_path, path)
+fn replace_file(
+    synced: fs_private::replace::SyncedFile,
+    path: &Path,
+) -> io::Result<fs_private::replace::Renamed> {
+    synced.rename(path)
 }
 
 #[cfg(unix)]

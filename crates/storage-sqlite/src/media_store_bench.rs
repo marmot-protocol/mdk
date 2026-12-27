@@ -305,7 +305,9 @@ fn file_rows(
                 }
                 mode.sync.run(&writer.finish().map_err(error)?)?;
                 if mode.rename {
-                    std::fs::rename(&temp_path, &final_path).map_err(error)?;
+                    fs_private::replace::rename_unsynced(&temp_path, &final_path)
+                        .map_err(error)?
+                        .dir_unsynced();
                     mode.sync.run(&File::open(&media).map_err(error)?)?;
                 }
                 Ok(())

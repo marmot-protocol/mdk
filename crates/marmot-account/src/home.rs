@@ -1181,12 +1181,12 @@ impl AccountHome {
             return Err(AccountHomeError::AccountExists(account.label));
         }
         let directory = self.account_dir(&account.label);
-        match fs::rename(
-            directory.join("onboarding.json"),
-            directory.join("onboarding-cancelled.json"),
+        match fs_private::replace::rename_existing(
+            &directory.join("onboarding.json"),
+            &directory.join("onboarding-cancelled.json"),
         ) {
-            Ok(()) => {
-                sync_directory(&directory)?;
+            Ok(renamed) => {
+                renamed.sync_dir()?;
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1236,11 +1236,11 @@ impl AccountHome {
         }
         let directory = self.account_dir(&account.label);
         write_private_bytes(directory.join("onboarding.json"), tombstone)?;
-        fs::rename(
-            directory.join("onboarding.json"),
-            directory.join("onboarding-cancelled.json"),
-        )?;
-        sync_directory(&directory)?;
+        fs_private::replace::rename_existing(
+            &directory.join("onboarding.json"),
+            &directory.join("onboarding-cancelled.json"),
+        )?
+        .sync_dir()?;
         Ok(())
     }
 
@@ -1799,9 +1799,9 @@ impl AccountHome {
         {
             return Ok(());
         }
-        match fs::rename(&path, &removing) {
-            Ok(()) => {
-                sync_directory(&directory)?;
+        match fs_private::replace::rename_existing(&path, &removing) {
+            Ok(renamed) => {
+                renamed.sync_dir()?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !removing.try_exists()? {
@@ -2538,9 +2538,10 @@ impl AccountHome {
     ) -> AccountHomeResult<bool> {
         let tombstone_root = self.wipe_tombstones_dir();
         let tombstone = tombstone_root.join(tombstone_name);
-        match fs::rename(live_dir, &tombstone) {
-            Ok(()) => {
+        let renamed = match fs_private::replace::rename_existing(live_dir, &tombstone) {
+            Ok(renamed) => {
                 self.invalidate_accounts_cache();
+                renamed
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // Only treat ENOENT as "already removed" when `live_dir` is
@@ -2554,8 +2555,8 @@ impl AccountHome {
                 return Err(err.into());
             }
             Err(err) => return Err(err.into()),
-        }
-        if sync_directory(&tombstone_root).is_err() {
+        };
+        if renamed.sync_dir().is_err() {
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "move_account_dir_to_tombstone",

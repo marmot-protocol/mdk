@@ -18,6 +18,8 @@ use std::path::PathBuf;
 mod disk;
 pub use disk::{DiskSpace, disk_space};
 
+pub mod replace;
+
 #[cfg(unix)]
 mod publication;
 #[cfg(unix)]
